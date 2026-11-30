@@ -161,6 +161,12 @@ ostool board run --package paging-test --bin basic
 
 Unix 交互终端按原始字节转发客户机输入输出，不主动开启鼠标捕获。鼠标模式由客户机应用控制；光标位置回复和括号粘贴序列完整透传。普通 shell 可使用宿主终端的鼠标选择与粘贴。串口退出前缀启用时，连续输入两次 `Ctrl+A` 可发送一个字面 `Ctrl+A`。
 
+`ostool board connect` 要求标准输入和标准输出均为 TTY；管道或重定向会在申请开发板前报错。自动化请使用 `ostool board run`。
+
+串口粘贴出现丢字时，可使用 `ostool board connect -b <BOARD_TYPE> --input-delay-ms 5`，为键盘输入的每个字节设置至少 5 毫秒的发送间隔。取值为 0–1000，默认 0（不节流）；待发送输入最多缓冲 64 KiB，超限时明确报错并断开；串口输出和自动化命令不受此选项影响。退出时会丢弃尚未发送的键盘输入。该选项降低突发输入速率，但不提供回显校验或丢字重传。
+
+Unix 交互终端在正常退出、错误、任务取消或 panic 展开时恢复进入前的终端属性；CLI 统一处理 SIGTERM、SIGHUP 和 SIGINT，中断命令时会恢复终端；`board connect` 随后尝试释放会话，清理最多等待 5 秒，再次发送信号可提前结束清理。终端库本身不注册信号处理器，库调用方负责取消和清理。raw 模式中的键盘 `Ctrl+C` 仍发送到开发板；退出连接使用 `Ctrl+A` 后按 `x`。
+
 串口会话通过有界通道隔离串口与 WebSocket 的收发。单条二进制或解码后的 `tx` 命令上限为 256 KiB；队列满时会话明确失败，不静默丢字节。详见 [服务器串口传输说明](ostool-server/README.md#serial-transport)。
 
 客户端 `connect_serial_stream()` 为收发分别持有缓冲端点：远端关闭或报错后，接收方读完已收到的数据便结束；停止本地发送也能独立触发 WebSocket 关闭，不必等待接收方先退出。

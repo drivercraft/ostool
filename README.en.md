@@ -161,6 +161,12 @@ ostool board run --package paging-test --bin basic
 
 Unix interactive terminals forward input and output as raw bytes and do not enable mouse capture themselves. Guest applications control mouse modes; cursor reports and bracketed paste sequences are forwarded intact. Ordinary shells retain the host terminal’s mouse selection and paste behavior. When the serial exit prefix is enabled, press `Ctrl+A` twice to send one literal `Ctrl+A`.
 
+`ostool board connect` requires both stdin and stdout to be TTYs; pipes or redirection fail before a board is allocated. Use `ostool board run` for automation.
+
+If serial paste loses characters, try `ostool board connect -b <BOARD_TYPE> --input-delay-ms 5` to leave at least 5 milliseconds between keyboard bytes. The range is 0–1000, with a default of 0 (no pacing). Pending input is limited to 64 KiB; exceeding it reports an error and disconnects. Serial output and programmatic commands are unaffected. Pending keyboard input is discarded on exit. This option reduces input bursts; it does not verify echoes or retransmit lost bytes.
+
+Unix interactive terminals restore their previous terminal attributes on normal exit, errors, task cancellation, or panic unwinding. The CLI handles SIGTERM, SIGHUP, and SIGINT and restores the terminal when cancelling a command. `board connect` then attempts to release the session, allowing up to 5 seconds for cleanup; another signal stops cleanup early. The terminal library installs no signal handlers; library callers own cancellation and cleanup. Keyboard `Ctrl+C` in raw mode is still forwarded to the board; use `Ctrl+A` then `x` to disconnect.
+
 Serial sessions isolate serial and WebSocket I/O with bounded channels. Each binary or decoded `tx` command is limited to 256 KiB; queue overflow fails the session instead of silently dropping bytes. See [server serial transport](ostool-server/README.md#serial-transport).
 
 The client `connect_serial_stream()` owns separate buffer endpoints for each direction. Remote closure or failure ends input after received bytes are consumed; stopping local output closes the WebSocket independently, without waiting for the reader to exit first.

@@ -10,7 +10,7 @@ pub mod terminal;
 
 pub use request::BoardRunRequest;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use anyhow::Context as _;
 
@@ -246,8 +246,9 @@ pub async fn acquire_board_session_endpoint_with_board_id(
 }
 
 pub async fn connect_board(server: &str, port: u16, board_type: &str) -> anyhow::Result<()> {
+    terminal::require_interactive_terminal()?;
     let (client, session) = acquire_board_session(server, port, board_type).await?;
-    connect_allocated_board(client, session, board_type).await
+    connect_allocated_board(client, session, board_type, Duration::ZERO).await
 }
 
 pub async fn connect_board_with_board_id(
@@ -256,17 +257,17 @@ pub async fn connect_board_with_board_id(
     board_type: &str,
     board_id: &str,
 ) -> anyhow::Result<()> {
+    terminal::require_interactive_terminal()?;
     let (client, session) =
         acquire_board_session_with_board_id(server, port, board_type, board_id).await?;
-    connect_allocated_board(client, session, board_type).await
+    connect_allocated_board(client, session, board_type, Duration::ZERO).await
 }
 
 pub async fn connect_board_endpoint(
     endpoint: BoardEndpoint,
     board_type: &str,
 ) -> anyhow::Result<()> {
-    let (client, session) = acquire_board_session_endpoint(endpoint, board_type).await?;
-    connect_allocated_board(client, session, board_type).await
+    connect_board_endpoint_with_input_delay(endpoint, board_type, None, Duration::ZERO).await
 }
 
 pub async fn connect_board_endpoint_with_board_id(
@@ -274,40 +275,69 @@ pub async fn connect_board_endpoint_with_board_id(
     board_type: &str,
     board_id: &str,
 ) -> anyhow::Result<()> {
-    let (client, session) =
-        acquire_board_session_endpoint_with_board_id(endpoint, board_type, board_id).await?;
-    connect_allocated_board(client, session, board_type).await
+    connect_board_endpoint_with_input_delay(endpoint, board_type, Some(board_id), Duration::ZERO)
+        .await
+}
+
+/// Connect interactively, optionally pacing keyboard input by the specified interval.
+pub async fn connect_board_endpoint_with_input_delay(
+    endpoint: BoardEndpoint,
+    board_type: &str,
+    board_id: Option<&str>,
+    input_delay: Duration,
+) -> anyhow::Result<()> {
+    terminal::require_interactive_terminal()?;
+    let (client, session) = match board_id {
+        Some(board_id) => {
+            acquire_board_session_endpoint_with_board_id(endpoint, board_type, board_id).await?
+        }
+        None => acquire_board_session_endpoint(endpoint, board_type).await?,
+    };
+    connect_allocated_board(client, session, board_type, input_delay).await
 }
 
 async fn connect_allocated_board(
     client: BoardServerClient,
     session: BoardSession,
     board_type: &str,
+    input_delay: Duration,
 ) -> anyhow::Result<()> {
-    print_allocated_board_session(&session, board_type);
+    let result = connect_board_session(&client, &session, board_type, input_delay).await;
+    finalize_session(session, result).await
+}
 
-    let result = if session.info().serial_available {
+/// Run the interactive console for an acquired session without releasing it.
+/// The caller owns cancellation and must release the session afterwards.
+pub async fn connect_board_session(
+    client: &BoardServerClient,
+    session: &BoardSession,
+    board_type: &str,
+    input_delay: Duration,
+) -> anyhow::Result<()> {
+    print_allocated_board_session(session, board_type);
+
+    if session.info().serial_available {
         let ws_path = session
             .info()
             .ws_url
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("server did not return a serial websocket URL"))?;
         let ws_url = client.resolve_ws_url(ws_path)?;
-        terminal::run_serial_terminal(ws_url, client.websocket_authorization().await?).await
+        terminal::run_serial_terminal_with_input_delay(
+            ws_url,
+            client.websocket_authorization().await?,
+            input_delay,
+        )
+        .await
     } else {
         let lease_expires_at = session.current_lease_expires_at().await;
-        println!("Board has no serial configuration; keeping session alive until Ctrl+C.");
+        println!("Board has no serial configuration; keeping session alive until cancelled.");
         println!(
             "  lease_expires_at: {}",
             format_local_time(lease_expires_at)
         );
-        tokio::signal::ctrl_c()
-            .await
-            .context("failed to wait for Ctrl+C")?;
-        Ok(())
-    };
-
-    finalize_session(session, result).await
+        std::future::pending().await
+    }
 }
 
 pub(crate) fn print_allocated_board_session(session: &BoardSession, board_type: &str) {

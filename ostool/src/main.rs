@@ -1,5 +1,7 @@
 //! Main ostool CLI argument parsing and command dispatch.
 
+mod cli_signals;
+
 use std::{io::Read as _, path::PathBuf, process::ExitCode};
 
 use anyhow::{Context as _, Result};
@@ -168,6 +170,9 @@ struct BoardConnectArgs {
     /// Board type to allocate and connect
     #[arg(short = 'b', long)]
     board_type: String,
+    /// Minimum interval in milliseconds between keyboard bytes (0 disables pacing).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=1000))]
+    input_delay_ms: u64,
     /// Specific board ID to allocate and connect
     #[arg(long)]
     board_id: Option<String>,
@@ -282,20 +287,56 @@ async fn try_main() -> Result<()> {
                 board::list_boards_endpoint(endpoint).await?;
             }
             BoardSubCommands::Connect(args) => {
+                let mut signals = cli_signals::Signals::new()?;
+                board::terminal::require_interactive_terminal()?;
                 let global_config = board::load_board_global_config_with_notice()?;
                 let endpoint = global_config
                     .resolve_endpoint(args.server.server.as_deref(), args.server.port)?;
-                match args.board_id.as_deref() {
-                    Some(board_id) => {
-                        board::connect_board_endpoint_with_board_id(
-                            endpoint,
-                            &args.board_type,
-                            board_id,
-                        )
-                        .await?
+                let (client, session) = signals
+                    .run(async {
+                        match args.board_id.as_deref() {
+                            Some(board_id) => {
+                                board::acquire_board_session_endpoint_with_board_id(
+                                    endpoint,
+                                    &args.board_type,
+                                    board_id,
+                                )
+                                .await
+                            }
+                            None => {
+                                board::acquire_board_session_endpoint(endpoint, &args.board_type)
+                                    .await
+                            }
+                        }
+                    })
+                    .await?;
+                let result = signals
+                    .run(board::connect_board_session(
+                        &client,
+                        &session,
+                        &args.board_type,
+                        std::time::Duration::from_millis(args.input_delay_ms),
+                    ))
+                    .await;
+                // Keep handling signals during cleanup; a second signal can stop
+                // a stalled release. Bound cleanup even if the server is unreachable.
+                let cleanup = signals
+                    .run(async {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), session.release())
+                            .await
+                            .context("board session cleanup timed out")?
+                    })
+                    .await;
+                if let Err(error) = cleanup {
+                    match result {
+                        Ok(()) => return Err(error),
+                        Err(error_before_cleanup) => {
+                            return Err(error_before_cleanup
+                                .context(format!("session cleanup also failed: {error:#}")));
+                        }
                     }
-                    None => board::connect_board_endpoint(endpoint, &args.board_type).await?,
                 }
+                result?;
             }
             BoardSubCommands::Run(args) => {
                 let mut invocation = init_invocation(manifest.clone())?;
@@ -325,7 +366,12 @@ async fn try_main() -> Result<()> {
                     false,
                 )
                 .await?;
-                board::run_prepared_board_with_request(&mut invocation, request).await?;
+                cli_signals::Signals::new()?
+                    .run(board::run_prepared_board_with_request(
+                        &mut invocation,
+                        request,
+                    ))
+                    .await?;
             }
             BoardSubCommands::Config => {
                 board::config()?;
@@ -406,12 +452,13 @@ async fn try_main() -> Result<()> {
                         .await?;
                         let qemu_config =
                             load_qemu_config(&mut invocation, qemu.qemu_config.as_deref()).await?;
-                        ostool::run::qemu::run_qemu(
-                            &mut invocation,
-                            &qemu_config,
-                            RunQemuOptions { dtb_dump },
-                        )
-                        .await?;
+                        cli_signals::Signals::new()?
+                            .run(ostool::run::qemu::run_qemu(
+                                &mut invocation,
+                                &qemu_config,
+                                RunQemuOptions { dtb_dump },
+                            ))
+                            .await?;
                     }
                 }
             }
@@ -466,7 +513,12 @@ async fn try_main() -> Result<()> {
                         let uboot_config =
                             load_uboot_config(&mut invocation, uboot.uboot_config.as_deref())
                                 .await?;
-                        ostool::run::uboot::run_uboot(&mut invocation, &uboot_config).await?;
+                        cli_signals::Signals::new()?
+                            .run(ostool::run::uboot::run_uboot(
+                                &mut invocation,
+                                &uboot_config,
+                            ))
+                            .await?;
                     }
                 }
             }
@@ -836,6 +888,7 @@ mod tests {
             }) => {
                 assert_eq!(args.board_type, "rk3568");
                 assert!(args.board_id.is_none());
+                assert_eq!(args.input_delay_ms, 0);
                 assert!(args.server.server.is_none());
                 assert!(args.server.port.is_none());
             }
@@ -853,6 +906,8 @@ mod tests {
             "rk3568",
             "--board-id",
             "rk3568-2",
+            "--input-delay-ms",
+            "5",
             "--server",
             "http://10.0.0.2",
             "--port",
@@ -866,10 +921,29 @@ mod tests {
             }) => {
                 assert_eq!(args.board_type, "rk3568");
                 assert_eq!(args.board_id.as_deref(), Some("rk3568-2"));
+                assert_eq!(args.input_delay_ms, 5);
                 assert_eq!(args.server.server.as_deref(), Some("http://10.0.0.2"));
                 assert_eq!(args.server.port, Some(9000));
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_board_connect_rejects_invalid_input_delay() {
+        for delay in ["-1", "1001", "invalid"] {
+            assert!(
+                Cli::try_parse_from([
+                    "ostool",
+                    "board",
+                    "connect",
+                    "-b",
+                    "fixture",
+                    "--input-delay-ms",
+                    delay
+                ])
+                .is_err()
+            );
         }
     }
 
