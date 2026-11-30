@@ -2724,6 +2724,98 @@ fn tomorrow() -> chrono::DateTime<chrono::Utc> {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and Redis"]
+async fn member_rental_requests_reject_past_starts_without_persisting_records() -> anyhow::Result<()>
+{
+    use chrono::Duration;
+    let f = ApplicationFixture::new(1).await?;
+    let now = Utc::now();
+    for token in [&f.advanced.access_token, &f.normal.access_token] {
+        for start in [now - Duration::minutes(29), now - Duration::microseconds(1)] {
+            let reply = f
+                .apply(token, "shared-1", start, now + Duration::minutes(1))
+                .await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+            assert!(reply.body["message"].as_str().unwrap().contains("开始时间"));
+            let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM rental_requests), (SELECT count(*) FROM board_rentals)")
+                .fetch_one(f.f.state.database.pool()).await?;
+            assert_eq!(
+                counts,
+                (0, 0),
+                "rejected requests must leave no application or rental"
+            );
+        }
+    }
+    // Future requests retain both automatic and manual approval paths.
+    let start = tomorrow();
+    for (token, board, expected) in [
+        (&f.advanced.access_token, "shared-1", "auto_approved"),
+        (&f.normal.access_token, "shared-2", "pending"),
+    ] {
+        let reply = f
+            .apply(token, board, start, start + Duration::hours(1))
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        assert_eq!(reply.body["status"], expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and Redis"]
+async fn member_rental_requests_recheck_time_after_waiting_for_transaction_locks()
+-> anyhow::Result<()> {
+    use chrono::Duration;
+    let f = ApplicationFixture::new(1).await?;
+    let pool = f.f.state.database.pool().clone();
+    let mut blocker = pool.begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,3000))")
+        .bind(f.advanced.user.id.to_string())
+        .execute(&mut *blocker)
+        .await?;
+    let start = Utc::now() + Duration::seconds(5);
+    let release = async move {
+        // Observe the real request waiting on our lock before allowing its start
+        // time to expire. A fixed sleep alone could pass without testing queuing.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
+                    .bind(blocker_pid).fetch_one(&pool).await?;
+                if waiting { return Ok::<(), sqlx::Error>(()); }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await??;
+        while Utc::now() <= start {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        blocker.rollback().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let (reply, released) = tokio::join!(
+        f.apply(
+            &f.advanced.access_token,
+            "shared-1",
+            start,
+            start + Duration::hours(1)
+        ),
+        release,
+    );
+    released?;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert!(reply.body["message"].as_str().unwrap().contains("开始时间"));
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM rental_requests), (SELECT count(*) FROM board_rentals)",
+    )
+    .fetch_one(f.f.state.database.pool())
+    .await?;
+    assert_eq!(counts, (0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and Redis"]
 async fn scheduled_rentals_share_one_board_by_time_and_calendar_privacy_is_scoped()
 -> anyhow::Result<()> {
     use chrono::Duration;

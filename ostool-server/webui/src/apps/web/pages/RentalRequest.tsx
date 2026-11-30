@@ -1,5 +1,5 @@
 import { BoardName } from "@/apps/web/components/board-name";
-import { durationWarning } from "@/utils/auto-approval";
+import { durationWarning, requestTimeError } from "@/utils/auto-approval";
 import {
   Dialog,
   DialogContent,
@@ -185,14 +185,21 @@ function RentalRequestForm({
       ? durationWarning(Date.parse(start), Date.parse(end), policy)
       : null;
   async function submit(confirmedWarning?: string) {
+    const timeError = requestTimeError(
+      Date.parse(start),
+      Date.parse(end),
+      Date.now(),
+    );
+    if (timeError) {
+      toast.error(timeError);
+      return;
+    }
     if (warning && warning !== confirmedWarning) {
       setConfirmation(warning);
       return;
     }
     const ok = await task.run(async () => {
       if (!boardExists) throw new Error("请选择可申请的设备");
-      if (!valid || Date.parse(end) <= Date.now())
-        throw new Error("请选择有效的起止时间，结束时间必须在未来");
       if (conflicts.length) throw new Error("所选时段不可用，请选择空闲时段");
       if (!ready) throw new Error("请等待日历同步完成");
       const result = await api.applyRental({

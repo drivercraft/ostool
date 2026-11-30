@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { durationWarning } from "./auto-approval";
+import { durationWarning, requestTimeError } from "./auto-approval";
 
 const policy = {
   min_available_minutes: 30,
@@ -26,5 +26,27 @@ it("respects customized roles and leaves invalid times to form validation", () =
     [1, 1],
   ]) {
     expect(durationWarning(start, end, policy)).toBeNull();
+  }
+});
+
+it("rejects backdated application windows even when their total duration reaches the approval minimum", () => {
+  const now = 1_800_000_000_000;
+  expect(requestTimeError(now - 29 * 60000, now + 60000, now)).toContain(
+    "开始时间已过",
+  );
+  expect(requestTimeError(now, now + 30 * 60000, now)).toBeNull();
+  expect(requestTimeError(now, now + 30 * 60000, now + 1)).toContain(
+    "开始时间已过",
+  );
+  expect(requestTimeError(now + 60000, now + 31 * 60000, now)).toBeNull();
+});
+it("rejects invalid and reversed application times before duration confirmation", () => {
+  for (const [start, end] of [
+    [NaN, 1],
+    [0, Infinity],
+    [1, 0],
+    [1, 1],
+  ]) {
+    expect(requestTimeError(start, end, 0)).toBe("请选择有效的起止时间");
   }
 });

@@ -41,6 +41,20 @@ struct RequestInput {
     #[serde(default)]
     notes: String,
 }
+impl RequestInput {
+    fn validate(&self, now: DateTime<Utc>) -> Result<(), ApiError> {
+        if self.starts_at >= self.ends_at || self.notes.encode_utf16().count() > 2000 {
+            return Err(ApiError::bad_request(
+                "请选择有效的起止时间，申请说明不能超过 2000 字符",
+            ));
+        }
+        if self.starts_at < now {
+            return Err(ApiError::bad_request("开始时间已过，请重新选择未来时段"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReviewInput {
@@ -360,14 +374,7 @@ async fn submit(
     ),
     ApiError,
 > {
-    if input.starts_at >= input.ends_at
-        || input.ends_at <= Utc::now()
-        || input.notes.encode_utf16().count() > 2000
-    {
-        return Err(ApiError::bad_request(
-            "请选择有效的起止时间，申请说明不能超过 2000 字符",
-        ));
-    }
+    input.validate(Utc::now())?;
     let _gate = state.rental_gate.lock().await;
     let _inventory = state.board_inventory_gate.lock().await;
     let board = state
@@ -428,6 +435,9 @@ async fn submit(
         input.ends_at,
     )
     .await?;
+    // Locks and policy queries can take time. Recheck immediately before the
+    // first write so a request cannot become backdated while queued.
+    input.validate(Utc::now())?;
     let approved = decision.approved;
     let rental = if approved {
         Some(sqlx::query_scalar::<_,Uuid>("INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at,notes) VALUES($1,$2,$3,$4,$5) RETURNING id")
@@ -514,4 +524,50 @@ async fn review(
         _ => return Err(ApiError::bad_request("审核结果必须为 approve 或 reject")),
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    #[test]
+    fn member_request_times_reject_backdating_without_a_clock_skew_allowance() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut input = RequestInput {
+            board_id: "test-board".into(),
+            starts_at: now,
+            ends_at: now + Duration::minutes(30),
+            notes: String::new(),
+        };
+        input.validate(now).unwrap();
+        let error = input.validate(now + Duration::nanoseconds(1)).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("开始时间"));
+        input.starts_at = now - Duration::minutes(29);
+        input.ends_at = now + Duration::minutes(1);
+        assert!(input.validate(now).is_err());
+        input.starts_at = now + Duration::hours(1);
+        input.ends_at = input.starts_at + Duration::minutes(30);
+        input.validate(now).unwrap();
+    }
+
+    #[test]
+    fn member_request_validation_preserves_ordering_and_utf16_note_limits() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut input = RequestInput {
+            board_id: "test-board".into(),
+            starts_at: now,
+            ends_at: now + Duration::hours(1),
+            notes: "😀".repeat(1000),
+        };
+        input.validate(now).unwrap();
+        input.notes.push('x');
+        assert!(input.validate(now).is_err());
+        input.notes.clear();
+        for end in [now, now - Duration::seconds(1)] {
+            input.ends_at = end;
+            assert!(input.validate(now).is_err());
+        }
+    }
 }
