@@ -47,6 +47,13 @@ returns an ambiguity error; select the interface-specific `usb_id` or `usb_path`
 instead. The board editor preserves saved identities, recognizes by-id and
 by-path aliases, and marks shared serial numbers as ambiguous.
 
+On Linux, device notifications watch only the top level of `/dev` and the
+`/dev/serial`, `by-id` and `by-path` directories, without following directory
+symlinks. Unrelated trees such as `/dev/shm` are not traversed. Udev identity
+directories may be absent at startup; their creation or replacement reinstalls
+watches and refreshes inventory. Failures to watch the device root or existing
+identity directories are reported explicitly.
+
 On Unix, a dedicated thread drains physical serial input independently of the
 HTTP/WebSocket executor. A 256 KiB byte buffer transfers ownership to the async
 session; its short mutex protects only memory copies, never serial or network I/O.
