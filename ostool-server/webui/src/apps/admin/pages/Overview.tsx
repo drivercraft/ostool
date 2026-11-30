@@ -572,7 +572,7 @@ function Operations({
           value={operations.board_states.idle ?? 0}
           detail={`${operations.board_states.using ?? 0} 台使用中`}
           icon={<Activity />}
-          href="/boards"
+          href="/boards?status=idle"
           tone="green"
         />
         <Metric
@@ -588,7 +588,7 @@ function Operations({
           value={operations.online_devices}
           detail={`${operations.conflicting_devices} 台冲突 · ${operations.devices} 台已发现`}
           icon={<Server />}
-          href="/boards"
+          href="/boards?view=discovery&status=online"
         />
       </div>
       {publicEdition && (
@@ -605,7 +605,7 @@ function Operations({
             value={operations.active_rentals ?? "—"}
             detail={`${operations.scheduled_rentals ?? "—"} 条即将开始`}
             icon={<CalendarClock />}
-            href="/rentals"
+            href="/rentals?status=active"
             tone="green"
           />
           <Metric
@@ -613,7 +613,7 @@ function Operations({
             value={operations.pending_requests ?? "—"}
             detail="需要管理员审核"
             icon={<CalendarClock />}
-            href="/rental-requests"
+            href="/rental-requests?status=pending"
             tone="amber"
           />
           <Metric
@@ -621,7 +621,7 @@ function Operations({
             value={operations.cancelled_rentals ?? "—"}
             detail="历史记录保留"
             icon={<CalendarClock />}
-            href="/rentals"
+            href="/rentals?status=cancelled"
             tone="violet"
           />
         </div>

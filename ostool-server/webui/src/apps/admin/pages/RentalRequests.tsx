@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Check as ActionApprove, X as ActionReject } from "lucide-react";
 import { RowAction } from "@/components/row-action";
 import { useState } from "react";
+import { queryFilter, useListQuery } from "@/components/list-query";
 import { api } from "@/api/client";
 import type { RentalRequest } from "@/types/api";
 import { PagePanel } from "@/components/page-panel";
@@ -31,8 +32,10 @@ import {
 } from "@/components/forms";
 import { requestStatusLabels } from "@/types/api";
 export default function RentalRequests() {
-  const [status, setStatus] = useState(""),
-    [search, setSearch] = useState("");
+  const [query, setQuery] = useListQuery();
+  const status = queryFilter(query, "status", Object.keys(requestStatusLabels));
+  const setStatus = (status: string) => setQuery({ status });
+  const [search, setSearch] = useState("");
   const [editor, setEditor] = useState<{
       request: RentalRequest;
       decision: "approve" | "reject";

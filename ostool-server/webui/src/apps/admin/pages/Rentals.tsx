@@ -1,4 +1,4 @@
-import { useSearchParams } from "react-router-dom";
+import { queryFilter, useListQuery } from "@/components/list-query";
 import { Copy, CircuitBoard, Terminal } from "lucide-react";
 import { ListActions } from "@/components/list-actions";
 import { MessageToast } from "@/components/message-toast";
@@ -7,7 +7,7 @@ import { Pencil as ActionEdit, CircleX as ActionCancel } from "lucide-react";
 import { RowAction } from "@/components/row-action";
 import { PagePanel } from "@/components/page-panel";
 import { useServerList } from "@/components/server-list";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "@/api/client";
 import { useList } from "@/api/events";
@@ -29,13 +29,18 @@ export const rentalStatusLabels = {
   cancelled: "已取消",
 };
 export default function Rentals() {
-  const [filters] = useSearchParams();
+  const [filters, setFilters] = useListQuery();
   const boards = useList("boards");
-  const [status, setStatus] = useState("");
-  const [user, setUser] = useState(filters.get("user") ?? "");
-  useEffect(() => setUser(filters.get("user") ?? ""), [filters]);
-  const [board, setBoard] = useState(filters.get("board") ?? "");
-  useEffect(() => setBoard(filters.get("board") ?? ""), [filters]);
+  const status = queryFilter(
+    filters,
+    "status",
+    Object.keys(rentalStatusLabels),
+  );
+  const user = filters.get("user") ?? "";
+  const board = filters.get("board") ?? "";
+  const setStatus = (status: string) => setFilters({ status });
+  const setUser = (user: string) => setFilters({ user });
+  const setBoard = (board: string) => setFilters({ board });
   const [search, setSearch] = useState("");
   const pagination = useServerList("rentals", {
     q: search,
@@ -101,9 +106,7 @@ export default function Rentals() {
                 variant="ghost"
                 onClick={() => {
                   setSearch("");
-                  setUser("");
-                  setBoard("");
-                  setStatus("");
+                  setFilters({ user: "", board: "", status: "" });
                 }}
               >
                 重置

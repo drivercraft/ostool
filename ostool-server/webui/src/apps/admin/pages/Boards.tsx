@@ -1,5 +1,6 @@
 import { Copy, Terminal, Calendar, FileText } from "lucide-react";
 import { ListActions } from "@/components/list-actions";
+import { queryFilter, useListQuery } from "@/components/list-query";
 import { usePermissions } from "@/components/permissions";
 import {
   Pencil as ActionEdit,
@@ -44,14 +45,31 @@ export default function Boards() {
     loaders = useList("loaders"),
     runtimes = useResource("runtimes") ?? {},
     virtual = useResource("virtual");
-  const [view, setView] = useState("boards");
+  const [query, setQuery] = useListQuery();
+  const view =
+    queryFilter(
+      query,
+      "view",
+      virtual?.enabled
+        ? ["boards", "discovery", "virtual"]
+        : ["boards", "discovery"],
+    ) || "boards";
+  const setView = (view: string) =>
+    setQuery({ view: view === "boards" ? "" : view, status: "" });
+  const status =
+    view === "boards"
+      ? queryFilter(query, "status", [...Object.keys(leaseLabels), "disabled"])
+      : "";
+  const discoveryStatus =
+    view === "discovery"
+      ? queryFilter(query, "status", ["online", "offline", "conflict"])
+      : "";
+  const setStatus = (status: string) => setQuery({ status });
   const [search, setSearch] = useState("");
   const [type, setType] = useState(""),
-    [tag, setTag] = useState(""),
-    [status, setStatus] = useState("");
+    [tag, setTag] = useState("");
   const [virtualMac, setVirtualMac] = useState("");
   const [discoverySearch, setDiscoverySearch] = useState("");
-  const [discoveryStatus, setDiscoveryStatus] = useState("");
   const [virtualSearch, setVirtualSearch] = useState("");
   const filteredLoaders = loaders.filter(
     (d) =>
@@ -59,8 +77,11 @@ export default function Boards() {
         .toLowerCase()
         .includes(discoverySearch.toLowerCase()) &&
       (!discoveryStatus ||
-        (d.conflict ? "conflict" : d.online ? "online" : "offline") ===
-          discoveryStatus),
+        (discoveryStatus === "online"
+          ? d.online
+          : discoveryStatus === "offline"
+            ? !d.online
+            : d.conflict)),
   );
   const filteredVirtual =
     virtual?.devices.filter((d) =>
@@ -396,7 +417,7 @@ export default function Boards() {
                 <SelectField
                   label="发现设备状态"
                   value={discoveryStatus}
-                  onValue={setDiscoveryStatus}
+                  onValue={setStatus}
                   options={[
                     { value: "", label: "全部状态" },
                     { value: "online", label: "在线" },

@@ -990,24 +990,30 @@
 }
 /* The same single content container as /devices; its children fill that container. */
 .site-root .device-detail-page {
+  --device-detail-nav-height: 78px;
   min-width: 0;
   min-height: 0;
   padding-block: 0;
   color: var(--site-text);
 }
 .device-detail-nav {
+  position: sticky;
+  top: calc(var(--portal-header-height) + 1px);
+  z-index: 30;
+  background: var(--site-bg);
   width: 100%;
   margin: 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 20px;
-  min-height: 78px;
+  min-height: var(--device-detail-nav-height);
   border-bottom: 1px solid var(--site-border);
 }
 .device-detail-nav > a,
 .device-detail-nav > div {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 24px;
 }
@@ -1021,11 +1027,14 @@
   height: 16px;
 }
 .device-detail-nav > strong {
+  min-width: 0;
   margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 500;
-  overflow-wrap: anywhere;
 }
-.device-detail-nav > div > a {
+.device-detail-nav > div > a:not([data-slot="button"]) {
   font-size: 14px;
   color: var(--site-muted);
 }
@@ -1101,7 +1110,9 @@
   grid-template-columns: 0.9fr 1.1fr;
   gap: 80px;
   border-top: 1px solid var(--site-border);
-  scroll-margin-top: 84px;
+  scroll-margin-top: calc(
+    var(--portal-header-height) + 1px + var(--device-detail-nav-height) + 16px
+  );
 }
 .site-root .device-detail-page h2 {
   font-size: clamp(28px, 3vw, 48px);
@@ -1301,9 +1312,11 @@
   .site-root .device-directory-grid {
     grid-template-columns: 1fr;
   }
+  .site-root .device-detail-page {
+    --device-detail-nav-height: 64px;
+  }
   .device-detail-nav {
-    min-height: 64px;
-    flex-wrap: wrap;
+    min-height: var(--device-detail-nav-height);
     gap: 12px;
     padding-block: 12px;
   }
@@ -1313,7 +1326,7 @@
   .device-detail-nav > div {
     gap: 12px;
   }
-  .device-detail-nav > div > a {
+  .device-detail-nav > div > a:not([data-slot="button"]) {
     display: none;
   }
   .device-detail-hero {
