@@ -51,8 +51,10 @@ async fn request(
         builder = builder.bearer_auth(token);
     }
     let response = builder.send().await.unwrap();
-    assert_eq!(response.status(), expected, "{method} {path}");
-    response.json().await.unwrap_or(Value::Null)
+    let status = response.status();
+    let body = response.json().await.unwrap_or(Value::Null);
+    assert_eq!(status, expected, "{method} {path}: {body}");
+    body
 }
 async fn wait_file(path: &Path) -> Result<String> {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -316,8 +318,8 @@ async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
             .as_ref()
             .map(|p| p["token"].as_str().unwrap())
             .unwrap_or(oauth);
-        let start = Utc::now();
-        let end = Utc::now() + ChronoDuration::hours(1);
+        let start = Utc::now() + ChronoDuration::hours(1);
+        let end = start + ChronoDuration::hours(1);
         request(
             &client,
             &base,
@@ -384,6 +386,30 @@ async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
             .unwrap()["rental_id"]
             .as_str()
             .unwrap();
+        // Approval alone must not grant access before the requested start time.
+        request(
+            &client,
+            &base,
+            "POST",
+            "/api/v1/sessions",
+            Some(oauth),
+            json!({"board_type":"contract-test"}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        // Activate through the real administrator API, keeping member requests
+        // in the future without making the test wait for a wall-clock deadline.
+        let start = Utc::now();
+        request(
+            &client,
+            &base,
+            "PUT",
+            &format!("/api/v1/admin/rentals/{rental}"),
+            Some(&admin.access_token),
+            json!({"board_id":board.id,"user_id":member.id,"starts_at":start,"ends_at":end,"notes":scenario}),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
         let checkpoint = root.path().join(scenario);
         let mut probe = Command::new(std::env::current_exe()?)
             .args(["--ignored", "--exact", "cli_transport_probe", "--nocapture"])
