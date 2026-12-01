@@ -6,6 +6,7 @@ mod linux {
     use futures_util::StreamExt;
     use notify::Watcher;
     use std::{
+        os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
         time::Duration,
     };
@@ -26,6 +27,7 @@ mod linux {
         changes: tokio::sync::mpsc::UnboundedReceiver<notify::Result<notify::Event>>,
         root: PathBuf,
         serial_dirs: [PathBuf; 3],
+        serial_identities: [Option<(u64, u64)>; 3],
     }
 
     impl SerialWatcher {
@@ -53,43 +55,19 @@ mod linux {
                 changes,
                 root: root.to_path_buf(),
                 serial_dirs: [serial.clone(), serial.join("by-id"), serial.join("by-path")],
+                serial_identities: [None; 3],
             };
             watcher.refresh_serial_dirs()?;
             Ok(watcher)
         }
 
         fn refresh_serial_dirs(&mut self) -> anyhow::Result<()> {
-            for path in &self.serial_dirs {
-                // Directory replacement can invalidate an old inotify watch.
-                if let Err(error) = self.files.unwatch(path)
-                    && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
-                {
-                    log::warn!("failed to remove serial directory watch: {error}");
-                }
-                match std::fs::symlink_metadata(path) {
-                    Ok(metadata) if metadata.is_dir() => {
-                        if let Err(error) =
-                            self.files.watch(path, notify::RecursiveMode::NonRecursive)
-                        {
-                            // Hot-unplug can remove an optional directory after
-                            // symlink_metadata; its parent remains watched.
-                            if matches!(error.kind, notify::ErrorKind::PathNotFound)
-                                || matches!(&error.kind, notify::ErrorKind::Io(error) if error.kind() == std::io::ErrorKind::NotFound)
-                            {
-                                continue;
-                            }
-                            return Err(error).with_context(|| {
-                                format!(
-                                    "failed to watch serial identity directory {}",
-                                    path.display()
-                                )
-                            });
-                        }
-                    }
-                    // Udev creates these directories lazily. Their parent watches
-                    // will notify us when they appear; never follow directory links.
-                    Ok(_) => (),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            for (path, watched) in self.serial_dirs.iter().zip(&mut self.serial_identities) {
+                let identity = match std::fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_dir() => Some((metadata.dev(), metadata.ino())),
+                    // Optional directories may disappear; never follow directory links.
+                    Ok(_) => None,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                     Err(error) => {
                         return Err(error).with_context(|| {
                             format!(
@@ -98,6 +76,34 @@ mod linux {
                             )
                         });
                     }
+                };
+                // Keep unchanged watches installed: rearming them can discard pending events.
+                if *watched == identity {
+                    continue;
+                }
+                if watched.take().is_some()
+                    && let Err(error) = self.files.unwatch(path)
+                    && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
+                {
+                    log::warn!("failed to remove serial directory watch: {error}");
+                }
+                if identity.is_some() {
+                    if let Err(error) = self.files.watch(path, notify::RecursiveMode::NonRecursive)
+                    {
+                        // Hot-unplug may remove a directory between metadata and watch.
+                        if matches!(error.kind, notify::ErrorKind::PathNotFound)
+                            || matches!(&error.kind, notify::ErrorKind::Io(error) if error.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            continue;
+                        }
+                        return Err(error).with_context(|| {
+                            format!(
+                                "failed to watch serial identity directory {}",
+                                path.display()
+                            )
+                        });
+                    }
+                    *watched = identity;
                 }
             }
             Ok(())
@@ -234,7 +240,12 @@ mod linux {
                 }
             })
             .await
-            .expect("serial change was not observed");
+            .unwrap_or_else(|error| {
+                panic!(
+                    "serial change for {} was not observed: {error}",
+                    path.display()
+                )
+            });
         }
 
         async fn raw_event_for(watcher: &mut SerialWatcher, path: &Path, excluded: &[PathBuf]) {
@@ -302,6 +313,20 @@ mod linux {
                 event_for(&mut watcher, &renamed).await;
                 fs::remove_file(&renamed).unwrap();
                 event_for(&mut watcher, &renamed).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn refreshing_unchanged_directories_preserves_pending_alias_changes() {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("serial/by-id");
+            fs::create_dir_all(&directory).unwrap();
+            let mut watcher = SerialWatcher::new(root.path()).unwrap();
+            for index in 0..32 {
+                let alias = directory.join(format!("adapter-{index}"));
+                symlink(root.path().join("ttyUSB0"), &alias).unwrap();
+                watcher.refresh_serial_dirs().unwrap();
+                event_for(&mut watcher, &alias).await;
             }
         }
 

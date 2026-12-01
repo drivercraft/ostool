@@ -3644,7 +3644,12 @@ mod tests {
     async fn admin_route_serves_embedded_index() {
         let app: Router = test_router().await;
         let response = app
-            .oneshot(Request::builder().uri("/qcl").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
 
@@ -3666,7 +3671,13 @@ mod tests {
 
     #[tokio::test]
     async fn website_and_admin_documents_have_independent_entries() {
-        let app = test_router().await;
+        let app = test_router_with_config(|config| {
+            config.edition = crate::config::Edition::Public;
+            if let TftpConfig::Builtin(tftp) = &mut config.tftp {
+                tftp.enabled = false;
+            }
+        })
+        .await;
         let mut documents = Vec::new();
         let mut nonces = std::collections::HashSet::new();
         for path in [
@@ -3725,7 +3736,7 @@ mod tests {
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri(format!("/qcl/{asset_path}"))
+                    .uri(format!("/admin/{asset_path}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3746,7 +3757,7 @@ mod tests {
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/qcl/boards/demo-board")
+                    .uri("/admin/boards/demo-board")
                     .body(Body::empty())
                     .unwrap(),
             )
