@@ -50,7 +50,7 @@ export function useEdition() {
 
 export function StartupScreen({
   error = "",
-  admin = window.location.pathname.startsWith("/qcl"),
+  admin = /^\/(qcl|admin)(\/|$)/.test(window.location.pathname),
 }: {
   error?: string;
   admin?: boolean;

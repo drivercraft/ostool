@@ -341,6 +341,8 @@ fn is_public_path(path: &str) -> bool {
         || path == "/password-reset"
         || path == "/account"
         || path.starts_with("/account/")
+        || path == "/admin"
+        || path.starts_with("/admin/")
         || path.starts_with("/qcl")
         || path == "/login"
         || path.starts_with("/login/")

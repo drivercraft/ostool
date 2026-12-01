@@ -55,10 +55,7 @@ use crate::{
     session::SessionStopReason,
     session::{SessionBootCommand, SessionState},
     state::{AppState, BoardLeaseState, TouchSessionError},
-    static_assets::{
-        serve_admin_asset, serve_admin_history, serve_admin_index, serve_site_history,
-        serve_site_index,
-    },
+    static_assets::{serve_admin_asset, serve_page},
     tftp::{
         files::{TftpFileRef, normalize_relative_path},
         service::build_tftp_manager,
@@ -97,31 +94,32 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/power-actions/{id}",
             get(crate::admin_power::get),
         )
-        .route("/", get(serve_site_index))
-        .route("/qcl", get(serve_admin_index))
-        .route("/qcl/", get(serve_admin_index))
+        .route("/", get(serve_page))
+        .route("/admin", get(serve_page))
+        .route("/admin/", get(serve_page))
+        .route("/admin/assets/{*path}", get(serve_admin_asset))
+        .route("/admin/{*path}", get(serve_page))
+        .route("/qcl", get(serve_page))
+        .route("/qcl/", get(serve_page))
         .route("/qcl/assets/{*path}", get(serve_admin_asset))
         .route("/assets/{*path}", get(serve_admin_asset))
-        .route("/qcl/{*path}", get(serve_admin_history))
-        .route("/register", get(serve_site_index))
-        .route("/rental-request", get(serve_site_index))
-        .route("/password-reset", get(serve_site_index))
-        .route("/account", get(serve_site_index))
-        .route("/account/{*path}", get(serve_site_history))
-        .route("/login", get(serve_site_index))
-        .route("/login/", get(serve_site_index))
-        .route("/login/{*path}", get(serve_site_history))
-        .route("/devices", get(serve_site_index))
-        .route("/devices/{*path}", get(serve_site_history))
-        .route("/docs", get(serve_site_index))
-        .route("/docs/{*path}", get(serve_site_history))
-        .route("/legal/terms", get(crate::static_assets::serve_site_index))
-        .route(
-            "/legal/privacy",
-            get(crate::static_assets::serve_site_index),
-        )
-        .route("/about", get(serve_site_index))
-        .route("/about/{*path}", get(serve_site_history))
+        .route("/qcl/{*path}", get(serve_page))
+        .route("/register", get(serve_page))
+        .route("/rental-request", get(serve_page))
+        .route("/password-reset", get(serve_page))
+        .route("/account", get(serve_page))
+        .route("/account/{*path}", get(serve_page))
+        .route("/login", get(serve_page))
+        .route("/login/", get(serve_page))
+        .route("/login/{*path}", get(serve_page))
+        .route("/devices", get(serve_page))
+        .route("/devices/{*path}", get(serve_page))
+        .route("/docs", get(serve_page))
+        .route("/docs/{*path}", get(serve_page))
+        .route("/legal/terms", get(serve_page))
+        .route("/legal/privacy", get(serve_page))
+        .route("/about", get(serve_page))
+        .route("/about/{*path}", get(serve_page))
         .fallback(crate::static_assets::serve_not_found)
         .route(
             "/boot/sessions/{session_id}/{*path}",

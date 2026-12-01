@@ -169,6 +169,7 @@ re-encryption of existing settings and MFA seeds, not an ordinary settings edit.
 ### Local and public editions
 
 Both editions require PostgreSQL. `local` uses anonymous HTTP with exclusive hardware sessions; it has no account, rental or approval workflow and does not require Redis. Set CLI `auth_mode="disabled"`.
+Local serves only the management console: `/` redirects to `/admin/overview`, matching the `main` branch. The website and `/qcl/*` routes are unavailable in local mode; public keeps its website at `/` and console at `/qcl/*`.
 The local console retains device management, sessions/history, audit logs, site branding, network/upload settings and TFTP. Account, role, registration, email, CAPTCHA and legal-policy screens are hidden; their APIs and SSE queries are disabled.
 `public` requires login, permissions, rentals and Redis, with a loopback backend behind Caddy HTTPS. Bootstrap its first administrator through `.env`. Authentication follows the edition: local=false, public=true; a conflicting `OSTOOL_AUTH_ENABLED` is rejected.
 

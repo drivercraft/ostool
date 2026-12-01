@@ -35,6 +35,11 @@ struct Fixture {
 async fn anonymous_missing_pages_return_html_404_without_bypassing_api_authentication() {
     let fixture = Fixture::new(true).await;
     for (path, status, content_type) in [
+        ("/", StatusCode::OK, "text/html"),
+        ("/devices", StatusCode::OK, "text/html"),
+        ("/qcl/", StatusCode::OK, "text/html"),
+        ("/qcl/overview", StatusCode::OK, "text/html"),
+        ("/admin/overview", StatusCode::NOT_FOUND, "text/html"),
         ("/missing-page", StatusCode::NOT_FOUND, "text/html"),
         ("/admin", StatusCode::NOT_FOUND, "text/html"),
         ("/docs/missing-page", StatusCode::NOT_FOUND, "text/html"),

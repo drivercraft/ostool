@@ -133,6 +133,14 @@ function AdminEntry() {
       active = false;
     };
   }, [config, loginPage, requireAdminMfa]);
+  if (!config.enabled && !/^\/admin(\/|$)/.test(window.location.pathname))
+    return (
+      <BrowserRouter>
+        <main className="security-enrollment-page">
+          <NotFound homeTo="/admin/overview" homeLabel="返回管理控制台" />
+        </main>
+      </BrowserRouter>
+    );
   if (loginPage && config.enabled) return <AdminLogin />;
   if (gate !== "checking" && gate !== "allowed")
     return (
@@ -182,6 +190,11 @@ function AdminConsole({
   const publicEdition = useEdition().enabled;
   const errors = useErrors();
   const { can } = usePermissions();
+  const visibleBoardNavigation = boardNavigation.filter(
+    ([path]) =>
+      (publicEdition || path !== "device-documents") &&
+      can(pagePermission("/" + path)),
+  );
   const [menu, setMenu] = useState(false);
   useEffect(() => {
     if (pending) return;
@@ -189,7 +202,7 @@ function AdminConsole({
     return admin.disconnect;
   }, [pending]);
   return (
-    <BrowserRouter basename="/qcl">
+    <BrowserRouter basename={publicEdition ? "/qcl" : "/admin"}>
       <div className="app-shell">
         <aside
           id="admin-sidebar"
@@ -237,26 +250,22 @@ function AdminConsole({
                   ))}
               </SidebarGroup>
             )}
-            {boardNavigation.some(([path]) =>
-              can(pagePermission("/" + path)),
-            ) && (
+            {visibleBoardNavigation.length > 0 && (
               <SidebarGroup
                 label="设备管理"
                 icon={<CircuitBoardIcon />}
-                paths={boardNavigation.map(([path]) => "/" + path)}
+                paths={visibleBoardNavigation.map(([path]) => "/" + path)}
               >
-                {boardNavigation
-                  .filter(([path]) => can(pagePermission("/" + path)))
-                  .map(([path, label]) => (
-                    <NavLink
-                      key={path}
-                      to={`/${path}`}
-                      onClick={() => setMenu(false)}
-                    >
-                      <span className="admin-nav-dot" aria-hidden="true" />
-                      <span>{label}</span>
-                    </NavLink>
-                  ))}
+                {visibleBoardNavigation.map(([path, label]) => (
+                  <NavLink
+                    key={path}
+                    to={`/${path}`}
+                    onClick={() => setMenu(false)}
+                  >
+                    <span className="admin-nav-dot" aria-hidden="true" />
+                    <span>{label}</span>
+                  </NavLink>
+                ))}
               </SidebarGroup>
             )}
             {sessionNavigation.some(([path]) =>

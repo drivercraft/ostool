@@ -2,7 +2,7 @@ use axum::{
     body::Body,
     extract::{Extension, Path, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
 };
 use mime_guess::from_path;
 use rust_embed::RustEmbed;
@@ -11,49 +11,51 @@ use rust_embed::RustEmbed;
 #[folder = "$OSTOOL_SERVER_WEB_DIST_DIR"]
 struct WebUiAssets;
 
-pub async fn serve_admin_index(
+pub async fn serve_page(
+    uri: Uri,
     State(state): State<crate::AppState>,
     Extension(nonce): Extension<crate::security::web::CspNonce>,
 ) -> Response {
-    index_response("admin/index.html", &state, &nonce.0).await
+    page_response(&state, &nonce.0, uri.path()).await
 }
 
-pub async fn serve_admin_history(
-    uri: Uri,
-    state: State<crate::AppState>,
-    nonce: Extension<crate::security::web::CspNonce>,
-) -> Response {
-    document_status(serve_admin_index(state, nonce).await, uri.path())
-}
-
-pub async fn serve_site_index(
-    State(state): State<crate::AppState>,
-    Extension(nonce): Extension<crate::security::web::CspNonce>,
-) -> Response {
-    index_response("index.html", &state, &nonce.0).await
-}
-
-pub async fn serve_site_history(
-    uri: Uri,
-    state: State<crate::AppState>,
-    nonce: Extension<crate::security::web::CspNonce>,
-) -> Response {
-    document_status(serve_site_index(state, nonce).await, uri.path())
+async fn page_response(state: &crate::AppState, nonce: &str, path: &str) -> Response {
+    let public = state.config.read().await.edition.is_public();
+    if path == "/" && !public {
+        return Redirect::temporary("/admin/overview").into_response();
+    }
+    let entry = if !public || path == "/qcl" || path.starts_with("/qcl/") {
+        "admin/index.html"
+    } else {
+        "index.html"
+    };
+    document_status(index_response(entry, state, nonce).await, path, public)
 }
 
 // Keep these document paths aligned with the two React routers. Resource IDs
 // are resolved by the application; only an unknown page shape is a document 404.
-fn is_document_path(path: &str) -> bool {
-    let path = path.trim_end_matches('/');
-    if path.is_empty() {
-        return true;
-    }
-    let parts: Vec<_> = path.split('/').collect();
+fn is_document_path(path: &str, public: bool) -> bool {
+    let parts: Vec<_> = path.trim_end_matches('/').split('/').collect();
+    let console = if public { "qcl" } else { "admin" };
     match parts.as_slice() {
+        ["", prefix, rest @ ..] if *prefix == console => match rest {
+            [] => true,
+            [
+                "login" | "overview" | "jobs" | "operations" | "audits" | "dashboard" | "boards"
+                | "device-documents" | "dtbs" | "sessions" | "session-history" | "tftp" | "server"
+                | "settings" | "users" | "account" | "rental-requests" | "rentals",
+            ] => true,
+            ["boards" | "device-documents" | "rentals", id] if !id.is_empty() => true,
+            ["users", "roles"] => true,
+            ["users", "roles", id] if !id.is_empty() => true,
+            _ => false,
+        },
+        _ if !public => false,
+        [""] => true,
         [
             "",
-            "" | "register" | "rental-request" | "password-reset" | "login" | "devices" | "docs"
-            | "about" | "account" | "qcl",
+            "register" | "rental-request" | "password-reset" | "login" | "devices" | "docs"
+            | "about" | "account",
         ] => true,
         ["", "legal", "terms" | "privacy"] => true,
         ["", "devices", id] if !id.is_empty() => true,
@@ -63,22 +65,12 @@ fn is_document_path(path: &str) -> bool {
             "profile" | "security" | "password" | "rentals" | "requests" | "tokens",
         ] => true,
         ["", "account", "allocations" | "requests", "new"] => true,
-        [
-            "",
-            "qcl",
-            "login" | "overview" | "jobs" | "operations" | "audits" | "dashboard" | "boards"
-            | "device-documents" | "dtbs" | "sessions" | "session-history" | "tftp" | "server"
-            | "settings" | "users" | "account" | "rental-requests" | "rentals",
-        ] => true,
-        ["", "qcl", "boards" | "device-documents" | "rentals", id] if !id.is_empty() => true,
-        ["", "qcl", "users", "roles"] => true,
-        ["", "qcl", "users", "roles", id] if !id.is_empty() => true,
         _ => false,
     }
 }
 
-fn document_status(mut response: Response, path: &str) -> Response {
-    if !is_document_path(path) {
+fn document_status(mut response: Response, path: &str, public: bool) -> Response {
+    if !is_document_path(path, public) {
         *response.status_mut() = StatusCode::NOT_FOUND;
     }
     response
@@ -105,11 +97,11 @@ pub async fn serve_not_found(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    state: State<crate::AppState>,
-    nonce: Extension<crate::security::web::CspNonce>,
+    State(state): State<crate::AppState>,
+    Extension(nonce): Extension<crate::security::web::CspNonce>,
 ) -> Response {
     if is_browser_page_request(&method, &uri, &headers) {
-        let mut response = serve_site_index(state, nonce).await;
+        let mut response = page_response(&state, &nonce.0, uri.path()).await;
         *response.status_mut() = StatusCode::NOT_FOUND;
         response
     } else {
@@ -117,7 +109,16 @@ pub async fn serve_not_found(
     }
 }
 
-pub async fn serve_admin_asset(Path(path): Path<String>) -> Response {
+pub async fn serve_admin_asset(
+    uri: Uri,
+    State(state): State<crate::AppState>,
+    Path(path): Path<String>,
+) -> Response {
+    let public = state.config.read().await.edition.is_public();
+    if (uri.path().starts_with("/qcl/") && !public) || (uri.path().starts_with("/admin/") && public)
+    {
+        return crate::api::error::ApiError::not_found("route not found").into_response();
+    }
     asset_response(format!("assets/{path}"), None, None)
 }
 
@@ -202,7 +203,7 @@ mod tests {
             "/qcl/rentals/demo",
             "/qcl/settings/",
         ] {
-            assert!(is_document_path(path), "{path}");
+            assert!(is_document_path(path, true), "{path}");
         }
         for path in [
             "/missing",
@@ -216,7 +217,35 @@ mod tests {
             "/qcl/boards/demo/missing",
             "/qcl/users/roles/demo/missing",
         ] {
-            assert!(!is_document_path(path), "{path}");
+            assert!(!is_document_path(path, true), "{path}");
+        }
+    }
+
+    #[test]
+    fn local_documents_only_use_the_main_branch_console_paths() {
+        for path in [
+            "/admin",
+            "/admin/",
+            "/admin/overview",
+            "/admin/boards/demo",
+            "/admin/settings",
+        ] {
+            assert!(is_document_path(path, false), "{path}");
+            assert!(!is_document_path(path, true), "{path}");
+        }
+        for path in [
+            "/",
+            "/qcl",
+            "/qcl/overview",
+            "/devices",
+            "/login",
+            "/register",
+            "/docs",
+            "/account",
+            "/administrator",
+            "/admin/missing",
+        ] {
+            assert!(!is_document_path(path, false), "{path}");
         }
     }
 
@@ -271,6 +300,7 @@ mod tests {
                     Some(serde_json::json!({"edition":"local"})),
                 ),
                 "/missing",
+                true,
             );
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
             assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html");

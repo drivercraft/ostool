@@ -318,12 +318,14 @@ function AccountMenu({ user, menus }: { user?: AuthUser; menus: TopbarMenus }) {
             系统设置
           </Link>
         </DropdownMenuItem>
-        <DropdownMenuItem asChild>
-          <a href="/">
-            <ExternalLink />
-            访问网站
-          </a>
-        </DropdownMenuItem>
+        {publicEdition && (
+          <DropdownMenuItem asChild>
+            <a href="/">
+              <ExternalLink />
+              访问网站
+            </a>
+          </DropdownMenuItem>
+        )}
         {publicEdition && (
           <>
             <DropdownMenuSeparator />

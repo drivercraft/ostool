@@ -354,6 +354,46 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
                 .unwrap(),
         )
     };
+    let response = call("GET", "/", Value::Null).await?;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.headers()["location"], "/admin/overview");
+    for path in [
+        "/admin",
+        "/admin/overview",
+        "/admin/boards",
+        "/admin/boards/demo",
+        "/admin/settings",
+    ] {
+        let response = call("GET", path, Value::Null).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = String::from_utf8(to_bytes(response.into_body(), 1024 * 1024).await?.to_vec())?;
+        assert!(body.contains("ostool-bootstrap"), "{path}");
+        assert!(body.contains("admin-"), "{path}");
+    }
+    for path in [
+        "/qcl",
+        "/qcl/overview",
+        "/qcl/assets/missing.js",
+        "/devices",
+        "/login",
+        "/register",
+        "/docs",
+        "/account",
+        "/admin/missing",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("accept", "text/html")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        let body = String::from_utf8(to_bytes(response.into_body(), 1024 * 1024).await?.to_vec())?;
+        assert!(!body.contains("website-"), "{path}");
+    }
     let response = call("GET", "/api/v1/auth/config", Value::Null).await?;
     let config: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
