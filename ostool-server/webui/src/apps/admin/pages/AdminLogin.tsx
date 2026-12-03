@@ -30,8 +30,8 @@ export default function AdminLogin() {
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   useEffect(() => {
-    document.title = "后台登录 · ostool";
-  }, []);
+    document.title = "后台登录 · " + settings.name;
+  }, [settings.name]);
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!accepted) {
@@ -89,7 +89,7 @@ export default function AdminLogin() {
               )}
             </span>
             <strong>{settings.short_name}</strong>
-            <span>管理后台</span>
+            <span>{settings.tagline}</span>
           </a>
           <div className="auth-aside-copy">
             <span className="section-label">HARDWARE MANAGEMENT WORKSPACE</span>
@@ -124,7 +124,7 @@ export default function AdminLogin() {
             </div>
           </div>
           <div className="auth-aside-footer">
-            <span>{settings.short_name} · 开发板管理后台</span>
+            <span>{settings.name}</span>
             <a href="/docs">
               阅读文档 <ArrowRight size={16} />
             </a>
@@ -146,7 +146,7 @@ export default function AdminLogin() {
                   )}
                 </span>
                 <strong>{settings.short_name}</strong>
-                <span>管理后台</span>
+                <span>{settings.tagline}</span>
               </a>
             </span>
             <a href="/">返回首页</a>

@@ -48,7 +48,7 @@ pub struct SiteSettings {
 impl Default for SiteSettings {
     fn default() -> Self {
         Self {
-        name:"ostool".into(),short_name:"ostool".into(),tagline:"BOARD PLATFORM".into(),
+        name:"OSTOOL 开发板共享管理平台".into(),short_name:"OSTOOL".into(),tagline:"开发板共享管理平台".into(),
         description:"为嵌入式团队打造的开发板协作平台。".into(),
         logo_url:String::new(),favicon_url:String::new(),support_email:String::new(),
         support_phone:String::new(),support_work_hours:"工作日 09:00–18:00".into(),privacy_contact_email:String::new(),support_url:String::new(),operator:String::new(),address:String::new(),

@@ -8,9 +8,9 @@ const fallback: SiteView = {
   privacy_version: 1,
   updated_at: "",
   settings: {
-    name: "ostool",
-    short_name: "ostool",
-    tagline: "BOARD PLATFORM",
+    name: "OSTOOL 开发板共享管理平台",
+    short_name: "OSTOOL",
+    tagline: "开发板共享管理平台",
     description: "为嵌入式团队打造的开发板协作平台。",
     logo_url: "",
     favicon_url: "",

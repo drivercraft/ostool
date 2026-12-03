@@ -3665,7 +3665,7 @@ mod tests {
 
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains("ostool · 管理后台"));
+        assert!(body.contains("<title>OSTOOL 开发板共享管理平台</title>"));
         assert!(!body.contains("开发板协作平台"));
     }
 
@@ -3702,12 +3702,11 @@ mod tests {
                     .to_vec(),
             )
             .unwrap();
+            assert!(body.contains("<title>OSTOOL 开发板共享管理平台</title>"));
             if path.starts_with("/qcl/") {
-                assert!(body.contains("ostool · 管理后台"));
                 assert!(body.contains("/assets/admin-"));
                 assert!(!body.contains("/assets/website-"));
             } else {
-                assert!(body.contains("开发板协作平台"));
                 assert!(!body.contains("管理后台"));
                 assert!(body.contains("/assets/website-"));
                 assert!(!body.contains("/assets/admin-"));

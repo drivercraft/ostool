@@ -95,7 +95,7 @@ function SiteHeader() {
               ? "注册"
               : (publicNavigation.find(
                   ([path]) => path === location.pathname,
-                )?.[1] ?? "开发板协作平台");
+                )?.[1] ?? "开发板共享管理平台");
     document.title = title + " · " + settings.name;
   }, [location.pathname, settings.name]);
   const { user, checking } = useSiteSession();

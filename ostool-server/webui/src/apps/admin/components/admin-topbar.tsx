@@ -1,5 +1,5 @@
 import { ThemeOptions } from "@/components/theme-menu";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { useTheme } from "next-themes";
 import {
@@ -18,6 +18,7 @@ import {
 import { api, type AuthUser } from "@/api/client";
 import { useConnection, useErrors, useResource } from "@/api/events";
 import { useEdition } from "@/edition";
+import { useSiteSettings } from "@/components/site-settings";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -376,6 +377,7 @@ export function AdminTopbar({
       if (currentMenu.current !== null) event.preventDefault();
     },
   };
+  const { settings } = useSiteSettings();
   const { pathname } = useLocation();
   const title =
     pageTitles[pathname] ??
@@ -386,6 +388,9 @@ export function AdminTopbar({
         : pathname.startsWith("/rentals/")
           ? "编辑租赁"
           : "设备管理控制台");
+  useEffect(() => {
+    document.title = title + " · " + settings.name;
+  }, [title, settings.name]);
   return (
     <header className="admin-topbar">
       <div className="topbar-title-area">
@@ -404,7 +409,7 @@ export function AdminTopbar({
           <span className="logo-mark">
             <CircuitBoard size={17} />
           </span>
-          <strong>ostool</strong>
+          <strong>{settings.short_name}</strong>
         </Link>
         <h1 className="topbar-page-title">{title}</h1>
       </div>

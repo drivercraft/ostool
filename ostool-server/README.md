@@ -460,6 +460,9 @@ The console groups devices/DTBs/short sessions, rentals, users/roles, audit logs
 and bottom system settings. Toolbars, independently scrolling content and footer
 status/actions fill the viewport. Lists support table/card layouts with shared
 filters, actions and pagination; dashboard task tables have a fixed layout.
+The default site name is **OSTOOL 开发板共享管理平台**, with **OSTOOL** and
+**开发板共享管理平台** on the logo. Browser tab titles use the site name.
+Upgrades replace the previous default branding while preserving custom values.
 The site-information tab contains branding, contact/support, operator/registration
 details and the maintenance notice; these groups share one save action. Terms and
 privacy policies retain their independent tabs and publication histories.

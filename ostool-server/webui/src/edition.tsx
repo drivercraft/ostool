@@ -64,7 +64,7 @@ export function StartupScreen({
     >
       {admin && (
         <aside>
-          <strong>ostool</strong>
+          <strong>OSTOOL</strong>
           <span>工作区</span>
           {Array.from({ length: 6 }, (_, index) => (
             <Skeleton key={index} className="h-8 w-full" />
@@ -73,8 +73,8 @@ export function StartupScreen({
       )}
       <div className="startup-body">
         <header>
-          <strong>ostool</strong>
-          <span>{admin ? "管理后台" : "开发板协作平台"}</span>
+          <strong>OSTOOL</strong>
+          <span>开发板共享管理平台</span>
         </header>
         <main>
           {error ? (

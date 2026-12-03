@@ -282,7 +282,7 @@ function Login() {
             </div>
           </div>
           <div className="auth-aside-footer">
-            <span>{legalSite.settings.short_name} · 开发板协作平台</span>
+            <span>{legalSite.settings.name}</span>
             <Link to="/docs">
               阅读文档 <ArrowRight size={16} />
             </Link>
