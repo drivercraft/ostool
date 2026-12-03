@@ -1,0 +1,318 @@
+/* 前台、登录页和管理后台共用的控件样式；页面样式只负责布局。 */
+:root {
+  --control-height: 42px;
+  --control-radius: 8px;
+  --control-icon-size: 18px;
+}
+[data-slot="field-label"] {
+  font-size: 1rem;
+  line-height: 1.5;
+}
+.field-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+}
+.field-help-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  padding: 2px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--muted-foreground);
+  background: transparent;
+  cursor: pointer;
+}
+.field-help-trigger svg {
+  width: 18px;
+  height: 18px;
+}
+.field-help-trigger:hover {
+  color: var(--foreground);
+  background: var(--muted);
+}
+.field-help-trigger:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.field-help-content {
+  max-width: calc(100vw - 32px);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.6;
+}
+.switch-field-control {
+  display: flex;
+  align-items: center;
+  min-height: var(--control-height);
+}
+.ota-image-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ota-image-selection {
+  position: relative;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.ota-image-progress {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--card);
+  padding-inline: 14px;
+}
+.ota-image-progress span {
+  position: relative;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ota-image-progress-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: color-mix(in oklch, var(--primary), transparent 86%);
+  transition: width 150ms ease;
+}
+.ota-image-progress-fill.is-indeterminate {
+  width: 35%;
+  animation: ota-image-progress 1.5s ease-in-out infinite;
+}
+@keyframes ota-image-progress {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ota-image-progress-fill.is-indeterminate {
+    animation: none;
+  }
+}
+@media (max-width: 640px) {
+  .ota-image-selection {
+    flex-basis: 100%;
+  }
+}
+[data-slot="button"][data-size] {
+  height: var(--control-height);
+  min-height: var(--control-height);
+  min-width: 88px;
+  border-radius: var(--control-radius);
+  padding: 0 16px;
+  gap: 8px;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+[data-slot="button"][data-size^="icon"] {
+  width: var(--control-height);
+  min-width: var(--control-height);
+  padding: 0;
+}
+[data-slot="button"][data-size] > svg,
+[data-slot="native-select-wrapper"] > svg {
+  width: var(--control-icon-size);
+  height: var(--control-icon-size);
+  flex-shrink: 0;
+  stroke-width: 1.8;
+}
+[data-slot="input"],
+[data-slot="native-select"],
+[data-slot="textarea"] {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--card);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+[data-slot="input"],
+[data-slot="native-select"] {
+  height: var(--control-height);
+  min-height: var(--control-height);
+  padding: 0 14px;
+}
+[data-slot="native-select"] {
+  padding-right: 38px;
+}
+[data-slot="textarea"] {
+  min-height: max(80px, calc(var(--textarea-rows, 2) * 1lh + 20px));
+  padding: 10px 14px;
+  resize: none;
+}
+[data-slot="input"][type="file"] {
+  padding-block: 7px;
+}
+[data-slot="input"]:focus-visible:not([aria-invalid="true"]),
+[data-slot="native-select"]:focus-visible:not([aria-invalid="true"]),
+[data-slot="textarea"]:focus-visible:not([aria-invalid="true"]),
+[data-slot="button"]:focus-visible:not([data-variant="destructive"]) {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--ring), transparent 84%);
+  outline: none;
+}
+:is(
+  [data-slot="input"],
+  [data-slot="native-select"],
+  [data-slot="textarea"]
+)[aria-invalid="true"] {
+  border-color: var(--destructive);
+}
+:is(
+    [data-slot="input"],
+    [data-slot="native-select"],
+    [data-slot="textarea"]
+  )[aria-invalid="true"]:focus-visible {
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--destructive), transparent 80%);
+  outline: none;
+}
+:is(
+  [data-slot="input"],
+  [data-slot="native-select"],
+  [data-slot="textarea"]
+):disabled {
+  background: var(--muted);
+}
+.actions,
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+/* Icon actions keep a uniform hit area and appear only as glyphs until hovered. */
+[data-slot="button"][data-size^="icon"]:not(.topbar-avatar) {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted-foreground);
+}
+[data-slot="button"][data-size^="icon"]:not(.topbar-avatar):hover:not(
+    :disabled
+  ),
+[data-slot="button"][data-size^="icon"]:not(
+    .topbar-avatar
+  )[aria-expanded="true"] {
+  background: var(--accent);
+  color: var(--foreground);
+}
+[data-slot="button"][data-size^="icon"][data-variant="destructive"] {
+  color: var(--destructive);
+}
+[data-slot="button"][data-size^="icon"][data-variant="destructive"]:hover:not(
+    :disabled
+  ) {
+  background: color-mix(in oklab, var(--destructive) 10%, var(--card));
+}
+[data-slot="button"].topbar-avatar[data-size] {
+  border-radius: 50%;
+}
+
+/* 统一弹窗：固定标题及操作栏，仅内容区域滚动。 */
+[data-slot="dialog-overlay"] {
+  background: rgb(28 34 42 / 24%);
+  backdrop-filter: blur(4px);
+}
+[data-slot="dialog-content"] {
+  display: flex;
+  flex-direction: column;
+  width: min(760px, calc(100vw - 48px));
+  max-height: min(820px, calc(100dvh - 48px));
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 20px 60px rgb(15 23 42 / 20%);
+  font-size: 1rem;
+  line-height: 1.6;
+}
+[data-slot="dialog-header"] {
+  flex-shrink: 0;
+  min-height: 68px;
+  padding: 20px 76px 20px 24px;
+  border-bottom: 1px solid var(--border);
+}
+[data-slot="dialog-title"] {
+  font-size: 1.125rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+[data-slot="dialog-description"] {
+  color: var(--muted-foreground);
+  font-size: 1rem;
+  line-height: 1.6;
+}
+[data-slot="dialog-body"] {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-height: 0;
+  padding: 20px 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+[data-slot="dialog-body"] > * {
+  flex-shrink: 0;
+}
+[data-slot="dialog-footer"] {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 16px 24px;
+  border-top: 1px solid var(--border);
+}
+@media (max-width: 640px) {
+  [data-slot="dialog-content"] {
+    width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
+  }
+  [data-slot="dialog-header"] {
+    padding-left: 16px;
+  }
+  [data-slot="dialog-body"],
+  [data-slot="dialog-footer"] {
+    padding: 16px;
+  }
+}
+
+.role-permission-option .field-help-trigger {
+  margin-left: auto;
+}
+
+/* Inline actions reserve their own input space and remain usable if the input expires. */
+.input-action {
+  position: relative;
+}
+.input-action > [data-slot="input"] {
+  padding-inline-end: 140px;
+}
+.input-action > [data-slot="button"][data-size] {
+  position: absolute;
+  inset-inline-end: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 128px;
+  height: calc(var(--control-height) - 12px);
+  min-height: 0;
+  padding: 0 8px;
+  border-radius: calc(var(--control-radius) - 2px);
+  font-size: 12px;
+}

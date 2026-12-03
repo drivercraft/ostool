@@ -1,5 +1,8 @@
 //! Integration tests for serial WebSocket session lifecycle.
 #![cfg(unix)]
+#[path = "support/database.rs"]
+mod test_database;
+use test_database::build_test_app_state as build_app_state;
 
 use std::{
     io::{Read, Write},
@@ -20,7 +23,7 @@ use futures_util::{SinkExt, StreamExt};
 use ostool_server::{
     BoardConfig, BootConfig, BuiltinTftpConfig, CustomPowerManagement, PowerManagementConfig,
     SerialConfig, SerialPortKey, SerialPortKeyKind, ServerConfig, TftpConfig, UbootProfile,
-    UploadLimitsConfig, build_app_state, build_router,
+    UploadLimitsConfig,
     tftp::service::{TftpManager, build_tftp_manager},
 };
 use serialport::{SerialPort, TTYPort};
@@ -33,6 +36,8 @@ const TEST_BOARD_ID: &str = "custom-board-1";
 const TEST_BOARD_TYPE: &str = "custom-demo";
 const TEST_SERIAL_BAUD_RATE: u32 = 115_200;
 const EXPECTED_SERIAL_PAYLOAD: &[u8] = b"hello from board\n";
+// Startup includes PostgreSQL schema migrations and administrator password hashing.
+const SERVER_START_TIMEOUT: Duration = Duration::from_secs(30);
 const FAST_ASSERT_TIMEOUT: Duration = Duration::from_millis(800);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -45,6 +50,7 @@ enum ClientShutdownMode {
 struct TestServerHandle {
     base_url: String,
     app: Router,
+    state: ostool_server::AppState,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join: thread::JoinHandle<Result<()>>,
 }
@@ -69,6 +75,8 @@ struct SessionCreatedResponse {
 
 fn sample_board_with_power_on(serial_port: String, power_on_cmd: String) -> BoardConfig {
     BoardConfig {
+        allow_instant_use: false,
+        reset_command: None,
         id: TEST_BOARD_ID.into(),
         board_type: TEST_BOARD_TYPE.into(),
         tags: vec![],
@@ -108,22 +116,21 @@ fn spawn_test_server_with_power_on(
 ) -> Result<TestServerHandle> {
     let config_path = root.join("config.toml");
     let data_dir = root.join("data");
-    let board_dir = root.join("boards");
-    let dtb_dir = root.join("dtbs");
     let tftp_root = root.join("tftp-root");
     let http_boot_root = root.join("http-boot");
 
-    std::fs::create_dir_all(&board_dir)
-        .with_context(|| format!("failed to create {}", board_dir.display()))?;
     let mut tftp = BuiltinTftpConfig::default_with_root(tftp_root);
     tftp.enabled = false;
 
     let config = ServerConfig {
+        security: Default::default(),
+        audit: Default::default(),
+        edition: ostool_server::config::Edition::Local,
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        database: ostool_server::config::DatabaseConfig::default(),
+        auth: ostool_server::config::AuthConfig::default(),
         network_test: ostool_server::config::NetworkTestConfig::default(),
         data_dir,
-        board_dir: board_dir.clone(),
-        dtb_dir,
         tftp: TftpConfig::Builtin(tftp),
         http_boot: ostool_server::config::HttpBootConfig::default_with_root(http_boot_root),
         loader_network: ostool_server::LoaderNetworkConfig::default(),
@@ -133,15 +140,10 @@ fn spawn_test_server_with_power_on(
         },
         upload_limits: UploadLimitsConfig::default(),
     };
-    std::fs::write(&config_path, toml::to_string_pretty(&config)?)
-        .with_context(|| format!("failed to write {}", config_path.display()))?;
-
     let board = sample_board_with_power_on(serial_port, power_on_cmd);
-    let board_path = board_dir.join(format!("{}.toml", board.id));
-    std::fs::write(&board_path, toml::to_string_pretty(&board)?)
-        .with_context(|| format!("failed to write {}", board_path.display()))?;
-
-    let (addr_tx, addr_rx) = mpsc::channel::<std::result::Result<(SocketAddr, Router), String>>();
+    let (addr_tx, addr_rx) = mpsc::channel::<
+        std::result::Result<(SocketAddr, Router, ostool_server::AppState), String>,
+    >();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let config_path_for_thread = config_path.clone();
     let addr_tx_for_start = addr_tx.clone();
@@ -153,7 +155,11 @@ fn spawn_test_server_with_power_on(
             .context("failed to build server runtime")?;
 
         let result: Result<()> = runtime.block_on(async move {
-            let config = ServerConfig::load_or_create(&config_path_for_thread).await?;
+            let mut config = config;
+            let database = test_database::prepare(&config_path_for_thread, &mut config).await?;
+            ostool_server::persistence::BoardStore::new(database)
+                .write_board(&board)
+                .await?;
             let tftp_manager: Arc<dyn TftpManager> = build_tftp_manager(&config.tftp);
             let state =
                 build_app_state(config_path_for_thread, config, tftp_manager.clone()).await?;
@@ -177,12 +183,12 @@ fn spawn_test_server_with_power_on(
                 }
             });
 
-            let app = build_router(state.clone());
+            let app = test_database::authenticated_router(&state).await?;
             let listen_addr = state.config.read().await.listen_addr;
             let listener = tokio::net::TcpListener::bind(listen_addr).await?;
             let local_addr = listener.local_addr()?;
             addr_tx_for_start
-                .send(Ok((local_addr, app.clone())))
+                .send(Ok((local_addr, app.clone(), state)))
                 .map_err(|_| anyhow!("failed to publish test server listen address"))?;
 
             axum::serve(listener, app)
@@ -199,7 +205,7 @@ fn spawn_test_server_with_power_on(
         result
     });
 
-    let (addr, app) = match addr_rx.recv_timeout(Duration::from_secs(5)) {
+    let (addr, app, state) = match addr_rx.recv_timeout(SERVER_START_TIMEOUT) {
         Ok(Ok(server)) => server,
         Ok(Err(err)) => return Err(anyhow!("test server failed to start: {err}")),
         Err(_) => return Err(anyhow!("timed out waiting for test server listen address")),
@@ -208,6 +214,7 @@ fn spawn_test_server_with_power_on(
     Ok(TestServerHandle {
         base_url: format!("http://{addr}"),
         app,
+        state,
         shutdown_tx: Some(shutdown_tx),
         join,
     })
@@ -422,19 +429,26 @@ async fn wait_for_server_ready(base_url: &str) -> Result<()> {
 // Exercise REST setup and assertions directly through the router; the listener is only needed for
 // the WebSocket lifecycle under test.
 async fn create_session(app: &Router) -> Result<SessionCreatedResponse> {
+    create_session_with_token(app, None).await
+}
+async fn create_session_with_token(
+    app: &Router,
+    token: Option<&str>,
+) -> Result<SessionCreatedResponse> {
     let request = serde_json::json!({
         "board_type": TEST_BOARD_TYPE,
         "required_tags": [],
         "client_name": "integration-test",
     })
     .to_string();
+    let mut builder =
+        Request::post("/api/v1/sessions").header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
     let response = app
         .clone()
-        .oneshot(
-            Request::post("/api/v1/sessions")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(request))?,
-        )
+        .oneshot(builder.body(Body::from(request))?)
         .await
         .expect("router service is infallible");
     let status = response.status();
@@ -623,7 +637,7 @@ fn serial_open_failure_reports_error_and_releases_session() -> Result<()> {
             error["message"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("failed to open board serial"),
+                .contains("设备连接失败，请联系管理员"),
             "{text}"
         );
         wait_for_closed(&mut ws).await?;
@@ -632,6 +646,112 @@ fn serial_open_failure_reports_error_and_releases_session() -> Result<()> {
         let next = create_session(&server.app).await?;
         anyhow::ensure!(next.board_id == TEST_BOARD_ID);
         Ok(())
+    });
+    let shutdown = server.shutdown();
+    result?;
+    shutdown
+}
+
+#[test]
+fn revoked_public_login_closes_serial_and_releases_the_board() -> Result<()> {
+    public_credential_ending_closes_serial(false)
+}
+
+#[test]
+fn unrefreshed_expired_access_closes_serial_and_releases_the_board() -> Result<()> {
+    public_credential_ending_closes_serial(true)
+}
+
+fn public_credential_ending_closes_serial(expire_access: bool) -> Result<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let temp = tempfile::tempdir()?;
+    let (_serial_master, mut serial_handle) = TTYPort::pair()?;
+    serial_handle.set_exclusive(false)?;
+    let serial_port = serial_handle.name().context("PTY path")?;
+    drop(serial_handle);
+    let server = spawn_test_server(temp.path(), serial_port)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        {
+            let mut config = server.state.config.write().await;
+            config.edition = ostool_server::config::Edition::Public;
+            config.auth.enabled = true;
+            config.auth.public_base_url = Some(server.base_url.clone());
+        }
+        let user = server
+            .state
+            .database
+            .create_user(
+                "serial",
+                "serial@security.test",
+                "serial-security-password-123",
+                None,
+                true,
+            )
+            .await?;
+        let auth = server.state.config.read().await.auth.clone();
+        let grant = server
+            .state
+            .database
+            .issue_grant(user, "ostool-cli", "board:operate offline_access", &auth)
+            .await?;
+        let created = create_session_with_token(&server.app, Some(&grant.access_token)).await?;
+        let ws_url = resolve_ws_url(
+            &server.base_url,
+            created.ws_url.as_deref().context("WS URL")?,
+        )?;
+        let mut request = ws_url.as_str().into_client_request()?;
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", grant.access_token).parse()?,
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
+        wait_for_opened(&mut socket).await?;
+        // Rotation belongs to the same family and must not tear down an active serial link.
+        let refreshed = server
+            .state
+            .database
+            .refresh(&grant.refresh_token, &auth)
+            .await?
+            .context("refresh")?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            server
+                .state
+                .sessions
+                .read()
+                .await
+                .contains_key(&created.session_id)
+        );
+        if expire_access {
+            sqlx::query(
+                "UPDATE oauth_sessions SET access_expires_at=now()-interval '1 second' WHERE id=$1",
+            )
+            .bind(refreshed.session_id)
+            .execute(server.state.database.pool())
+            .await?;
+        } else {
+            server
+                .state
+                .database
+                .revoke_refresh(&refreshed.refresh_token)
+                .await?;
+        }
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(message) = socket.next().await {
+                match message? {
+                    Message::Close(_) => return Ok::<_, anyhow::Error>(()),
+                    Message::Text(text) if text.contains(r#""type":"closed""#) => return Ok(()),
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .await
+        .context("invalid credential did not close serial within 8 seconds")??;
+        wait_for_session_release(&server.app, &created.session_id).await
     });
     let shutdown = server.shutdown();
     result?;

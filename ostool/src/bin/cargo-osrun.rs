@@ -1,5 +1,8 @@
 //! Cargo runner entrypoint that dispatches built ELF artifacts to QEMU or U-Boot.
 
+#[path = "../cli_signals.rs"]
+mod cli_signals;
+
 use std::{
     env,
     path::PathBuf,
@@ -157,7 +160,9 @@ async fn try_main() -> anyhow::Result<()> {
                     ostool::run::uboot::ensure_config_in_dir(&invocation, &workspace_dir).await?
                 }
             };
-            ostool::run::uboot::run_uboot(&mut invocation, &config).await?;
+            cli_signals::Signals::new()?
+                .run(ostool::run::uboot::run_uboot(&mut invocation, &config))
+                .await?;
         }
         None => {
             let config = match config.as_deref() {
@@ -167,7 +172,12 @@ async fn try_main() -> anyhow::Result<()> {
                     ostool::run::qemu::ensure_config_in_dir(&invocation, &workspace_dir).await?
                 }
             };
-            ostool::run::qemu::run_qemu(&mut invocation, &config, RunQemuOptions { dtb_dump })
+            cli_signals::Signals::new()?
+                .run(ostool::run::qemu::run_qemu(
+                    &mut invocation,
+                    &config,
+                    RunQemuOptions { dtb_dump },
+                ))
                 .await?;
         }
     }

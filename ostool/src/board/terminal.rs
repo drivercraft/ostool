@@ -1,3 +1,5 @@
+use std::{io::IsTerminal as _, time::Duration};
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -51,10 +53,29 @@ pub(crate) fn classify_server_control_message(
     }
 }
 
+/// Reject interactive connections before allocating a board or opening a socket.
+pub fn require_interactive_terminal() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "board connect requires a TTY on stdin and stdout; piped input is not forwarded. Run it in an interactive terminal, or use `ostool board run` for automation"
+    );
+    Ok(())
+}
+
 pub async fn run_serial_terminal(
     ws_url: reqwest::Url,
     authorization: Option<String>,
 ) -> anyhow::Result<()> {
+    run_serial_terminal_with_input_delay(ws_url, authorization, Duration::ZERO).await
+}
+
+/// Open an interactive serial terminal with a minimum interval between keyboard bytes.
+pub async fn run_serial_terminal_with_input_delay(
+    ws_url: reqwest::Url,
+    authorization: Option<String>,
+    input_delay: Duration,
+) -> anyhow::Result<()> {
+    require_interactive_terminal()?;
     let request =
         crate::board::serial_stream::websocket_request(&ws_url, authorization.as_deref())?;
     let (stream, _) = tokio_tungstenite::connect_async(request)
@@ -134,7 +155,8 @@ pub async fn run_serial_terminal(
         intercept_exit_sequence: true,
         timeout: None,
         timeout_label: "remote serial terminal".to_string(),
-    });
+    })
+    .with_input_delay(input_delay);
     let run_result = terminal
         .run(inbound_rx, outbound_tx, |_handle, _byte| {})
         .await;

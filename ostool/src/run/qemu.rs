@@ -551,7 +551,9 @@ impl QemuRunner {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         cmd.print_cmd();
-        let mut child = TokioCommand::from(cmd.into_std()).spawn()?;
+        let mut child = TokioCommand::from(cmd.into_std())
+            .kill_on_drop(true)
+            .spawn()?;
         let started_at = Instant::now();
         let stdin = child.stdin.take().context("failed to capture QEMU stdin")?;
         let stdout = child

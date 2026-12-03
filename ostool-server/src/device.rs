@@ -25,14 +25,91 @@ pub async fn reconcile(
     announcement: LoaderAnnouncement,
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
+    ensure!(
+        crate::device_network::is_lan_address(peer.ip()),
+        "device discovery source must be on the device LAN"
+    );
+    let board_id = board_id_for_mac(&*state.boards.read().await, announcement.mac_address);
+    let provisioned = if let Some(id) = &board_id {
+        crate::device_security::projection(&state, id)
+            .await?
+            .is_some()
+    } else {
+        false
+    };
+    let connection = if provisioned {
+        crate::device_security::connection(&state, board_id.as_deref().unwrap()).await?
+    } else {
+        crate::device_security::DeviceConnection {
+            endpoint: format!(
+                "http://{}",
+                SocketAddr::new(peer.ip(), announcement.http_port)
+            ),
+            client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(300))
+                .build()?,
+        }
+    };
+    reconcile_connected(state, announcement, peer, connection).await
+}
+/// Poll a configured HTTP or HTTPS device endpoint without requiring discovery.
+pub async fn reconcile_provisioned(state: AppState, board_id: &str) -> anyhow::Result<()> {
+    let connection = crate::device_security::connection(&state, board_id).await?;
+    let observed = get_device_status(
+        &connection.client,
+        &connection.endpoint,
+        Duration::from_secs(5),
+    )
+    .await?;
+    let board = state
+        .boards
+        .read()
+        .await
+        .get(board_id)
+        .cloned()
+        .context("board not found")?;
+    let mac = board
+        .network_identity
+        .context("device has no configured identity")?
+        .mac_address;
+    ensure!(
+        observed.mac_address == mac,
+        "authenticated device reported another board MAC"
+    );
+    let announcement = LoaderAnnouncement {
+        protocol_version: observed.protocol_version,
+        mac_address: mac,
+        current_mac_address: observed.current_mac_address,
+        arch: observed.arch.clone(),
+        loader_version: observed.loader_version.clone(),
+        boot_epoch: observed.boot_epoch.clone(),
+        http_port: 443,
+        serial_id: observed.serial.as_ref().map(|s| s.serial_id.clone()),
+        serial_ready: observed.serial.as_ref().is_some_and(|s| s.ready),
+    };
+    reconcile_connected(state, announcement, "127.0.0.1:0".parse()?, connection).await
+}
+
+async fn reconcile_connected(
+    state: AppState,
+    announcement: LoaderAnnouncement,
+    peer: SocketAddr,
+    connection: crate::device_security::DeviceConnection,
+) -> anyhow::Result<()> {
     require_device_protocol(announcement.protocol_version)?;
     ensure!(announcement.http_port > 0, "missing device HTTP port");
-    let device_addr = SocketAddr::new(peer.ip(), announcement.http_port);
-    let endpoint = format!("http://{device_addr}");
-    let client = Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()?;
-    let observed = get_device_status(&client, &endpoint, Duration::from_secs(5)).await?;
+    let endpoint = connection.endpoint;
+    let client = connection.client;
+    let response = client
+        .get(format!("{endpoint}/api/v1/status"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
+    let peer = response.remote_addr().unwrap_or(peer);
+    let observed = parse_device_status(response).await?;
     if state
         .loader_registry
         .accept_announcement(&announcement, &observed, peer.ip().to_string())
@@ -56,6 +133,17 @@ pub async fn reconcile(
     };
     let Some(runtime) = state.board_runtime_status(&board_id).await else {
         return Ok(());
+    };
+    // Observe power changes before OTA persistence can suspend reconciliation.
+    // A handoff discovered in this generation must not use a later publication.
+    let handoff = if let Some(session_id) = runtime.active_session_id.as_deref() {
+        state.session_state(session_id).await.map(|session| {
+            let generation = session.subscribe_boot_generation();
+            let shutdown = session.subscribe_shutdown();
+            (session, generation, shutdown)
+        })
+    } else {
+        None
     };
     let idle = runtime.active_session_id.is_none()
         && runtime.lease_state == BoardLeaseState::Idle
@@ -177,14 +265,9 @@ pub async fn reconcile(
     if runtime.lease_state != BoardLeaseState::Using {
         return Ok(());
     }
-    let Some(session_id) = runtime.active_session_id else {
+    let Some((session, mut generation, mut shutdown)) = handoff else {
         return Ok(());
     };
-    let Some(session) = state.session_state(&session_id).await else {
-        return Ok(());
-    };
-    let mut generation = session.subscribe_boot_generation();
-    let mut shutdown = session.subscribe_shutdown();
     // Power changes and shutdown must also cancel a queued handoff.
     let _boot_operation = tokio::select! {
         biased;
@@ -482,7 +565,7 @@ async fn push_ota_image(
     job: &Job,
 ) -> Result<(), DeliveryFailure> {
     let bytes = async {
-        let bytes = tokio::fs::read(state.ota.image_path(&job.image.sha256)?).await?;
+        let bytes = state.ota.image_bytes(&job.image.sha256).await?;
         ensure!(
             bytes.len() as u64 == job.image.size && hex_sha256(&bytes) == job.image.sha256,
             "OTA image changed in storage"
@@ -829,6 +912,16 @@ async fn get_device_status(
         .timeout(timeout)
         .send()
         .await?;
+    parse_device_status(response).await
+}
+
+async fn parse_device_status(response: Response) -> anyhow::Result<LoaderDeviceStatus> {
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|length| length <= MAX_DEVICE_ERROR_BODY_BYTES as u64),
+        "invalid_device_response: device response too large"
+    );
     let status = response.status();
     if !status.is_success() {
         return Err(anyhow::anyhow!(
@@ -1234,6 +1327,71 @@ fn hex_sha256(bytes: &[u8]) -> String {
     result
 }
 
+/// A bounded owner polls each fixed device endpoint independently of UDP discovery.
+pub fn start_authenticated_devices(state: AppState) -> tokio::task::JoinHandle<()> {
+    use sqlx::Row;
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut active = std::collections::BTreeMap::<
+            String,
+            (chrono::DateTime<chrono::Utc>, tokio::task::AbortHandle),
+        >::new();
+        let mut owners = std::collections::HashMap::new();
+        let mut cursor = 0usize;
+        let mut retry = std::collections::BTreeMap::<
+            String,
+            (
+                chrono::DateTime<chrono::Utc>,
+                tokio::time::Instant,
+                Duration,
+            ),
+        >::new();
+        loop {
+            tokio::select! {
+                _=tick.tick()=>{
+                    let rows=sqlx::query("SELECT d.board_id,d.updated_at FROM device_connections d JOIN board_records b ON b.id=d.board_id WHERE COALESCE((b.payload->>'disabled')::boolean,false)=false ORDER BY d.board_id LIMIT 4096").fetch_all(state.database.pool()).await;
+                    let rows=match rows {Ok(rows)=>rows,Err(error)=>{
+                        log::warn!("device identity lookup failed: {error:#}");
+                        for (_,(_,handle)) in std::mem::take(&mut active){handle.abort();}
+                        continue;
+                    }};
+                    let provisioned=rows.into_iter().filter_map(|row| match (row.try_get::<String,_>("board_id"),row.try_get::<chrono::DateTime<chrono::Utc>,_>("updated_at")) {
+                        (Ok(id),Ok(revision))=>Some((id,revision)),
+                        _=>{log::warn!("invalid stored device authentication metadata");None}
+                    }).collect::<std::collections::BTreeMap<_,_>>();
+                    let revoked=active.iter().filter(|(id,(revision,_))|provisioned.get(*id)!=Some(revision)).map(|(id,_)|id.clone()).collect::<Vec<_>>();
+                    for id in revoked {if let Some((_,handle))=active.remove(&id){handle.abort();}}
+                    retry.retain(|id,_|provisioned.contains_key(id));
+                    let using=state.board_runtimes.read().await.iter().filter(|(_,runtime)|runtime.active_session_id.is_some()).map(|(id,_)|id.clone()).collect::<std::collections::BTreeSet<_>>();
+                    let entries=provisioned.into_iter().collect::<Vec<_>>();
+                    let start=cursor;
+                    for offset in 0..entries.len() {
+                        if active.len()>=16 {break;}
+                        let index=(start+offset)%entries.len();
+                        let (id,revision)=&entries[index];
+                        if active.contains_key(id){continue;}
+                        if !using.contains(id) && retry.get(id).is_some_and(|(version,deadline,_)|version==revision && tokio::time::Instant::now()<*deadline){continue;}
+                        let board=id.clone();let state=state.clone();
+                        let handle=tasks.spawn(async move {match reconcile_provisioned(state,&board).await {Ok(())=>true,Err(error)=>{log::warn!("authenticated device {board}: {error:#}");false}}});
+                        owners.insert(handle.id(),id.clone());active.insert(id.clone(),(*revision,handle));
+                        cursor=(index+1)%entries.len();
+                    }
+                },
+                result=tasks.join_next_with_id(),if !tasks.is_empty()=>{
+                    let (id,success)=match result{Some(Ok((id,success)))=>(Some(id),success),Some(Err(error))=>(Some(error.id()),false),None=>(None,false)};
+                    if let Some(id)=id && let Some(board)=owners.remove(&id) && active.get(&board).is_some_and(|(_,handle)|handle.id()==id) && let Some((revision,_))=active.remove(&board){
+                        if success {retry.remove(&board);}else{
+                            let delay=retry.get(&board).filter(|(version,_,_)|*version==revision).map(|(_,_,delay)|(*delay*2).min(Duration::from_secs(60))).unwrap_or(Duration::from_secs(4));
+                            retry.insert(board,(revision,tokio::time::Instant::now()+delay,delay));
+                        }
+                    }
+                },
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::VecDeque, sync::Arc};
@@ -1256,12 +1414,33 @@ mod tests {
 
     use super::{
         BootPushContext, BootPushOutcome, BootRequest, StartContext, decode_device_error_body,
-        finish_start, hex_sha256, push_boot, reconcile, require_device_protocol,
+        finish_start, hex_sha256, push_boot, require_device_protocol,
     };
+    async fn reconcile(
+        state: crate::AppState,
+        announcement: httpboot_protocol::LoaderAnnouncement,
+        peer: std::net::SocketAddr,
+    ) -> anyhow::Result<()> {
+        let connection = crate::device_security::DeviceConnection {
+            endpoint: format!(
+                "http://{}",
+                std::net::SocketAddr::new(peer.ip(), announcement.http_port)
+            ),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(3))
+                .read_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(300))
+                .build()?,
+        };
+        super::reconcile_connected(state, announcement, peer, connection).await
+    }
     use crate::{
         BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
-        PowerManagementConfig, ServerConfig, TftpConfig, UefiHttpProfile, build_app_state,
-        session::SessionBootCommand, state::BoardRuntimeState, tftp::service::build_tftp_manager,
+        PowerManagementConfig, ServerConfig, TftpConfig, UefiHttpProfile,
+        session::SessionBootCommand, state::BoardRuntimeState,
+        test_support::build_test_app_state as build_app_state, tftp::service::build_tftp_manager,
     };
 
     fn command(initramfs: bool, cmdline: bool) -> SessionBootCommand {
@@ -1499,14 +1678,14 @@ mod tests {
         let config_path = root.join("ostool-server.toml");
         let mut config = ServerConfig::default_for_path(&config_path);
         config.data_dir = root.join("data");
-        config.board_dir = root.join("boards");
-        config.dtb_dir = root.join("dtbs");
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp")));
         config.http_boot.root_dir = root.join("http-boot");
         config.virtual_qemu.runtime_dir = root.join("qemu");
         let manager = build_tftp_manager(&config.tftp);
         let state = build_app_state(config_path, config, manager).await.unwrap();
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "board-1".into(),
             board_type: "x86_64-uefi-http".into(),
             tags: vec![],
@@ -1596,6 +1775,38 @@ mod tests {
         (state, session, fake, port)
     }
 
+    #[tokio::test]
+    async fn public_boot_push_uses_native_axloader_http_without_tls_or_bearer() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session, fake, port) = boot_test_context(
+            root.path(),
+            "02:00:00:00:00:43".parse().unwrap(),
+            StartMode::Accepted,
+        )
+        .await;
+        state
+            .board_store
+            .write_board(session.board())
+            .await
+            .unwrap();
+        state.config.write().await.edition = crate::config::Edition::Public;
+        sqlx::query(
+            "INSERT INTO device_connections(board_id,endpoint,token_ciphertext) VALUES($1,$2,NULL)",
+        )
+        .bind(&session.board().id)
+        .bind(format!("http://127.0.0.1:{port}"))
+        .execute(state.database.pool())
+        .await
+        .unwrap();
+        assert!(matches!(
+            run_fake_push(&state, &session, port).await.unwrap(),
+            BootPushOutcome::HandedOff
+        ));
+        let device = fake.lock().await;
+        assert_eq!(device.upload_attempts, 1);
+        assert_eq!(device.start_attempts, 1);
+    }
+
     async fn run_fake_push(
         state: &crate::AppState,
         session: &Arc<crate::session::SessionState>,
@@ -1632,8 +1843,19 @@ mod tests {
             ota: None,
             serial: None,
         };
-        let client = reqwest::Client::new();
-        let endpoint = format!("http://127.0.0.1:{port}");
+        let connection = if crate::device_security::projection(state, &session.board().id)
+            .await?
+            .is_some()
+        {
+            crate::device_security::connection(state, &session.board().id).await?
+        } else {
+            crate::device_security::DeviceConnection {
+                client: reqwest::Client::builder().no_proxy().build()?,
+                endpoint: format!("http://127.0.0.1:{port}"),
+            }
+        };
+        let client = connection.client;
+        let endpoint = connection.endpoint;
         let push = BootPushContext {
             state,
             client: &client,
@@ -1742,8 +1964,6 @@ mod tests {
         let config_path = root.join("ostool-server.toml");
         let mut config = ServerConfig::default_for_path(&config_path);
         config.data_dir = root.join("data");
-        config.board_dir = root.join("boards");
-        config.dtb_dir = root.join("dtbs");
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp")));
         config.http_boot.root_dir = root.join("http-boot");
         config.virtual_qemu.runtime_dir = root.join("qemu");
@@ -1752,6 +1972,8 @@ mod tests {
         state.boards.write().await.insert(
             "board-1".into(),
             BoardConfig {
+                allow_instant_use: false,
+                reset_command: None,
                 id: "board-1".into(),
                 board_type: "x86_64-uefi-http".into(),
                 tags: vec![],
@@ -1823,6 +2045,128 @@ mod tests {
             serial_id: None,
             serial_ready: false,
         }
+    }
+
+    struct NoSerialPorts;
+
+    impl ostool_serial::SerialBackend for NoSerialPorts {
+        fn ports(&self) -> ostool_serial::BackendFuture<'_, Vec<ostool_serial::PortLocator>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn open(
+            &self,
+            _port: ostool_serial::PortLocator,
+            _parameters: httpboot_protocol::SerialParameters,
+        ) -> ostool_serial::BackendFuture<'_, Box<dyn ostool_serial::SerialIo>> {
+            Box::pin(async { Err(std::io::Error::other("unexpected serial open")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_handoff_cancels_lock_wait_on_power_change() {
+        use crate::serial::runtime::SerialRuntimePhase;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mac = "02:00:00:00:00:03".parse().unwrap();
+        let mut state = ota_test_state(dir.path(), mac).await;
+        state.serial_manager = ostool_serial::SerialManager::new(Arc::new(NoSerialPorts));
+        let created = state
+            .create_session_with_board_id("x86_64-uefi-http", "board-1", &[], None)
+            .await
+            .unwrap();
+        let session = state.session_state(&created.id).await.unwrap();
+        session.set_serial_connected(true);
+        let _serial = session
+            .serial_runtime
+            .attach(state.clone(), session.clone())
+            .await
+            .unwrap();
+        let publishing = session.boot_operation.lock().await;
+        let bytes = b"opaque boot image".to_vec();
+        state
+            .tftp_manager
+            .read()
+            .await
+            .clone()
+            .put_session_file(&created.id, "kernel.elf", &bytes)
+            .await
+            .unwrap();
+        let mut event = fake_announcement(mac, "before-power-change", 0);
+        event.serial_id = Some(format!("{:032x}", 2));
+        event.serial_ready = true;
+        let observed = LoaderDeviceStatus {
+            protocol_version: DEVICE_PROTOCOL_VERSION,
+            boot_epoch: event.boot_epoch.clone(),
+            mac_address: mac,
+            current_mac_address: mac,
+            arch: event.arch.clone(),
+            loader_version: event.loader_version.clone(),
+            hardware: LoaderHardwareInfo::default(),
+            boot: None,
+            ota: None,
+            serial: Some(httpboot_protocol::LoaderSerialStatus {
+                serial_id: event.serial_id.clone().unwrap(),
+                ready: true,
+                parameters: Some(Default::default()),
+                binding: None,
+                error: None,
+            }),
+        };
+        let app = Router::new().route(
+            "/api/v1/status",
+            get(move || {
+                let observed = observed.clone();
+                async move { Json(observed) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        event.http_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut operation = Box::pin(reconcile(
+            state.clone(),
+            event,
+            "127.0.0.1:12345".parse().unwrap(),
+        ));
+        // Drive the real HTTP response through discovery before testing the lock wait.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                result = operation.as_mut() => panic!("handoff finished before publication: {result:?}"),
+                _ = async {
+                    while state.loader_registry.snapshots().await.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        }).await.unwrap();
+        assert!(futures_util::poll!(operation.as_mut()).is_pending());
+        session.change_power(false).await;
+        session
+            .publish_boot_command(SessionBootCommand {
+                boot_id: "after-power-change".into(),
+                kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
+                kernel_size: bytes.len() as u64,
+                kernel_sha256: hex_sha256(&bytes),
+                initramfs: None,
+                cmdline: None,
+            })
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), operation.as_mut())
+            .await
+            .expect(
+                "power change must cancel the stale handoff while publication still holds the lock",
+            )
+            .unwrap();
+        drop(publishing);
+        let runtime = session.serial_runtime.snapshot();
+        assert_eq!(runtime.phase, SerialRuntimePhase::WaitingDevice);
+        assert!(runtime.boot_epoch.is_none() && runtime.error.is_none());
+        assert!(!session.is_stop_requested());
+        assert_eq!(
+            *state.serial_manager.subscribe().borrow(),
+            ostool_serial::ManagerSnapshot::default()
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -2220,6 +2564,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mac = "02:00:00:00:00:51".parse().unwrap();
         let state = ota_test_state(dir.path(), mac).await;
+        // Public user authentication must not force the device LAN to use TLS.
+        state.config.write().await.edition = crate::config::Edition::Public;
         let image_bytes = b"opaque loader image".to_vec();
         let image = state
             .ota

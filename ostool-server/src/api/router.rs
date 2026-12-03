@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{
     Router,
-    body::{Bytes, to_bytes},
-    extract::{Path, Request, State, WebSocketUpgrade},
+    body::{Body, Bytes, to_bytes},
+    extract::{Extension, Path, Request, State, WebSocketUpgrade},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Redirect, Response},
+    response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
 use futures_util::future::join_all;
@@ -17,21 +17,18 @@ use httpboot_protocol::{
 use mime_guess::from_path;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use tokio::{
-    fs::{self, File},
-    io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
-};
+use tokio::fs;
 use url::Url;
 
 use crate::{
     api::{
         error::ApiError,
         models::{
-            ActionResponse, AdminBoardUpsertRequest, AdminOverviewResponse,
+            ActionResponse, AdminBoardSummary, AdminBoardUpsertRequest, AdminOverviewResponse,
             AdminServerConfigEditable, AdminServerConfigReadonly, AdminServerConfigResponse,
             AdminSessionsResponse, AdminTftpConfigResponse, AdminTftpStatusResponse,
             BoardPowerAction, BoardPowerStatusResponse, BoardRuntimeStatusResponse,
-            BoardTypeSummary, BootProfileResponse, CreateSessionRequestWithBoardId,
+            BoardTypeSummary, BootProfileResponse, CreateSessionRequest,
             CreateVirtualDeviceRequest, DtbFileResponse, HeartbeatResponse, HttpBootFileResponse,
             KernelPublishResponse, LoaderDeviceSummary, NetworkInterfaceSummary, SerialPortSummary,
             SerialStatusResponse, SessionCreatedResponse, SessionDetailResponse,
@@ -43,8 +40,8 @@ use crate::{
     config::{
         BoardConfig, BootConfig, PowerManagementConfig, ServerConfig, TftpConfig, UbootNetworkMode,
     },
-    dtb_store::normalize_dtb_name,
     http_boot::publish::{KernelPublishInput, publish_kernel},
+    persistence::dtbs::normalize_dtb_name,
     power::{PowerAction, PowerActionError},
     serial::{
         discovery::list_serial_ports as discover_serial_ports,
@@ -58,19 +55,36 @@ use crate::{
     session::SessionStopReason,
     session::{SessionBootCommand, SessionState},
     state::{AppState, BoardLeaseState, TouchSessionError},
+    static_assets::{serve_admin_asset, serve_page},
     tftp::{
         files::{TftpFileRef, normalize_relative_path},
         service::build_tftp_manager,
         status::resolve_interface_ipv4,
     },
-    web::{serve_admin_asset, serve_admin_history, serve_admin_index},
 };
 
 const DTB_UPLOAD_MAX_MIB: u32 = 10;
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .merge(super::site::routes())
+        .merge(super::documents::routes())
+        .merge(crate::serial::uboot::routes())
+        .merge(crate::serial::commands::routes())
+        .merge(super::auth::routes())
+        .merge(super::users::routes())
+        .merge(super::rentals::routes())
+        .merge(super::account::routes())
+        .merge(crate::audit::routes())
+        .route("/api/v1/admin/dashboard", get(crate::dashboard::get))
+        .route("/api/v1/admin/session-history", get(list_session_history))
+        .route(
+            "/api/v1/admin/session-history/{session_id}",
+            delete(delete_session_history),
+        )
         .merge(super::ota::routes())
+        .merge(crate::device_security::routes())
+        .route("/device-files/{id}", get(crate::device_security::download))
         .route("/api/v1/admin/events", get(crate::admin_events::subscribe))
         .route(
             "/api/v1/admin/power-actions",
@@ -80,14 +94,33 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/power-actions/{id}",
             get(crate::admin_power::get),
         )
-        .route(
-            "/",
-            get(|| async { Redirect::temporary("/admin/overview") }),
-        )
-        .route("/admin", get(serve_admin_index))
-        .route("/admin/", get(serve_admin_index))
+        .route("/", get(serve_page))
+        .route("/admin", get(serve_page))
+        .route("/admin/", get(serve_page))
         .route("/admin/assets/{*path}", get(serve_admin_asset))
-        .route("/admin/{*path}", get(serve_admin_history))
+        .route("/admin/{*path}", get(serve_page))
+        .route("/qcl", get(serve_page))
+        .route("/qcl/", get(serve_page))
+        .route("/qcl/assets/{*path}", get(serve_admin_asset))
+        .route("/assets/{*path}", get(serve_admin_asset))
+        .route("/qcl/{*path}", get(serve_page))
+        .route("/register", get(serve_page))
+        .route("/rental-request", get(serve_page))
+        .route("/password-reset", get(serve_page))
+        .route("/account", get(serve_page))
+        .route("/account/{*path}", get(serve_page))
+        .route("/login", get(serve_page))
+        .route("/login/", get(serve_page))
+        .route("/login/{*path}", get(serve_page))
+        .route("/devices", get(serve_page))
+        .route("/devices/{*path}", get(serve_page))
+        .route("/docs", get(serve_page))
+        .route("/docs/{*path}", get(serve_page))
+        .route("/legal/terms", get(serve_page))
+        .route("/legal/privacy", get(serve_page))
+        .route("/about", get(serve_page))
+        .route("/about/{*path}", get(serve_page))
+        .fallback(crate::static_assets::serve_not_found)
         .route(
             "/boot/sessions/{session_id}/{*path}",
             get(get_http_boot_file),
@@ -127,11 +160,17 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/admin/boards/{board_id}",
-            get(get_board).put(update_board).delete(delete_board),
+            get(get_board)
+                .put(update_board)
+                .patch(set_board_disabled)
+                .delete(delete_board),
         )
         .route(
             "/api/v1/admin/dtbs/{dtb_name}",
-            get(get_dtb).put(update_dtb).delete(delete_dtb),
+            get(get_dtb)
+                .put(update_dtb)
+                .patch(set_dtb_disabled)
+                .delete(delete_dtb),
         )
         .route("/api/v1/admin/sessions", get(list_admin_sessions))
         .route(
@@ -194,9 +233,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/sessions/{session_id}/files/{*path}",
-            put(reject_legacy_put_session_file)
-                .get(get_session_file)
-                .delete(delete_session_file),
+            get(get_session_file).delete(delete_session_file),
         )
         .route(
             "/api/v1/sessions/{session_id}/tftp",
@@ -205,6 +242,22 @@ pub fn build_router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             notify_admin_changes,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::auth::middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::security::web::gate,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::audit::middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::security::web::transport,
         ))
         .with_state(state)
 }
@@ -267,7 +320,7 @@ async fn build_admin_overview(
 
 async fn list_boards(
     State(state): State<AppState>,
-) -> Result<axum::Json<Vec<BoardConfig>>, ApiError> {
+) -> Result<axum::Json<Vec<AdminBoardSummary>>, ApiError> {
     let boards = state
         .boards
         .read()
@@ -275,6 +328,7 @@ async fn list_boards(
         .values()
         .cloned()
         .map(with_resolved_serial_config)
+        .map(AdminBoardSummary::from)
         .collect::<Vec<_>>();
     Ok(axum::Json(boards))
 }
@@ -304,7 +358,7 @@ async fn list_serial_ports() -> Result<axum::Json<Vec<SerialPortSummary>>, ApiEr
     })?))
 }
 
-async fn get_board(
+pub(crate) async fn get_board(
     Path(board_id): Path<String>,
     State(state): State<AppState>,
 ) -> Result<axum::Json<BoardConfig>, ApiError> {
@@ -345,7 +399,9 @@ async fn get_board_runtime_status(
     Ok(axum::Json(BoardRuntimeStatusResponse {
         lease_state: status.lease_state,
         active_session_id: status.active_session_id,
-        last_release_error: status.last_release_error,
+        last_release_error: status
+            .last_release_error
+            .map(|_| "设备释放失败，请检查服务器日志".into()),
         updated_at: status.updated_at,
     }))
 }
@@ -364,10 +420,72 @@ async fn get_dtb(
     Ok(axum::Json(DtbFileResponse::from_dtb(file)))
 }
 
+async fn set_dtb_disabled(
+    Path(dtb_name): Path<String>,
+    State(state): State<AppState>,
+    axum::Json(request): axum::Json<super::models::SetDisabledRequest>,
+) -> Result<axum::Json<DtbFileResponse>, ApiError> {
+    let name = normalize_dtb_name(&dtb_name).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let _inventory = state.board_inventory_gate.lock().await;
+    if request.disabled
+        && state
+            .sessions
+            .read()
+            .await
+            .values()
+            .any(|s| board_preset_dtb_name(s.board()) == Some(name.as_str()))
+    {
+        return Err(ApiError::conflict("DTB 正在被活动会话使用，请先释放会话"));
+    }
+    let file = state
+        .dtb_store
+        .set_disabled(&name, request.disabled)
+        .await?
+        .ok_or_else(|| ApiError::not_found("DTB 不存在"))?;
+    Ok(axum::Json(DtbFileResponse::from_dtb(file)))
+}
+
+async fn ensure_dtb_enabled(state: &AppState, name: &str) -> Result<(), ApiError> {
+    let file = state
+        .dtb_store
+        .get(name)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("DTB `{name}` not found")))?;
+    if file.disabled {
+        return Err(ApiError::conflict(format!("DTB `{name}` 已禁用")));
+    }
+    Ok(())
+}
+
+async fn validate_board_dtb(
+    state: &AppState,
+    board: &BoardConfig,
+    previous: Option<&BoardConfig>,
+) -> Result<(), ApiError> {
+    if let Some(name) = board_preset_dtb_name(board) {
+        let changed = previous.and_then(board_preset_dtb_name) != Some(name);
+        if (changed || !board.disabled)
+            && state.dtb_store.get(name).await?.is_some_and(|d| d.disabled)
+        {
+            return Err(ApiError::conflict(format!(
+                "DTB `{name}` 已禁用，请选择其他 DTB"
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn create_dtb(
     State(state): State<AppState>,
     request: Request,
-) -> Result<(StatusCode, axum::Json<DtbFileResponse>), ApiError> {
+) -> Result<
+    (
+        StatusCode,
+        axum::extract::Extension<crate::audit::Target>,
+        axum::Json<DtbFileResponse>,
+    ),
+    ApiError,
+> {
     let headers = request.headers();
     let dtb_name = dtb_name_header(headers, "X-Dtb-Name")?;
     let body = read_limited_body(request, DTB_UPLOAD_MAX_MIB, "DTB").await?;
@@ -383,6 +501,7 @@ async fn create_dtb(
     let file = state.dtb_store.write(&dtb_name, &body).await?;
     Ok((
         StatusCode::CREATED,
+        axum::extract::Extension(crate::audit::Target(dtb_name)),
         axum::Json(DtbFileResponse::from_dtb(file)),
     ))
 }
@@ -401,14 +520,31 @@ fn serial_exclusion_error(error: anyhow::Error) -> ApiError {
 async fn create_board(
     State(state): State<AppState>,
     axum::Json(request): axum::Json<AdminBoardUpsertRequest>,
-) -> Result<(StatusCode, axum::Json<BoardConfig>), ApiError> {
+) -> Result<
+    (
+        StatusCode,
+        axum::extract::Extension<crate::audit::Target>,
+        axum::Json<BoardConfig>,
+    ),
+    ApiError,
+> {
     let _inventory_guard = state.board_inventory_gate.lock().await;
-    let board = build_board_config_for_create(&state, request).await?;
+    let mut board = build_board_config_for_create(&state, request).await?;
+    // Without LAN discovery, a fixed endpoint is configured after board creation.
+    // Keep that inventory unavailable until the administrator configures it.
+    let requires_fixed_endpoint = {
+        let config = state.config.read().await;
+        config.edition.is_public() && !config.loader_network.enabled
+    };
+    if requires_fixed_endpoint && matches!(board.boot, BootConfig::UefiHttp(_)) {
+        board.disabled = true;
+    }
     validate_board_config(&board)?;
+    validate_board_dtb(&state, &board, None).await?;
     if state.admin_power.is_busy(&board.power_management) {
         return Err(ApiError::conflict("power resource has a running action"));
     }
-    validate_virtual_binding(&state, &board, true).await?;
+    validate_virtual_binding(&state, &board).await?;
 
     {
         let boards = state.boards.read().await;
@@ -419,6 +555,7 @@ async fn create_board(
             )));
         }
         ensure_unique_network_identity(&boards, &board, None)?;
+        ensure_unique_serial_ports(&boards, &board, None)?;
     }
 
     state
@@ -436,7 +573,11 @@ async fn create_board(
         .insert(board.id.clone(), board.clone());
     state.sync_board_runtime_states().await;
     state.refresh_serial_exclusions().await?;
-    Ok((StatusCode::CREATED, axum::Json(board)))
+    Ok((
+        StatusCode::CREATED,
+        axum::extract::Extension(crate::audit::Target(board.id.clone())),
+        axum::Json(board),
+    ))
 }
 
 async fn update_board(
@@ -445,22 +586,61 @@ async fn update_board(
     axum::Json(request): axum::Json<AdminBoardUpsertRequest>,
 ) -> Result<axum::Json<BoardConfig>, ApiError> {
     let _inventory_guard = state.board_inventory_gate.lock().await;
-    let board = build_board_config_for_update(&state, &board_id, request).await?;
+    update_board_locked(&state, board_id, request).await
+}
+
+async fn set_board_disabled(
+    Path(board_id): Path<String>,
+    State(state): State<AppState>,
+    axum::Json(request): axum::Json<super::models::SetDisabledRequest>,
+) -> Result<axum::Json<BoardConfig>, ApiError> {
+    let _inventory_guard = state.board_inventory_gate.lock().await;
+    let board = state
+        .boards
+        .read()
+        .await
+        .get(&board_id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
+    let request = AdminBoardUpsertRequest {
+        id: Some(board.id),
+        board_type: board.board_type,
+        tags: board.tags,
+        notes: board.notes,
+        disabled: request.disabled,
+        serial: board.serial,
+        power_management: board.power_management,
+        boot: board.boot,
+        network_identity: board.network_identity,
+        allow_instant_use: board.allow_instant_use,
+        reset_command: board.reset_command,
+    };
+    update_board_locked(&state, board_id, request).await
+}
+
+// Both full edits and status-only edits hold board_inventory_gate.
+async fn update_board_locked(
+    state: &AppState,
+    board_id: String,
+    request: AdminBoardUpsertRequest,
+) -> Result<axum::Json<BoardConfig>, ApiError> {
+    let board = build_board_config_for_update(state, &board_id, request).await?;
+    if board.id != board_id {
+        super::rentals::protect_board(state, &board_id).await?;
+    }
     validate_board_config(&board)?;
     if state.admin_power.is_busy(&board.power_management) {
         return Err(ApiError::conflict("power resource has a running action"));
     }
     let existing_board = state.boards.read().await.get(&board_id).cloned();
+    validate_board_dtb(state, &board, existing_board.as_ref()).await?;
     if existing_board
         .as_ref()
         .is_some_and(|b| state.admin_power.is_busy(&b.power_management))
     {
         return Err(ApiError::conflict("power resource has a running action"));
     }
-    let changes_virtual_binding = existing_board
-        .as_ref()
-        .is_none_or(|existing| virtual_binding(existing) != virtual_binding(&board));
-    validate_virtual_binding(&state, &board, changes_virtual_binding).await?;
+    validate_virtual_binding(state, &board).await?;
 
     {
         let boards = state.boards.read().await;
@@ -474,6 +654,38 @@ async fn update_board(
             )));
         }
         ensure_unique_network_identity(&boards, &board, Some(&board_id))?;
+        ensure_unique_serial_ports(&boards, &board, Some(&board_id))?;
+    }
+
+    let requires_fixed_endpoint = {
+        let config = state.config.read().await;
+        config.edition.is_public() && !config.loader_network.enabled
+    };
+    if !board.disabled && matches!(board.boot, BootConfig::UefiHttp(_)) && requires_fixed_endpoint {
+        // A rename changes the encryption context; credentials must be provisioned
+        // for the new ID before enabling it.
+        if board.id != board_id {
+            return Err(ApiError::bad_request(
+                "重命名 HTTPboot 开发板时请先禁用保存，再为新 ID 配置设备连接后启用",
+            ));
+        }
+        if crate::device_security::projection(state, &board.id)
+            .await?
+            .is_none()
+        {
+            return Err(ApiError::bad_request(
+                "未配置设备地址，且服务器未启用 UDP 自动发现；请在编辑页“设备认证”中保存设备 HTTP/HTTPS 地址，或由管理员启用 UDP 自动发现后再启用开发板",
+            ));
+        }
+        if let Err(error) = crate::device_security::connection(state, &board.id).await {
+            log::warn!(
+                "cannot enable board {}: device connection is unusable: {error:#}",
+                board.id
+            );
+            return Err(ApiError::bad_request(
+                "设备连接配置不可用；请检查编辑页的设备地址、CA 证书及部署凭据密钥，详细原因见服务器日志",
+            ));
+        }
     }
 
     let runtime = state
@@ -490,21 +702,8 @@ async fn update_board(
         .prepare_board_serial_exclusions(&board, Some(&board_id))
         .await
         .map_err(serial_exclusion_error)?;
-    if let Err(error) = state.board_store.write_board(&board).await {
+    if let Err(error) = state.board_store.replace_board(&board_id, &board).await {
         state.refresh_serial_exclusions().await?;
-        return Err(error.into());
-    }
-    if board.id != board_id
-        && let Err(error) = state.board_store.delete_board(&board_id).await
-    {
-        state.refresh_serial_exclusions().await?;
-        if let Err(rollback_error) = state.board_store.delete_board(&board.id).await {
-            return Err(ApiError::internal(format!(
-                "failed to remove old board config `{board_id}`: {error:#}; \
-                 failed to roll back new board config `{}`: {rollback_error:#}",
-                board.id
-            )));
-        }
         return Err(error.into());
     }
 
@@ -542,17 +741,74 @@ fn ensure_unique_network_identity(
     Ok(())
 }
 
+fn ensure_unique_serial_ports(
+    boards: &BTreeMap<String, BoardConfig>,
+    candidate: &BoardConfig,
+    replaced_board_id: Option<&str>,
+) -> Result<(), ApiError> {
+    use crate::config::SerialPortKey;
+    fn ports(board: &BoardConfig) -> Vec<&SerialPortKey> {
+        let mut keys = Vec::new();
+        if !matches!(board.boot, BootConfig::UefiHttp(_))
+            && let Some(serial) = &board.serial
+        {
+            keys.push(&serial.key);
+        }
+        if let PowerManagementConfig::ZhongshengRelay(relay) = &board.power_management {
+            keys.push(&relay.key);
+        }
+        keys
+    }
+    fn same(a: &SerialPortKey, b: &SerialPortKey) -> bool {
+        a == b
+            || crate::serial::discovery::resolve_serial_key(a)
+                .ok()
+                .zip(crate::serial::discovery::resolve_serial_key(b).ok())
+                .is_some_and(|(a, b)| a.current_device_path == b.current_device_path)
+    }
+    if candidate.disabled {
+        return Ok(());
+    }
+    let keys = ports(candidate);
+    if keys.len() == 2 && same(keys[0], keys[1]) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "serial_port_conflict",
+            "通信端口和控制端口不能使用同一串口",
+        ));
+    }
+    for (id, board) in boards {
+        if board.disabled || Some(id.as_str()) == replaced_board_id {
+            continue;
+        }
+        for key in &keys {
+            if ports(board).iter().any(|other| same(key, other)) {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "serial_port_conflict",
+                    format!("串口 {} 已被开发板 `{id}` 占用，请修改端口配置", key.value),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_board_config(board: &BoardConfig) -> Result<(), ApiError> {
+    if board.id.eq_ignore_ascii_case("new") || matches!(board.id.as_str(), "." | "..") {
+        return Err(ApiError::bad_request("板子 ID 不能使用保留值 new、. 或 .."));
+    }
+    if !board.disabled && matches!(board.boot, BootConfig::Uboot(_)) && board.serial.is_none() {
+        return Err(ApiError::bad_request(
+            "启用 U-Boot 开发板前必须配置串口；未完成配置可先禁用保存",
+        ));
+    }
     board
         .validate()
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))
 }
 
-async fn validate_virtual_binding(
-    state: &AppState,
-    board: &BoardConfig,
-    require_discovery: bool,
-) -> Result<(), ApiError> {
+async fn validate_virtual_binding(state: &AppState, board: &BoardConfig) -> Result<(), ApiError> {
     let PowerManagementConfig::Qemu { virtual_device_id } = &board.power_management else {
         return Ok(());
     };
@@ -576,40 +832,7 @@ async fn validate_virtual_binding(
             device.mac_address
         )));
     }
-    if require_discovery
-        && !state
-            .loader_registry
-            .snapshots()
-            .await
-            .iter()
-            .any(|loader| virtual_loader_is_bindable(loader, board_mac))
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "virtual_device_not_discovered",
-            format!(
-                "virtual device `{virtual_device_id}` has not completed real UDP/HTTP discovery"
-            ),
-        ));
-    }
     Ok(())
-}
-
-fn virtual_loader_is_bindable(
-    loader: &crate::loader::LoaderDeviceSnapshot,
-    board_mac: MacAddress,
-) -> bool {
-    loader.mac_address == board_mac && loader.online && !loader.conflict
-}
-
-fn virtual_binding(board: &BoardConfig) -> Option<(&str, MacAddress)> {
-    let PowerManagementConfig::Qemu { virtual_device_id } = &board.power_management else {
-        return None;
-    };
-    Some((
-        virtual_device_id,
-        board.network_identity.as_ref()?.mac_address,
-    ))
 }
 
 async fn list_loader_devices(
@@ -718,11 +941,14 @@ async fn get_loader_status(
         .session_state(&session_id)
         .await
         .ok_or_else(|| ApiError::not_found(format!("session `{session_id}` not found")))?;
-    session
+    let mut status = session
         .loader_status()
         .await
-        .map(axum::Json)
-        .ok_or_else(|| ApiError::not_found("session has no published boot command"))
+        .ok_or_else(|| ApiError::not_found("session has no published boot command"))?;
+    if let Some(httpboot_protocol::LoaderStatusPhase::Failed { message, .. }) = &mut status.status {
+        *message = "设备启动失败，请联系管理员".into();
+    }
+    Ok(axum::Json(status))
 }
 
 pub(crate) fn board_id_for_mac(
@@ -936,6 +1162,8 @@ fn allocate_board_id(boards: &BTreeMap<String, BoardConfig>, board_type: &str) -
 impl AdminBoardUpsertRequest {
     fn into_board_config(self, board_id: String) -> BoardConfig {
         BoardConfig {
+            allow_instant_use: self.allow_instant_use,
+            reset_command: self.reset_command,
             id: board_id,
             board_type: self.board_type,
             tags: self.tags,
@@ -968,6 +1196,7 @@ async fn update_dtb(
         .transpose()?;
     let mut effective_name = current_name.clone();
     let body = read_limited_body(request, DTB_UPLOAD_MAX_MIB, "DTB").await?;
+    let _inventory = state.board_inventory_gate.lock().await;
 
     if requested_name.as_deref() == Some(current_name.as_str()) && body.is_empty() {
         let file = state
@@ -981,6 +1210,17 @@ async fn update_dtb(
     if let Some(new_name) = requested_name.as_deref()
         && new_name != current_name
     {
+        if state
+            .sessions
+            .read()
+            .await
+            .values()
+            .any(|s| board_preset_dtb_name(s.board()) == Some(current_name.as_str()))
+        {
+            return Err(ApiError::conflict(
+                "DTB 正在被活动会话使用，请先释放会话再重命名",
+            ));
+        }
         state
             .dtb_store
             .rename(&current_name, new_name)
@@ -1037,10 +1277,30 @@ async fn delete_dtb(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForceDelete {
+    #[serde(default)]
+    force: bool,
+}
+
 async fn delete_board(
     Path(board_id): Path<String>,
     State(state): State<AppState>,
+    axum::extract::Query(options): axum::extract::Query<ForceDelete>,
+    actor: Option<Extension<super::auth::CurrentUser>>,
 ) -> Result<StatusCode, ApiError> {
+    if options.force && state.config.read().await.edition.is_public() {
+        let Extension(super::auth::CurrentUser(user)) =
+            actor.ok_or_else(|| ApiError::unauthorized("请先登录管理后台"))?;
+        let access = crate::security::permissions::access(&state.database, &user).await?;
+        if !access.allows("sessions.manage") || !access.allows("rentals.manage") {
+            return Err(ApiError::forbidden(
+                "强制删除开发板还需要会话管理和租赁管理权限",
+            ));
+        }
+    }
+    let _rentals = state.rental_gate.lock().await;
     let _inventory_guard = state.board_inventory_gate.lock().await;
     if let Some(board) = state.boards.read().await.get(&board_id)
         && state.admin_power.is_busy(&board.power_management)
@@ -1051,7 +1311,13 @@ async fn delete_board(
         .board_runtime_status(&board_id)
         .await
         .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
-    if runtime.lease_state != BoardLeaseState::Idle {
+    if options.force {
+        if let Some(id) = &runtime.active_session_id {
+            state.force_end_session_locked(id).await?;
+        }
+        sqlx::query("UPDATE board_rentals SET cancelled_at=now() WHERE board_id=$1 AND cancelled_at IS NULL AND ends_at>now()")
+            .bind(&board_id).execute(state.database.pool()).await?;
+    } else if runtime.lease_state != BoardLeaseState::Idle {
         return Err(ApiError::conflict(format!(
             "board `{board_id}` is not idle"
         )));
@@ -1060,27 +1326,104 @@ async fn delete_board(
     if !state.boards.read().await.contains_key(&board_id) {
         return Err(ApiError::not_found(format!("board `{board_id}` not found")));
     }
+    super::rentals::protect_board(&state, &board_id).await?;
     state.board_store.delete_board(&board_id).await?;
     state.boards.write().await.remove(&board_id);
     state.sync_board_runtime_states().await;
     state.refresh_serial_exclusions().await?;
+    state.admin_events.invalidate(&[
+        "boards",
+        "sessions",
+        "runtimes",
+        "rentals",
+        "session_history",
+    ]);
+    state.rental_changed.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_admin_sessions(
     State(state): State<AppState>,
 ) -> Result<axum::Json<AdminSessionsResponse>, ApiError> {
-    Ok(axum::Json(AdminSessionsResponse {
-        sessions: session_snapshots(&state).await,
-    }))
+    use sqlx::Row;
+    let sessions = session_snapshots(&state).await;
+    let ids: Vec<_> = sessions.iter().map(|session| session.id.clone()).collect();
+    let owners = sqlx::query("SELECT s.session_id,s.user_id,u.username,s.rental_id,r.starts_at,r.ends_at FROM session_owners s LEFT JOIN users u ON u.id=s.user_id LEFT JOIN board_rentals r ON r.id=s.rental_id WHERE s.session_id=ANY($1)")
+        .bind(ids).fetch_all(state.database.pool()).await?;
+    let sessions = sessions
+        .into_iter()
+        .map(|mut session| {
+            session.serial_runtime = session.serial_runtime.management_view();
+            let owner = owners
+                .iter()
+                .find(|row| row.get::<String, _>("session_id") == session.id);
+            Ok(super::models::AdminSession {
+                session,
+                owner_username: owner
+                    .map(|row| row.try_get("username"))
+                    .transpose()?
+                    .flatten(),
+                owner_user_id: owner.map(|row| row.try_get("user_id")).transpose()?,
+                rental_id: owner
+                    .map(|row| row.try_get("rental_id"))
+                    .transpose()?
+                    .flatten(),
+                rental_starts_at: owner
+                    .map(|row| row.try_get("starts_at"))
+                    .transpose()?
+                    .flatten(),
+                rental_ends_at: owner
+                    .map(|row| row.try_get("ends_at"))
+                    .transpose()?
+                    .flatten(),
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok(axum::Json(AdminSessionsResponse { sessions }))
+}
+
+async fn list_session_history(
+    State(state): State<AppState>,
+    axum::extract::Query(filters): axum::extract::Query<crate::persistence::leases::LeaseFilters>,
+) -> Result<axum::Json<crate::persistence::leases::LeasePage>, ApiError> {
+    filters
+        .validate()
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    state
+        .database
+        .lease_page(&filters)
+        .await
+        .map(axum::Json)
+        .map_err(ApiError::from)
+}
+
+async fn delete_session_history(
+    Path(session_id): Path<String>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, ApiError> {
+    use crate::persistence::leases::LeaseDeletion;
+    match state.database.delete_ended_lease(&session_id).await? {
+        LeaseDeletion::Deleted => {
+            state.admin_events.invalidate(&["session_history"]);
+            Ok(StatusCode::NO_CONTENT)
+        }
+        LeaseDeletion::NotFound => Err(ApiError::not_found("会话历史不存在或已被删除")),
+        LeaseDeletion::Active => Err(ApiError::conflict("会话尚未结束，不能删除历史记录")),
+    }
 }
 
 async fn delete_admin_session(
     Path(session_id): Path<String>,
     State(state): State<AppState>,
+    axum::extract::Query(options): axum::extract::Query<ForceDelete>,
 ) -> Result<StatusCode, ApiError> {
+    if options.force {
+        let _inventory = state.board_inventory_gate.lock().await;
+        state.force_end_session_locked(&session_id).await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let removed = state
-        .request_session_stop(&session_id, SessionStopReason::ApiDelete)
+        .request_session_stop(&session_id, SessionStopReason::AdminRelease)
         .await;
     if removed.is_none() {
         return Err(ApiError::not_found(format!(
@@ -1101,6 +1444,15 @@ async fn update_tftp_config(
     State(state): State<AppState>,
     axum::Json(tftp): axum::Json<TftpConfig>,
 ) -> Result<axum::Json<AdminTftpConfigResponse>, ApiError> {
+    let _admission = state.rental_gate.lock().await;
+    if tftp.root_dir() != state.tftp_manager.read().await.root_dir()
+        && !state.sessions.read().await.is_empty()
+    {
+        return Err(ApiError::conflict("请先释放所有会话，再修改文件存储目录"));
+    }
+
+    tftp.validate_for_edition(state.config.read().await.edition)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
     tokio::fs::create_dir_all(tftp.root_dir())
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -1121,7 +1473,9 @@ async fn update_tftp_config(
         config.tftp = tftp.clone();
     }
     state.save_config().await?;
-    *state.tftp_manager.write().await = new_manager;
+    *state.tftp_manager.write().await = std::sync::Arc::new(
+        crate::tftp::service::DatabaseTftpManager::new(new_manager, state.session_files.clone()),
+    );
 
     Ok(axum::Json(AdminTftpConfigResponse { tftp }))
 }
@@ -1154,23 +1508,32 @@ async fn get_server_config(
 
 async fn update_server_config(
     State(state): State<AppState>,
+    actor: Option<axum::extract::Extension<crate::api::auth::CurrentUser>>,
     axum::Json(request): axum::Json<UpdateServerConfigRequest>,
 ) -> Result<axum::Json<AdminServerConfigResponse>, ApiError> {
     if request.network.interface.trim().is_empty() {
         return Err(ApiError::bad_request("network.interface must not be empty"));
     }
-    if request.upload_limits.session_file_max_mib == 0 {
-        return Err(ApiError::bad_request(
-            "upload_limits.session_file_max_mib must be greater than 0",
-        ));
-    }
+    request
+        .upload_limits
+        .validate(state.config.read().await.edition)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    {
-        let mut config = state.config.write().await;
-        config.network = request.network;
-        config.upload_limits = request.upload_limits;
-    }
-    state.save_config().await?;
+    let can_manage_audit = if let Some(actor) = actor {
+        crate::security::permissions::access(&state.database, &actor.0.0)
+            .await?
+            .allows("audits.manage")
+    } else {
+        false
+    };
+    state
+        .update_runtime_settings(
+            request.network,
+            request.upload_limits,
+            request.audit_retention_days,
+            can_manage_audit,
+        )
+        .await?;
 
     let config = state.config.read().await.clone();
     Ok(axum::Json(server_config_response(&config)))
@@ -1190,17 +1553,36 @@ async fn reconcile_tftp(
 
 async fn list_board_types(
     State(state): State<AppState>,
+    actor: Option<Extension<super::auth::CurrentUser>>,
 ) -> Result<axum::Json<Vec<BoardTypeSummary>>, ApiError> {
+    let allowed = match actor {
+        Some(Extension(super::auth::CurrentUser(user))) if !user.is_admin => {
+            Some(super::rentals::active(&state, user.id).await?)
+        }
+        _ => None,
+    };
     let boards = state.boards.read().await;
+    let visible = boards
+        .iter()
+        .filter(|(id, _)| allowed.as_ref().is_none_or(|a| a.contains_key(*id)))
+        .map(|(id, board)| (id.clone(), board.clone()))
+        .collect();
     let runtimes = state.board_runtimes.read().await;
-    let result = summarize_board_types(&boards, &runtimes);
-    Ok(axum::Json(result))
+    Ok(axum::Json(summarize_board_types(&visible, &runtimes)))
 }
 
 async fn create_session(
     State(state): State<AppState>,
-    axum::Json(request): axum::Json<CreateSessionRequestWithBoardId>,
-) -> Result<(StatusCode, axum::Json<SessionCreatedResponse>), ApiError> {
+    actor: Option<Extension<super::auth::CurrentUser>>,
+    axum::Json(request): axum::Json<CreateSessionRequest>,
+) -> Result<
+    (
+        StatusCode,
+        Extension<crate::audit::Target>,
+        axum::Json<SessionCreatedResponse>,
+    ),
+    ApiError,
+> {
     if request.board_type.trim().is_empty() {
         return Err(ApiError::bad_request("board_type must not be empty"));
     }
@@ -1211,51 +1593,156 @@ async fn create_session(
         ));
     }
 
-    let session = match board_id {
-        Some(board_id) => state
-            .create_session_with_board_id(
-                &request.board_type,
-                board_id,
-                &request.required_tags,
-                request.client_name.clone(),
-            )
-            .await
-            .map_err(|err| match err {
-                BoardAllocationWithIdStatus::BoardTypeNotFound => {
-                    ApiError::not_found(format!("board type `{}` not found", request.board_type))
-                }
-                BoardAllocationWithIdStatus::BoardNotFound => {
-                    ApiError::not_found(format!("board `{board_id}` not found"))
-                }
-                BoardAllocationWithIdStatus::BoardTypeMismatch {
-                    board_id,
-                    board_type,
-                    actual_board_type,
-                } => ApiError::bad_request(format!(
-                    "board `{board_id}` has type `{actual_board_type}`, not `{board_type}`"
-                )),
-                BoardAllocationWithIdStatus::NoAvailableBoard => {
-                    ApiError::conflict(format!("board `{board_id}` is not available"))
-                }
-            })?,
-        None => state
-            .create_session(
-                &request.board_type,
-                &request.required_tags,
-                request.client_name.clone(),
-            )
-            .await
-            .map_err(|err| match err {
-                BoardAllocationStatus::BoardTypeNotFound => {
-                    ApiError::not_found(format!("board type `{}` not found", request.board_type))
-                }
-                BoardAllocationStatus::NoAvailableBoard => ApiError::conflict(format!(
-                    "no available board for type `{}`",
-                    request.board_type
-                )),
-            })?,
+    let _rental_guard = state.rental_gate.lock().await;
+    let rental_access = match actor.as_ref() {
+        Some(Extension(super::auth::CurrentUser(user))) if !user.is_admin => {
+            Some(super::rentals::active(&state, user.id).await?)
+        }
+        _ => None,
     };
+    let allocation = async {
+        let session = if let Some(access) = &rental_access {
+            let allowed = access.keys().cloned().collect::<BTreeSet<_>>();
+            if allowed.is_empty() || board_id.is_some_and(|id| !allowed.contains(id)) {
+                return Err(ApiError::forbidden(
+                    "当前时间没有已通过的租赁，请先申请开发板的可用时段",
+                ));
+            }
+            state
+                .create_session_for_rental(
+                    &request.board_type,
+                    board_id,
+                    &request.required_tags,
+                    request.client_name.clone(),
+                    &allowed,
+                )
+                .await
+                .map_err(|error| match error {
+                    BoardAllocationWithIdStatus::DatabaseUnavailable => {
+                        ApiError::service_unavailable("租约数据库暂时不可用")
+                    }
+                    BoardAllocationWithIdStatus::NoAvailableBoard => {
+                        // Existing ostool clients classify these exact errors to wait
+                        // for a busy board. Rental authorization must keep that contract.
+                        ApiError::conflict(match board_id {
+                            Some(id) => format!("board `{id}` is not available"),
+                            None => format!("no available board for type `{}`", request.board_type),
+                        })
+                    }
+                    BoardAllocationWithIdStatus::BoardTypeMismatch {
+                        board_id,
+                        board_type,
+                        actual_board_type,
+                    } => ApiError::bad_request(format!(
+                        "board `{board_id}` has type `{actual_board_type}`, not `{board_type}`"
+                    )),
+                    BoardAllocationWithIdStatus::BoardTypeNotFound => ApiError::not_found(format!(
+                        "board type `{}` not found",
+                        request.board_type
+                    )),
+                    BoardAllocationWithIdStatus::BoardNotFound => {
+                        ApiError::not_found(match board_id {
+                            Some(id) => format!("board `{id}` not found"),
+                            None => "board not found".into(),
+                        })
+                    }
+                })?
+        } else {
+            match board_id {
+                Some(board_id) => state
+                    .create_session_with_board_id(
+                        &request.board_type,
+                        board_id,
+                        &request.required_tags,
+                        request.client_name.clone(),
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        BoardAllocationWithIdStatus::DatabaseUnavailable => {
+                            ApiError::service_unavailable("租约数据库暂时不可用")
+                        }
+                        BoardAllocationWithIdStatus::BoardTypeNotFound => ApiError::not_found(
+                            format!("board type `{}` not found", request.board_type),
+                        ),
+                        BoardAllocationWithIdStatus::BoardNotFound => {
+                            ApiError::not_found(format!("board `{board_id}` not found"))
+                        }
+                        BoardAllocationWithIdStatus::BoardTypeMismatch {
+                            board_id,
+                            board_type,
+                            actual_board_type,
+                        } => ApiError::bad_request(format!(
+                            "board `{board_id}` has type `{actual_board_type}`, not `{board_type}`"
+                        )),
+                        BoardAllocationWithIdStatus::NoAvailableBoard => {
+                            ApiError::conflict(format!("board `{board_id}` is not available"))
+                        }
+                    })?,
+                None => state
+                    .create_session(
+                        &request.board_type,
+                        &request.required_tags,
+                        request.client_name.clone(),
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        BoardAllocationStatus::DatabaseUnavailable => {
+                            ApiError::service_unavailable("租约数据库暂时不可用")
+                        }
+                        BoardAllocationStatus::BoardTypeNotFound => ApiError::not_found(format!(
+                            "board type `{}` not found",
+                            request.board_type
+                        )),
+                        BoardAllocationStatus::NoAvailableBoard => ApiError::conflict(format!(
+                            "no available board for type `{}`",
+                            request.board_type
+                        )),
+                    })?,
+            }
+        };
 
+        Ok::<_, ApiError>(session)
+    }
+    .await;
+    let session = allocation?;
+    let rental = rental_access
+        .as_ref()
+        .and_then(|access| access.get(&session.board_id))
+        .copied();
+    if let Some((_, deadline)) = rental
+        && let Some(runtime) = state.session_state(&session.id).await
+    {
+        runtime.bind_rental_deadline(deadline).await;
+    }
+    if let Some(Extension(super::auth::CurrentUser(user))) = actor {
+        let ownership = async {
+            let mut tx = state.database.begin().await?;
+            let updated=sqlx::query("UPDATE session_history SET user_id=$2,username=$3,rental_id=$4,expires_at=LEAST(expires_at,COALESCE($5,expires_at)) WHERE session_id=$1 AND ended_at IS NULL")
+                .bind(&session.id).bind(user.id).bind(&user.username).bind(rental.map(|(id,_)|id)).bind(rental.map(|(_,deadline)|deadline))
+                .execute(&mut *tx).await?;
+            if updated.rows_affected()!=1 { return Err(sqlx::Error::RowNotFound); }
+            sqlx::query("INSERT INTO session_owners(session_id,user_id,rental_id) VALUES($1,$2,$3)")
+                .bind(&session.id).bind(user.id).bind(rental.map(|(id, _)| id))
+                .execute(&mut *tx).await?;
+            tx.commit().await
+        }.await;
+        if let Err(error) = ownership {
+            state
+                .request_session_stop(&session.id, SessionStopReason::AuthorizationUnavailable)
+                .await;
+            log::error!("failed to persist session owner: {error}");
+            return Err(ApiError::service_unavailable(
+                "failed to record session owner",
+            ));
+        }
+        state
+            .admin_events
+            .invalidate(&["sessions", "session_history"]);
+    }
+    let session = state
+        .get_session(&session.id)
+        .await
+        .ok_or_else(|| ApiError::conflict("session expired during creation"))?;
     let board = state
         .session_board(&session.id)
         .await
@@ -1266,6 +1753,7 @@ async fn create_session(
 
     Ok((
         StatusCode::CREATED,
+        Extension(crate::audit::Target(session.id.clone())),
         axum::Json(SessionCreatedResponse {
             session_id: session.id,
             board_id: board.id.clone(),
@@ -1281,17 +1769,20 @@ async fn get_session(
     Path(session_id): Path<String>,
     State(state): State<AppState>,
 ) -> Result<axum::Json<SessionDetailResponse>, ApiError> {
-    let session = get_session_or_404(&state, &session_id).await?;
+    let mut session = get_session_or_404(&state, &session_id).await?;
+
+    session.serial_runtime = session.serial_runtime.public_view();
+
     let board = state
         .session_board(&session_id)
         .await
         .ok_or_else(|| ApiError::not_found("session board not found"))?;
-    let files = session_file_responses(&state, &session_id, &board).await?;
+    let files = session_file_responses(&state, &session_id).await?;
     let connected = session.serial_connected;
 
     Ok(axum::Json(SessionDetailResponse {
         session,
-        board: board.clone(),
+        board: (&board).into(),
         serial_available: board.serial_available(),
         serial_connected: connected,
         files,
@@ -1342,20 +1833,26 @@ async fn get_boot_profile(
         .session_board(&session_id)
         .await
         .ok_or_else(|| ApiError::not_found("session board not found"))?;
-    let network = resolved_shared_network(&state, &board).await?;
-    let http_base_url = match network
-        .as_ref()
-        .and_then(|network| network.server_ip.as_deref())
-    {
-        Some(server_ip) => Some(shared_http_base_url(&state, server_ip).await?),
-        None => None,
-    };
+    let mut boot = board.boot;
+    match &mut boot {
+        BootConfig::UefiHttp(profile) => profile.serial_parameters = None,
+        BootConfig::Uboot(profile) => {
+            profile.server_ip = None;
+            profile.board_ip = None;
+            profile.netmask = None;
+            profile.gatewayip = None;
+            profile.network_mode = UbootNetworkMode::Dhcp;
+        }
+        BootConfig::Pxe(profile) => profile.notes = None,
+    }
+    let config = state.config.read().await;
     Ok(axum::Json(BootProfileResponse {
-        boot: boot_profile_with_resolved_network(board.boot, network.as_ref()),
-        server_ip: network.as_ref().and_then(|item| item.server_ip.clone()),
-        netmask: network.as_ref().and_then(|item| item.netmask.clone()),
-        interface: network.as_ref().and_then(|item| item.interface.clone()),
-        http_base_url,
+        boot,
+        server_ip: None,
+        netmask: None,
+        interface: None,
+        http_base_url: Some(http_boot_public_base_url(&config)?),
+        server_side_operations: true,
     }))
 }
 
@@ -1379,9 +1876,7 @@ async fn get_session_dtb(
 
     let file = ensure_session_preset_dtb_file(&state, &session_id, &board).await?;
     let tftp_url = if let Some(file) = file {
-        file_response_for_board(&state, &board, file)
-            .await?
-            .tftp_url
+        file_response(&state, file).await?.tftp_url
     } else {
         None
     };
@@ -1405,6 +1900,7 @@ async fn download_session_dtb(
         .ok_or_else(|| ApiError::not_found("session board not found"))?;
     let dtb_name = board_preset_dtb_name(&board)
         .ok_or_else(|| ApiError::not_found("board has no preset DTB configured"))?;
+    ensure_dtb_enabled(&state, dtb_name).await?;
     let bytes = state.dtb_store.read(dtb_name).await.map_err(|err| {
         let message = err.to_string();
         if message.contains("No such file") || message.contains("not found") {
@@ -1451,7 +1947,7 @@ async fn get_serial_status(
         .map(|s| s.serial_runtime.snapshot())
         .unwrap_or_default();
     let manager = *state.serial_manager.subscribe().borrow();
-    let response = if matches!(board.boot, BootConfig::UefiHttp(_)) {
+    let mut response = if matches!(board.boot, BootConfig::UefiHttp(_)) {
         SerialStatusResponse {
             available: true,
             connected,
@@ -1479,7 +1975,10 @@ async fn get_serial_status(
             format!("qemu:{}", serial.key.value)
         } else {
             resolve_serial_config(&serial)
-                .map_err(|err| ApiError::service_unavailable(format!("{err:#}")))?
+                .map_err(|err| {
+                    log::warn!("session {session_id} serial unavailable: {err:#}");
+                    ApiError::service_unavailable("设备串口暂时不可用")
+                })?
                 .current_device_path
         };
         SerialStatusResponse {
@@ -1502,6 +2001,10 @@ async fn get_serial_status(
             ws_url: None,
         }
     };
+    response.port = None;
+    response.baud_rate = None;
+    response.runtime = response.runtime.public_view().management_view();
+    response.manager = Default::default();
     Ok(axum::Json(response))
 }
 
@@ -1522,6 +2025,7 @@ fn with_resolved_serial_config(mut board: BoardConfig) -> BoardConfig {
 async fn serial_ws(
     Path(session_id): Path<String>,
     State(state): State<AppState>,
+    credential: Option<Extension<crate::security::web::CurrentCredential>>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let session = state
@@ -1532,7 +2036,10 @@ async fn serial_ws(
     if !board.serial_available() {
         return Err(ApiError::conflict("board has no serial configuration"));
     }
-    if session.is_releasing() {
+    if session.is_releasing()
+        || session.is_stop_requested()
+        || session.snapshot().await.expires_at <= chrono::Utc::now()
+    {
         return Err(ApiError::conflict("session is releasing"));
     }
 
@@ -1540,7 +2047,34 @@ async fn serial_ws(
         return Err(ApiError::conflict("serial websocket already connected"));
     }
 
-    Ok(ws.on_upgrade(move |socket| run_serial_ws(socket, state, session)))
+    Ok(ws.on_upgrade(move |socket| async move {
+        let watcher = credential.map(
+            |Extension(crate::security::web::CurrentCredential(credential))| {
+                let state = state.clone();
+                let id = session_id.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        if !state
+                            .database
+                            .credential_active(&credential)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            state
+                                .request_session_stop(&id, SessionStopReason::SerialClosed)
+                                .await;
+                            break;
+                        }
+                    }
+                })
+            },
+        );
+        run_serial_ws(socket, state, session).await;
+        if let Some(watcher) = watcher {
+            watcher.abort();
+        }
+    }))
 }
 
 async fn power_on_board(
@@ -1591,107 +2125,131 @@ async fn read_http_boot_session_file(
     read_session_file_response(state, session_id, relative_path, headers).await
 }
 
-async fn read_session_file_response(
+pub(crate) async fn read_session_file_response(
     state: &AppState,
     session_id: &str,
     relative_path: &str,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let manager = state.tftp_manager.read().await.clone();
-    let file = manager
-        .get_session_file(session_id, relative_path)
-        .await
-        .map_err(|err| ApiError::service_unavailable(format!("{err:#}")))?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("HTTP Boot file `{relative_path}` not found"))
-        })?;
-    let disk_path = file.disk_path;
-    let metadata = fs::metadata(&disk_path)
-        .await
-        .map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => {
-                ApiError::not_found(format!("HTTP Boot file `{relative_path}` not found"))
-            }
-            _ => ApiError::from(anyhow::Error::from(err)),
-        })?;
-    let file_len = usize::try_from(metadata.len()).map_err(|_| {
-        ApiError::service_unavailable(format!("HTTP Boot file `{relative_path}` is too large"))
-    })?;
-    let content_type = from_path(&disk_path).first_or_octet_stream().to_string();
+    let stored = state
+        .session_files
+        .get(session_id, relative_path)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session file not found"))?;
+    read_stored_file_response(state, stored, headers).await
+}
+
+pub(crate) async fn read_stored_file_response(
+    state: &AppState,
+    stored: crate::persistence::files::StoredFile,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let file_len =
+        usize::try_from(stored.size).map_err(|_| ApiError::internal("session file too large"))?;
+    let content_type = from_path(&stored.path).first_or_octet_stream().to_string();
     let content_type = HeaderValue::from_str(&content_type).map_err(|err| {
         ApiError::service_unavailable(format!("invalid content type `{content_type}`: {err}"))
     })?;
-    if let Some(range) = headers
+    let range = headers
         .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-        && let Some((start, end)) = parse_single_byte_range(range, file_len)
-    {
-        let chunk = read_file_range(&disk_path, start, end).await?;
-        return Ok((
-            StatusCode::PARTIAL_CONTENT,
-            [
-                (header::CONTENT_TYPE, content_type),
-                (
-                    header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&chunk.len().to_string()).map_err(|err| {
-                        ApiError::service_unavailable(format!(
-                            "invalid content length header: {err}"
-                        ))
-                    })?,
-                ),
-                (
-                    header::CONTENT_RANGE,
-                    HeaderValue::from_str(&format!("bytes {start}-{end}/{file_len}")).map_err(
-                        |err| {
-                            ApiError::service_unavailable(format!(
-                                "invalid content range header: {err}"
-                            ))
-                        },
-                    )?,
-                ),
-                (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
-            ],
-            chunk,
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_single_byte_range(v, file_len));
+    let (start, length) = range
+        .map(|(start, end)| (start, end - start + 1))
+        .unwrap_or((0, file_len));
+    let files = state.session_files.clone();
+    let session = state
+        .session_state(&stored.session_id)
+        .await
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    let global = state
+        .uploads
+        .downloads
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "download_busy",
+                "下载并发已满",
+            )
+            .with_retry_after(2)
+        })?;
+    let own = session.downloads.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "download_busy",
+            "该会话下载并发已满",
         )
-            .into_response());
-    }
-
-    let body = fs::read(&disk_path)
-        .await
-        .map_err(|err| ApiError::from(anyhow::Error::from(err)))?;
-    let content_length = HeaderValue::from_str(&body.len().to_string()).map_err(|err| {
-        ApiError::service_unavailable(format!("invalid content length header: {err}"))
+        .with_retry_after(2)
     })?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CONTENT_LENGTH, content_length),
-        ],
-        body,
-    )
-        .into_response())
-}
-
-async fn read_file_range(
-    path: &std::path::Path,
-    start: usize,
-    end: usize,
-) -> Result<Vec<u8>, ApiError> {
-    let len = end
-        .checked_sub(start)
-        .and_then(|value| value.checked_add(1))
-        .ok_or_else(|| ApiError::bad_request("invalid byte range"))?;
-    let mut file = File::open(path)
-        .await
-        .map_err(|err| ApiError::from(anyhow::Error::from(err)))?;
-    file.seek(SeekFrom::Start(start as u64))
-        .await
-        .map_err(|err| ApiError::from(anyhow::Error::from(err)))?;
-    let mut chunk = vec![0; len];
-    file.read_exact(&mut chunk)
-        .await
-        .map_err(|err| ApiError::from(anyhow::Error::from(err)))?;
-    Ok(chunk)
+    let mut shutdown = session.subscribe_shutdown();
+    let timeout = std::time::Duration::from_secs(
+        state.config.read().await.upload_limits.upload_timeout_secs as u64,
+    );
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let _slots = (global, own);
+        let transfer = async {
+            let mut remaining = length;
+            let mut position = start;
+            while remaining > 0 {
+                let chunk = files
+                    .chunk(
+                        stored.id,
+                        (position / crate::persistence::files::CHUNK_SIZE) as u64,
+                    )
+                    .await
+                    .map_err(std::io::Error::other)?;
+                let offset = position % crate::persistence::files::CHUNK_SIZE;
+                let n = remaining.min(chunk.len().saturating_sub(offset));
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "file changed during download",
+                    ));
+                }
+                let bytes = Bytes::copy_from_slice(&chunk[offset..offset + n]);
+                position += n;
+                remaining -= n;
+                sender.send(Ok(bytes)).await.map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "download closed")
+                })?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let result = tokio::select! {
+            biased;
+            _=shutdown.wait_for(|stopped|*stopped)=>Err(std::io::Error::other("session ended")),
+            result=tokio::time::timeout(timeout,transfer)=>result.unwrap_or_else(|_|Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"download timed out"))),
+        };
+        if let Err(error) = result {
+            let _ = sender.try_send(Err(error));
+        }
+    });
+    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|chunk| (chunk, receiver))
+    });
+    let mut response = Response::new(Body::from_stream(stream));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, content_type);
+    response.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&length.to_string()).expect("numeric length"),
+    );
+    response
+        .headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some((start, end)) = range {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{file_len}"))
+                .expect("numeric byte range"),
+        );
+    }
+    Ok(response)
 }
 
 fn parse_single_byte_range(range: &str, len: usize) -> Option<(usize, usize)> {
@@ -1765,52 +2323,59 @@ async fn put_http_boot_kernel(
         return Err(ApiError::conflict("HTTP Boot is disabled"));
     }
 
-    let max_mib = state.config.read().await.upload_limits.session_file_max_mib;
-    let body = read_limited_body(request, max_mib, "HTTP Boot kernel").await?;
-    let _boot_operation = session.boot_operation.lock().await;
+    let upload = crate::uploads::receive(&state, &session_id, request, "HTTP Boot kernel").await?;
+    let _boot_operation = upload
+        .within_deadline(session.boot_operation.lock())
+        .await?;
     // The lease can stop while this request waits for another publication.
     active_session_state_or_404(&state, &session_id).await?;
 
-    let initramfs = if let Some(path) = initramfs_path.as_deref() {
-        let manager = state.tftp_manager.read().await.clone();
-        let file = manager
-            .get_session_file(&session_id, path)
-            .await
-            .map_err(|err| ApiError::service_unavailable(format!("{err:#}")))?
-            .ok_or_else(|| ApiError::bad_request("host initramfs not uploaded to this session"))?;
-        let size = fs::metadata(&file.disk_path)
-            .await
-            .map_err(|err| ApiError::service_unavailable(format!("{err:#}")))?
-            .len();
-        if size == 0 {
-            return Err(ApiError::bad_request("host initramfs is empty"));
-        }
-        if size > MAX_HTTP_BOOT_INITRAMFS_BYTES as u64 {
-            return Err(ApiError::bad_request(
-                "host initramfs exceeds HTTP Boot loader limit",
-            ));
-        }
-        let bytes = fs::read(&file.disk_path)
-            .await
-            .map_err(|err| ApiError::service_unavailable(format!("{err:#}")))?;
-        if bytes.len() as u64 != size {
-            return Err(ApiError::conflict(
-                "host initramfs changed during publication",
-            ));
-        }
-        let config = state.config.read().await.clone();
-        let url = http_boot_url(&config, &session_id, path)?;
-        Some(BootFile {
-            path: url.path().into(),
-            size: bytes.len() as u64,
-            sha256: hex_sha256(&bytes),
+    let initramfs = upload
+        .within_deadline(async {
+            Ok::<_, ApiError>(if let Some(path) = initramfs_path.as_deref() {
+                let manager = state.tftp_manager.read().await.clone();
+                let file = manager
+                    .get_session_file(&session_id, path)
+                    .await
+                    .map_err(|err| ApiError::service_unavailable(format!("{err:#}")))?
+                    .ok_or_else(|| {
+                        ApiError::bad_request("host initramfs not uploaded to this session")
+                    })?;
+                let size = fs::metadata(&file.disk_path)
+                    .await
+                    .map_err(|err| ApiError::service_unavailable(format!("{err:#}")))?
+                    .len();
+                if size == 0 {
+                    return Err(ApiError::bad_request("host initramfs is empty"));
+                }
+                if size > MAX_HTTP_BOOT_INITRAMFS_BYTES as u64 {
+                    return Err(ApiError::bad_request(
+                        "host initramfs exceeds HTTP Boot loader limit",
+                    ));
+                }
+                let bytes = fs::read(&file.disk_path)
+                    .await
+                    .map_err(|err| ApiError::service_unavailable(format!("{err:#}")))?;
+                if bytes.len() as u64 != size {
+                    return Err(ApiError::conflict(
+                        "host initramfs changed during publication",
+                    ));
+                }
+                let config = state.config.read().await.clone();
+                let url = http_boot_url(&config, &session_id, path)?;
+                Some(BootFile {
+                    path: url.path().into(),
+                    size: bytes.len() as u64,
+                    sha256: hex_sha256(&bytes),
+                })
+            } else {
+                None
+            })
         })
-    } else {
-        None
-    };
+        .await??;
 
     let (kernel_file, kernel_size, kernel_sha256) =
-        put_session_file_bytes(&state, &session_id, &remote_name, &body).await?;
+        upload.commit(&state, &session_id, &remote_name).await?;
     let config = state.config.read().await.clone();
     let kernel_response = http_boot_file_response(&config, &session_id, &remote_name, kernel_file)?;
     let response = publish_kernel(KernelPublishInput {
@@ -1873,12 +2438,9 @@ async fn list_session_files(
     Path(session_id): Path<String>,
     State(state): State<AppState>,
 ) -> Result<axum::Json<Vec<SharedSessionFileResponse>>, ApiError> {
-    let board = state
-        .session_board(&session_id)
-        .await
-        .ok_or_else(|| ApiError::not_found("session board not found"))?;
+    get_session_or_404(&state, &session_id).await?;
     Ok(axum::Json(
-        session_file_responses(&state, &session_id, &board).await?,
+        session_file_responses(&state, &session_id).await?,
     ))
 }
 
@@ -1896,13 +2458,10 @@ async fn put_session_file(
             "session `{session_id}` is releasing"
         )));
     }
-    let board = state
-        .session_board(&session_id)
-        .await
-        .ok_or_else(|| ApiError::not_found("session board not found"))?;
+    get_session_or_404(&state, &session_id).await?;
     let (_relative_path, file) =
         put_session_file_from_request(&state, &session_id, request, "session file").await?;
-    let response = file_response_for_board(&state, &board, file).await?;
+    let response = file_response(&state, file).await?;
     Ok((StatusCode::CREATED, axum::Json(response)))
 }
 
@@ -1911,26 +2470,15 @@ async fn get_session_file(
     State(state): State<AppState>,
 ) -> Result<axum::Json<SharedSessionFileResponse>, ApiError> {
     let relative_path = parse_relative_path(&path)?;
-    let board = state
-        .session_board(&session_id)
-        .await
-        .ok_or_else(|| ApiError::not_found("session board not found"))?;
+    get_session_or_404(&state, &session_id).await?;
     let manager = state.tftp_manager.read().await.clone();
-    let file = manager
-        .get_session_file(&session_id, &relative_path)
+    let stored = state
+        .session_files
+        .get(&session_id, &relative_path)
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("file `{relative_path}` not found")))?;
-    Ok(axum::Json(
-        file_response_for_board(&state, &board, file).await?,
-    ))
-}
-
-async fn reject_legacy_put_session_file(
-    Path((_session_id, _path)): Path<(String, String)>,
-) -> Result<StatusCode, ApiError> {
-    Err(ApiError::not_found(
-        "upload files via PUT /api/v1/sessions/{session_id}/files with X-File-Path",
-    ))
+        .ok_or_else(|| ApiError::not_found("session file not found"))?;
+    let file = stored.reference(manager.root_dir())?;
+    Ok(axum::Json(file_response(&state, file).await?))
 }
 
 async fn delete_session_file(
@@ -1947,6 +2495,10 @@ async fn delete_session_file(
             "session `{session_id}` is releasing"
         )));
     }
+    let _files = session.file_gate.lock().await;
+    if session.is_stop_requested() {
+        return Err(ApiError::conflict("会话已结束"));
+    }
     let manager = state.tftp_manager.read().await.clone();
     manager
         .remove_session_file(&session_id, &relative_path)
@@ -1958,23 +2510,32 @@ async fn get_session_tftp_status(
     Path(session_id): Path<String>,
     State(state): State<AppState>,
 ) -> Result<axum::Json<TftpSessionResponse>, ApiError> {
-    let board = state
-        .session_board(&session_id)
-        .await
-        .ok_or_else(|| ApiError::not_found("session board not found"))?;
+    get_session_or_404(&state, &session_id).await?;
     let status = state.tftp_manager.read().await.status().await?;
-    let server_ip = resolved_board_network(&state, &board)
-        .await?
-        .and_then(|network| network.server_ip);
-    let files = session_file_responses(&state, &session_id, &board).await?;
+    let files = session_file_responses(&state, &session_id).await?;
+    let public = state.config.read().await.edition.is_public();
+    let network = if !public && status.enabled {
+        let board = state
+            .session_board(&session_id)
+            .await
+            .ok_or_else(|| ApiError::not_found("session board not found"))?;
+        resolved_board_network(&state, &board).await?
+    } else {
+        None
+    };
+    let server_ip = network
+        .as_ref()
+        .and_then(|network| network.server_ip.clone());
 
     Ok(axum::Json(TftpSessionResponse {
-        available: status.enabled && status.healthy && status.writable && server_ip.is_some(),
+        available: !public
+            && status.enabled
+            && status.healthy
+            && status.writable
+            && server_ip.is_some(),
         provider: status.provider,
         server_ip,
-        netmask: resolved_board_network(&state, &board)
-            .await?
-            .and_then(|network| network.netmask),
+        netmask: network.and_then(|network| network.netmask),
         writable: status.writable,
         files,
     }))
@@ -1998,37 +2559,8 @@ async fn put_session_file_from_request(
 ) -> Result<(String, TftpFileRef), ApiError> {
     let relative_path = required_relative_path_header(request.headers(), "X-File-Path")?;
     let (file, _, _) =
-        put_session_file_bytes_from_request(state, session_id, &relative_path, request, body_label)
-            .await?;
+        crate::uploads::store(state, session_id, &relative_path, request, body_label).await?;
     Ok((relative_path, file))
-}
-
-async fn put_session_file_bytes_from_request(
-    state: &AppState,
-    session_id: &str,
-    relative_path: &str,
-    request: Request,
-    body_label: &'static str,
-) -> Result<(TftpFileRef, u64, String), ApiError> {
-    let max_mib = state.config.read().await.upload_limits.session_file_max_mib;
-    let body = read_limited_body(request, max_mib, body_label).await?;
-    put_session_file_bytes(state, session_id, relative_path, &body).await
-}
-
-async fn put_session_file_bytes(
-    state: &AppState,
-    session_id: &str,
-    relative_path: &str,
-    body: &[u8],
-) -> Result<(TftpFileRef, u64, String), ApiError> {
-    let size = body.len() as u64;
-    let sha256 = hex_sha256(body);
-    let manager = state.tftp_manager.read().await.clone();
-    let file = manager
-        .put_session_file(session_id, relative_path, body)
-        .await
-        .map_err(|err| ApiError::service_unavailable(format!("{err:#}")))?;
-    Ok((file, size, sha256))
 }
 
 fn required_relative_path_header(
@@ -2045,34 +2577,56 @@ fn required_relative_path_header(
 async fn session_file_responses(
     state: &AppState,
     session_id: &str,
-    board: &BoardConfig,
 ) -> Result<Vec<SharedSessionFileResponse>, ApiError> {
     let manager = state.tftp_manager.read().await.clone();
     let files = manager.list_session_files(session_id).await?;
     let mut responses = Vec::with_capacity(files.len());
     for file in files {
-        responses.push(file_response_for_board(state, board, file).await?);
+        responses.push(file_response(state, file).await?);
     }
     Ok(responses)
 }
 
-async fn file_response_for_board(
+async fn file_response(
     state: &AppState,
-    board: &BoardConfig,
     file: TftpFileRef,
 ) -> Result<SharedSessionFileResponse, ApiError> {
-    let tftp_url = resolved_board_network(state, board)
-        .await?
-        .and_then(|network| network.server_ip)
-        .map(|server_ip| session_tftp_url(&server_ip, &file.relative_path))
-        .transpose()?;
-    let shared_network = resolved_shared_network(state, board).await?;
-    let http_url = match shared_network.and_then(|network| network.server_ip) {
-        Some(server_ip) => Some(shared_http_url(state, &server_ip, &file.relative_path).await?),
-        None => None,
+    let http_url = shared_http_url(state, &file.relative_path).await?;
+    let config = state.config.read().await.clone();
+    let tftp_url = if !config.edition.is_public() && config.tftp.enabled() {
+        let sid = file
+            .relative_path
+            .strip_prefix("ostool/sessions/")
+            .and_then(|path| path.split('/').next())
+            .ok_or_else(|| ApiError::service_unavailable("invalid stored session file path"))?;
+        let board = state
+            .session_board(sid)
+            .await
+            .ok_or_else(|| ApiError::not_found("session board not found"))?;
+        if let Some(ip) = resolved_board_network(state, &board)
+            .await?
+            .and_then(|network| network.server_ip)
+        {
+            let mut url = Url::parse(&format!("tftp://{ip}/"))
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            if let TftpConfig::Builtin(tftp) = &config.tftp
+                && tftp.bind_addr.port() != 69
+            {
+                url.set_port(Some(tftp.bind_addr.port()))
+                    .map_err(|_| ApiError::internal("invalid TFTP port"))?;
+            }
+            append_url_path(&mut url, &[], &file.relative_path)?;
+            Some(url)
+        } else {
+            None
+        }
+    } else {
+        None
     };
     Ok(SharedSessionFileResponse::from_file(
-        file, tftp_url, http_url,
+        file,
+        tftp_url,
+        Some(http_url),
     ))
 }
 
@@ -2100,7 +2654,7 @@ async fn run_board_power_action(
     } else {
         PowerAction::Off
     };
-    let message = state
+    state
         .execute_board_power_action(&board, action)
         .await
         .map_err(|err| match err {
@@ -2110,6 +2664,7 @@ async fn run_board_power_action(
             PowerActionError::Execution(err) => ApiError::from(err),
         })?;
 
+    let message = format!("{} completed", action.label());
     Ok(axum::Json(ActionResponse { ok: true, message }))
 }
 
@@ -2132,7 +2687,10 @@ async fn active_session_state_or_404(
         .session_state(session_id)
         .await
         .ok_or_else(|| ApiError::not_found(format!("session `{session_id}` not found")))?;
-    if session.is_releasing() || session.is_stop_requested() {
+    if session.is_releasing()
+        || session.is_stop_requested()
+        || session.snapshot().await.expires_at <= chrono::Utc::now()
+    {
         return Err(ApiError::conflict(format!(
             "session `{session_id}` is releasing"
         )));
@@ -2148,7 +2706,10 @@ async fn active_shared_session_or_404(
         .session_state(session_id)
         .await
         .ok_or_else(|| ApiError::not_found(format!("session `{session_id}` not found")))?;
-    if session.is_releasing() || session.is_stop_requested() {
+    if session.is_releasing()
+        || session.is_stop_requested()
+        || session.snapshot().await.expires_at <= chrono::Utc::now()
+    {
         return Err(ApiError::not_found(format!(
             "session `{session_id}` not found"
         )));
@@ -2190,23 +2751,20 @@ fn http_boot_url(
 }
 
 pub(crate) fn http_boot_public_base_url(config: &ServerConfig) -> Result<Url, ApiError> {
-    if let Some(public_base_url) = config.http_boot.public_base_url.as_deref()
-        && !public_base_url.trim().is_empty()
-    {
-        return Url::parse(public_base_url.trim())
-            .map_err(|err| ApiError::bad_request(format!("invalid HTTP Boot public URL: {err}")));
+    if !config.edition.is_public() {
+        return Url::parse(
+            config
+                .auth
+                .public_base_url
+                .as_deref()
+                .unwrap_or("http://127.0.0.1:2999"),
+        )
+        .map_err(|_| ApiError::service_unavailable("服务访问地址无效"));
     }
-
-    if let Some(network) = resolve_server_network(config)?
-        && let Some(server_ip) = network.server_ip
-    {
-        return server_http_base_url(&server_ip, config.listen_addr.port());
-    }
-
-    server_http_base_url(
-        &config.listen_addr.ip().to_string(),
-        config.listen_addr.port(),
-    )
+    config
+        .auth
+        .public_url()
+        .map_err(|_| ApiError::service_unavailable("服务访问地址未配置或无效"))
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
@@ -2280,8 +2838,6 @@ fn readonly_server_config(config: &crate::config::ServerConfig) -> AdminServerCo
     AdminServerConfigReadonly {
         listen_addr: config.listen_addr.to_string(),
         data_dir: config.data_dir.display().to_string(),
-        board_dir: config.board_dir.display().to_string(),
-        dtb_dir: config.dtb_dir.display().to_string(),
         http_boot_public_base_url: config.http_boot.public_base_url.clone(),
         dtb_upload_max_mib: DTB_UPLOAD_MAX_MIB,
     }
@@ -2291,6 +2847,7 @@ fn server_config_response(config: &crate::config::ServerConfig) -> AdminServerCo
     AdminServerConfigResponse {
         readonly: readonly_server_config(config),
         editable: AdminServerConfigEditable {
+            audit_retention_days: config.audit.retention_days.unwrap_or(0),
             network: config.network.clone(),
             upload_limits: config.upload_limits.clone(),
         },
@@ -2332,10 +2889,9 @@ async fn read_limited_body(request: Request, max_mib: u32, label: &str) -> Resul
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedNetwork {
-    interface: Option<String>,
-    server_ip: Option<String>,
-    netmask: Option<String>,
+pub(crate) struct ResolvedNetwork {
+    pub(crate) server_ip: Option<String>,
+    pub(crate) netmask: Option<String>,
 }
 
 fn resolve_server_network(config: &ServerConfig) -> Result<Option<ResolvedNetwork>, ApiError> {
@@ -2346,7 +2902,6 @@ fn resolve_server_network(config: &ServerConfig) -> Result<Option<ResolvedNetwor
     };
     if interface.as_deref() == Some("lo") {
         return Ok(Some(ResolvedNetwork {
-            interface,
             server_ip: Some("127.0.0.1".into()),
             netmask: Some("255.0.0.0".into()),
         }));
@@ -2366,14 +2921,10 @@ fn resolve_server_network(config: &ServerConfig) -> Result<Option<ResolvedNetwor
     };
     let netmask = matched.and_then(|item| item.netmask);
 
-    Ok(Some(ResolvedNetwork {
-        interface,
-        server_ip,
-        netmask,
-    }))
+    Ok(Some(ResolvedNetwork { server_ip, netmask }))
 }
 
-async fn resolved_board_network(
+pub(crate) async fn resolved_board_network(
     state: &AppState,
     board: &BoardConfig,
 ) -> Result<Option<ResolvedNetwork>, ApiError> {
@@ -2389,7 +2940,6 @@ async fn resolved_board_network(
         && profile.netmask.is_some()
     {
         return Ok(Some(ResolvedNetwork {
-            interface: None,
             server_ip: profile.server_ip.clone(),
             netmask: profile.netmask.clone(),
         }));
@@ -2410,51 +2960,12 @@ async fn resolved_board_network(
     Ok(network)
 }
 
-async fn resolved_shared_network(
-    state: &AppState,
-    board: &BoardConfig,
-) -> Result<Option<ResolvedNetwork>, ApiError> {
-    if let Some(network) = resolved_board_network(state, board).await? {
-        return Ok(Some(network));
-    }
-    let config = state.config.read().await.clone();
-    resolve_server_network(&config)
-}
-
-async fn shared_http_base_url(state: &AppState, server_ip: &str) -> Result<Url, ApiError> {
-    let port = state.config.read().await.listen_addr.port();
-    server_http_base_url(server_ip, port)
-}
-
-fn server_http_base_url(server_ip: &str, port: u16) -> Result<Url, ApiError> {
-    let mut url = Url::parse("http://localhost/")
-        .map_err(|error| ApiError::service_unavailable(error.to_string()))?;
-    url.set_host(Some(server_ip))
-        .map_err(|_| ApiError::service_unavailable("invalid shared HTTP server address"))?;
-    url.set_port(Some(port))
-        .map_err(|_| ApiError::service_unavailable("invalid shared HTTP server port"))?;
-    Ok(url)
-}
-
-fn session_tftp_url(server_ip: &str, relative_path: &str) -> Result<Url, ApiError> {
-    let mut url = Url::parse("tftp://localhost/")
-        .map_err(|error| ApiError::service_unavailable(error.to_string()))?;
-    url.set_host(Some(server_ip))
-        .map_err(|_| ApiError::service_unavailable("invalid TFTP server address"))?;
-    append_url_path(&mut url, &[], relative_path)?;
-    Ok(url)
-}
-
-async fn shared_http_url(
-    state: &AppState,
-    server_ip: &str,
-    stored_relative_path: &str,
-) -> Result<Url, ApiError> {
+async fn shared_http_url(state: &AppState, stored_relative_path: &str) -> Result<Url, ApiError> {
     let relative_path = stored_relative_path
         .split_once("/sessions/")
         .map(|(_, relative)| relative)
         .ok_or_else(|| ApiError::service_unavailable("invalid stored session file path"))?;
-    let mut url = shared_http_base_url(state, server_ip).await?;
+    let mut url = http_boot_public_base_url(&*state.config.read().await)?;
     append_url_path(&mut url, &["share", "sessions"], relative_path)?;
     Ok(url)
 }
@@ -2475,24 +2986,6 @@ fn append_url_path(
         segments.push(segment);
     }
     Ok(())
-}
-
-fn boot_profile_with_resolved_network(
-    boot: BootConfig,
-    network: Option<&ResolvedNetwork>,
-) -> BootConfig {
-    let BootConfig::Uboot(mut profile) = boot else {
-        return boot;
-    };
-    if profile.network_mode == UbootNetworkMode::StaticIp {
-        if profile.server_ip.is_none() {
-            profile.server_ip = network.and_then(|item| item.server_ip.clone());
-        }
-        if profile.netmask.is_none() {
-            profile.netmask = network.and_then(|item| item.netmask.clone());
-        }
-    }
-    BootConfig::Uboot(profile)
 }
 
 fn dtb_name_header(headers: &HeaderMap, name: &str) -> Result<String, ApiError> {
@@ -2529,6 +3022,7 @@ async fn ensure_session_preset_dtb_file(
     let Some(dtb_name) = board_preset_dtb_name(board) else {
         return Ok(None);
     };
+    ensure_dtb_enabled(state, dtb_name).await?;
     let file_path = session_dtb_file_path(dtb_name);
     let manager = state.tftp_manager.read().await.clone();
     if let Some(existing) = manager.get_session_file(session_id, &file_path).await? {
@@ -2597,7 +3091,21 @@ async fn notify_admin_changes(
     let path = request.uri().path().to_owned();
     let response = next.run(request).await;
     if mutation {
-        let topics: &[&str] = if path.contains("/loaders/") {
+        if response.status().is_success()
+            && (path.starts_with("/api/v1/auth/")
+                || path.starts_with("/api/v1/admin/auth/")
+                || path.starts_with("/oauth/")
+                || path.starts_with("/api/v1/admin/users")
+                || path.starts_with("/api/v1/admin/roles"))
+        {
+            state
+                .security_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.admin_events.invalidate(&["security_revision"]);
+        }
+        let topics: &[&str] = if path.contains("/auth/") {
+            &["mail_deliveries"]
+        } else if path.contains("/loaders/") {
             &["loaders"]
         } else if path.contains("/boards") {
             &["boards"]
@@ -2623,14 +3131,35 @@ pub(crate) async fn admin_topic(
     state: &AppState,
     topic: &str,
 ) -> Result<serde_json::Value, ApiError> {
+    if !state.config.read().await.edition.is_public()
+        && !crate::admin_events::local_topic_enabled(topic)
+    {
+        return Ok(serde_json::Value::Null);
+    }
     let extractor = State(state.clone());
     let value = match topic {
-        "quarantined_boards" => serde_json::to_value(state.board_store.quarantined().await?),
+        "account_settings" => Ok(super::site::account_settings(extractor).await?.0),
+        "site" => serde_json::to_value(super::site::view(state).await?),
+        "device_documents" => Ok(serde_json::json!(
+            state.database.device_document_summaries().await?
+        )),
+        "device_catalog" => Ok(serde_json::json!(super::site::device_catalog(state).await)),
+        "legal_history" => Ok(super::site::history(extractor).await?.0),
+        "mail_deliveries" => Ok(super::site::mail_deliveries(extractor).await?.0),
+        "security_revision" => Ok(serde_json::json!(
+            state
+                .security_revision
+                .load(std::sync::atomic::Ordering::Relaxed)
+        )),
         "boards" => serde_json::to_value(list_boards(extractor).await?.0),
+        "board_revision" => Ok(serde_json::json!(state.admin_events.revision("boards"))),
         "sessions" => serde_json::to_value(list_admin_sessions(extractor).await?.0.sessions),
+        "session_history" => {
+            Ok(serde_json::json!({"active":false,"revision":state.admin_events.lease_revision()}))
+        }
         "loaders" => serde_json::to_value(list_loader_devices(extractor).await?.0),
         "ota" => Ok(
-            serde_json::json!({ "jobs": state.ota.jobs().await, "images": state.ota.images().await? }),
+            serde_json::json!({ "jobs": state.ota.jobs().await.into_iter().map(crate::ota::Job::management_view).collect::<Vec<_>>(), "images": state.ota.images().await? }),
         ),
         "virtual" => serde_json::to_value(list_virtual_devices(extractor).await.0),
         "dtbs" => serde_json::to_value(list_dtbs(extractor).await?.0),
@@ -2642,10 +3171,29 @@ pub(crate) async fn admin_topic(
         "tftp_status" => serde_json::to_value(get_tftp_status(extractor).await?.0.status),
         "overview" => serde_json::to_value(get_admin_overview(extractor).await?.0),
         "power_actions" => serde_json::to_value(state.admin_power.snapshots()),
+        "users" | "rentals" | "rental_requests" => {
+            Ok(serde_json::json!({"revision":state.admin_events.revision(topic)}))
+        }
+        "roles" => serde_json::to_value(super::users::list_roles(extractor).await?.0),
+        "permissions" => Ok(serde_json::json!(crate::security::permissions::CATALOG)),
+        "deployment" => Ok(super::users::deployment(extractor).await.0),
+        "dashboard" => Ok(crate::dashboard::projection(state).await),
+        "audit" => {
+            let last: Option<uuid::Uuid> = {
+                let db = &state.database;
+                sqlx::query_scalar(
+                    "SELECT id FROM audit_events ORDER BY created_at DESC,id DESC LIMIT 1",
+                )
+                .fetch_optional(db.pool())
+                .await
+                .map_err(|_| ApiError::service_unavailable("审计数据库暂时不可用"))?
+            };
+            Ok(serde_json::json!({"active":false,"revision":state.audit.revision(),"last_id":last}))
+        }
         "runtimes" => {
             let mut values = BTreeMap::new();
             for (id, r) in state.board_runtimes.read().await.iter() {
-                values.insert(id.clone(), serde_json::json!({"lease_state":r.lease_state,"active_session_id":r.active_session_id,"last_release_error":r.last_release_error,"updated_at":r.updated_at}));
+                values.insert(id.clone(), serde_json::json!({"lease_state":r.lease_state,"active_session_id":r.active_session_id,"last_release_error":r.last_release_error.as_ref().map(|_|"设备释放失败，请检查服务器日志"),"updated_at":r.updated_at}));
             }
             serde_json::to_value(values)
         }
@@ -2656,6 +3204,12 @@ pub(crate) async fn admin_topic(
 
 #[cfg(test)]
 mod tests {
+    use super::ensure_unique_serial_ports;
+    use axum::{
+        Json,
+        extract::{Path, State},
+    };
+    use std::collections::BTreeMap;
     use std::future;
     use std::sync::Arc;
 
@@ -2678,27 +3232,23 @@ mod tests {
     };
     use tower::util::ServiceExt;
 
-    use super::{
-        DTB_UPLOAD_MAX_MIB, ResolvedNetwork, boot_profile_with_resolved_network, build_router,
-        http_boot_url, mib_to_bytes, resolve_server_network,
-    };
+    use super::{DTB_UPLOAD_MAX_MIB, http_boot_url, mib_to_bytes, resolve_server_network};
     use crate::{
         api::models::{
             AdminBoardUpsertRequest, BoardRuntimeStatusResponse, BootProfileResponse,
             CreateSessionRequest, SessionCreatedResponse, SessionDetailResponse,
             SharedSessionFileResponse,
         },
-        build_app_state,
         config::{
             BoardConfig, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
             PowerManagementConfig, SerialConfig, SerialPortKey, SerialPortKeyKind, ServerConfig,
-            TftpConfig, UbootNetworkMode, UefiHttpProfile, UploadLimitsConfig,
-            ZhongshengRelayPowerManagement,
+            TftpConfig, UefiHttpProfile, UploadLimitsConfig, ZhongshengRelayPowerManagement,
         },
         session::SessionLifecycleState,
         state::BoardLeaseState,
+        static_assets::first_asset_path,
+        test_support::build_test_app_state as build_app_state,
         tftp::service::{TftpManager, build_tftp_manager},
-        web::first_asset_path,
     };
 
     #[cfg(unix)]
@@ -2717,11 +3267,14 @@ mod tests {
 
     fn test_server_config(root: &std::path::Path) -> ServerConfig {
         ServerConfig {
+            security: Default::default(),
+            audit: Default::default(),
+            edition: crate::config::Edition::Local,
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            database: crate::config::DatabaseConfig::default(),
+            auth: crate::config::AuthConfig::default(),
             network_test: crate::config::NetworkTestConfig::default(),
             data_dir: root.join("data"),
-            board_dir: root.join("boards"),
-            dtb_dir: root.join("dtbs"),
             tftp: TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp"))),
             http_boot: crate::config::HttpBootConfig::default_with_root(root.join("http-boot")),
             loader_network: crate::config::LoaderNetworkConfig::default(),
@@ -2932,7 +3485,12 @@ mod tests {
         let manager: Arc<dyn TftpManager> = build_tftp_manager(&config.tftp);
         let state = build_app_state(config_path, config, manager).await.unwrap();
         state.ensure_data_dirs().await.unwrap();
-        (build_router(state.clone()), state)
+        (
+            crate::test_support::authenticated_router(&state)
+                .await
+                .unwrap(),
+            state,
+        )
     }
 
     async fn create_board(app: &Router, request: impl Serialize) -> StatusCode {
@@ -2952,6 +3510,7 @@ mod tests {
 
     async fn create_session(app: &Router, board_type: &str) -> String {
         let request = CreateSessionRequest {
+            board_id: None,
             board_type: board_type.to_string(),
             required_tags: Vec::new(),
             client_name: Some("test".to_string()),
@@ -2991,6 +3550,8 @@ mod tests {
 
     fn sample_board(board_id: &str) -> BoardConfig {
         BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: board_id.into(),
             board_type: "rk3568".into(),
             tags: vec!["lab".into(), "usb".into()],
@@ -3094,13 +3655,77 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "text/html"
         );
 
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains("ostool-server 管理台"));
+        assert!(body.contains("<title>OSTOOL 开发板共享管理平台</title>"));
+        assert!(!body.contains("开发板协作平台"));
+    }
+
+    #[tokio::test]
+    async fn website_and_admin_documents_have_independent_entries() {
+        let app = test_router_with_config(|config| {
+            config.edition = crate::config::Edition::Public;
+            if let TftpConfig::Builtin(tftp) = &mut config.tftp {
+                tftp.enabled = false;
+            }
+        })
+        .await;
+        let mut documents = Vec::new();
+        let mut nonces = std::collections::HashSet::new();
+        for path in [
+            "/",
+            "/devices",
+            "/account/profile",
+            "/login",
+            "/qcl/login",
+            "/qcl/boards",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = String::from_utf8(
+                to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(body.contains("<title>OSTOOL 开发板共享管理平台</title>"));
+            if path.starts_with("/qcl/") {
+                assert!(body.contains("/assets/admin-"));
+                assert!(!body.contains("/assets/website-"));
+            } else {
+                assert!(!body.contains("管理后台"));
+                assert!(body.contains("/assets/website-"));
+                assert!(!body.contains("/assets/admin-"));
+            }
+            let nonce = body
+                .split_once("name=\"csp-nonce\" content=\"")
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap();
+            assert!(
+                nonces.insert(nonce.to_owned()),
+                "HTML nonce must be unique per response"
+            );
+            documents.push(body.replace(nonce, "REQUEST_NONCE"));
+        }
+        assert_eq!(documents[0], documents[1]);
+        assert_ne!(documents[0], documents[4]);
     }
 
     #[tokio::test]
@@ -3118,6 +3743,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
         assert!(response.headers().contains_key(header::CONTENT_TYPE));
     }
 
@@ -3175,7 +3804,8 @@ mod tests {
         config.network.interface = "lo".into();
 
         let resolved = resolve_server_network(&config).unwrap().unwrap();
-        assert_eq!(resolved.interface.as_deref(), Some("lo"));
+        assert_eq!(resolved.server_ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(resolved.netmask.as_deref(), Some("255.0.0.0"));
     }
 
     #[test]
@@ -3185,12 +3815,12 @@ mod tests {
             ..ServerConfig::default()
         };
         config.network.interface = "lo".into();
-        config.http_boot.public_base_url = Some("http://10.3.10.192:2999/".into());
+        config.auth.public_base_url = Some("https://boards.example.com/".into());
 
         let url = http_boot_url(&config, "asus-1", "kernel.bin").unwrap();
         assert_eq!(
             url.as_str(),
-            "http://10.3.10.192:2999/boot/sessions/asus-1/kernel.bin"
+            "https://boards.example.com/boot/sessions/asus-1/kernel.bin"
         );
     }
 
@@ -3202,6 +3832,7 @@ mod tests {
         };
         config.network.interface = "lo".into();
         config.http_boot.public_base_url = None;
+        config.auth.public_base_url = Some("http://127.0.0.1:2999".into());
 
         let url = http_boot_url(&config, "asus-1", "kernel.elf").unwrap();
         assert_eq!(
@@ -3213,6 +3844,8 @@ mod tests {
     #[test]
     fn board_config_new_uboot_profile_supports_use_tftp() {
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "demo".into(),
             board_type: "demo".into(),
             tags: vec![],
@@ -3281,6 +3914,167 @@ mod tests {
         let returned: BoardConfig = serde_json::from_slice(&body).unwrap();
         assert_eq!(returned.id, "demo-board");
         assert_eq!(returned.board_type, "rk3568");
+    }
+
+    async fn put_board(app: &Router, id: &str, board: &BoardConfig) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/admin/boards/{id}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(board).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn onboarding_rejects_reserved_ids_on_create_and_update() {
+        let app = test_router().await;
+        assert_eq!(
+            create_board(&app, sample_board("valid")).await,
+            StatusCode::CREATED
+        );
+        for id in ["new", "New", "NEW", ".", "..", " new "] {
+            let board = sample_board(id);
+            assert_eq!(create_board(&app, &board).await, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                put_board(&app, "valid", &board).await,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn onboarding_uboot_draft_requires_serial_before_enable() {
+        let app = test_router().await;
+        let mut board = sample_board("uart-draft");
+        let serial = board.serial.take();
+        assert_eq!(create_board(&app, &board).await, StatusCode::BAD_REQUEST);
+        board.disabled = true;
+        assert_eq!(create_board(&app, &board).await, StatusCode::CREATED);
+        board.disabled = false;
+        assert_eq!(
+            put_board(&app, &board.id, &board).await,
+            StatusCode::BAD_REQUEST
+        );
+        board.serial = serial;
+        assert_eq!(put_board(&app, &board.id, &board).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn onboarding_relay_ownership_is_unique_on_create_and_update() {
+        let app = test_router().await;
+        let mut first = sample_board("relay-owner");
+        first.power_management =
+            PowerManagementConfig::ZhongshengRelay(crate::config::ZhongshengRelayPowerManagement {
+                key: SerialPortKey {
+                    kind: SerialPortKeyKind::SerialNumber,
+                    value: "offline-relay".into(),
+                },
+            });
+        assert_eq!(create_board(&app, &first).await, StatusCode::CREATED);
+        let mut second = first.clone();
+        second.id = "relay-other".into();
+        assert_eq!(create_board(&app, &second).await, StatusCode::CONFLICT);
+        let mut unbound = sample_board(&second.id);
+        unbound.serial = None;
+        unbound.boot = BootConfig::Pxe(crate::config::PxeProfile::default());
+        assert_eq!(create_board(&app, unbound).await, StatusCode::CREATED);
+        assert_eq!(
+            put_board(&app, &second.id, &second).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(put_board(&app, &first.id, &first).await, StatusCode::OK);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn onboarding_relay_aliases_cannot_bypass_ownership() {
+        let root = tempdir().unwrap();
+        let port = root.path().join("port");
+        let alias = root.path().join("alias");
+        std::fs::write(&port, "").unwrap();
+        std::os::unix::fs::symlink(&port, &alias).unwrap();
+        let mut first = sample_board("owner");
+        first.power_management =
+            PowerManagementConfig::ZhongshengRelay(crate::config::ZhongshengRelayPowerManagement {
+                key: SerialPortKey {
+                    kind: SerialPortKeyKind::UsbId,
+                    value: port.to_string_lossy().into(),
+                },
+            });
+        let mut other = first.clone();
+        other.id = "other".into();
+        other.power_management =
+            PowerManagementConfig::ZhongshengRelay(crate::config::ZhongshengRelayPowerManagement {
+                key: SerialPortKey {
+                    kind: SerialPortKeyKind::UsbPath,
+                    value: alias.to_string_lossy().into(),
+                },
+            });
+        let boards = BTreeMap::from([(first.id.clone(), first)]);
+        assert!(ensure_unique_serial_ports(&boards, &other, None).is_err());
+        assert!(ensure_unique_serial_ports(&boards, &other, Some("owner")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn onboarding_public_httpboot_stays_disabled_until_credentials_are_provisioned() {
+        let (_, state) = test_router_and_state_with_config(|_| {}).await;
+        state.config.write().await.edition = crate::config::Edition::Public;
+        let board = sample_httpboot_board("public-draft");
+        let (_, _, Json(mut saved)) = super::create_board(
+            State(state.clone()),
+            Json(serde_json::from_value(serde_json::to_value(board).unwrap()).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(saved.disabled);
+        assert!(
+            state
+                .create_session(&saved.board_type, &[], None)
+                .await
+                .is_err()
+        );
+        saved.disabled = false;
+        let request = || serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert!(
+            super::update_board(
+                Path(saved.id.clone()),
+                State(state.clone()),
+                Json(request())
+            )
+            .await
+            .is_err()
+        );
+        let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        state.config.write().await.security.mfa_encryption_key = Some(key.into());
+        let ciphertext = crate::security::crypto::seal(
+            key,
+            &format!("device:{}", saved.id),
+            b"0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO device_connections(board_id,endpoint,token_ciphertext) VALUES($1,$2,$3)",
+        )
+        .bind(&saved.id)
+        .bind("https://board.test")
+        .bind(ciphertext)
+        .execute(state.database.pool())
+        .await
+        .unwrap();
+        let Json(enabled) = super::update_board(
+            Path(saved.id.clone()),
+            State(state.clone()),
+            Json(request()),
+        )
+        .await
+        .unwrap();
+        assert!(!enabled.disabled);
     }
 
     #[tokio::test]
@@ -3411,6 +4205,74 @@ mod tests {
             serde_json::from_slice(&body).unwrap();
         assert!(!virtual_devices.enabled);
         assert!(virtual_devices.devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn qemu_board_binding_can_be_configured_before_device_authentication() {
+        let (app, state) = test_router_and_state_with_config(|config| {
+            config.virtual_qemu.enabled = true;
+            config.virtual_qemu.tap_pool = vec!["test-tap".into()];
+        })
+        .await;
+        let virtual_id = "virtual-discovery-test";
+        let mac = "02:00:00:00:00:42".parse().unwrap();
+        state
+            .virtual_boards
+            .insert_test_device(virtual_id, mac)
+            .await
+            .unwrap();
+        let board = json!({
+            "id": "qemu-discovery-test",
+            "board_type": "qemu-x86_64",
+            "tags": [],
+            "serial": {
+                "key": { "kind": "qemu", "value": virtual_id },
+                "baud_rate": 115200
+            },
+            "power_management": { "kind": "qemu", "virtual_device_id": virtual_id },
+            "boot": { "kind": "httpboot" },
+            "network_identity": { "mac_address": mac },
+            "notes": null,
+            "disabled": false
+        });
+
+        assert!(state.loader_registry.snapshots().await.is_empty());
+        assert_eq!(create_board(&app, &board).await, StatusCode::CREATED);
+        assert!(
+            state
+                .board_store
+                .load_all()
+                .await
+                .unwrap()
+                .contains_key("qemu-discovery-test")
+        );
+
+        let mut mismatched = board.clone();
+        mismatched["id"] = json!("wrong-mac");
+        mismatched["network_identity"]["mac_address"] = json!("02:00:00:00:00:43");
+        assert_eq!(
+            create_board(&app, &mismatched).await,
+            StatusCode::BAD_REQUEST
+        );
+        mismatched["power_management"]["virtual_device_id"] = json!("missing");
+        assert_eq!(
+            create_board(&app, &mismatched).await,
+            StatusCode::BAD_REQUEST
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/admin/boards/qemu-discovery-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&board).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        state.virtual_boards.shutdown().await;
     }
 
     #[tokio::test]
@@ -3566,7 +4428,8 @@ mod tests {
         let boards_body = to_bytes(boards_response.into_body(), usize::MAX)
             .await
             .unwrap();
-        let boards: Vec<BoardConfig> = serde_json::from_slice(&boards_body).unwrap();
+        let boards: Vec<crate::api::models::AdminBoardSummary> =
+            serde_json::from_slice(&boards_body).unwrap();
         assert_eq!(boards[0].id, "demo-board-renamed");
     }
 
@@ -3621,7 +4484,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["message"], "executed `printf power-on >/dev/null`");
+        assert_eq!(value["message"], "power-on completed");
     }
 
     #[tokio::test]
@@ -3657,6 +4520,7 @@ mod tests {
         let app = test_router().await;
         let mut board = sample_board("release-board");
         board.serial = None;
+        board.boot = BootConfig::Pxe(Default::default());
         board.power_management = PowerManagementConfig::Custom(CustomPowerManagement {
             power_on_cmd: "printf power-on >/dev/null".into(),
             power_off_cmd: "sh -c 'sleep 1'".into(),
@@ -3765,10 +4629,7 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            value["message"],
-            format!("executed Zhongsheng relay power-off via {relay_port}")
-        );
+        assert_eq!(value["message"], "power-off completed");
 
         let request = tokio::time::timeout(std::time::Duration::from_secs(1), requests.recv())
             .await
@@ -3789,6 +4650,7 @@ mod tests {
 
         let mut board = sample_board("relay-release-board");
         board.serial = None;
+        board.boot = BootConfig::Pxe(Default::default());
         board.power_management =
             PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
                 key: SerialPortKey {
@@ -4148,7 +5010,7 @@ mod tests {
                     "power_management": { "kind": "custom", "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
                     "boot": { "kind": "uboot", "use_tftp": true, "dtb_name": "board.dtb" },
                     "notes": null,
-                    "disabled": false
+                    "disabled": true
                 }),
             )
             .await,
@@ -4396,7 +5258,7 @@ mod tests {
         );
         assert_eq!(
             uploaded["http_url"],
-            format!("http://127.0.0.1:0/boot/sessions/{session_id}/kernel.bin")
+            format!("http://127.0.0.1:2999/boot/sessions/{session_id}/kernel.bin")
         );
 
         let download_kernel = app
@@ -4459,7 +5321,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(download_after_release.status(), StatusCode::CONFLICT);
+        // The asynchronous release may finish while its HTTP audit result is persisted.
+        assert!(matches!(
+            download_after_release.status(),
+            StatusCode::CONFLICT | StatusCode::NOT_FOUND
+        ));
     }
 
     #[tokio::test]
@@ -4592,7 +5458,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn obsolete_loader_routes_do_not_exist() {
+    async fn obsolete_loader_routes_remain_forbidden() {
         let app = test_router().await;
         for (method, uri) in [
             ("POST", "/api/v1/loaders/poll"),
@@ -4614,7 +5480,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
         }
     }
 
@@ -4644,6 +5510,77 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn local_tftp_uploads_return_download_urls_without_exposing_them_publicly() {
+        let (app, state) = test_router_and_state_with_config(|config| {
+            if let TftpConfig::Builtin(tftp) = &mut config.tftp {
+                tftp.enabled = true;
+                tftp.bind_addr = "127.0.0.1:1069".parse().unwrap();
+            }
+        })
+        .await;
+        assert_eq!(
+            create_board(&app, sample_board("local-tftp")).await,
+            StatusCode::CREATED
+        );
+        let sid = create_session(&app, "rk3568").await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/sessions/{sid}/files"))
+                    .header("x-file-path", "kernel.fit")
+                    .body(Body::from("fixture FIT"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let payload: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            payload["tftp_url"],
+            format!("tftp://127.0.0.1:1069/ostool/sessions/{sid}/kernel.fit")
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/sessions/{sid}/tftp"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(payload["server_ip"], "127.0.0.1");
+        let manager = state.tftp_manager.read().await.clone();
+        let file = manager
+            .get_session_file(&sid, "kernel.fit")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read(&file.disk_path).await.unwrap(),
+            b"fixture FIT"
+        );
+        // Even a changed in-memory edition must never disclose TFTP URLs publicly.
+        state.config.write().await.edition = crate::config::Edition::Public;
+        assert!(
+            super::file_response(&state, file)
+                .await
+                .unwrap()
+                .tftp_url
+                .is_none()
+        );
+        state.shutdown_sessions().await.unwrap();
     }
 
     #[tokio::test]
@@ -4679,10 +5616,7 @@ mod tests {
             uploaded["relative_path"],
             format!("ostool/sessions/{session_id}/boot/Image")
         );
-        assert_eq!(
-            uploaded["tftp_url"],
-            format!("tftp://127.0.0.1/ostool/sessions/{session_id}/boot/Image")
-        );
+        assert!(uploaded["tftp_url"].is_null());
 
         let get_response = app
             .clone()
@@ -4754,10 +5688,10 @@ mod tests {
             .await
             .unwrap();
         let profile: BootProfileResponse = serde_json::from_slice(&profile_body).unwrap();
-        assert_eq!(profile.server_ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(profile.server_ip, None);
         assert_eq!(
             profile.http_base_url.unwrap().as_str(),
-            "http://127.0.0.1:0/"
+            "http://127.0.0.1:2999/"
         );
 
         let relative_path = "tools/network/probe script.sh";
@@ -4786,7 +5720,7 @@ mod tests {
         assert_eq!(
             http_url.as_str(),
             format!(
-                "http://127.0.0.1:0/share/sessions/{session_id}/tools/network/probe%20script.sh"
+                "http://127.0.0.1:2999/share/sessions/{session_id}/tools/network/probe%20script.sh"
             )
         );
 
@@ -4870,7 +5804,7 @@ mod tests {
                     "id": "static-profile",
                     "board_type": "rk3568",
                     "tags": [],
-                    "serial": null,
+                    "serial": {"key":{"kind":"serial_number","value":"profile-console"},"baud_rate":115200},
                     "power_management": { "kind": "custom", "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
                     "boot": {
                         "kind": "uboot",
@@ -4910,41 +5844,19 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
-        assert_eq!(value["boot"]["network_mode"], "static_ip");
-        assert_eq!(value["boot"]["board_ip"], "192.168.10.20");
-        assert_eq!(value["boot"]["server_ip"], "192.168.10.2");
-        assert_eq!(value["boot"]["netmask"], "255.255.255.0");
-        assert_eq!(value["boot"]["gatewayip"], "192.168.10.1");
-        assert_eq!(value["server_ip"], "192.168.10.2");
-        assert_eq!(value["netmask"], "255.255.255.0");
-    }
-
-    #[test]
-    fn boot_profile_fills_static_uboot_network_from_resolved_server_network() {
-        let boot = BootConfig::Uboot(crate::config::UbootProfile {
-            use_tftp: true,
-            network_mode: UbootNetworkMode::StaticIp,
-            board_ip: Some("192.168.10.20".into()),
-            ..Default::default()
-        });
-        let resolved = ResolvedNetwork {
-            interface: Some("eth0".into()),
-            server_ip: Some("192.168.10.2".into()),
-            netmask: Some("255.255.255.0".into()),
-        };
-
-        let BootConfig::Uboot(profile) = boot_profile_with_resolved_network(boot, Some(&resolved))
-        else {
-            panic!("expected uboot profile");
-        };
-
-        assert_eq!(profile.server_ip.as_deref(), Some("192.168.10.2"));
-        assert_eq!(profile.netmask.as_deref(), Some("255.255.255.0"));
+        assert_eq!(value["boot"]["network_mode"], "dhcp");
+        for field in ["board_ip", "server_ip", "netmask", "gatewayip"] {
+            assert!(value["boot"][field].is_null());
+        }
+        assert!(value["server_ip"].is_null());
+        assert!(value["netmask"].is_null());
     }
 
     #[test]
     fn normalize_board_upsert_request_trims_uboot_load_addresses() {
         let request = AdminBoardUpsertRequest {
+            allow_instant_use: false,
+            reset_command: None,
             id: Some("demo".into()),
             board_type: "demo".into(),
             tags: vec![],
@@ -5103,7 +6015,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_slot_file_route_is_removed() {
+    async fn nested_upload_method_is_not_supported() {
         let app = test_router().await;
         assert_eq!(
             create_board(
@@ -5126,7 +6038,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     #[tokio::test]
@@ -5183,6 +6095,7 @@ mod tests {
         for board_id in ["demo-01", "demo-02"] {
             let mut board = sample_board(board_id);
             board.board_type = "demo".to_string();
+            board.serial.as_mut().unwrap().key.value = format!("/dev/serial/by-id/{board_id}");
             assert_eq!(
                 create_board(&app, serde_json::to_value(board).unwrap()).await,
                 StatusCode::CREATED
@@ -5473,6 +6386,67 @@ mod tests {
         assert_eq!(
             app.oneshot(delete()).await.unwrap().status(),
             StatusCode::NOT_FOUND
+        );
+    }
+    #[test]
+    fn only_enabled_boards_claim_serial_ports_including_cross_role_use() {
+        let mut owner = sample_board("owner");
+        let mut draft = owner.clone();
+        draft.id = "draft".into();
+        let mut boards = BTreeMap::from([(owner.id.clone(), owner.clone())]);
+        let error = ensure_unique_serial_ports(&boards, &draft, None).unwrap_err();
+        assert_eq!(error.code, "serial_port_conflict");
+        assert!(error.message.contains("owner"));
+        draft.disabled = true;
+        assert!(ensure_unique_serial_ports(&boards, &draft, None).is_ok());
+        draft.disabled = false;
+        owner.disabled = true;
+        boards.insert(owner.id.clone(), owner.clone());
+        assert!(ensure_unique_serial_ports(&boards, &draft, None).is_ok());
+        owner.disabled = false;
+        boards.insert(owner.id.clone(), owner.clone());
+        draft.serial = None;
+        draft.boot = BootConfig::Pxe(crate::config::PxeProfile::default());
+        draft.power_management =
+            PowerManagementConfig::ZhongshengRelay(crate::config::ZhongshengRelayPowerManagement {
+                key: owner.serial.unwrap().key,
+            });
+        assert!(ensure_unique_serial_ports(&boards, &draft, None).is_err());
+        let mut self_conflict = sample_board("self");
+        self_conflict.power_management = draft.power_management.clone();
+        assert!(ensure_unique_serial_ports(&BTreeMap::new(), &self_conflict, None).is_err());
+        self_conflict.disabled = true;
+        assert!(ensure_unique_serial_ports(&BTreeMap::new(), &self_conflict, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn disabled_serial_drafts_can_share_but_enable_rechecks_ownership() {
+        let app = test_router().await;
+        let mut first = sample_board("port-owner");
+        assert_eq!(create_board(&app, &first).await, StatusCode::CREATED);
+        let mut second = first.clone();
+        second.id = "port-draft".into();
+        second.disabled = true;
+        assert_eq!(create_board(&app, &second).await, StatusCode::CREATED);
+        let enable = || {
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/v1/admin/boards/port-draft")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"disabled":false}"#))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(enable()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "serial_port_conflict");
+        assert!(body["message"].as_str().unwrap().contains("port-owner"));
+        first.disabled = true;
+        assert_eq!(put_board(&app, &first.id, &first).await, StatusCode::OK);
+        assert_eq!(
+            app.clone().oneshot(enable()).await.unwrap().status(),
+            StatusCode::OK
         );
     }
 }

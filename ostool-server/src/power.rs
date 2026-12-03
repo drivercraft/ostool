@@ -11,7 +11,7 @@ use tokio_serial::{DataBits, Parity, SerialPortBuilderExt, StopBits};
 
 use crate::{
     config::{BoardConfig, CustomPowerManagement, PowerManagementConfig, SerialPortKeyKind},
-    process::run_shell_command,
+    process::run_admin_shell_command,
     serial::discovery::resolve_serial_key,
 };
 
@@ -71,8 +71,8 @@ pub async fn execute_power_action(
                     action.label()
                 )));
             }
-            run_shell_command(command).await?;
-            Ok(format!("executed `{command}`"))
+            run_admin_shell_command(command).await?;
+            Ok(format!("{} completed", action.label()))
         }
         PowerManagementConfig::ZhongshengRelay(relay) => {
             if relay.key.value.trim().is_empty() {
@@ -178,6 +178,8 @@ mod tests {
 
     fn board_with_power_management(power_management: PowerManagementConfig) -> BoardConfig {
         BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "demo".into(),
             board_type: "demo".into(),
             tags: vec![],
@@ -201,7 +203,7 @@ mod tests {
         let message = execute_power_action_for_board(&board, PowerAction::On)
             .await
             .unwrap();
-        assert_eq!(message, "executed `printf power-on >/dev/null`");
+        assert_eq!(message, "power-on completed");
     }
 
     #[cfg(unix)]

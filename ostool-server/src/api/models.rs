@@ -7,13 +7,97 @@ use url::Url;
 use crate::{
     config::{
         BoardConfig, BoardNetworkIdentity, BootConfig, PowerManagementConfig, SerialConfig,
-        SerialPortKeyKind, TftpConfig, TftpNetworkConfig, UploadLimitsConfig,
+        SerialPortKey, SerialPortKeyKind, TftpConfig, TftpNetworkConfig, UploadLimitsConfig,
     },
-    dtb_store::DtbFile,
+    persistence::dtbs::DtbFile,
     session::Session,
     state::BoardLeaseState,
     tftp::{files::TftpFileRef, status::TftpStatus},
 };
+
+/// Anonymous device directory. Never serialize BoardConfig into this response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicDevice {
+    pub id: String,
+    pub board_type: String,
+    pub tags: Vec<String>,
+    pub disabled: bool,
+}
+
+impl From<&BoardConfig> for PublicDevice {
+    fn from(board: &BoardConfig) -> Self {
+        Self {
+            id: board.id.clone(),
+            board_type: board.board_type.clone(),
+            tags: board.tags.clone(),
+            disabled: board.disabled,
+        }
+    }
+}
+
+/// Inventory projection. Operational commands and boot-network configuration
+/// belong only in the explicitly selected administrator editor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminBoardSummary {
+    pub allow_instant_use: bool,
+    pub id: String,
+    pub board_type: String,
+    pub tags: Vec<String>,
+    pub disabled: bool,
+    pub serial: Option<SerialConfig>,
+    pub network_identity: Option<BoardNetworkIdentity>,
+    pub boot: AdminBootSummary,
+    pub power_management: AdminPowerSummary,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdminPowerSummary {
+    Custom,
+    ZhongshengRelay {
+        key: SerialPortKey,
+        resolved_device_path: Option<String>,
+    },
+    Qemu {
+        virtual_device_id: String,
+    },
+}
+impl From<&PowerManagementConfig> for AdminPowerSummary {
+    fn from(power: &PowerManagementConfig) -> Self {
+        match power {
+            PowerManagementConfig::Custom(_) => Self::Custom,
+            PowerManagementConfig::ZhongshengRelay(relay) => Self::ZhongshengRelay {
+                key: relay.key.clone(),
+                resolved_device_path: crate::serial::discovery::resolve_serial_key(&relay.key)
+                    .ok()
+                    .map(|p| p.current_device_path),
+            },
+            PowerManagementConfig::Qemu { virtual_device_id } => Self::Qemu {
+                virtual_device_id: virtual_device_id.clone(),
+            },
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminBootSummary {
+    pub kind: String,
+}
+impl From<BoardConfig> for AdminBoardSummary {
+    fn from(board: BoardConfig) -> Self {
+        Self {
+            power_management: AdminPowerSummary::from(&board.power_management),
+            allow_instant_use: board.allow_instant_use,
+            id: board.id,
+            board_type: board.board_type,
+            tags: board.tags,
+            disabled: board.disabled,
+            serial: board.serial,
+            network_identity: board.network_identity,
+            boot: AdminBootSummary {
+                kind: board.boot.kind_name().into(),
+            },
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorResponse {
@@ -33,15 +117,7 @@ pub struct BoardTypeSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
     pub board_type: String,
-    #[serde(default)]
-    pub required_tags: Vec<String>,
-    pub client_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateSessionRequestWithBoardId {
-    pub board_type: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_id: Option<String>,
     #[serde(default)]
     pub required_tags: Vec<String>,
@@ -61,7 +137,8 @@ pub struct SessionCreatedResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionDetailResponse {
     pub session: Session,
-    pub board: BoardConfig,
+    /// Operational configuration is available only through the management API.
+    pub board: PublicDevice,
     pub serial_available: bool,
     pub serial_connected: bool,
     pub files: Vec<SharedSessionFileResponse>,
@@ -96,7 +173,17 @@ pub struct SerialPortSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetDisabledRequest {
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminBoardUpsertRequest {
+    #[serde(default)]
+    pub allow_instant_use: bool,
+    #[serde(default)]
+    pub reset_command: Option<String>,
     pub id: Option<String>,
     pub board_type: String,
     #[serde(default)]
@@ -152,6 +239,7 @@ pub struct VirtualDevicesResponse {
 pub struct DtbFileResponse {
     pub name: String,
     pub size: u64,
+    pub disabled: bool,
     pub updated_at: DateTime<Utc>,
     pub relative_tftp_path_template: String,
 }
@@ -163,6 +251,7 @@ impl DtbFileResponse {
             relative_tftp_path_template: format!("boot/dtb/{name}"),
             name,
             size: file.size,
+            disabled: file.disabled,
             updated_at: file.updated_at,
         }
     }
@@ -186,9 +275,6 @@ pub struct SharedSessionFileResponse {
     pub size: u64,
     pub uploaded_at: DateTime<Utc>,
 }
-
-#[deprecated(note = "use SharedSessionFileResponse")]
-pub type FileResponse = SharedSessionFileResponse;
 
 impl SharedSessionFileResponse {
     pub fn from_file(file: TftpFileRef, tftp_url: Option<Url>, http_url: Option<Url>) -> Self {
@@ -289,11 +375,22 @@ pub struct AdminTftpStatusResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminSessionsResponse {
-    pub sessions: Vec<Session>,
+    pub sessions: Vec<AdminSession>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminSession {
+    #[serde(flatten)]
+    pub session: Session,
+    pub owner_username: Option<String>,
+    pub owner_user_id: Option<uuid::Uuid>,
+    pub rental_id: Option<uuid::Uuid>,
+    pub rental_starts_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub rental_ends_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootProfileResponse {
+    pub server_side_operations: bool,
     pub boot: BootConfig,
     pub server_ip: Option<String>,
     pub netmask: Option<String>,
@@ -316,14 +413,13 @@ pub struct AdminOverviewResponse {
 pub struct AdminServerConfigReadonly {
     pub listen_addr: String,
     pub data_dir: String,
-    pub board_dir: String,
-    pub dtb_dir: String,
     pub http_boot_public_base_url: Option<String>,
     pub dtb_upload_max_mib: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminServerConfigEditable {
+    pub audit_retention_days: u32,
     pub network: TftpNetworkConfig,
     pub upload_limits: UploadLimitsConfig,
 }
@@ -336,6 +432,8 @@ pub struct AdminServerConfigResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateServerConfigRequest {
+    #[serde(default)]
+    pub audit_retention_days: Option<u32>,
     pub network: TftpNetworkConfig,
     pub upload_limits: UploadLimitsConfig,
 }

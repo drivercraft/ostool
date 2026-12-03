@@ -85,6 +85,7 @@ pub(super) struct ClientControlMessage {
     pub(super) kind: String,
     encoding: Option<String>,
     data: Option<String>,
+    pub(super) id: Option<uuid::Uuid>,
 }
 
 pub async fn run_serial_ws(
@@ -116,6 +117,7 @@ async fn run_serial_ws_inner(
     let session_id = session.snapshot().await.id;
     let board = session.board().clone();
     let automatic = matches!(board.boot, BootConfig::UefiHttp(_));
+    let error_message = |_: &anyhow::Error| "设备连接失败，请联系管理员".to_owned();
     let opened = async {
         let reservation = if automatic {
             None
@@ -149,7 +151,7 @@ async fn run_serial_ws_inner(
             Err(err) => {
                 let _ = tokio::time::timeout(
                     SERIAL_CLOSE_TIMEOUT,
-                    send_serial_failure_and_close(&mut socket, &format!("{err:#}")),
+                    send_serial_failure_and_close(&mut socket, &error_message(&err)),
                 )
                 .await;
                 return Err(err);
@@ -170,17 +172,37 @@ async fn run_serial_ws_inner(
     let mut shutdown_rx = session.subscribe_shutdown();
 
     let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+    let managed_request = session.uboot.request.lock().await.take();
     let result = {
-        let transport = super::transport::run(
-            &mut serial_rx,
-            &mut serial_tx,
-            &mut ws_sender,
-            &mut ws_receiver,
-            ready_rx,
-            || async {
-                let _ = session.heartbeat().await;
-            },
-        );
+        let transport = async {
+            let link = super::transport::Link {
+                ready: ready_rx,
+                heartbeat: || async {
+                    let _ = session.heartbeat().await;
+                },
+                commands: Some((state, session.as_ref())),
+            };
+            if let Some(request) = managed_request {
+                super::uboot::run(
+                    &mut serial_rx,
+                    &mut serial_tx,
+                    &mut ws_sender,
+                    &mut ws_receiver,
+                    link,
+                    request,
+                )
+                .await
+            } else {
+                super::transport::run(
+                    &mut serial_rx,
+                    &mut serial_tx,
+                    &mut ws_sender,
+                    &mut ws_receiver,
+                    link,
+                )
+                .await
+            }
+        };
         let power_on = async {
             let result = power_on_task.as_mut().expect("power-on task exists").await;
             power_on_task = None;
@@ -191,9 +213,10 @@ async fn run_serial_ws_inner(
             std::future::pending::<anyhow::Result<()>>().await
         };
         tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|shutdown| *shutdown) => Ok(()),
             result = transport => result,
             result = power_on => result,
-            _ = shutdown_rx.wait_for(|shutdown| *shutdown) => Ok(()),
         }
     };
 
@@ -216,7 +239,7 @@ async fn run_serial_ws_inner(
     // sees an explicit error when writable, otherwise it sees the connection close.
     let _ = tokio::time::timeout(SERIAL_CLOSE_TIMEOUT, async {
         if let Err(err) = &result {
-            send_serial_failure_and_close(&mut ws_sender, &format!("{err:#}")).await;
+            send_serial_failure_and_close(&mut ws_sender, &error_message(err)).await;
         } else {
             let _ = ws_sender
                 .send(Message::Text(r#"{"type":"closed"}"#.into()))
@@ -502,12 +525,12 @@ mod tests {
         send_serial_failure_and_close,
     };
     use crate::{
-        build_app_state,
         config::{
             BoardConfig, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
             PowerManagementConfig, PxeProfile, ServerConfig, TftpConfig,
         },
         power::PowerActionError,
+        test_support::build_test_app_state as build_app_state,
         tftp::service::{TftpManager, build_tftp_manager},
     };
 
@@ -760,8 +783,6 @@ mod tests {
         let config = ServerConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             data_dir: root.join("data"),
-            board_dir: root.join("boards"),
-            dtb_dir: root.join("dtbs"),
             tftp: TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp"))),
             ..ServerConfig::default()
         };
@@ -774,6 +795,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let output_path = dir.path().join("power.log");
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "demo".into(),
             board_type: "demo".into(),
             tags: vec![],
@@ -806,6 +829,8 @@ mod tests {
         let output_path = dir.path().join("power.log");
         let state = test_state(dir.path()).await;
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "demo".into(),
             board_type: "demo".into(),
             tags: vec![],
