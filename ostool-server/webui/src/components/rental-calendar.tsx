@@ -247,6 +247,9 @@ export function RentalCalendar({
     cancel();
   }
   function monthGrid(month: Date, compact = false) {
+    const weekdays = compact
+      ? ["一", "二", "三", "四", "五", "六", "七"]
+      : ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
     const first = new Date(month.getFullYear(), month.getMonth(), 1);
     const gridStart = new Date(first);
     gridStart.setDate(1 - ((first.getDay() + 6) % 7));
@@ -255,9 +258,9 @@ export function RentalCalendar({
         className={`rental-month-grid${compact ? " compact" : ""}`}
         aria-label={`${month.getFullYear()}年${month.getMonth() + 1}月日期`}
       >
-        {["一", "二", "三", "四", "五", "六", "日"].map((day) => (
+        {weekdays.map((day) => (
           <div className="rental-weekday" key={day}>
-            周{day}
+            {day}
           </div>
         ))}
         {Array.from({ length: 42 }, (_, index) => {
