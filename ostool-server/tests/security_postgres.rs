@@ -2195,9 +2195,14 @@ async fn reserved_name_settings_apply_to_admin_writes_and_survive_restart_withou
     assert_eq!(login.status, StatusCode::OK);
     let cookie = test_security::cookie_header(&login.headers);
     let body = |username: &str, name: &str| json!({"username":username,"email":"engineer@names.test","display_name":name,"role_id":"member","disabled":false,"password":"reserved-names-password-123"});
-    for (username, name, expected) in [
-        ("new_admin", "工程师", "reserved_username"),
-        ("new_engineer", "平台管理员", "reserved_display_name"),
+    for (username, name, code, field) in [
+        ("new_admin", "工程师", "reserved_username", "用户名"),
+        (
+            "new_engineer",
+            "平台管理员",
+            "reserved_display_name",
+            "显示名称",
+        ),
     ] {
         let r = f
             .request(
@@ -2208,7 +2213,11 @@ async fn reserved_name_settings_apply_to_admin_writes_and_survive_restart_withou
             )
             .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-        assert_eq!(r.body["code"], expected);
+        assert_eq!(r.body["code"], code);
+        assert_eq!(
+            r.body["message"],
+            format!("{field}包含系统保留关键词，请更换{field}")
+        );
     }
     let user = f
         .state

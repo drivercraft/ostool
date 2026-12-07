@@ -1471,7 +1471,7 @@ Brevo 填 SMTP login/SMTP Key；Mailjet 填 API Key/Secret Key；SES 填区域 S
 服务商要求发件人和完整凭据，新增站点使用服务默认值。
 
 新增 `settings.name_policy`，包含 `username_keywords`（用户名禁用关键词数组）与
-`display_name_keywords`（昵称禁用关键词数组）。每组最多 128 个关键词，每个最多 64 个字符；
+`display_name_keywords`（显示名称禁用关键词数组）。每组最多 128 个关键词，每个最多 64 个字符；
 拒绝空白、无有效文字、控制字符和规范化后重复的关键词；空数组表示取消对应限制。
 校验采用不区分大小写的包含匹配，Unicode NFKC 规范化后去除空格、标点和零宽等分隔符。
 用户原始显示文字保持不变，不执行正则表达式，也不宣称覆盖所有 Unicode 同形异义字符。

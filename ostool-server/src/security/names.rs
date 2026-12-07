@@ -50,7 +50,7 @@ impl NamePolicy {
     pub fn validate(&self) -> anyhow::Result<()> {
         for (label, keywords) in [
             ("用户名", &self.username_keywords),
-            ("昵称", &self.display_name_keywords),
+            ("显示名称", &self.display_name_keywords),
         ] {
             anyhow::ensure!(keywords.len() <= 128, "{label}禁用关键词最多 128 个");
             let mut keys = std::collections::BTreeSet::new();
@@ -96,7 +96,7 @@ impl NamePolicy {
                     old.map(str::trim).filter(|s| !s.is_empty()) == display_name.as_deref()
                 }),
                 "reserved_display_name",
-                "昵称包含系统保留关键词，请更换昵称",
+                "显示名称包含系统保留关键词，请更换显示名称",
             ),
         ] {
             if !unchanged {
@@ -118,7 +118,7 @@ pub fn normalize_display_name(value: Option<&str>) -> Result<Option<String>, Api
     let value = value.map(str::trim).filter(|s| !s.is_empty());
     if value.is_some_and(|s| s.chars().count() > 120 || s.chars().any(char::is_control)) {
         return Err(ApiError::bad_request(
-            "昵称不超过 120 个字符，且不能包含控制字符",
+            "显示名称不超过 120 个字符，且不能包含控制字符",
         ));
     }
     Ok(value.map(str::to_owned))

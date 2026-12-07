@@ -854,7 +854,7 @@ function AccountForm({
                   {(
                     [
                       ["username_keywords", "用户名禁用关键词"],
-                      ["display_name_keywords", "昵称禁用关键词"],
+                      ["display_name_keywords", "显示名称禁用关键词"],
                     ] as const
                   ).map(([key, label]) => (
                     <TextareaField
