@@ -10,7 +10,7 @@ import { useEdition } from "@/edition";
 import { parsePasswordResetLink } from "@/utils/password-reset";
 import { HumanVerification } from "./human-verification";
 import { Button } from "./ui/button";
-import { TextField, Notice, useAction } from "./forms";
+import { AccountPasswordField, TextField, Notice, useAction } from "./forms";
 import { useCountdown } from "./security-hooks";
 
 const cooldownKey = "ostool.password-reset.email-cooldown";
@@ -136,9 +136,8 @@ export function PasswordReset() {
       ) : link ? (
         <>
           <p>请输入新密码。邮件中的重置链接只能使用一次，过期后请重新申请。</p>
-          <TextField
+          <AccountPasswordField
             label="新密码"
-            type="password"
             minLength={8}
             maxLength={1024}
             required
@@ -147,9 +146,8 @@ export function PasswordReset() {
             onValue={setPassword}
             disabled={task.pending}
           />
-          <TextField
+          <AccountPasswordField
             label="确认新密码"
-            type="password"
             minLength={8}
             maxLength={1024}
             required

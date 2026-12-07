@@ -15,7 +15,7 @@ import { HumanVerification } from "@/components/human-verification";
 import { safeAdminRedirect } from "@/auth-session";
 import { ThemeMenu } from "@/components/theme-menu";
 import { Button } from "@/components/ui/button";
-import { TextField } from "@/components/forms";
+import { AccountPasswordField, TextField } from "@/components/forms";
 
 export default function AdminLogin() {
   const [email, setEmail] = useState(""),
@@ -173,9 +173,8 @@ export default function AdminLogin() {
                     value={email}
                     onValue={setEmail}
                   />
-                  <TextField
+                  <AccountPasswordField
                     label="密码"
-                    type="password"
                     autoComplete="current-password"
                     placeholder="输入登录密码"
                     required

@@ -43,7 +43,7 @@ import { SiteSessionProvider } from "@/apps/web/session";
 import { ThemeProvider } from "next-themes";
 import { Toaster } from "@/components/ui/sonner";
 import { RegistrationForm } from "@/apps/web/components/registration-form";
-import { TextField } from "@/components/forms";
+import { AccountPasswordField, TextField } from "@/components/forms";
 import { HumanVerification } from "@/components/human-verification";
 import { PasswordReset } from "@/components/password-reset";
 import { SecurityVerification } from "@/components/security-verification";
@@ -354,9 +354,8 @@ function Login() {
                       autoComplete="username"
                       placeholder="输入用户名或邮箱"
                     />
-                    <TextField
+                    <AccountPasswordField
                       label="密码"
-                      type="password"
                       required
                       maxLength={1024}
                       value={password}

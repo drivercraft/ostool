@@ -34,6 +34,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
+  AccountPasswordField,
   TextField,
   SelectField,
   Notice,
@@ -335,9 +336,8 @@ function Profile({ user }: { user: AuthUser }) {
             autoComplete="email"
           />
           {email !== user.email && (
-            <TextField
+            <AccountPasswordField
               label="当前密码（修改邮箱时必填）"
-              type="password"
               required
               maxLength={1024}
               value={password}
@@ -394,9 +394,8 @@ function Password() {
       />
       <form className="member-card member-form" onSubmit={save}>
         <Section title="登录密码" columns={2}>
-          <TextField
+          <AccountPasswordField
             label="当前密码"
-            type="password"
             required
             maxLength={1024}
             value={current}
@@ -404,20 +403,18 @@ function Password() {
             autoComplete="current-password"
             placeholder="输入当前登录密码"
           />
-          <TextField
+          <AccountPasswordField
             label="新密码"
-            type="password"
             required
             minLength={8}
             maxLength={1024}
             value={password}
             onValue={setPassword}
             autoComplete="new-password"
-            placeholder="至少 8 个字符，建议使用长密码或密码短语"
+            placeholder="至少 8 个字符，不能包含空白字符"
           />
-          <TextField
+          <AccountPasswordField
             label="确认新密码"
-            type="password"
             required
             minLength={8}
             maxLength={1024}

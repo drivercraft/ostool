@@ -65,7 +65,7 @@ const inputHints: Record<string, string> = {
     "传递给 TFTP 服务的参数；使用只读映射 -l -s --map-file /etc/ostool-server-tftp.rules。",
   上电命令: "在服务器执行的电源开启命令；仅填写受信任的管理员命令。",
   下电命令: "在服务器执行的电源关闭命令；会话释放时可能自动执行。",
-  新密码: "至少 8 个字符，最多 1024 字节；建议使用随机长密码。",
+  新密码: "至少 8 个字符，最多 1024 字节，不能包含空白字符。",
   当前密码: "验证当前登录账号的密码；此内容不会显示在审计日志中。",
   使用用户: "选择已启用用户；租赁生效后该用户可在指定时段使用设备。",
   板型: "例如 rk3568、qemu-aarch64；CLI 按板型选择可用设备。",
@@ -173,6 +173,22 @@ export function TextField({
     </Field>
   );
 }
+export function AccountPasswordField({
+  onValue,
+  ...props
+}: Omit<ComponentProps<typeof TextField>, "type" | "onChange" | "onValue"> & {
+  onValue: (value: string) => void;
+}) {
+  return (
+    <TextField
+      type="password"
+      hint={inputHints[props.label] ?? "输入或粘贴时会自动移除空格等空白字符。"}
+      {...props}
+      onValue={(value) => onValue(value.replace(/\p{White_Space}/gu, ""))}
+    />
+  );
+}
+
 export function TextareaField({
   label,
   hint,

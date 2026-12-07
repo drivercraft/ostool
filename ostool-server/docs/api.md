@@ -1312,10 +1312,13 @@ SSE 使用同源 Cookie，可用 `surface=admin` 指定后台，禁止将令牌�
    ```json
    {
      "email": "user@example.com",
-     "password": "your long passphrase",
+     "password": "your-long-passphrase",
      "verification": {"captcha_id": "UUID", "captcha_code": "AB29Q"}
    }
    ```
+
+   网页账号密码框自动移除所有空白字符，包括首尾和中间的空格。直接调用 API 时，含空白的密码会被拒绝。
+   旧密码含空白的账号需要通过找回密码或管理员重置后再登录。
 
    本地图形验证码为自生成 PNG，120 秒后失效；Turnstile challenge 为 300 秒。每次提交消耗，绑定用途、来源 IP、User-Agent 和签发时的人机验证配置。
    Turnstile 将 token 放在 `captcha_code`，同时提交服务器给出的 `captcha_id`。
@@ -1335,7 +1338,7 @@ SSE 使用同源 Cookie，可用 `surface=admin` 指定后台，禁止将令牌�
    在后台开启注册邮箱验证后必须带
    `email_challenge_id` 和 `email_code`，发送邮件时已完成人机验证，最终注册不再要求第二次 CAPTCHA。
    注册成功 201，设置网站 Cookie。
-   新建/修改密码至少 8 个字符、最多 1024 字节；注册失败使用通用 400 提示。
+   新建或修改的密码至少 8 个字符、最多 1024 字节，且不能包含空白字符；注册失败使用通用 400 提示。
 5. `POST /api/v1/auth/refresh` 使用刷新 Cookie，轮换 Cookie；重复使用已轮换令牌撤销
    整个登录链。`POST /api/v1/auth/logout` 撤销当前客户端登录并清 Cookie。
    网站与后台退出相互独立。`GET /api/v1/auth/me` 返回当前用户与

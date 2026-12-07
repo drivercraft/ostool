@@ -11,7 +11,7 @@ import {
   DialogFooter,
 } from "./ui/dialog";
 import { Button } from "./ui/button";
-import { TextField } from "./forms";
+import { AccountPasswordField, TextField } from "./forms";
 type Pending = { resolve: () => void; reject: (error: Error) => void };
 export function SecurityVerification() {
   const formId = useId();
@@ -75,9 +75,8 @@ export function SecurityVerification() {
             验证通过后，当前登录会话可在三分钟内执行敏感操作。
           </DialogDescription>
           <form id={formId} onSubmit={submit} className="security-form">
-            <TextField
+            <AccountPasswordField
               label="当前密码"
-              type="password"
               autoComplete="current-password"
               value={password}
               onValue={setPassword}

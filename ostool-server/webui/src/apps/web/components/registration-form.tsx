@@ -12,7 +12,7 @@ import { useEdition } from "@/edition";
 import { useSiteSettings } from "@/components/site-settings";
 import { AuthLegal } from "@/components/auth-legal";
 import { MessageToast } from "@/components/message-toast";
-import { FieldTitle, TextField } from "@/components/forms";
+import { AccountPasswordField, FieldTitle, TextField } from "@/components/forms";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { HumanVerification } from "@/components/human-verification";
@@ -432,9 +432,8 @@ export function RegistrationForm() {
                 value={displayName}
                 onValue={setDisplayName}
               />
-              <TextField
+              <AccountPasswordField
                 label="密码"
-                type="password"
                 required
                 minLength={8}
                 maxLength={1024}
@@ -442,9 +441,8 @@ export function RegistrationForm() {
                 value={password}
                 onValue={setPassword}
               />
-              <TextField
+              <AccountPasswordField
                 label="确认密码"
-                type="password"
                 required
                 minLength={8}
                 maxLength={1024}

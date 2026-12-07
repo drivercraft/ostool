@@ -24,6 +24,10 @@ pub fn equal(a: &str, b: &str) -> bool {
 }
 pub fn validate_password(password: &str) -> anyhow::Result<()> {
     ensure!(
+        !password.contains(char::is_whitespace),
+        "密码不能包含空白字符"
+    );
+    ensure!(
         password.chars().count() >= 8 && password.len() <= 1024,
         "密码需要至少 8 个字符，且不超过 1024 字节"
     );
@@ -140,13 +144,22 @@ mod tests {
         assert!(open(&STANDARD.encode([2u8; 32]), "user-one", &encrypted).is_err());
     }
     #[test]
-    fn password_length_counts_characters_and_allows_long_passphrases() {
+    fn password_length_counts_characters_and_rejects_whitespace() {
         assert!(validate_password("Abc123!").is_err());
         assert!(validate_password("Abc123!@").is_ok());
         assert!(validate_password("一二三四五六七").is_err());
         assert!(validate_password("一二三四五六七八").is_ok());
-        assert!(validate_password("a long and memorable passphrase").is_ok());
+        for password in [
+            " Abc123!@",
+            "Abc 123!@",
+            "Abc123!@ ",
+            "Abc\t123!@",
+            "Abc　123!@",
+        ] {
+            assert!(validate_password(password).is_err());
+        }
         assert!(validate_password(&"x".repeat(20)).is_err());
-        assert!(validate_password(&"a ".repeat(600)).is_err());
+        assert!(validate_password(&"ab".repeat(512)).is_ok());
+        assert!(validate_password(&"ab".repeat(513)).is_err());
     }
 }

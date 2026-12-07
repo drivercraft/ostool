@@ -681,6 +681,9 @@ pub(crate) async fn hash_password_async(password: String) -> anyhow::Result<Stri
 }
 
 pub(crate) async fn verify_password_async(password: String, hash: String) -> anyhow::Result<bool> {
+    if password.contains(char::is_whitespace) {
+        return Ok(false);
+    }
     let permit = password_slot().await?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -706,8 +709,16 @@ async fn password_slot() -> anyhow::Result<tokio::sync::SemaphorePermit<'static>
 }
 
 #[cfg(test)]
-mod username_tests {
-    use super::normalize_username;
+mod tests {
+    use super::{hash_password, normalize_username, verify_password_async};
+
+    #[tokio::test]
+    async fn password_with_whitespace_cannot_authenticate_even_if_its_hash_matches() {
+        let password = "existing account password";
+        let hash = hash_password(password).unwrap();
+        assert!(!verify_password_async(password.into(), hash).await.unwrap());
+    }
+
     #[test]
     fn usernames_have_a_single_case_and_reject_invalid_identifiers() {
         assert_eq!(normalize_username(" Alice_01 ").unwrap(), "alice_01");
