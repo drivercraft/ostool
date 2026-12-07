@@ -1,13 +1,9 @@
 import { toast } from "sonner";
 import { useEffect, useRef, useState, type PointerEvent } from "react";
-import {
-  ChevronLeft,
-  ChevronRight,
-  CalendarDays,
-  ChevronDown,
-} from "lucide-react";
+import { ChevronLeft, ChevronRight, ChevronDown } from "lucide-react";
 import { Button } from "./ui/button";
 import { NativeSelect } from "./ui/native-select";
+import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import {
   calendarDaySlots,
   calendarSelection,
@@ -216,35 +212,21 @@ export function RentalCalendar({
     if (single) selectSingle(window);
     else select(window);
   }
-  function navigate(direction: number) {
+  function browse(date: Date) {
     cancel();
-    if (view === "year")
-      setAnchor(
-        new Date(anchor.getFullYear() + direction, anchor.getMonth(), 1),
-      );
-    else if (view === "month")
-      setAnchor(
-        new Date(anchor.getFullYear(), anchor.getMonth() + direction, 1),
-      );
-    else {
-      const date = new Date(
-        anchor.getFullYear(),
-        anchor.getMonth(),
-        anchor.getDate() + direction,
-      );
-      setAnchor(date);
-      setSelected(date);
-    }
-  }
-  function jump(year: number, month: number) {
-    const date = new Date(
-      year,
-      month,
-      Math.min(anchor.getDate(), new Date(year, month + 1, 0).getDate()),
-    );
     setAnchor(date);
     setSelected(date);
-    cancel();
+  }
+  function jump(year: number, month: number) {
+    const lastDay = new Date(year, month + 1, 0).getDate();
+    browse(new Date(year, month, Math.min(anchor.getDate(), lastDay)));
+  }
+  function navigate(direction: number) {
+    const year = anchor.getFullYear();
+    const month = anchor.getMonth();
+    if (view === "year") jump(year + direction, month);
+    else if (view === "month") jump(year, month + direction);
+    else browse(new Date(year, month, anchor.getDate() + direction));
   }
   function monthGrid(month: Date, compact = false) {
     const weekdays = compact
@@ -310,9 +292,13 @@ export function RentalCalendar({
             >
               <span className="calendar-date-number">
                 {date.getDate()}
-                {!compact && entries.length > 0 && (
-                  <small>{entries.length} 条</small>
-                )}
+                <span className="calendar-day-markers" aria-hidden="true">
+                  {entries.length > 0 && <i className="calendar-busy" />}
+                  {!disabledCell && <i className="calendar-free" />}
+                  {!compact && entries.length > 0 && (
+                    <small>{entries.length} 条</small>
+                  )}
+                </span>
               </span>
               {!compact && (
                 <div className="calendar-cell-events">
@@ -343,9 +329,6 @@ export function RentalCalendar({
                   )}
                 </div>
               )}
-              {compact && entries.length > 0 && (
-                <i className="calendar-busy-dot" />
-              )}
             </button>
           );
         })}
@@ -353,6 +336,11 @@ export function RentalCalendar({
     );
   }
   const period = view === "year" ? "年" : view === "month" ? "月" : "天";
+  const periodLabel = anchor.toLocaleDateString("zh-CN", {
+    year: "numeric",
+    month: view === "year" ? undefined : "long",
+    day: view === "day" ? "numeric" : undefined,
+  });
   return (
     <section
       ref={root}
@@ -370,69 +358,86 @@ export function RentalCalendar({
     >
       <div className="rental-calendar-heading">
         <div className="calendar-navigation">
-          <CalendarDays aria-hidden="true" />
-          <Button
-            type="button"
-            variant="outline"
-            size="icon"
-            aria-label={`上一${period}`}
-            onClick={() => navigate(-1)}
+          <div
+            className="calendar-period-navigation"
+            role="group"
+            aria-label="日期导航"
           >
-            <ChevronLeft />
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => {
-              setAnchor(dateOnly(today));
-              setSelected(dateOnly(today));
-            }}
-          >
-            今天
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="icon"
-            aria-label={`下一${period}`}
-            onClick={() => navigate(1)}
-          >
-            <ChevronRight />
-          </Button>
-          <NativeSelect
-            aria-label="显示年份"
-            value={anchor.getFullYear()}
-            onChange={(event) =>
-              jump(Number(event.target.value), anchor.getMonth())
-            }
-          >
-            {Array.from(
-              { length: 21 },
-              (_, index) => anchor.getFullYear() - 10 + index,
-            ).map((year) => (
-              <option key={year} value={year}>
-                {year} 年
-              </option>
-            ))}
-          </NativeSelect>
-          {view !== "year" && (
-            <NativeSelect
-              aria-label="显示月份"
-              value={anchor.getMonth()}
-              onChange={(event) =>
-                jump(anchor.getFullYear(), Number(event.target.value))
-              }
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={`上一${period}`}
+              onClick={() => navigate(-1)}
             >
-              {Array.from({ length: 12 }, (_, month) => (
-                <option key={month} value={month}>
-                  {month + 1} 月
-                </option>
-              ))}
-            </NativeSelect>
-          )}
-          {view === "day" && (
-            <span className="calendar-current-day">{anchor.getDate()} 日</span>
-          )}
+              <ChevronLeft />
+            </Button>
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  data-slot="button"
+                  title="选择年月"
+                >
+                  <span aria-live="polite" aria-atomic="true">
+                    {periodLabel}
+                  </span>
+                  <ChevronDown aria-hidden="true" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent aria-label="选择年月" className="w-auto flex-row">
+                <NativeSelect
+                  aria-label="显示年份"
+                  value={anchor.getFullYear()}
+                  onChange={(event) =>
+                    jump(Number(event.target.value), anchor.getMonth())
+                  }
+                >
+                  {Array.from(
+                    { length: 21 },
+                    (_, index) => anchor.getFullYear() - 10 + index,
+                  ).map((year) => (
+                    <option key={year} value={year}>
+                      {year} 年
+                    </option>
+                  ))}
+                </NativeSelect>
+                {view !== "year" && (
+                  <NativeSelect
+                    aria-label="显示月份"
+                    value={anchor.getMonth()}
+                    onChange={(event) =>
+                      jump(anchor.getFullYear(), Number(event.target.value))
+                    }
+                  >
+                    {Array.from({ length: 12 }, (_, month) => (
+                      <option key={month} value={month}>
+                        {month + 1} 月
+                      </option>
+                    ))}
+                  </NativeSelect>
+                )}
+              </PopoverContent>
+            </Popover>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={`下一${period}`}
+              onClick={() => navigate(1)}
+            >
+              <ChevronRight />
+            </Button>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={sameDay(anchor, today) && sameDay(selected, today)}
+            onClick={() => browse(dateOnly(new Date()))}
+          >
+            回到今天
+          </Button>
         </div>
         <div
           className="calendar-view-switch"
@@ -449,7 +454,7 @@ export function RentalCalendar({
             <Button
               key={mode}
               type="button"
-              variant={view === mode ? "default" : "outline"}
+              variant="ghost"
               aria-label={`${label}视图`}
               aria-pressed={view === mode}
               onClick={() => {
@@ -473,6 +478,10 @@ export function RentalCalendar({
             <i className="calendar-free" />
             可用时段
           </span>
+          <span>
+            <i className="calendar-selected" />
+            已选时段
+          </span>
         </div>
         <p className="calendar-selection-feedback">
           {view === "day"
@@ -490,7 +499,7 @@ export function RentalCalendar({
                   type="button"
                   variant="ghost"
                   onClick={() => {
-                    setAnchor(new Date(anchor.getFullYear(), month, 1));
+                    browse(new Date(anchor.getFullYear(), month, 1));
                     setView("month");
                   }}
                 >
@@ -511,6 +520,7 @@ export function RentalCalendar({
                 excludeId,
               );
               const label = `${clock(window.start, showSlotZone)}–${window.end === dayEnd(anchor).getTime() ? "24:00" : clock(window.end, showSlotZone)}`;
+              const disabledSlot = unavailable(window);
               const status =
                 window.end <= cutoff
                   ? "已结束"
@@ -521,18 +531,20 @@ export function RentalCalendar({
                 <button
                   key={window.start}
                   type="button"
-                  className={`calendar-time-slot${unavailable(window) ? " unavailable" : ""}${entries.length ? " busy" : ""}${selectedRange(window) ? " is-selected" : ""}`}
+                  className={`calendar-time-slot${disabledSlot ? " unavailable" : ""}${entries.length ? " busy" : ""}${selectedRange(window) ? " is-selected" : ""}`}
                   data-calendar-start={window.start}
                   data-calendar-end={window.end}
                   aria-label={`${label}，${status}`}
-                  disabled={unavailable(window)}
+                  disabled={disabledSlot}
                   aria-pressed={selectedRange(window)}
                   onClick={(event) => {
                     if (event.detail === 0) selectSingle(window);
                   }}
                 >
                   <time>{label}</time>
-                  <span>
+                  <span className="calendar-slot-status">
+                    {entries.length > 0 && <i className="calendar-busy" />}
+                    {!disabledSlot && <i className="calendar-free" />}
                     {status === "已结束"
                       ? status
                       : entries.map(bookingLabel).join("、") || "空闲"}

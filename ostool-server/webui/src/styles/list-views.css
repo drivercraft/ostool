@@ -114,7 +114,6 @@
 }
 .rental-calendar-heading,
 .calendar-navigation,
-.calendar-view-switch,
 .rental-calendar-legend {
   display: flex;
   align-items: center;
@@ -125,17 +124,46 @@
   justify-content: space-between;
   flex-shrink: 0;
 }
-.calendar-navigation > svg {
-  width: 18px;
-  height: 18px;
+.calendar-period-navigation {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--control-radius);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.calendar-period-navigation > [data-slot="button"][aria-haspopup="dialog"] {
+  min-width: 10.5rem;
+  padding-inline: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.calendar-view-switch {
+  display: inline-flex;
+  margin-inline-start: auto;
+  padding: 3px;
+  border-radius: var(--control-radius);
+  background: var(--muted);
+}
+.calendar-view-switch > [data-slot="button"][data-size] {
+  min-width: 2.75rem;
+  min-height: 0;
+  height: calc(var(--control-height) - 6px);
+  padding-inline: 12px;
+  border: 0;
+  border-radius: calc(var(--control-radius) - 3px);
+  font-size: 0.875rem;
   color: var(--muted-foreground);
 }
-.calendar-view-switch [data-slot="button"] {
-  min-width: 52px;
-  padding-inline: 12px;
+.calendar-view-switch > [data-slot="button"]:hover {
+  color: var(--foreground);
 }
-.calendar-navigation [data-slot="native-select"] {
-  min-width: 88px;
+.calendar-view-switch > [data-slot="button"][aria-pressed="true"] {
+  background: var(--card);
+  color: var(--primary);
+  font-weight: 600;
+  box-shadow: 0 1px 3px var(--border);
+}
+.calendar-view-switch > [data-slot="button"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -1px;
 }
 .rental-calendar-legend {
   font-size: 0.875rem;
@@ -147,16 +175,23 @@
   align-items: center;
   gap: 6px;
 }
-.rental-calendar-legend i {
+.calendar-busy,
+.calendar-free,
+.calendar-selected {
+  display: inline-block;
+  flex: none;
   width: 8px;
   height: 8px;
-  border-radius: 2px;
+  border-radius: 50%;
 }
 .calendar-busy {
-  background: var(--primary);
+  background: var(--muted-foreground);
 }
 .calendar-free {
-  background: var(--success, #28936a);
+  background: var(--success);
+}
+.calendar-selected {
+  background: var(--primary);
 }
 .rental-calendar-body {
   flex: 1 1 0;
@@ -215,7 +250,18 @@
 }
 .calendar-date-number small {
   font-size: 0.75rem;
+  margin: 0;
   color: var(--muted-foreground);
+}
+.calendar-day-markers,
+.calendar-slot-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.calendar-day-markers i {
+  width: 5px;
+  height: 5px;
 }
 .rental-day.today .calendar-date-number {
   color: var(--primary);
@@ -234,14 +280,18 @@
   white-space: nowrap;
 }
 .calendar-booking {
-  background: color-mix(in oklch, var(--primary), transparent 90%);
-  color: var(--primary);
-  border-left: 2px solid var(--primary);
+  background: var(--muted);
+  color: var(--muted-foreground);
+  border-left: 2px solid var(--muted-foreground);
   padding: 0 4px;
   border-radius: 3px;
 }
 .day-free {
   color: var(--muted-foreground);
+}
+.rental-day:enabled .day-free,
+.calendar-time-slot:enabled .calendar-slot-status {
+  color: var(--success);
 }
 .rental-day.is-selected,
 .calendar-time-slot.is-selected {
@@ -274,13 +324,10 @@
   padding: 2px;
 }
 .compact .calendar-date-number {
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
   font-size: 0.875rem;
-}
-.calendar-busy-dot {
-  height: 4px;
-  width: 4px;
-  border-radius: 50%;
-  background: var(--primary);
 }
 .calendar-time-grid {
   display: grid;
@@ -303,6 +350,12 @@
 .calendar-time-slot time {
   color: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
+}
+.calendar-time-slot:enabled:not(.is-selected) {
+  background: color-mix(in oklab, var(--success) 6%, var(--card));
+}
+.calendar-slot-status {
+  gap: 8px;
 }
 .calendar-time-slot.busy {
   border-left: 3px solid var(--muted-foreground);
@@ -421,9 +474,6 @@
   .calendar-navigation {
     gap: 6px;
   }
-  .calendar-navigation > svg {
-    display: none;
-  }
   .rental-calendar-legend {
     gap: 8px;
   }
@@ -476,7 +526,4 @@
 }
 .rental-day.unavailable .calendar-cell-events {
   opacity: 0.6;
-}
-.calendar-busy {
-  background: var(--muted-foreground);
 }

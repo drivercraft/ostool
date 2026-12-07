@@ -307,65 +307,6 @@ function RentalRequestForm({
       </aside>
       <PagePanel
         className="rental-editor-panel rental-request-panel"
-        toolbar={
-          <FormGrid asChild columns={2}>
-            <form
-              id={formId}
-              className="rental-editor-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void submit();
-              }}
-            >
-              <TextField
-                label="申请用户"
-                value={
-                  user.display_name
-                    ? user.display_name + " · " + user.email
-                    : user.email
-                }
-                readOnly
-              />
-              <SelectField
-                label="申请开发板"
-                value={board}
-                onValue={setBoard}
-                disabled={task.pending}
-                options={catalog.map((item) => ({
-                  value: item.id,
-                  label:
-                    item.id +
-                    " · " +
-                    item.board_type +
-                    (item.auto_approval_available ? "（免审批）" : ""),
-                }))}
-              />
-              <TextField
-                label="开始时间"
-                type="datetime-local"
-                step="0.001"
-                required
-                value={start}
-                onValue={setStart}
-              />
-              <TextField
-                label="结束时间"
-                type="datetime-local"
-                step="0.001"
-                required
-                value={end}
-                onValue={setEnd}
-              />
-              <TextField
-                label="申请说明"
-                fullWidth
-                maxLength={2000}
-                value={notes}
-                onValue={setNotes}
-              />
-            </form>
-          </FormGrid>
-        }
         footer={
           <EditorFooter
             status={
@@ -393,6 +334,63 @@ function RentalRequestForm({
           </EditorFooter>
         }
       >
+        <FormGrid asChild columns={2}>
+          <form
+            id={formId}
+            className="rental-editor-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submit();
+            }}
+          >
+            <TextField
+              label="申请用户"
+              value={
+                user.display_name
+                  ? user.display_name + " · " + user.email
+                  : user.email
+              }
+              readOnly
+            />
+            <SelectField
+              label="申请开发板"
+              value={board}
+              onValue={setBoard}
+              disabled={task.pending}
+              options={catalog.map((item) => ({
+                value: item.id,
+                label:
+                  item.id +
+                  " · " +
+                  item.board_type +
+                  (item.auto_approval_available ? "（免审批）" : ""),
+              }))}
+            />
+            <TextField
+              label="开始时间"
+              type="datetime-local"
+              step="0.001"
+              required
+              value={start}
+              onValue={setStart}
+            />
+            <TextField
+              label="结束时间"
+              type="datetime-local"
+              step="0.001"
+              required
+              value={end}
+              onValue={setEnd}
+            />
+            <TextField
+              label="申请说明"
+              fullWidth
+              maxLength={2000}
+              value={notes}
+              onValue={setNotes}
+            />
+          </form>
+        </FormGrid>
         {error && <MessageToast message={error} />}
         {!boardExists && (
           <MessageToast

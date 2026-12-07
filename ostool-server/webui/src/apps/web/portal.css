@@ -1275,14 +1275,9 @@
   box-shadow: none;
   background: transparent;
 }
-.rental-request-layout .rental-request-panel .panel-toolbar {
-  max-height: 46%;
-  flex: 0 0 auto;
-  overflow: auto;
-  padding: 0 0 18px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
+.rental-request-panel .rental-editor-form {
+  flex-shrink: 0;
+  margin-bottom: 18px;
 }
 .rental-request-layout .rental-request-panel .panel-footer {
   flex: 0 0 auto;
@@ -1293,9 +1288,11 @@
 .rental-request-layout .rental-request-panel .rental-calendar {
   min-height: 380px;
   border: 0;
+  padding-inline: 0;
 }
 .rental-request-layout .rental-request-panel .panel-scroll {
   overflow: auto;
+  scrollbar-gutter: auto;
   padding: 0;
 }
 @media (max-width: 1050px) {
@@ -1396,9 +1393,8 @@
     height: 30px;
     font-size: 12px;
   }
-  .rental-request-layout .rental-request-panel .panel-toolbar {
-    padding: 0 0 12px;
-    max-height: 48%;
+  .rental-request-panel .rental-editor-form {
+    margin-bottom: 12px;
   }
 }
 @media (max-width: 760px) {
@@ -1432,13 +1428,11 @@
     min-width: 54px;
     padding-inline: 8px;
   }
-  .rental-request-layout .calendar-navigation [data-slot="native-select"] {
-    min-width: 72px;
-    padding-right: 24px;
-    padding-left: 8px;
-    font-size: 13px;
-  }
   .rental-request-layout .calendar-selection-feedback {
     display: none;
+  }
+  .rental-request-layout .calendar-status-line {
+    flex-basis: auto;
+    min-height: 21px;
   }
 }
