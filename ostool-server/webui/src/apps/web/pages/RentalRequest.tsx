@@ -11,7 +11,13 @@ import {
 } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { MessageToast } from "@/components/message-toast";
-import { useCallback, useEffect, useId, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { api, type AuthUser } from "@/api/client";
 import {
@@ -21,6 +27,7 @@ import {
   useAccountResource,
   site,
   useDeviceDocument,
+  usePublicDevices,
 } from "@/api/events";
 import { useSiteSession } from "@/apps/web/session";
 import { BoardVisual } from "@/apps/web/components/board-visual";
@@ -35,13 +42,9 @@ import {
 } from "@/components/forms";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { queryKey } from "@/components/server-list";
-import type { CatalogBoard } from "@/types/api";
+import type { PublicDevice } from "@/types/api";
 import { RentalCalendar } from "@/components/rental-calendar";
-import {
-  localDateTime,
-  rentalConflicts,
-  type RentalWindow,
-} from "@/utils/rental-calendar";
+import { localDateTime, rentalConflicts } from "@/utils/rental-calendar";
 
 const localDate = (offset: number) =>
   localDateTime(new Date(Date.now() + offset));
@@ -93,15 +96,27 @@ export default function RentalRequest() {
 }
 
 function RentalRequestEditor({ user }: { user: AuthUser }) {
-  const catalog = useAccountResource("catalog"),
-    availability = useAccountResource("availability") ?? [];
-  if (!catalog)
+  const devices = usePublicDevices();
+  const errors = useSyncExternalStore(site.subscribe, site.getErrors);
+  const location = useLocation();
+  const [board, setBoard] = useState(
+    () => new URLSearchParams(location.search).get("board") || "",
+  );
+  const firstEnabled = devices?.find((device) => !device.disabled)?.id;
+  useEffect(() => {
+    if (!board && firstEnabled) setBoard(firstEnabled);
+  }, [board, firstEnabled]);
+  if (!devices || (!board && firstEnabled))
     return (
       <PagePanel>
-        <Skeleton className="h-48 w-full" />
+        {errors.device_catalog ? (
+          <Notice>{errors.device_catalog}</Notice>
+        ) : (
+          <Skeleton className="h-48 w-full" />
+        )}
       </PagePanel>
     );
-  if (!catalog.length)
+  if (!board)
     return (
       <PagePanel
         className="rental-request-panel"
@@ -117,29 +132,29 @@ function RentalRequestEditor({ user }: { user: AuthUser }) {
   return (
     <RentalRequestForm
       user={user}
-      catalog={catalog}
-      availability={availability}
+      devices={devices}
+      board={board}
+      setBoard={setBoard}
     />
   );
 }
 function RentalRequestForm({
   user,
-  catalog,
-  availability,
+  devices,
+  board,
+  setBoard,
 }: {
   user: AuthUser;
-  catalog: CatalogBoard[];
-  availability: RentalWindow[];
+  devices: PublicDevice[];
+  board: string;
+  setBoard: (board: string) => void;
 }) {
   const selectedDocument = useDeviceDocument();
-  const location = useLocation(),
-    navigate = useNavigate(),
+  const catalog = useAccountResource("catalog");
+  const availability = useAccountResource("availability") ?? [];
+  const navigate = useNavigate(),
     formId = useId(),
     task = useAction();
-  const [board, setBoard] = useState(() => {
-    const requested = new URLSearchParams(location.search).get("board");
-    return requested ?? catalog[0]?.id ?? "";
-  });
   const [start, setStart] = useState(() => localDate(3600000)),
     [end, setEnd] = useState(() => localDate(7200000)),
     [notes, setNotes] = useState("");
@@ -153,15 +168,27 @@ function RentalRequestForm({
       ),
     [],
   );
-  const filters = { board, ...range },
-    identity = queryKey(filters);
+  const selectedBoard = devices.find((item) => item.id === board);
+  const boardEnabled = !!selectedBoard && !selectedBoard.disabled;
+  const filters = boardEnabled ? { board, ...range } : null;
+  const identity = filters ? queryKey(filters) : "";
   useEffect(() => {
     account.setEditorFilters(filters);
   }, [identity]);
   useEffect(() => () => account.setEditorFilters(null), []);
-  const query = useAccountResource("availability_query"),
-    error = useAccountErrors().availability;
-  const ready = !!query && queryKey(query) === identity && !error;
+  const query = useAccountResource("availability_query");
+  const errors = useAccountErrors();
+  const error = errors.profile || errors.availability;
+  const connected = useAccountConnection() === "connected";
+  const accountBoards = new Map(catalog?.map((item) => [item.id, item]));
+  const accountBoard = boardEnabled ? accountBoards.get(board) : undefined;
+  const ready =
+    connected &&
+    !!accountBoard &&
+    !!range.from &&
+    !!query &&
+    queryKey(query) === identity &&
+    !error;
   const bookings = availability.filter((item) => item.board_id === board);
   const conflicts = rentalConflicts(
     bookings,
@@ -172,8 +199,6 @@ function RentalRequestForm({
     Number.isFinite(Date.parse(start)) &&
     Number.isFinite(Date.parse(end)) &&
     Date.parse(start) < Date.parse(end);
-  const selectedBoard = catalog.find((item) => item.id === board);
-  const boardExists = !!selectedBoard;
   const automaticRole =
     user.is_admin || user.permissions?.includes("board.instant");
   const policy = user.allocation_policy;
@@ -181,7 +206,7 @@ function RentalRequestForm({
     selectedDocument?.id === board ? selectedDocument.document : null;
   const [confirmation, setConfirmation] = useState<string | null>(null);
   const warning =
-    selectedBoard?.auto_approval_available && policy
+    accountBoard?.auto_approval_available && policy
       ? durationWarning(Date.parse(start), Date.parse(end), policy)
       : null;
   async function submit(confirmedWarning?: string) {
@@ -199,7 +224,7 @@ function RentalRequestForm({
       return;
     }
     const ok = await task.run(async () => {
-      if (!boardExists) throw new Error("请选择可申请的设备");
+      if (!boardEnabled) throw new Error("请选择可申请的设备");
       if (conflicts.length) throw new Error("所选时段不可用，请选择空闲时段");
       if (!ready) throw new Error("请等待日历同步完成");
       const result = await api.applyRental({
@@ -217,9 +242,9 @@ function RentalRequestForm({
     if (ok) navigate("/account/requests");
   }
   useEffect(() => {
-    site.setDeviceDocument(board || null);
+    site.setDeviceDocument(selectedBoard?.id ?? null);
     return () => site.setDeviceDocument(null);
-  }, [board]);
+  }, [selectedBoard?.id]);
   return (
     <div className="rental-request-layout">
       <Dialog
@@ -296,7 +321,7 @@ function RentalRequestForm({
               </div>
             ))}
           </dl>
-          {boardExists && (
+          {selectedBoard && (
             <Button asChild variant="outline">
               <Link to={`/devices/${encodeURIComponent(board)}`}>
                 查看设备详情
@@ -322,11 +347,7 @@ function RentalRequestForm({
               type="submit"
               form={formId}
               disabled={
-                task.pending ||
-                !ready ||
-                !boardExists ||
-                !valid ||
-                conflicts.length > 0
+                task.pending || !ready || !valid || conflicts.length > 0
               }
             >
               {task.pending ? "提交中…" : "提交申请"}
@@ -357,14 +378,21 @@ function RentalRequestForm({
               value={board}
               onValue={setBoard}
               disabled={task.pending}
-              options={catalog.map((item) => ({
-                value: item.id,
-                label:
-                  item.id +
-                  " · " +
-                  item.board_type +
-                  (item.auto_approval_available ? "（免审批）" : ""),
-              }))}
+              options={devices
+                .filter((item) => !item.disabled || item.id === board)
+                .map((item) => ({
+                  value: item.id,
+                  disabled: item.disabled,
+                  label:
+                    item.id +
+                    " · " +
+                    item.board_type +
+                    (item.disabled
+                      ? "（已禁用）"
+                      : accountBoards.get(item.id)?.auto_approval_available
+                        ? "（免审批）"
+                        : ""),
+                }))}
             />
             <TextField
               label="开始时间"
@@ -392,11 +420,18 @@ function RentalRequestForm({
           </form>
         </FormGrid>
         {error && <MessageToast message={error} />}
-        {!boardExists && (
-          <MessageToast
-            kind="warning"
-            message="所选设备目前不可申请，请重新选择。"
-          />
+        {!boardEnabled && (
+          <Notice>
+            {selectedBoard ? "所选设备已禁用。" : "所选设备不存在或已移除。"}
+            {devices.some((item) => !item.disabled)
+              ? "请重新选择。"
+              : "暂无其他可申请的设备。"}
+          </Notice>
+        )}
+        {boardEnabled && !accountBoard && !error && (
+          <p className="muted" role="status">
+            正在同步此设备的申请信息…
+          </p>
         )}
         {conflicts.length > 0 && (
           <MessageToast
@@ -405,16 +440,16 @@ function RentalRequestForm({
           />
         )}
         {warning && <Notice>{warning}</Notice>}
-        {boardExists && automaticRole && (
+        {accountBoard && automaticRole && (
           <Notice>
-            {!selectedBoard.auto_approval_available
+            {!accountBoard.auto_approval_available
               ? "该设备未开放自动审批或不在当前角色的免审批范围，提交后需管理员审核。"
               : policy
                 ? `该设备支持自动审批。免审批时长为 ${policy.min_available_minutes}–${policy.max_duration_minutes} 分钟，每用户同板型预约并发最多 ${policy.max_concurrent_sessions} 台；提交时由服务器检查。`
                 : "该设备支持自动审批，提交时会检查申请时长和并发限制。"}
           </Notice>
         )}
-        {boardExists && (
+        {accountBoard && (
           <RentalCalendar
             disabled={!ready}
             onRangeChange={onRangeChange}
