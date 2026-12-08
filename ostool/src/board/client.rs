@@ -143,6 +143,8 @@ pub struct UefiHttpProfile {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BootProfileResponse {
+    #[serde(default)]
+    pub server_side_operations: bool,
     pub boot: BootConfig,
     pub server_ip: Option<String>,
     pub netmask: Option<String>,
@@ -150,6 +152,20 @@ pub struct BootProfileResponse {
     pub http_base_url: Option<Url>,
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct UbootPrepareRequest {
+    pub commands: Vec<String>,
+    pub kernel_load_addr: Option<u64>,
+    pub fit_load_addr: Option<u64>,
+    pub bootm_addr: Option<u64>,
+    pub timeout_secs: Option<u64>,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct UbootPrepared {
+    pub kernel_load_addr: u64,
+    pub fit_load_addr: u64,
+    pub fdt_load_addr: Option<u64>,
+}
 #[derive(Debug, Clone, Deserialize)]
 pub struct SerialStatusResponse {
     pub available: bool,
@@ -256,6 +272,8 @@ impl BoardServerClientError {
 }
 
 impl BoardServerClient {
+    /// Connect to a local server over anonymous HTTP. For authenticated HTTPS,
+    /// construct a BoardEndpoint and use new_with_endpoint.
     pub fn new(server: &str, port: u16) -> anyhow::Result<Self> {
         Self::new_with_endpoint(BoardEndpoint::new(
             &format!("http://{server}"),
@@ -279,12 +297,10 @@ impl BoardServerClient {
     }
 
     pub async fn list_board_types(&self) -> Result<Vec<BoardTypeSummary>, BoardServerClientError> {
-        let response = self
+        let request = self
             .request(Method::GET, self.endpoint("/api/v1/board-types"))
-            .await?
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .await?;
+        let response = self.send(request).await?;
         self.decode_json(response).await
     }
 
@@ -316,7 +332,7 @@ impl BoardServerClient {
         board_type: &str,
         board_id: Option<&str>,
     ) -> Result<SessionCreatedResponse, BoardServerClientError> {
-        let response = self
+        let request = self
             .request(Method::POST, self.endpoint("/api/v1/sessions"))
             .await?
             .json(&CreateSessionRequestWithBoardId {
@@ -324,10 +340,8 @@ impl BoardServerClient {
                 board_id: board_id.map(ToOwned::to_owned),
                 required_tags: vec![],
                 client_name: Some("ostool".to_string()),
-            })
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            });
+        let response = self.send(request).await?;
         let session: SessionCreatedResponse = self.decode_json(response).await?;
         if let Some(requested_board_id) = board_id
             && session.board_id != requested_board_id
@@ -355,28 +369,24 @@ impl BoardServerClient {
         &self,
         session_id: &str,
     ) -> Result<HeartbeatResponse, BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::POST,
                 self.endpoint_segments(&["api", "v1", "sessions", session_id, "heartbeat"]),
             )
-            .await?
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .await?;
+        let response = self.send(request).await?;
         self.decode_json(response).await
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<(), BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::DELETE,
                 self.endpoint_segments(&["api", "v1", "sessions", session_id]),
             )
-            .await?
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .await?;
+        let response = self.send(request).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(());
         }
@@ -387,15 +397,73 @@ impl BoardServerClient {
         &self,
         session_id: &str,
     ) -> Result<BootProfileResponse, BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::GET,
                 self.endpoint_segments(&["api", "v1", "sessions", session_id, "boot-profile"]),
             )
+            .await?;
+        let response = self.send(request).await?;
+        self.decode_json(response).await
+    }
+
+    pub async fn prepare_uboot(
+        &self,
+        session_id: &str,
+        body: &UbootPrepareRequest,
+    ) -> Result<(), BoardServerClientError> {
+        let request = self
+            .request(
+                Method::POST,
+                self.endpoint_segments(&["api", "v1", "sessions", session_id, "uboot", "prepare"]),
+            )
             .await?
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .json(body);
+        let response = self.send(request).await?;
+        self.decode_empty(response).await
+    }
+    pub async fn wait_uboot_prepared(
+        &self,
+        session_id: &str,
+    ) -> Result<UbootPrepared, BoardServerClientError> {
+        let request = self
+            .request(
+                Method::GET,
+                self.endpoint_segments(&["api", "v1", "sessions", session_id, "uboot", "prepare"]),
+            )
+            .await?;
+        let response = self.send(request).await?;
+        self.decode_json(response).await
+    }
+    pub async fn boot_uboot(
+        &self,
+        session_id: &str,
+        path: &str,
+        cmdline: Option<&str>,
+    ) -> Result<(), BoardServerClientError> {
+        let request = self
+            .request(
+                Method::POST,
+                self.endpoint_segments(&["api", "v1", "sessions", session_id, "uboot", "boot"]),
+            )
+            .await?
+            .json(&serde_json::json!({"path":path,"cmdline":cmdline}));
+        let response = self.send(request).await?;
+        self.decode_empty(response).await
+    }
+    pub async fn register_shell_commands(
+        &self,
+        session_id: &str,
+        commands: &[String],
+    ) -> Result<Vec<String>, BoardServerClientError> {
+        let request = self
+            .request(
+                Method::POST,
+                self.endpoint_segments(&["api", "v1", "sessions", session_id, "commands"]),
+            )
+            .await?
+            .json(commands);
+        let response = self.send(request).await?;
         self.decode_json(response).await
     }
 
@@ -403,15 +471,13 @@ impl BoardServerClient {
         &self,
         session_id: &str,
     ) -> Result<SerialStatusResponse, BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::GET,
                 self.endpoint(&format!("/api/v1/sessions/{session_id}/serial")),
             )
-            .await?
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .await?;
+        let response = self.send(request).await?;
         self.decode_json(response).await
     }
 
@@ -419,15 +485,13 @@ impl BoardServerClient {
         &self,
         session_id: &str,
     ) -> Result<LoaderStatusResponse, BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::GET,
                 self.endpoint_segments(&["api", "v1", "sessions", session_id, "loader-status"]),
             )
-            .await?
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .await?;
+        let response = self.send(request).await?;
         self.decode_json(response).await
     }
 
@@ -435,15 +499,13 @@ impl BoardServerClient {
         &self,
         session_id: &str,
     ) -> Result<TftpSessionResponse, BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::GET,
                 self.endpoint(&format!("/api/v1/sessions/{session_id}/tftp")),
             )
-            .await?
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .await?;
+        let response = self.send(request).await?;
         self.decode_json(response).await
     }
 
@@ -451,15 +513,13 @@ impl BoardServerClient {
         &self,
         session_id: &str,
     ) -> Result<SessionDtbResponse, BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::GET,
                 self.endpoint(&format!("/api/v1/sessions/{session_id}/dtb")),
             )
-            .await?
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .await?;
+        let response = self.send(request).await?;
         self.decode_json(response).await
     }
 
@@ -467,41 +527,37 @@ impl BoardServerClient {
         &self,
         session_id: &str,
     ) -> Result<Vec<u8>, BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::GET,
                 self.endpoint(&format!("/api/v1/sessions/{session_id}/dtb/download")),
             )
-            .await?
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .await?;
+        let response = self.send(request).await?;
         self.decode_bytes(response).await
     }
 
     pub async fn power_on_board(&self, session_id: &str) -> Result<(), BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::POST,
                 self.endpoint(&format!("/api/v1/sessions/{session_id}/board/power-on")),
             )
             .await?
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .json(&serde_json::json!({"request_id": uuid::Uuid::new_v4().to_string()}));
+        let response = self.send(request).await?;
         self.decode_empty(response).await
     }
 
     pub async fn power_off_board(&self, session_id: &str) -> Result<(), BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::POST,
                 self.endpoint(&format!("/api/v1/sessions/{session_id}/board/power-off")),
             )
             .await?
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .json(&serde_json::json!({"request_id": uuid::Uuid::new_v4().to_string()}));
+        let response = self.send(request).await?;
         self.decode_empty(response).await
     }
 
@@ -511,17 +567,15 @@ impl BoardServerClient {
         relative_path: &str,
         bytes: Vec<u8>,
     ) -> Result<SharedSessionFileResponse, BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::PUT,
                 self.endpoint_segments(&["api", "v1", "sessions", session_id, "files"]),
             )
             .await?
             .header("X-File-Path", relative_path)
-            .body(bytes)
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .body(bytes);
+        let response = self.send(request).await?;
         self.decode_json(response).await
     }
 
@@ -531,7 +585,7 @@ impl BoardServerClient {
         relative_path: &str,
         bytes: Vec<u8>,
     ) -> Result<HttpBootFileResponse, BoardServerClientError> {
-        let response = self
+        let request = self
             .request(
                 Method::PUT,
                 self.endpoint(&format!("/api/v1/sessions/{session_id}/http-boot/files")),
@@ -542,10 +596,8 @@ impl BoardServerClient {
                 device_protocol_version_header_value(),
             )
             .header("X-File-Path", relative_path)
-            .body(bytes)
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+            .body(bytes);
+        let response = self.send(request).await?;
         self.decode_json(response).await
     }
 
@@ -576,35 +628,30 @@ impl BoardServerClient {
         if let Some(cmdline) = upload.cmdline {
             request = request.header("X-HttpBoot-Cmdline", cmdline);
         }
-        let response = request
-            .body(upload.bytes)
-            .send()
-            .await
-            .map_err(Self::request_error)?;
+        let response = self.send(request.body(upload.bytes)).await?;
         self.decode_json(response).await
     }
 
     pub fn resolve_ws_url(&self, ws_url: &str) -> anyhow::Result<Url> {
-        if ws_url.starts_with("ws://") || ws_url.starts_with("wss://") {
-            let url =
-                Url::parse(ws_url).with_context(|| format!("invalid websocket URL `{ws_url}`"))?;
-            // A server-provided absolute URL must not redirect a Bearer token
-            // to another origin. Relative URLs are resolved against ws_base_url below.
-            if self.endpoint.auth_mode == AuthMode::Required
-                && (url.scheme() != self.ws_base_url.scheme()
-                    || url.host() != self.ws_base_url.host()
-                    || url.port_or_known_default() != self.ws_base_url.port_or_known_default())
-            {
-                anyhow::bail!(
-                    "refusing to send authentication credentials to cross-origin websocket URL `{url}`"
-                );
-            }
-            return Ok(url);
-        }
-
-        self.ws_base_url
+        let url = self
+            .ws_base_url
             .join(ws_url)
-            .with_context(|| format!("failed to resolve websocket URL `{ws_url}`"))
+            .with_context(|| format!("failed to resolve websocket URL `{ws_url}`"))?;
+        if !matches!(url.scheme(), "ws" | "wss") {
+            anyhow::bail!("serial websocket URL must use ws or wss");
+        }
+        // Validate after resolution: network-path references (`//host/path`) and
+        // backslash-normalized URLs must never bypass the Bearer origin check.
+        if self.endpoint.auth_mode == AuthMode::Required
+            && (url.scheme() != self.ws_base_url.scheme()
+                || url.host() != self.ws_base_url.host()
+                || url.port_or_known_default() != self.ws_base_url.port_or_known_default())
+        {
+            anyhow::bail!(
+                "refusing to send authentication credentials to cross-origin websocket URL `{url}`"
+            );
+        }
+        Ok(url)
     }
 
     fn endpoint(&self, path: &str) -> Url {
@@ -648,6 +695,36 @@ impl BoardServerClient {
         }
     }
 
+    async fn send(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, BoardServerClientError> {
+        let request = builder.build().map_err(Self::request_error)?;
+        let token = request
+            .headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::to_owned);
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(Self::request_error)?;
+        if response.status() == StatusCode::UNAUTHORIZED
+            && let Some(rejected) = token
+            && let Err(error) = self
+                .token_manager
+                .invalidate_rejected_token(Some(&rejected))
+                .await
+        {
+            log::warn!("failed to reconcile rejected board credentials: {error:#}");
+        }
+        // Preserve the original gateway contract: return 401 without replaying
+        // a request, especially POST/PUT whose server-side effects are unknown.
+        Ok(response)
+    }
+
     async fn decode_json<T: DeserializeOwned>(
         &self,
         response: reqwest::Response,
@@ -655,8 +732,6 @@ impl BoardServerClient {
         if response.status().is_success() {
             response.json::<T>().await.map_err(Self::request_error)
         } else {
-            self.clear_invalid_credential_if_unauthorized(&response)
-                .await;
             Err(Self::api_error(response).await)
         }
     }
@@ -668,8 +743,6 @@ impl BoardServerClient {
         if response.status().is_success() {
             Ok(())
         } else {
-            self.clear_invalid_credential_if_unauthorized(&response)
-                .await;
             Err(Self::api_error(response).await)
         }
     }
@@ -685,19 +758,7 @@ impl BoardServerClient {
                 .map(|bytes| bytes.to_vec())
                 .map_err(Self::request_error)
         } else {
-            self.clear_invalid_credential_if_unauthorized(&response)
-                .await;
             Err(Self::api_error(response).await)
-        }
-    }
-
-    async fn clear_invalid_credential_if_unauthorized(&self, response: &reqwest::Response) {
-        // Do not keep a credential the gateway has explicitly rejected. The next
-        // command must authenticate again instead of silently falling back to LAN mode.
-        if response.status() == StatusCode::UNAUTHORIZED
-            && let Err(error) = self.token_manager.invalidate_after_unauthorized().await
-        {
-            log::warn!("failed to remove rejected board credentials: {error:#}");
         }
     }
 
@@ -886,6 +947,24 @@ pub(crate) mod tests {
             client
                 .resolve_ws_url("wss://203.0.113.11:8443/api/v1/sessions/demo/serial/ws")
                 .is_err()
+        );
+        for value in [
+            "//203.0.113.11:8443/serial",
+            "///203.0.113.11:8443/serial",
+            r"\\203.0.113.11:8443/serial",
+            "https://203.0.113.10:8443/serial",
+        ] {
+            assert!(
+                client.resolve_ws_url(value).is_err(),
+                "accepted unsafe websocket reference {value}"
+            );
+        }
+        assert_eq!(
+            client
+                .resolve_ws_url("/api/v1/sessions/one/serial/ws")
+                .unwrap()
+                .as_str(),
+            "wss://203.0.113.10:8443/api/v1/sessions/one/serial/ws"
         );
     }
 
@@ -1121,6 +1200,10 @@ pub(crate) mod tests {
         )
         .unwrap();
 
+        assert!(
+            !response.server_side_operations,
+            "original servers retain the existing boot flow"
+        );
         assert_eq!(response.server_ip.as_deref(), Some("10.0.0.2"));
         match response.boot {
             BootConfig::Uboot(profile) => {

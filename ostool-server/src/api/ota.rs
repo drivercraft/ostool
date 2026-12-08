@@ -1,4 +1,4 @@
-//! Management and device endpoints for explicit axloader upgrades.
+//! Administrator endpoints for explicit axloader upgrades.
 
 use axum::{
     Json, Router,
@@ -35,7 +35,6 @@ pub fn routes() -> Router<AppState> {
             axum::routing::delete(cancel_job),
         )
 }
-
 async fn list_images(State(state): State<AppState>) -> Result<Json<Vec<Image>>, ApiError> {
     Ok(Json(state.ota.images().await?))
 }
@@ -43,7 +42,14 @@ async fn list_images(State(state): State<AppState>) -> Result<Json<Vec<Image>>, 
 async fn upload_image(
     State(state): State<AppState>,
     request: Request<Body>,
-) -> Result<(StatusCode, Json<Image>), ApiError> {
+) -> Result<
+    (
+        StatusCode,
+        axum::extract::Extension<crate::audit::Target>,
+        Json<Image>,
+    ),
+    ApiError,
+> {
     let length = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -68,13 +74,19 @@ async fn upload_image(
     if body.len() != length {
         return Err(ApiError::bad_request("incorrect Content-Length"));
     }
-    let image = state
-        .ota
-        .put_image(&body, version)
-        .await
-        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    let image = state.ota.put_image(&body, version).await.map_err(|error| {
+        ApiError::operation(
+            error,
+            StatusCode::BAD_REQUEST,
+            "镜像校验失败，请检查文件格式",
+        )
+    })?;
     state.admin_events.invalidate(&["ota"]);
-    Ok((StatusCode::CREATED, Json(image)))
+    Ok((
+        StatusCode::CREATED,
+        axum::extract::Extension(crate::audit::Target(image.sha256.clone())),
+        Json(image),
+    ))
 }
 
 async fn delete_image(
@@ -89,9 +101,7 @@ async fn delete_image(
             DeleteImageError::InvalidDigest => ApiError::bad_request(error.to_string()),
             DeleteImageError::NotFound => ApiError::not_found(error.to_string()),
             DeleteImageError::InUse => ApiError::conflict(error.to_string()),
-            DeleteImageError::Inconsistent | DeleteImageError::Io(_) => {
-                ApiError::internal(error.to_string())
-            }
+            DeleteImageError::Database(_) => ApiError::internal(error.to_string()),
         })?;
     state.admin_events.invalidate(&["ota"]);
     Ok(StatusCode::NO_CONTENT)
@@ -141,10 +151,16 @@ async fn queue_job(
         .ota
         .queue(board_id, mac, &request.image_sha256)
         .await
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+        .map_err(|error| {
+            ApiError::operation(
+                error,
+                StatusCode::CONFLICT,
+                "当前设备或任务状态不允许此操作",
+            )
+        })?;
     drop(boards);
     state.admin_events.invalidate(&["ota"]);
-    Ok((StatusCode::CREATED, Json(job)))
+    Ok((StatusCode::CREATED, Json(job.management_view())))
 }
 
 async fn get_job(
@@ -154,7 +170,9 @@ async fn get_job(
     if !state.boards.read().await.contains_key(&board_id) {
         return Err(ApiError::not_found("board not found"));
     }
-    Ok(Json(state.ota.job(&board_id).await))
+    Ok(Json(
+        state.ota.job(&board_id).await.map(Job::management_view),
+    ))
 }
 
 async fn cancel_job(
@@ -165,7 +183,13 @@ async fn cancel_job(
         .ota
         .cancel(&board_id, &update_id)
         .await
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+        .map_err(|error| {
+            ApiError::operation(
+                error,
+                StatusCode::CONFLICT,
+                "当前设备或任务状态不允许此操作",
+            )
+        })?;
     state.admin_events.invalidate(&["ota"]);
-    Ok(Json(job))
+    Ok(Json(job.management_view()))
 }

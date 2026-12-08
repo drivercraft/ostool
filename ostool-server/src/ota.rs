@@ -1,12 +1,6 @@
 //! Persistent, board-scoped axloader upgrade assignments.
 
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context, ensure};
 use httpboot_protocol::{LoaderOtaState, OtaOutcome, OtaSource};
@@ -63,6 +57,13 @@ pub struct Job {
     pub waiting_for_device_change: bool,
 }
 
+impl Job {
+    pub fn management_view(mut self) -> Self {
+        self.error = self.error.map(|_| "设备升级失败，请检查服务器日志".into());
+        self
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Decision {
     Idle,
@@ -92,15 +93,13 @@ pub enum DeleteImageError {
     NotFound,
     #[error("OTA image is referenced by an active assignment")]
     InUse,
-    #[error("OTA image storage is inconsistent")]
-    Inconsistent,
-    #[error("failed to update OTA image storage: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("OTA database operation failed: {0}")]
+    Database(#[from] sqlx::Error),
 }
 
 #[derive(Clone)]
 pub struct OtaStore {
-    root: PathBuf,
+    database: crate::persistence::postgres::Database,
     image_catalog: Arc<Mutex<BTreeMap<String, Image>>>,
     jobs: Arc<Mutex<BTreeMap<String, Job>>>,
     observations: Arc<Mutex<BTreeMap<String, Observation>>>,
@@ -114,35 +113,40 @@ struct Observation {
 }
 
 impl OtaStore {
-    pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
-        let root = data_dir.join("loader-ota");
-        fs::create_dir_all(root.join("images"))?;
-        let jobs = match fs::read(root.join("jobs.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("invalid persistent OTA jobs")?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(error) => return Err(error.into()),
-        };
-        let observations = match fs::read(root.join("devices.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .context("invalid persistent OTA device observations")?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(error) => return Err(error.into()),
-        };
-        let images = read_images(&root)?
+    pub async fn open(database: crate::persistence::postgres::Database) -> anyhow::Result<Self> {
+        use sqlx::Row;
+        let jobs = database
+            .initialize_record("ota-jobs", &BTreeMap::<String, Job>::new())
+            .await?;
+        let observations = database
+            .initialize_record("ota-observations", &BTreeMap::<String, Observation>::new())
+            .await?;
+        let rows = sqlx::query("SELECT sha256,metadata FROM ota_images ORDER BY sha256")
+            .fetch_all(database.pool())
+            .await?;
+        let images = rows
             .into_iter()
-            .map(|image| (image.sha256.clone(), image))
-            .collect();
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("sha256")?,
+                    serde_json::from_value::<Image>(row.try_get("metadata")?)?,
+                ))
+            })
+            .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
         Ok(Self {
-            root,
-            image_catalog: Arc::new(Mutex::new(images)),
+            database,
             jobs: Arc::new(Mutex::new(jobs)),
             observations: Arc::new(Mutex::new(observations)),
+            image_catalog: Arc::new(Mutex::new(images)),
         })
     }
-
-    pub fn image_path(&self, digest: &str) -> anyhow::Result<PathBuf> {
+    pub async fn image_bytes(&self, digest: &str) -> anyhow::Result<Vec<u8>> {
         ensure!(valid_digest(digest), "invalid image digest");
-        Ok(self.root.join("images").join(format!("{digest}.efi")))
+        sqlx::query_scalar("SELECT content FROM ota_images WHERE sha256=$1")
+            .bind(digest)
+            .fetch_optional(self.database.pool())
+            .await?
+            .context("OTA image not found")
     }
 
     pub async fn images(&self) -> anyhow::Result<Vec<Image>> {
@@ -155,11 +159,14 @@ impl OtaStore {
             "invalid EFI image size"
         );
         let bytes = bytes.to_vec();
-        let root = self.root.clone();
+        let db = &self.database;
+
         let mut images = self.image_catalog.lock().await;
-        let image = tokio::task::spawn_blocking(move || write_image(&root, &bytes, version))
-            .await
-            .context("OTA image write task failed")??;
+        let validation_bytes = bytes.clone();
+        let image = tokio::task::spawn_blocking(move || validate_image(&validation_bytes, version))
+            .await??;
+        sqlx::query("INSERT INTO ota_images (sha256,metadata,content) VALUES ($1,$2,$3) ON CONFLICT (sha256) DO UPDATE SET metadata=excluded.metadata")
+                .bind(&image.sha256).bind(serde_json::to_value(&image)?).bind(bytes).execute(db.pool()).await?;
         images.insert(image.sha256.clone(), image.clone());
         Ok(image)
     }
@@ -178,17 +185,19 @@ impl OtaStore {
                 return Err(DeleteImageError::InUse);
             }
         }
-        let root = self.root.clone();
-        let digest = digest.to_owned();
-        let remove_digest = digest.clone();
-        let (result, still_valid) =
-            tokio::task::spawn_blocking(move || remove_image(&root, &remove_digest))
-                .await
-                .map_err(|_| DeleteImageError::Inconsistent)?;
-        if !still_valid {
-            images.remove(digest.as_str());
+        let db = &self.database;
+
+        let count = sqlx::query("DELETE FROM ota_images WHERE sha256=$1")
+            .bind(digest)
+            .execute(db.pool())
+            .await?
+            .rows_affected();
+        images.remove(digest);
+        if count == 0 {
+            Err(DeleteImageError::NotFound)
+        } else {
+            Ok(())
         }
-        result
     }
 
     pub async fn jobs(&self) -> Vec<Job> {
@@ -248,7 +257,7 @@ impl OtaStore {
         };
         let mut updated = jobs.clone();
         updated.insert(board_id, job.clone());
-        self.save(&updated)?;
+        self.save(&updated).await?;
         *jobs = updated;
         drop(observations);
         Ok(job)
@@ -273,8 +282,25 @@ impl OtaStore {
 
         let mut updated_observations = observations.clone();
         updated_observations.remove(board_id);
-        self.save_observations(&updated_observations)?;
-        self.save(&updated_jobs)?;
+        {
+            let db = &self.database;
+            let mut tx = db.begin().await?;
+            for (name, payload) in [
+                (
+                    "ota-observations",
+                    serde_json::to_value(&updated_observations)?,
+                ),
+                ("ota-jobs", serde_json::to_value(&updated_jobs)?),
+            ] {
+                sqlx::query("UPDATE server_records SET payload=$2,updated_at=now() WHERE name=$1")
+                    .bind(name)
+                    .bind(payload)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            write_job_audit(&mut tx, jobs.get(board_id), &result).await?;
+            tx.commit().await?;
+        }
         *observations = updated_observations;
         *jobs = updated_jobs;
         Ok(result)
@@ -324,7 +350,7 @@ impl OtaStore {
                     boot_epoch: boot_epoch.into(),
                 },
             );
-            self.save_observations(&updated)?;
+            self.save_observations(&updated).await?;
             *observations = updated;
         }
         let mut jobs = self.jobs.lock().await;
@@ -437,7 +463,7 @@ impl OtaStore {
             || job.next_delivery_at != current.next_delivery_at
             || job.waiting_for_device_change != current.waiting_for_device_change
         {
-            self.save(&updated)?;
+            self.save(&updated).await?;
             *jobs = updated;
         }
         Ok(decision)
@@ -480,7 +506,7 @@ impl OtaStore {
         if job.phase == phase {
             if job.error != error {
                 job.error = error;
-                self.save(&updated)?;
+                self.save(&updated).await?;
                 *jobs = updated;
             }
             return Ok(());
@@ -516,7 +542,7 @@ impl OtaStore {
                 job.next_delivery_at = None;
                 job.waiting_for_device_change = false;
             }
-            self.save(&updated)?;
+            self.save(&updated).await?;
             *jobs = updated;
         }
         Ok(())
@@ -586,63 +612,71 @@ impl OtaStore {
             }
         }
         let result = job.clone();
-        self.save(&updated)?;
+        self.save(&updated).await?;
         *jobs = updated;
         Ok(result)
     }
 
-    fn save(&self, jobs: &BTreeMap<String, Job>) -> anyhow::Result<()> {
-        atomic_write(&self.root.join("jobs.json"), &serde_json::to_vec(jobs)?)
+    async fn save(&self, jobs: &BTreeMap<String, Job>) -> anyhow::Result<()> {
+        let db = &self.database;
+
+        let mut tx = db.begin().await?;
+        let old: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM server_records WHERE name='ota-jobs' FOR UPDATE",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let old = old
+            .map(serde_json::from_value::<BTreeMap<String, Job>>)
+            .transpose()?
+            .unwrap_or_default();
+        for (key, job) in jobs {
+            write_job_audit(&mut tx, old.get(key), job).await?;
+        }
+        sqlx::query("INSERT INTO server_records(name,payload) VALUES ('ota-jobs',$1) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload,updated_at=now()").bind(serde_json::to_value(jobs)?).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
-    fn save_observations(
+    async fn save_observations(
         &self,
         observations: &BTreeMap<String, Observation>,
     ) -> anyhow::Result<()> {
-        atomic_write(
-            &self.root.join("devices.json"),
-            &serde_json::to_vec(observations)?,
-        )
+        let db = &self.database;
+
+        db.save_record("ota-observations", observations).await
     }
 }
 
-fn image_path(root: &Path, digest: &str) -> PathBuf {
-    root.join("images").join(format!("{digest}.efi"))
-}
-
-fn read_image(root: &Path, digest: &str) -> anyhow::Result<Image> {
-    ensure!(valid_digest(digest), "invalid image digest");
-    let bytes = fs::read(root.join("images").join(format!("{digest}.json")))?;
-    let image: Image = serde_json::from_slice(&bytes)?;
-    ensure!(
-        image.sha256 == digest && image_path(root, digest).is_file(),
-        "missing OTA image"
-    );
-    Ok(image)
-}
-
-fn read_images(root: &Path) -> anyhow::Result<Vec<Image>> {
-    let mut images = Vec::new();
-    for entry in fs::read_dir(root.join("images"))? {
-        let entry = entry?;
-        if let Some(name) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_suffix(".json"))
-        {
-            match read_image(root, name) {
-                Ok(image) => images.push(image),
-                Err(error) => {
-                    log::warn!("ignoring inconsistent OTA image metadata `{name}`: {error:#}")
-                }
-            }
-        }
+async fn write_job_audit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    old: Option<&Job>,
+    job: &Job,
+) -> anyhow::Result<()> {
+    let transition = old.is_none_or(|old| old.phase != job.phase || old.update_id != job.update_id);
+    let failed_delivery = old.is_some_and(|old| job.delivery_attempts > old.delivery_attempts);
+    if !transition && !failed_delivery {
+        return Ok(());
     }
-    images.sort_by(|a, b| a.sha256.cmp(&b.sha256));
-    Ok(images)
+    let action = if failed_delivery {
+        "ota.delivery_failed"
+    } else {
+        "ota.phase_changed"
+    };
+    let result = if failed_delivery || matches!(job.phase, Phase::Failed | Phase::RolledBack) {
+        "failed"
+    } else if job.phase.is_terminal() {
+        "success"
+    } else {
+        "accepted"
+    };
+    let id = uuid::Uuid::new_v4();
+    let details = serde_json::json!({"board_id":job.board_id,"update_id":job.update_id,"previous_phase":old.map(|old|old.phase),"phase":job.phase,"image_sha256":job.image.sha256,"delivery_attempts":job.delivery_attempts,"has_error":job.error.is_some()});
+    sqlx::query("INSERT INTO audit_events(id,request_id,finished_at,actor_name,actor_kind,source,action,summary,resource,target_id,result,duration_ms,details) VALUES ($1,$1,now(),'系统','system','system',$2,$3,'ota',$4,$5,0,$6)").bind(id).bind(action).bind(if failed_delivery{"OTA 镜像投递失败"}else{"OTA 任务状态变化"}).bind(&job.update_id).bind(result).bind(details).execute(&mut **tx).await?;
+    Ok(())
 }
 
-fn write_image(root: &Path, bytes: &[u8], version: Option<String>) -> anyhow::Result<Image> {
+fn validate_image(bytes: &[u8], version: Option<String>) -> anyhow::Result<Image> {
     if let Some(label) = &version {
         ensure!(
             label.len() <= 96 && label.bytes().all(|byte| byte.is_ascii_graphic()),
@@ -655,76 +689,21 @@ fn write_image(root: &Path, bytes: &[u8], version: Option<String>) -> anyhow::Re
         size: bytes.len() as u64,
         version,
     };
-    let path = image_path(root, &sha256);
-    if !path.exists() {
-        atomic_write(&path, bytes)?;
-    } else {
-        ensure!(
-            format!("{:x}", Sha256::digest(fs::read(&path)?)) == sha256,
-            "existing image digest mismatch"
-        );
-    }
-    atomic_write(
-        &root.join("images").join(format!("{sha256}.json")),
-        &serde_json::to_vec(&image)?,
-    )?;
     Ok(image)
-}
-
-fn remove_image(root: &Path, digest: &str) -> (Result<(), DeleteImageError>, bool) {
-    let result = remove_image_files(root, digest);
-    let still_valid = read_image(root, digest).is_ok();
-    (result, still_valid)
-}
-
-fn remove_image_files(root: &Path, digest: &str) -> Result<(), DeleteImageError> {
-    let directory = root.join("images");
-    let metadata = directory.join(format!("{digest}.json"));
-    let image = image_path(root, digest);
-    if !metadata.exists() && !image.exists() {
-        return Err(DeleteImageError::NotFound);
-    }
-    if metadata.is_file() {
-        fs::remove_file(&metadata)?;
-        fs::File::open(&directory)?.sync_all()?;
-    } else if metadata.exists() {
-        return Err(DeleteImageError::Inconsistent);
-    }
-    if image.is_file() {
-        fs::remove_file(&image)?;
-        fs::File::open(&directory)?.sync_all()?;
-    } else if image.exists() {
-        return Err(DeleteImageError::Inconsistent);
-    }
-    Ok(())
 }
 
 fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    let result = (|| -> anyhow::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        fs::File::open(path.parent().context("OTA path without parent")?)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    async fn test_store(path: &std::path::Path) -> OtaStore {
+        OtaStore::open(crate::test_support::database(path).await.unwrap())
+            .await
+            .unwrap()
+    }
     use httpboot_protocol::{LoaderOtaState, OtaOutcome, OtaSource};
 
     fn efi_image() -> Vec<u8> {
@@ -741,7 +720,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_phase_reports_are_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        let store = OtaStore::open(dir.path()).unwrap();
+        let store = test_store(dir.path()).await;
         let image = store
             .put_image(&efi_image(), Some("first".into()))
             .await
@@ -845,7 +824,7 @@ mod tests {
     #[tokio::test]
     async fn delivery_failures_are_persisted_and_bounded() {
         let dir = tempfile::tempdir().unwrap();
-        let store = OtaStore::open(dir.path()).unwrap();
+        let store = test_store(dir.path()).await;
         let image = store.put_image(&efi_image(), None).await.unwrap();
         let mac = "02:00:00:00:00:01".parse().unwrap();
         let job = store
@@ -877,7 +856,7 @@ mod tests {
             .await
             .unwrap();
         drop(store);
-        let store = OtaStore::open(dir.path()).unwrap();
+        let store = test_store(dir.path()).await;
         assert!(matches!(
             store
                 .decide("board-1", mac, Some(&idle), true, "epoch-1")
@@ -962,7 +941,7 @@ mod tests {
         assert_eq!(first.delivery_attempts, 1);
         drop(store);
 
-        let store = OtaStore::open(dir.path()).unwrap();
+        let store = test_store(dir.path()).await;
         for attempt in 2..=MAX_DELIVERY_ATTEMPTS {
             let updated = store
                 .record_delivery_failure(
@@ -1015,7 +994,7 @@ mod tests {
     #[tokio::test]
     async fn update_survives_restart_and_confirms_its_own_trial_while_board_is_busy() {
         let dir = tempfile::tempdir().unwrap();
-        let store = OtaStore::open(dir.path()).unwrap();
+        let store = test_store(dir.path()).await;
         let image = store
             .put_image(&efi_image(), Some("test".into()))
             .await
@@ -1031,15 +1010,17 @@ mod tests {
                 .await
                 .is_err()
         );
-        drop(store);
-        let job_path = dir.path().join("loader-ota/jobs.json");
         let mut legacy: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&job_path).unwrap()).unwrap();
+            store.database.record("ota-jobs").await.unwrap().unwrap();
         let old_job = legacy["board-1"].as_object_mut().unwrap();
         old_job.remove("next_delivery_at");
         old_job.remove("waiting_for_device_change");
-        std::fs::write(&job_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        let persisted_ota = LoaderOtaState {
+        store
+            .database
+            .save_record("ota-jobs", &legacy)
+            .await
+            .unwrap();
+        let legacy_ota = LoaderOtaState {
             active_sha256: "11".repeat(32),
             running_sha256: "11".repeat(32),
             pending_update_id: None,
@@ -1048,19 +1029,18 @@ mod tests {
             last_update_id: None,
             last_outcome: None,
         };
-        std::fs::write(
-            dir.path().join("loader-ota/devices.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "board-1": {
-                    "mac_address": mac,
-                    "state": persisted_ota,
-                    "boot_epoch": "epoch-1"
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let store = OtaStore::open(dir.path()).unwrap();
+        store
+            .database
+            .save_record(
+                "ota-observations",
+                &serde_json::json!({
+                    "board-1": { "mac_address": mac, "state": legacy_ota, "boot_epoch": "epoch-1" }
+                }),
+            )
+            .await
+            .unwrap();
+        drop(store);
+        let store = test_store(dir.path()).await;
         let mut state = LoaderOtaState {
             active_sha256: "11".repeat(32),
             running_sha256: "11".repeat(32),
@@ -1100,7 +1080,7 @@ mod tests {
             matches!(store.decide("board-1", mac, Some(&state), false, "epoch-1").await.unwrap(), Decision::Confirm(id) if id == job.update_id)
         );
         drop(store);
-        let store = OtaStore::open(dir.path()).unwrap();
+        let store = test_store(dir.path()).await;
         assert_eq!(store.job("board-1").await.unwrap().phase, Phase::Confirming);
         // The prior assignment can finish while a newer direct trial is already running.
         state.trial = true;
@@ -1132,7 +1112,7 @@ mod tests {
             Decision::Wait
         ));
         drop(store);
-        let store = OtaStore::open(dir.path()).unwrap();
+        let store = test_store(dir.path()).await;
         assert!(
             store
                 .queue("board-1".into(), mac, &candidate.sha256)
@@ -1144,7 +1124,7 @@ mod tests {
     #[tokio::test]
     async fn active_update_can_be_cancelled_and_replaced_after_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let store = OtaStore::open(dir.path()).unwrap();
+        let store = test_store(dir.path()).await;
         let image = store
             .put_image(&efi_image(), Some("first".into()))
             .await
@@ -1181,7 +1161,7 @@ mod tests {
         assert!(store.cancel("board-1", &job.update_id).await.is_err());
 
         drop(store);
-        let store = OtaStore::open(dir.path()).unwrap();
+        let store = test_store(dir.path()).await;
         assert_eq!(store.job("board-1").await.unwrap().phase, Phase::Cancelled);
         assert!(!store.observations.lock().await.contains_key("board-1"));
         let mut replacement = efi_image();
@@ -1201,7 +1181,7 @@ mod tests {
     #[tokio::test]
     async fn image_delete_rejects_active_assignment_and_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let store = OtaStore::open(dir.path()).unwrap();
+        let store = test_store(dir.path()).await;
         let image = store
             .put_image(&efi_image(), Some("delete-me".into()))
             .await
@@ -1212,13 +1192,8 @@ mod tests {
             .queue("board-1".into(), mac, &image.sha256)
             .await
             .unwrap();
-        let image_path = store.image_path(&image.sha256).unwrap();
-        let metadata_path = store
-            .root
-            .join("images")
-            .join(format!("{}.json", image.sha256));
-        assert!(image_path.is_file());
-        assert!(metadata_path.is_file());
+        let digest = image.sha256.clone();
+        assert!(store.image_bytes(&digest).await.is_ok());
 
         assert!(matches!(
             store.delete_image(&image.sha256).await,
@@ -1227,8 +1202,8 @@ mod tests {
         store.cancel("board-1", &job.update_id).await.unwrap();
         store.delete_image(&image.sha256).await.unwrap();
         assert!(store.images().await.unwrap().is_empty());
-        assert!(!image_path.exists());
-        assert!(!metadata_path.exists());
+        assert!(store.image_bytes(&digest).await.is_err());
+
         let retained = store.job("board-1").await.unwrap();
         assert_eq!(retained.image.sha256, image.sha256);
         assert_eq!(retained.image.size, image.size);
@@ -1242,52 +1217,18 @@ mod tests {
             .put_image(&efi_image(), Some("delete-me".into()))
             .await
             .unwrap();
-        fs::remove_file(&metadata_path).unwrap();
+
         store.delete_image(&image.sha256).await.unwrap();
-        assert!(!image_path.exists());
-        assert!(!metadata_path.exists());
+        assert!(store.image_bytes(&digest).await.is_err());
 
         drop(store);
-        let store = OtaStore::open(dir.path()).unwrap();
+        let store = test_store(dir.path()).await;
         assert!(store.images().await.unwrap().is_empty());
         let retained = store.job("board-1").await.unwrap();
         assert_eq!(retained.phase, Phase::Cancelled);
         assert_eq!(retained.image.sha256, image.sha256);
         assert_eq!(retained.image.size, image.size);
         assert_eq!(retained.image.version, image.version);
-        assert!(!image_path.exists());
-        assert!(!metadata_path.exists());
-    }
-
-    #[tokio::test]
-    async fn inconsistent_delete_evicts_the_cached_image_and_does_not_block_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = OtaStore::open(dir.path()).unwrap();
-        let image = store.put_image(&efi_image(), None).await.unwrap();
-        let image_path = store.image_path(&image.sha256).unwrap();
-        fs::remove_file(&image_path).unwrap();
-        fs::create_dir(&image_path).unwrap();
-
-        assert!(matches!(
-            store.delete_image(&image.sha256).await,
-            Err(DeleteImageError::Inconsistent)
-        ));
-        assert!(store.images().await.unwrap().is_empty());
-
-        drop(store);
-        let store = OtaStore::open(dir.path()).unwrap();
-        assert!(store.images().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn inconsistent_image_metadata_does_not_prevent_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = OtaStore::open(dir.path()).unwrap();
-        let image = store.put_image(&efi_image(), None).await.unwrap();
-        fs::remove_file(store.image_path(&image.sha256).unwrap()).unwrap();
-        drop(store);
-
-        let store = OtaStore::open(dir.path()).unwrap();
-        assert!(store.images().await.unwrap().is_empty());
+        assert!(store.image_bytes(&digest).await.is_err());
     }
 }

@@ -5,12 +5,15 @@ mod linux {
     use anyhow::Context;
     use futures_util::StreamExt;
     use notify::Watcher;
-    use std::{path::Path, time::Duration};
+    use std::{
+        os::unix::fs::MetadataExt,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
     use tokio::{io::unix::AsyncFd, task::JoinHandle};
 
     pub struct Monitors {
         tasks: Vec<JoinHandle<()>>,
-        _files: notify::RecommendedWatcher,
     }
     impl Drop for Monitors {
         fn drop(&mut self) {
@@ -19,80 +22,148 @@ mod linux {
             }
         }
     }
-    fn serial_watcher(
-        handler: impl notify::EventHandler,
-    ) -> notify::Result<notify::RecommendedWatcher> {
-        // Observe udev links themselves; following /dev/fd escapes into transient
-        // /proc descriptors and can fail while installing recursive watches.
-        notify::RecommendedWatcher::new(
-            handler,
-            notify::Config::default().with_follow_symlinks(false),
-        )
+    struct SerialWatcher {
+        files: notify::RecommendedWatcher,
+        changes: tokio::sync::mpsc::UnboundedReceiver<notify::Result<notify::Event>>,
+        root: PathBuf,
+        serial_dirs: [PathBuf; 3],
+        serial_identities: [Option<(u64, u64)>; 3],
     }
 
-    #[test]
-    fn serial_watch_does_not_traverse_directory_links() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), root.path().join("fd")).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher = serial_watcher(move |event| {
-            let _ = tx.send(event);
-        })
-        .unwrap();
-        watcher
-            .watch(root.path(), notify::RecursiveMode::Recursive)
-            .unwrap();
-        std::fs::create_dir(outside.path().join("unrelated")).unwrap();
-        std::fs::create_dir(root.path().join("serial")).unwrap();
-        loop {
-            let event = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
-            assert!(
-                !event.paths.iter().any(|p| p.ends_with("unrelated")),
-                "followed unrelated directory link: {event:?}"
-            );
-            if event.paths.iter().any(|p| p == &root.path().join("serial")) {
-                break;
+    impl SerialWatcher {
+        fn new(root: &Path) -> anyhow::Result<Self> {
+            let (tx, changes) = tokio::sync::mpsc::unbounded_channel();
+            let mut files = notify::RecommendedWatcher::new(
+                move |event: notify::Result<notify::Event>| {
+                    // Reading inventory can generate access notifications itself.
+                    // Queue only changes that can affect device identities.
+                    if event.as_ref().map_or(true, inventory_change) {
+                        let _ = tx.send(event);
+                    }
+                },
+                notify::Config::default().with_follow_symlinks(false),
+            )?;
+            // Never walk /dev/shm, /dev/pts or other unrelated subdirectories.
+            files
+                .watch(root, notify::RecursiveMode::NonRecursive)
+                .with_context(|| {
+                    format!("failed to watch serial device directory {}", root.display())
+                })?;
+            let serial = root.join("serial");
+            let mut watcher = Self {
+                files,
+                changes,
+                root: root.to_path_buf(),
+                serial_dirs: [serial.clone(), serial.join("by-id"), serial.join("by-path")],
+                serial_identities: [None; 3],
+            };
+            watcher.refresh_serial_dirs()?;
+            Ok(watcher)
+        }
+
+        fn refresh_serial_dirs(&mut self) -> anyhow::Result<()> {
+            for (path, watched) in self.serial_dirs.iter().zip(&mut self.serial_identities) {
+                let identity = match std::fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_dir() => Some((metadata.dev(), metadata.ino())),
+                    // Optional directories may disappear; never follow directory links.
+                    Ok(_) => None,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "failed to inspect serial identity directory {}",
+                                path.display()
+                            )
+                        });
+                    }
+                };
+                // Keep unchanged watches installed: rearming them can discard pending events.
+                if *watched == identity {
+                    continue;
+                }
+                if watched.take().is_some()
+                    && let Err(error) = self.files.unwatch(path)
+                    && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
+                {
+                    log::warn!("failed to remove serial directory watch: {error}");
+                }
+                if identity.is_some() {
+                    if let Err(error) = self.files.watch(path, notify::RecursiveMode::NonRecursive)
+                    {
+                        // Hot-unplug may remove a directory between metadata and watch.
+                        if matches!(error.kind, notify::ErrorKind::PathNotFound)
+                            || matches!(&error.kind, notify::ErrorKind::Io(error) if error.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            continue;
+                        }
+                        return Err(error).with_context(|| {
+                            format!(
+                                "failed to watch serial identity directory {}",
+                                path.display()
+                            )
+                        });
+                    }
+                    *watched = identity;
+                }
             }
+            Ok(())
+        }
+
+        async fn next(&mut self) -> Option<notify::Event> {
+            while let Some(change) = self.changes.recv().await {
+                match change {
+                    Ok(event) => {
+                        if event
+                            .paths
+                            .iter()
+                            .any(|path| self.serial_dirs.contains(path))
+                            && let Err(error) = self.refresh_serial_dirs()
+                        {
+                            log::warn!("serial directory watcher: {error:#}");
+                        }
+                        if event.paths.iter().any(|path| {
+                            path.starts_with(&self.serial_dirs[0])
+                                || (path.parent() == Some(self.root.as_path())
+                                    && path.file_name().is_some_and(|name| {
+                                        name.to_string_lossy().starts_with("tty")
+                                    }))
+                        }) {
+                            return Some(event);
+                        }
+                    }
+                    Err(error) => log::warn!("serial device watcher: {error}"),
+                }
+            }
+            None
         }
     }
 
+    fn inventory_change(event: &notify::Event) -> bool {
+        matches!(
+            event.kind,
+            notify::EventKind::Create(_)
+                | notify::EventKind::Remove(_)
+                | notify::EventKind::Modify(
+                    notify::event::ModifyKind::Name(_) | notify::event::ModifyKind::Metadata(_)
+                )
+        )
+    }
+
     pub fn start(state: &AppState) -> anyhow::Result<Monitors> {
-        let events = state.admin_events.clone();
-        let mut files = serial_watcher(move |event: notify::Result<notify::Event>| match event {
-            Ok(event)
-                if matches!(
-                    event.kind,
-                    notify::EventKind::Create(_)
-                        | notify::EventKind::Remove(_)
-                        | notify::EventKind::Modify(
-                            notify::event::ModifyKind::Name(_)
-                                | notify::event::ModifyKind::Metadata(_)
-                        )
-                ) && event.paths.iter().any(|path| {
-                    path.starts_with("/dev/serial")
-                        || path
-                            .file_name()
-                            .is_some_and(|name| name.to_string_lossy().starts_with("tty"))
-                }) =>
-            {
-                events.invalidate(&["serial"])
-            }
-            Err(error) => log::warn!("serial device watcher: {error}"),
-            _ => {}
-        })?;
-        // udev creates by-path/by-id links after the tty node. Observe that
-        // second step too; otherwise serials without an SN stay unresolved.
-        files
-            .watch(Path::new("/dev"), notify::RecursiveMode::Recursive)
-            .context("failed to watch /dev recursively")?;
-        let mut tasks = vec![];
-        let events = state.admin_events.clone();
+        let mut serial = SerialWatcher::new(Path::new("/dev"))?;
         let mut socket = netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_ROUTE)?;
         // RTMGRP_LINK | RTMGRP_IPV4_IFADDR: inventory and IPv4 configuration.
         socket.bind(&netlink_sys::SocketAddr::new(0, 1 | 0x10))?;
         socket.set_non_blocking(true)?;
         let socket = AsyncFd::new(socket)?;
+        let mut child = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+        let events = state.admin_events.clone();
+        let mut tasks = vec![tokio::spawn(async move {
+            while serial.next().await.is_some() {
+                events.invalidate(&["serial"]);
+            }
+        })];
+        let events = state.admin_events.clone();
         tasks.push(tokio::spawn(async move {
             loop {
                 let Ok(mut ready) = socket.readable().await else {
@@ -110,7 +181,6 @@ mod linux {
             }
         }));
         let events = state.admin_events.clone();
-        let mut child = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
         tasks.push(tokio::spawn(async move {
             while child.recv().await.is_some() {
                 events.invalidate(&["virtual"]);
@@ -126,10 +196,7 @@ mod linux {
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         }));
-        Ok(Monitors {
-            tasks,
-            _files: files,
-        })
+        Ok(Monitors { tasks })
     }
     async fn systemd(events: AdminEvents) -> anyhow::Result<()> {
         let connection = zbus::Connection::system().await?;
@@ -154,6 +221,166 @@ mod linux {
             events.invalidate(&["tftp_status"]);
         }
         Ok(())
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+
+        async fn event_for(watcher: &mut SerialWatcher, path: &Path) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let event = watcher.next().await.expect("serial watcher stopped");
+                    if event.paths.iter().any(|changed| changed == path) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "serial change for {} was not observed: {error}",
+                    path.display()
+                )
+            });
+        }
+
+        async fn raw_event_for(watcher: &mut SerialWatcher, path: &Path, excluded: &[PathBuf]) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let event = watcher.changes.recv().await.unwrap().unwrap();
+                    assert!(
+                        !event
+                            .paths
+                            .iter()
+                            .any(|changed| excluded.iter().any(|path| changed.starts_with(path))),
+                        "observed unrelated directory: {event:?}"
+                    );
+                    if event.paths.iter().any(|changed| changed == path) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn unrelated_private_directories_and_directory_links_are_not_traversed() {
+            let root = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            symlink(outside.path(), root.path().join("fd")).unwrap();
+            let cache = root.path().join("shm/unrelated-cache");
+            fs::create_dir_all(&cache).unwrap();
+            fs::set_permissions(&cache, fs::Permissions::from_mode(0o000)).unwrap();
+            let result = SerialWatcher::new(root.path());
+            // Restore fixture permissions even when initialization regresses.
+            fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut watcher = result.unwrap();
+            let unrelated = root.path().join("shm/unrelated");
+            fs::create_dir(&unrelated).unwrap();
+            fs::create_dir(outside.path().join("unrelated")).unwrap();
+            let tty = root.path().join("ttyUSB0");
+            fs::write(&tty, []).unwrap();
+            // Inspect raw events too, so this also catches traversal when tests
+            // run as root and Unix permission checks would not reject it.
+            raw_event_for(
+                &mut watcher,
+                &tty,
+                &[unrelated, outside.path().to_path_buf()],
+            )
+            .await;
+            fs::remove_file(&tty).unwrap();
+            event_for(&mut watcher, &tty).await;
+        }
+
+        #[tokio::test]
+        async fn existing_udev_aliases_report_creation_rename_and_removal() {
+            let root = tempfile::tempdir().unwrap();
+            for directory in ["serial/by-id", "serial/by-path"] {
+                fs::create_dir_all(root.path().join(directory)).unwrap();
+            }
+            let mut watcher = SerialWatcher::new(root.path()).unwrap();
+            for directory in ["serial/by-id", "serial/by-path"] {
+                let alias = root.path().join(directory).join("adapter");
+                symlink(root.path().join("ttyUSB0"), &alias).unwrap();
+                event_for(&mut watcher, &alias).await;
+                let renamed = alias.with_file_name("renamed");
+                fs::rename(&alias, &renamed).unwrap();
+                event_for(&mut watcher, &renamed).await;
+                fs::remove_file(&renamed).unwrap();
+                event_for(&mut watcher, &renamed).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn refreshing_unchanged_directories_preserves_pending_alias_changes() {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("serial/by-id");
+            fs::create_dir_all(&directory).unwrap();
+            let mut watcher = SerialWatcher::new(root.path()).unwrap();
+            for index in 0..32 {
+                let alias = directory.join(format!("adapter-{index}"));
+                symlink(root.path().join("ttyUSB0"), &alias).unwrap();
+                watcher.refresh_serial_dirs().unwrap();
+                event_for(&mut watcher, &alias).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn lazily_created_and_replaced_udev_directories_remain_watched() {
+            let root = tempfile::tempdir().unwrap();
+            let mut watcher = SerialWatcher::new(root.path()).unwrap();
+            let serial = root.path().join("serial");
+            for _ in 0..2 {
+                // Create the full hierarchy before consuming the parent event:
+                // reconciliation must pick up children created in the same burst.
+                fs::create_dir_all(serial.join("by-id")).unwrap();
+                fs::create_dir_all(serial.join("by-path")).unwrap();
+                event_for(&mut watcher, &serial).await;
+                for directory in ["by-id", "by-path"] {
+                    let alias = serial.join(directory).join("adapter");
+                    symlink(root.path().join("ttyUSB0"), &alias).unwrap();
+                    event_for(&mut watcher, &alias).await;
+                }
+                fs::remove_dir_all(&serial).unwrap();
+                event_for(&mut watcher, &serial).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn directory_links_inside_serial_are_not_followed() {
+            let root = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            fs::create_dir(root.path().join("serial")).unwrap();
+            symlink(outside.path(), root.path().join("serial/by-id")).unwrap();
+            let mut watcher = SerialWatcher::new(root.path()).unwrap();
+            fs::create_dir(outside.path().join("unrelated")).unwrap();
+            let tty = root.path().join("ttyUSB0");
+            fs::write(&tty, []).unwrap();
+            raw_event_for(
+                &mut watcher,
+                &tty,
+                &[root.path().join("serial/by-id/unrelated")],
+            )
+            .await;
+        }
+
+        #[test]
+        fn missing_device_root_is_still_an_initialization_error() {
+            let root = tempfile::tempdir().unwrap();
+            let error = SerialWatcher::new(&root.path().join("missing"))
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("failed to watch serial device directory")
+            );
+        }
     }
 }
 #[cfg(target_os = "linux")]

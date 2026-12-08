@@ -24,6 +24,7 @@ name = "cargo-osrun"
 path = "src/bin/cargo-osrun.rs"
 
 [dependencies]
+uuid = { version = "1", features = ["v4"] }
 anyhow = { workspace = true, features = ["backtrace"] }
 async-trait = "0.1"
 byte-unit = "5.1"
@@ -75,7 +76,12 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 tokio-serial = "5.4"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 trybuild = "1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# PTY and signal fixtures verify terminal restoration in isolated subprocesses.
+rustix = { version = "1", features = ["pty", "termios", "process"] }

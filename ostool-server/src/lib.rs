@@ -4,33 +4,46 @@ pub mod admin_events;
 pub mod admin_monitor;
 pub mod admin_power;
 pub mod api;
+pub mod audit;
 pub mod board_pool;
-pub mod board_store;
 pub mod config;
+pub mod dashboard;
 pub mod device;
-pub mod dtb_store;
+pub mod device_network;
+pub mod device_security;
+pub mod environment;
 pub mod http_boot;
 pub mod loader;
 pub mod network_test;
 pub mod ota;
+pub mod persistence;
 pub mod power;
+pub(crate) mod power_session;
 pub mod process;
+pub mod security;
 pub mod serial;
 pub mod session;
 pub mod state;
+pub mod static_assets;
 pub mod tftp;
+pub mod uploads;
 pub mod virtual_lab;
 pub mod virtual_qemu;
-pub mod web;
 
 pub use api::router::build_router;
 pub use config::{
-    AxloaderSerialFlowControl, AxloaderSerialParameters, AxloaderSerialParity,
+    AuthConfig, AxloaderSerialFlowControl, AxloaderSerialParameters, AxloaderSerialParity,
     AxloaderSerialStopBits, BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig,
-    CustomPowerManagement, LoaderNetworkConfig, PowerManagementConfig, PxeProfile, SerialConfig,
-    SerialPortKey, SerialPortKeyKind, ServerConfig, SystemTftpdHpaConfig, TftpConfig,
-    TftpNetworkConfig, UbootNetworkMode, UbootProfile, UefiHttpProfile, UploadLimitsConfig,
-    VirtualQemuConfig, ZhongshengRelayPowerManagement,
+    CustomPowerManagement, DatabaseConfig, LoaderNetworkConfig, PowerManagementConfig, PxeProfile,
+    RelayControl, SerialConfig, SerialPortKey, SerialPortKeyKind, ServerConfig,
+    SystemTftpdHpaConfig, TftpConfig, TftpNetworkConfig, UbootNetworkMode, UbootProfile,
+    UefiHttpProfile, UploadLimitsConfig, VirtualQemuConfig, ZhongshengRelayPowerManagement,
 };
-pub use dtb_store::{DtbFile, DtbStore};
+pub use persistence::{BoardStore, DtbFile, DtbStore};
 pub use state::{AppState, BoardLeaseState, build_app_state};
+
+#[cfg(test)]
+extern crate self as ostool_server;
+#[cfg(test)]
+#[path = "../tests/support/database.rs"]
+pub(crate) mod test_support;

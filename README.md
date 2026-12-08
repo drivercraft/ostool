@@ -17,8 +17,10 @@
 
 axloader 网络控制（唯一 v7 协议、串口自动绑定、反向 OTA）、持久 MAC 绑定、Web 管理、内建 QEMU 虚拟板和本地真实 FAT 磁盘验证设计见 [docs/axloader-network-control.md](docs/axloader-network-control.md)，完整接口契约见 [docs/api.md](docs/api.md)。
 
-管理后台位于 `/admin/`，使用 React + shadcn/ui。新建开发板时可先选择电源模块并手动上电，再从实时发现列表选择或手工填写 MAC；保存后完成绑定。全部管理页面采用 SSE 推送更新，断线重连保留页面与编辑草稿。详见 [管理界面与事件协议](docs/admin-ui.md)。
+本地版仅提供 `/admin/` 管理控制台，访问 `/` 跳转到 `/admin/overview`；公网版提供前台网站 `/` 和管理后台 `/qcl/`。管理界面使用 React + shadcn/ui。新建开发板时可先选择电源模块并手动上电，再从实时发现列表选择或手工填写 MAC；保存后完成绑定。全部管理页面采用 SSE 推送更新，断线重连保留页面与编辑草稿。详见 [管理界面与事件协议](docs/admin-ui.md)。
 不兼容的板卡 TOML 会在启动时移入板卡目录下的 `quarantine/`，保留原文件和原因，其余有效板卡继续加载。
+
+中盛继电器支持默认电源通断和可选电源按键模式（按压 50–1000 ms，默认 200 ms）。按键无真实电源反馈，实际状态为 unknown；200 ms 仅在当前 SE3588 Linux 验证。配置、操作限制及回滚注意事项见 [服务器文档](ostool-server/README.md#relay-switch-and-power-button-modes)。
 
 **ostool** 是一个专为操作系统开发而设计的 Rust 工具集，旨在为 OS 开发者提供便捷的构建、配置和启动环境。它特别适合嵌入式系统开发，支持通过 Qemu 虚拟机和 U-Boot 引导程序进行系统测试和调试。
 
@@ -160,6 +162,12 @@ ostool board run --package paging-test --bin basic
 > 交互退出：在串口终端（如 `ostool run uboot`）中，按下 `Ctrl+A` 后再按 `x`，工具会检测到该序列并优雅退出，不会将按键发送到目标设备。
 
 Unix 交互终端按原始字节转发客户机输入输出，不主动开启鼠标捕获。鼠标模式由客户机应用控制；光标位置回复和括号粘贴序列完整透传。普通 shell 可使用宿主终端的鼠标选择与粘贴。串口退出前缀启用时，连续输入两次 `Ctrl+A` 可发送一个字面 `Ctrl+A`。
+
+`ostool board connect` 要求标准输入和标准输出均为 TTY；管道或重定向会在申请开发板前报错。自动化请使用 `ostool board run`。
+
+串口粘贴出现丢字时，可使用 `ostool board connect -b <BOARD_TYPE> --input-delay-ms 5`，为键盘输入的每个字节设置至少 5 毫秒的发送间隔。取值为 0–1000，默认 0（不节流）；待发送输入最多缓冲 64 KiB，超限时明确报错并断开；串口输出和自动化命令不受此选项影响。退出时会丢弃尚未发送的键盘输入。该选项降低突发输入速率，但不提供回显校验或丢字重传。
+
+Unix 交互终端在正常退出、错误、任务取消或 panic 展开时恢复进入前的终端属性；CLI 统一处理 SIGTERM、SIGHUP 和 SIGINT，中断命令时会恢复终端；`board connect` 随后尝试释放会话，清理最多等待 5 秒，再次发送信号可提前结束清理。终端库本身不注册信号处理器，库调用方负责取消和清理。raw 模式中的键盘 `Ctrl+C` 仍发送到开发板；退出连接使用 `Ctrl+A` 后按 `x`。
 
 串口会话通过有界通道隔离串口与 WebSocket 的收发。单条二进制或解码后的 `tx` 命令上限为 256 KiB；队列满时会话明确失败，不静默丢字节。详见 [服务器串口传输说明](ostool-server/README.md#serial-transport)。
 

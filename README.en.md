@@ -17,8 +17,10 @@
 
 See [docs/axloader-network-control.md](docs/axloader-network-control.md) for axloader network control (the v7-only protocol, serial auto-binding, and reverse OTA), persistent MAC binding, web administration, built-in QEMU virtual boards, and local validation with a real FAT disk image. The complete API contract is documented in [docs/api.md](docs/api.md).
 
-The management console at `/admin/` uses React + shadcn/ui. In the new-board form, choose a power module and power it on before selecting a discovered MAC or entering one manually; saving completes the binding. All management pages receive SSE updates and preserve displayed data and drafts across reconnects. See [Admin UI and event protocol](docs/admin-ui.md).
+The local edition only serves the console at `/admin/`, with `/` redirecting to `/admin/overview`; the public edition serves its website at `/` and console at `/qcl/`. The management UI uses React + shadcn/ui. In the new-board form, choose a power module and power it on before selecting a discovered MAC or entering one manually; saving completes the binding. All management pages receive SSE updates and preserve displayed data and drafts across reconnects. See [Admin UI and event protocol](docs/admin-ui.md).
 At startup, incompatible board TOML files move into `quarantine/` under the board directory with their original contents and diagnostic metadata; valid boards continue to load.
+
+Zhongsheng relays support default power switching and optional power button mode (50–1000 ms presses, 200 ms by default). Button mode has no physical power feedback; actual power is unknown. The 200 ms setting was validated only on the current SE3588 Linux setup. See [server documentation](ostool-server/README.md#relay-switch-and-power-button-modes) for configuration, operational limits, and rollback precautions.
 
 **ostool** is a Rust toolset designed specifically for operating system development, aiming to provide OS developers with convenient build, configuration, and startup environments. It's particularly suitable for embedded system development, supporting system testing and debugging through Qemu virtual machines and U-Boot bootloader.
 
@@ -160,6 +162,12 @@ ostool board run --package paging-test --bin basic
 > Exit shortcut: In the serial terminal (e.g., `ostool run uboot`), press `Ctrl+A` then `x` to quit; the tool captures this sequence and exits gracefully instead of sending it to the target device.
 
 Unix interactive terminals forward input and output as raw bytes and do not enable mouse capture themselves. Guest applications control mouse modes; cursor reports and bracketed paste sequences are forwarded intact. Ordinary shells retain the host terminal’s mouse selection and paste behavior. When the serial exit prefix is enabled, press `Ctrl+A` twice to send one literal `Ctrl+A`.
+
+`ostool board connect` requires both stdin and stdout to be TTYs; pipes or redirection fail before a board is allocated. Use `ostool board run` for automation.
+
+If serial paste loses characters, try `ostool board connect -b <BOARD_TYPE> --input-delay-ms 5` to leave at least 5 milliseconds between keyboard bytes. The range is 0–1000, with a default of 0 (no pacing). Pending input is limited to 64 KiB; exceeding it reports an error and disconnects. Serial output and programmatic commands are unaffected. Pending keyboard input is discarded on exit. This option reduces input bursts; it does not verify echoes or retransmit lost bytes.
+
+Unix interactive terminals restore their previous terminal attributes on normal exit, errors, task cancellation, or panic unwinding. The CLI handles SIGTERM, SIGHUP, and SIGINT and restores the terminal when cancelling a command. `board connect` then attempts to release the session, allowing up to 5 seconds for cleanup; another signal stops cleanup early. The terminal library installs no signal handlers; library callers own cancellation and cleanup. Keyboard `Ctrl+C` in raw mode is still forwarded to the board; use `Ctrl+A` then `x` to disconnect.
 
 Serial sessions isolate serial and WebSocket I/O with bounded channels. Each binary or decoded `tx` command is limited to 256 KiB; queue overflow fails the session instead of silently dropping bytes. See [server serial transport](ostool-server/README.md#serial-transport).
 

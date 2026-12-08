@@ -45,10 +45,30 @@ impl SessionLifecycleState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionStopReason {
     ApiDelete,
+    AdminRelease,
+    RentalRevoked,
+    AuthorizationUnavailable,
+    ServerShutdown,
     SerialClosed,
     BootFailed,
     Expired,
     Dropped,
+}
+
+impl SessionStopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiDelete => "client_released",
+            Self::AdminRelease => "admin_released",
+            Self::SerialClosed => "serial_closed",
+            Self::BootFailed => "boot_failed",
+            Self::Expired => "lease_expired",
+            Self::Dropped => "session_dropped",
+            Self::RentalRevoked => "rental_revoked",
+            Self::AuthorizationUnavailable => "authorization_unavailable",
+            Self::ServerShutdown => "server_shutdown",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -101,7 +121,16 @@ impl Session {
 
 #[derive(Debug)]
 pub struct SessionState {
+    pub(crate) power_actions: Arc<crate::power_session::SessionPower>,
+    pub uboot: crate::serial::uboot::UbootSession,
+    pub shell_commands: RwLock<std::collections::BTreeMap<uuid::Uuid, String>>,
+    pub(crate) upload_gate: Arc<Mutex<()>>,
+    pub(crate) file_gate: Mutex<()>,
+    pub(crate) downloads: Arc<tokio::sync::Semaphore>,
+    pub(crate) rental_deadline: RwLock<Option<chrono::DateTime<chrono::Utc>>>,
     pub serial_runtime: Arc<crate::serial::runtime::SessionSerialRuntime>,
+    pub(crate) release_gate: Mutex<()>,
+    pub(crate) force_end: watch::Sender<bool>,
     boot_generation: watch::Sender<u64>,
     info: RwLock<Session>,
     board: BoardConfig,
@@ -170,7 +199,16 @@ impl SessionState {
     ) -> Arc<Self> {
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         Arc::new(Self {
+            power_actions: Arc::default(),
+            uboot: Default::default(),
+            shell_commands: Default::default(),
+            upload_gate: Arc::new(Mutex::new(())),
+            file_gate: Mutex::new(()),
+            downloads: Arc::new(tokio::sync::Semaphore::new(2)),
+            rental_deadline: RwLock::new(None),
             serial_runtime: Arc::default(),
+            release_gate: Mutex::new(()),
+            force_end: watch::channel(false).0,
             boot_generation: watch::channel(0).0,
             info: RwLock::new(Session::new_with_id(
                 session_id,
@@ -214,9 +252,18 @@ impl SessionState {
         info
     }
 
+    pub async fn bind_rental_deadline(&self, deadline: chrono::DateTime<chrono::Utc>) {
+        *self.rental_deadline.write().await = Some(deadline);
+        let mut info = self.info.write().await;
+        info.expires_at = info.expires_at.min(deadline);
+    }
+
     pub async fn heartbeat(&self) -> Session {
         let mut info = self.info.write().await;
         info.touch();
+        if let Some(deadline) = *self.rental_deadline.read().await {
+            info.expires_at = info.expires_at.min(deadline);
+        }
         info.serial_connected = self.serial_connected.load(Ordering::Acquire);
         info.state = self.lifecycle_state();
         info.serial_runtime = self.serial_runtime.snapshot();
@@ -265,7 +312,7 @@ impl SessionState {
     }
 
     pub fn signal_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
     }
 
     pub fn try_set_serial_connected(&self) -> bool {
@@ -453,6 +500,8 @@ mod tests {
 
     fn sample_board() -> BoardConfig {
         BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "demo".into(),
             board_type: "demo".into(),
             tags: vec![],

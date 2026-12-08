@@ -6,6 +6,7 @@ use crate::config::BoardConfig;
 pub enum BoardAllocationStatus {
     BoardTypeNotFound,
     NoAvailableBoard,
+    DatabaseUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub enum BoardAllocationWithIdStatus {
         actual_board_type: String,
     },
     NoAvailableBoard,
+    DatabaseUnavailable,
 }
 
 pub fn allocate_board(
@@ -33,6 +35,9 @@ pub fn allocate_board(
             }
             BoardAllocationWithIdStatus::NoAvailableBoard => {
                 BoardAllocationStatus::NoAvailableBoard
+            }
+            BoardAllocationWithIdStatus::DatabaseUnavailable => {
+                BoardAllocationStatus::DatabaseUnavailable
             }
             BoardAllocationWithIdStatus::BoardNotFound
             | BoardAllocationWithIdStatus::BoardTypeMismatch { .. } => {
@@ -122,6 +127,8 @@ mod tests {
 
     fn board(id: &str, board_type: &str) -> BoardConfig {
         BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: id.to_string(),
             board_type: board_type.to_string(),
             tags: Vec::new(),

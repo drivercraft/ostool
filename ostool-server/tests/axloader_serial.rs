@@ -10,6 +10,9 @@ use axum::{
 use futures_util::StreamExt;
 use httpboot_protocol::*;
 use ostool_serial::{PortLocator, SerialManager};
+#[path = "support/database.rs"]
+mod test_database;
+use test_database::build_test_app_state as build_app_state;
 #[path = "common/serial.rs"]
 mod serial_fixture;
 use ostool_server::{session::SessionBootCommand, tftp::service::build_tftp_manager, *};
@@ -237,8 +240,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
     let config_path = dir.path().join("server.toml");
     let mut config = ServerConfig::default_for_path(&config_path);
     config.data_dir = dir.path().join("data");
-    config.board_dir = dir.path().join("boards");
-    config.dtb_dir = dir.path().join("dtbs");
+
     config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
         dir.path().join("files"),
     ));
@@ -251,6 +253,8 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
     .unwrap();
     state.serial_manager = SerialManager::new(backend);
     let board = BoardConfig {
+        allow_instant_use: false,
+        reset_command: None,
         id: "auto".into(),
         board_type: "uefi".into(),
         tags: vec![],
@@ -275,11 +279,14 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
     board.validate().unwrap();
     state.boards.write().await.insert(board.id.clone(), board);
     let relay = BoardConfig {
+        allow_instant_use: false,
+        reset_command: None,
         id: "relay".into(),
         board_type: "relay".into(),
         tags: vec![],
         serial: None,
         power_management: PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
+            control: Default::default(),
             key: SerialPortKey {
                 kind: SerialPortKeyKind::UsbPath,
                 value: relay_path.clone(),
@@ -295,7 +302,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
     state.refresh_serial_exclusions().await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = listener.local_addr().unwrap();
-    let app = build_router(state.clone());
+    let app = test_database::authenticated_router(&state).await.unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let device = Arc::new(Mutex::new(Device {
         status: LoaderDeviceStatus {
@@ -328,8 +335,12 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
         .route("/api/v1/boot/jobs/{id}/start", post(start))
         .with_state(device.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let device_port = listener.local_addr().unwrap().port();
+    let device_address = listener.local_addr().unwrap();
+    let device_port = device_address.port();
     let http = tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+    let _tls = test_database::provision_tls_proxy(&state, "auto", device_address)
+        .await
+        .unwrap();
     let created = state
         .create_session_with_board_id("uefi", "auto", &[], None)
         .await
@@ -854,7 +865,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
     let error_message = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match ws.next().await.unwrap().unwrap() {
-                Message::Text(text) if text.contains("device-specific handoff refusal") => {
+                Message::Text(text) if text.contains("设备连接失败，请联系管理员") => {
                     break text;
                 }
                 Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
@@ -865,7 +876,10 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
     })
     .await
     .unwrap();
-    assert!(error_message.contains("future_upload_rejection"));
+    let public_error: serde_json::Value = serde_json::from_str(&error_message).unwrap();
+    assert_eq!(public_error["type"], "error");
+    assert!(!error_message.contains("device-specific handoff refusal"));
+    assert!(!error_message.contains("future_upload_rejection"));
     assert!(matches!(
         session.loader_status().await.unwrap().status,
         Some(LoaderStatusPhase::Failed { code, message })

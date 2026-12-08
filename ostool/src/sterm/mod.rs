@@ -3,8 +3,8 @@
 //! Press `Ctrl+A` followed by `x` to exit when the exit sequence is enabled.
 
 use std::{
+    collections::VecDeque,
     io::{self, IsTerminal, Write},
-    process::Command,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -14,13 +14,10 @@ use std::{
 
 use anyhow::anyhow;
 #[cfg(not(unix))]
-use crossterm::event::{EnableMouseCapture, Event, EventStream, KeyEventKind};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyEventKind};
 use crossterm::{
-    event::{
-        DisableMouseCapture, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind,
-    },
-    terminal::{disable_raw_mode, enable_raw_mode},
+    event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    terminal::{disable_raw_mode, enable_raw_mode, is_raw_mode_enabled},
 };
 #[cfg(not(unix))]
 use futures::StreamExt;
@@ -60,6 +57,7 @@ impl Default for TerminalConfig {
 }
 
 pub struct AsyncTerminal {
+    input_delay: Duration,
     config: TerminalConfig,
     key_processor: KeyProcessor,
 }
@@ -157,9 +155,16 @@ impl AsyncTerminal {
     pub fn new(config: TerminalConfig) -> Self {
         let key_processor = KeyProcessor::new(config.intercept_exit_sequence);
         Self {
+            input_delay: Duration::ZERO,
             config,
             key_processor,
         }
+    }
+
+    /// Pace keyboard bytes without delaying output or programmatic terminal commands.
+    pub fn with_input_delay(mut self, delay: Duration) -> Self {
+        self.input_delay = delay;
+        self
     }
 
     pub async fn run<F>(
@@ -261,8 +266,11 @@ impl AsyncTerminal {
         #[cfg(not(unix))]
         let mut events = interactive_input_enabled.then(Input::new);
 
+        // Restore attributes on errors, cancellation and panic unwinding.
+        let mode = interactive_input_enabled
+            .then(TerminalModeGuard::enter)
+            .transpose()?;
         if interactive_input_enabled {
-            enable_raw_mode().ok();
             #[cfg(not(unix))]
             if let Err(e) = crossterm::execute!(io::stdout(), EnableMouseCapture) {
                 debug!("EnableMouseCapture failed: {e}");
@@ -272,6 +280,7 @@ impl AsyncTerminal {
         }
 
         let handle = TerminalHandle::new(outbound_tx);
+        let _stop_on_drop = StopOnDrop(handle.clone());
         if let Some(timeout) = self.config.timeout {
             handle.timeout_after(timeout);
         }
@@ -279,13 +288,11 @@ impl AsyncTerminal {
         let result = self
             .run_loop(&handle, inbound_rx, &mut events, output, on_chunk)
             .await;
+        handle.stop();
         drop(events);
+        drop(mode);
 
         if interactive_input_enabled {
-            if let Err(e) = crossterm::execute!(io::stdout(), DisableMouseCapture) {
-                debug!("DisableMouseCapture failed: {e}");
-            }
-            restore_terminal_mode();
             println!();
             eprintln!("✓ 已退出串口终端模式");
         }
@@ -313,6 +320,7 @@ impl AsyncTerminal {
         W: Write,
         F: FnMut(&TerminalHandle, &[u8]) + Send,
     {
+        let mut input = PacedInput::new(self.input_delay);
         while handle.is_running() {
             let mut wake_rx = handle.subscribe();
             let mut stop_deadline = Box::pin(async {
@@ -352,7 +360,7 @@ impl AsyncTerminal {
                         Some(Ok(bytes)) => {
                             let (bytes, exit) = self.key_processor.process_bytes(&bytes);
                             if !bytes.is_empty() {
-                                handle.send(bytes)?;
+                                input.send_or_queue(handle, bytes)?;
                             }
                             if exit {
                                 eprintln!("\r\nExit by: Ctrl+A+x");
@@ -363,7 +371,7 @@ impl AsyncTerminal {
                         Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
                             match self.key_processor.process_key(key)? {
                                 TerminalAction::SendBytes(bytes) => {
-                                    handle.send(bytes)?;
+                                    input.send_or_queue(handle, bytes)?;
                                 }
                                 TerminalAction::ExitRequested => {
                                     eprintln!("\r\nExit by: Ctrl+A+x");
@@ -389,6 +397,9 @@ impl AsyncTerminal {
                         None => break,
                     }
                 }
+                _ = sleep_until(input.next_send), if !input.bytes.is_empty() => {
+                    input.send_next(handle)?;
+                }
                 _ = &mut stop_deadline => {
                     handle.stop();
                 }
@@ -405,6 +416,80 @@ impl AsyncTerminal {
         }
 
         Ok(())
+    }
+}
+
+// Bound pasted input without suspending keyboard reads (including the exit key).
+const MAX_PENDING_INPUT: usize = 64 * 1024;
+struct PacedInput {
+    bytes: VecDeque<u8>,
+    delay: Duration,
+    next_send: Instant,
+}
+
+impl PacedInput {
+    fn new(delay: Duration) -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            delay,
+            next_send: Instant::now(),
+        }
+    }
+
+    fn send_or_queue(&mut self, handle: &TerminalHandle, bytes: Vec<u8>) -> io::Result<()> {
+        if self.delay.is_zero() {
+            handle.send(bytes)
+        } else if bytes.len() > MAX_PENDING_INPUT - self.bytes.len() {
+            Err(io::Error::other(
+                "keyboard input buffer exceeds 64 KiB; paste smaller chunks or reduce --input-delay-ms",
+            ))
+        } else {
+            self.bytes.extend(bytes);
+            Ok(())
+        }
+    }
+
+    fn send_next(&mut self, handle: &TerminalHandle) -> io::Result<()> {
+        if let Some(byte) = self.bytes.pop_front() {
+            handle.send(vec![byte])?;
+            // Schedule from the actual send time, avoiding catch-up bursts.
+            self.next_send = Instant::now() + self.delay;
+        }
+        Ok(())
+    }
+}
+
+// Cancellation drops the loop before its normal return path. Stop delayed
+// programmatic sends too, so they cannot write after the caller has cancelled.
+struct StopOnDrop(TerminalHandle);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+struct TerminalModeGuard {
+    restore: bool,
+}
+
+impl TerminalModeGuard {
+    fn enter() -> io::Result<Self> {
+        let restore = !is_raw_mode_enabled()?;
+        if restore {
+            enable_raw_mode()?;
+        }
+        Ok(Self { restore })
+    }
+}
+
+impl Drop for TerminalModeGuard {
+    fn drop(&mut self) {
+        #[cfg(not(unix))]
+        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
+        if self.restore {
+            restore_terminal_mode();
+        }
     }
 }
 
@@ -949,7 +1034,6 @@ fn handle_function_key(n: u8, modifiers: KeyModifiers, bytes: &mut Vec<u8>) {
 
 pub fn restore_terminal_mode() {
     let _ = disable_raw_mode();
-    let _ = Command::new("stty").arg("echo").arg("icanon").status();
     let _ = io::stdout().flush();
 }
 
@@ -1011,6 +1095,83 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{KeyProcessor, TerminalAction, TerminalHandle, encode_key_event, write_output};
+
+    #[tokio::test(start_paused = true)]
+    async fn keyboard_pacing_waits_between_bytes_and_does_not_catch_up() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = TerminalHandle::new(super::TerminalOutboundSender::Bytes(tx));
+        let mut input = super::PacedInput::new(Duration::from_millis(20));
+        input.send_or_queue(&handle, b"abc".to_vec()).unwrap();
+        let writer = tokio::spawn(async move {
+            while !input.bytes.is_empty() {
+                tokio::time::sleep_until(input.next_send).await;
+                input.send_next(&handle).unwrap();
+            }
+        });
+        assert_eq!(rx.recv().await.unwrap(), b"a");
+        tokio::time::advance(Duration::from_millis(19)).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        // A stalled scheduler must not cause a catch-up burst.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(rx.recv().await.unwrap(), b"b");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        tokio::time::advance(Duration::from_millis(19)).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(rx.recv().await.unwrap(), b"c");
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keyboard_buffer_overflow_is_explicit_and_atomic() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = TerminalHandle::new(super::TerminalOutboundSender::Bytes(tx));
+        let mut input = super::PacedInput::new(Duration::from_millis(5));
+        input
+            .send_or_queue(&handle, vec![b'a'; super::MAX_PENDING_INPUT])
+            .unwrap();
+        let error = input.send_or_queue(&handle, b"extra".to_vec()).unwrap_err();
+        assert!(error.to_string().contains("64 KiB"));
+        assert_eq!(input.bytes.len(), super::MAX_PENDING_INPUT);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_terminal_does_not_send_delayed_commands() {
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let mut ready = Some(ready_tx);
+        let terminal = tokio::spawn(async move {
+            let mut inbound_rx = inbound_rx;
+            super::AsyncTerminal::new(Default::default())
+                .run_with_output_mode(
+                    &mut inbound_rx,
+                    super::TerminalOutboundSender::Bytes(outbound_tx),
+                    &mut io::sink(),
+                    &mut move |handle: &TerminalHandle, _chunk: &[u8]| {
+                        handle.send_after(Duration::from_secs(1), b"late command".to_vec());
+                        ready.take().unwrap().send(()).unwrap();
+                    },
+                    false,
+                )
+                .await
+        });
+        inbound_tx.send(b"x".to_vec()).unwrap();
+        ready_rx.await.unwrap();
+        terminal.abort();
+        assert!(terminal.await.unwrap_err().is_cancelled());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(outbound_rx.recv().await, None);
+    }
 
     struct FlushCountingWriter {
         buf: Vec<u8>,

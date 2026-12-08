@@ -34,11 +34,37 @@ QEMU 使用已有虚拟设备，保留原来的真实网络发现与匹配校验
 反馈时，只显示命令完成。电源资源正在执行操作或属于使用中/释放中的板卡时，
 冲突请求返回 409。Custom 命令只能按相同命令配置识别资源，不能推断不同命令
 是否控制同一物理设备。Linux 管理端 Custom 命令限时 60 秒，超时终止并回收该
-命令创建的进程组。既有 CLI 电源契约不变。
+命令创建的进程组。既有 CLI 调用方式不变，内部为每次动作生成一次 UUID。
 
 表单始终保留用户输入；其他客户端改变配置时显示冲突提示，由用户选择载入
 服务器版本。列表更新不清空内容，重连不重置筛选与滚动。会话剩余时间是本地
 时钟显示，不发起网络请求。强制释放返回后继续显示释放过程，实际完成后才移除。
+
+## 继电器控制模式
+
+表单可选择电源通断（`switch`）或电源按键（`power_button`），仅按键模式显示开机、关机按压时长。编辑旧板卡默认选择 `switch`，切换模式保留草稿时长，但请求只携带当前模式对应的字段。开发板列表显示模式，状态继续沿用既有 SSE 订阅，不增加轮询。
+
+中盛继电器可选择 `control.mode: "switch"`（缺省，原有电源通断行为）或 `"power_button"`（模拟短按）。按键模式示例：
+
+```json
+{
+  "kind": "zhongsheng_relay",
+  "key": { "kind": "serial_number", "value": "relay-serial" },
+  "control": {
+    "mode": "power_button",
+    "power_on_press_ms": 200,
+    "power_off_press_ms": 200
+  }
+}
+```
+
+两个按压时长各自默认 200 ms，只接受 50–1000 ms 的整数；`switch` 只发送 `{"mode":"switch"}`，不得包含按键时长，未知字段也会被拒绝。旧配置省略 `control` 仍按 `switch` 读取，管理摘要和 SSE 的 `power_management` 同样投影 `control`。
+
+按键动作没有真实电源反馈，实际电源状态始终按 `unknown` 理解；成功仅表示“按键动作完成”，不表示已开机或已断电。未知状态下的开机短按也可能关机。200 ms 只在当前 SE3588 Linux 环境验证：接入 Type-C 时关机可能自动再开，纯电池测试在 40 秒观察内保持关机。板上 Linux 需配置 `HandlePowerKey=poweroff` 并退出 `evtest --grab`；U-Boot 或自研 OS 未处理电源键时，不承诺正常关机。
+
+服务器启动时对按键模式仅释放继电器，不执行按压；失败或取消会尝试释放，不重按。按键动作非幂等，使用同一 `request_id` 去重只在服务器当前进程内有效，重启后不可据此安全重放。CLI 现有开关机调用内部为每次动作生成一次 UUID，没有新增重启命令。
+
+升级可读取不含 `control` 的旧 JSON；旧服务器回滚时不识别 `control`。旧版启动时会遍历全部板卡执行 Off，`disabled` 不能隔离按键板。回滚前必须先隔离继电器物理连接，或准备不含按键板的独立配置；不要删除生产记录。
 
 ## HTTP 接口
 
@@ -52,20 +78,30 @@ QEMU 使用已有虚拟设备，保留原来的真实网络发现与匹配校验
   "action": "on",
   "power_management": {
     "kind": "zhongsheng_relay",
-    "key": { "kind": "serial_number", "value": "relay-serial" }
+    "key": { "kind": "serial_number", "value": "relay-serial" },
+    "control": { "mode": "power_button", "power_on_press_ms": 200, "power_off_press_ms": 200 }
   }
 }
 ```
 
 `action` 为 `on` 或 `off`，`power_management` 复用板卡配置的三个变体。
-返回 `202`：`{ "id": "...", "action": "on", "state": "running", "message": null }`。
-终态为 `succeeded` 或 `failed`，通过 SSE 的 `power_actions` 发布，也可单次查询
-`GET /api/v1/admin/power-actions/{id}`。
+返回 `202` 和操作记录，包括 `id`、`action`、`state`、`message`、
+`recovery_required` 和继电器的 `relay_key`（其他电源类型为 `null`）。
+电源操作以 `succeeded` 或 `failed` 结束，通过 SSE 的 `power_actions` 发布，
+也可单次查询 `GET /api/v1/admin/power-actions/{id}`。
 
 同一服务器进程内，同一请求 ID 和相同参数返回原操作；改变参数返回 409。
-请求 ID 长度为 1–128 字符。当前最多保留 4096 个操作，不丢弃幂等键，新请求超限
-返回 503。进程重启后操作记录不恢复，查询返回 404；客户端不能自动重发未知动作。
+请求 ID 长度为 1–128 字节。当前最多保留 4096 个操作，不丢弃幂等键，新请求超限
+返回 503。普通操作记录不跨进程保存，客户端不能在重启后自动重发未知动作。
 发生网络错误时 UI 提供查询入口，清除提示不会执行额外电源动作。
+
+按键测试结果无法确认时，服务器在数据库中保留继电器占用，阻止新电源动作和板卡分配。
+重启后仍保持占用。核对板卡和继电器后，在开发板列表选择「释放触点并解除占用」，
+或调用 `POST /api/v1/admin/power-actions/{id}/recover`。该请求只释放触点，
+收到继电器确认后才解除占用并将操作标为 `recovered`。恢复失败时保持占用，
+且 `recovery_required` 仍为 `true`。恢复优先使用原继电器的稳定 USB 身份。
+只有路径标识的继电器更换后，需要先人工确认接线。若启动时跳过了该板的基线恢复命令，
+请恢复板卡基线，再重新启用板卡。
 
 ### SSE
 

@@ -8,7 +8,6 @@ use anyhow::{Context, bail};
 use httpboot_protocol::MacAddress;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::fs;
 
 const DEFAULT_SYSTEM_TFTP_ROOT: &str = "/srv/tftp";
 const SYSTEM_CONFIG_DIR: &str = "/etc/ostool-server";
@@ -17,12 +16,20 @@ const LOADER_DISCOVERY_PORT: u16 = 2998;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ServerConfig {
+    #[serde(default)]
+    pub security: crate::security::config::SecurityConfig,
+    #[serde(default)]
+    pub audit: AuditConfig,
+    #[serde(default)]
+    pub edition: Edition,
     pub listen_addr: SocketAddr,
+    #[serde(default)]
+    pub database: DatabaseConfig,
+    #[serde(default)]
+    pub auth: AuthConfig,
     #[serde(default)]
     pub network_test: NetworkTestConfig,
     pub data_dir: PathBuf,
-    pub board_dir: PathBuf,
-    pub dtb_dir: PathBuf,
     pub tftp: TftpConfig,
     #[serde(default)]
     pub http_boot: HttpBootConfig,
@@ -37,7 +44,7 @@ pub struct ServerConfig {
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self::default_for_path(Path::new(".ostool-server.toml"))
+        Self::default_for_path(Path::new(".env"))
     }
 }
 
@@ -50,8 +57,7 @@ impl ServerConfig {
         } else {
             PathBuf::from(".ostool-server")
         };
-        let board_dir = data_dir.join("boards");
-        let dtb_dir = data_dir.join("dtbs");
+
         let http_boot = HttpBootConfig::default_with_root(data_dir.join("http-boot"));
         let virtual_qemu = VirtualQemuConfig::default_with_runtime_dir(data_dir.join("qemu"));
 
@@ -64,93 +70,20 @@ impl ServerConfig {
         ));
 
         Self {
-            listen_addr: SocketAddr::from(([0, 0, 0, 0], 2999)),
+            security: crate::security::config::SecurityConfig::default(),
+            audit: AuditConfig::default(),
+            edition: Edition::Local,
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 2999)),
+            database: DatabaseConfig::default(),
+            auth: AuthConfig::default(),
             network_test: NetworkTestConfig::default(),
             data_dir,
-            board_dir,
-            dtb_dir,
             tftp,
             http_boot,
             loader_network: LoaderNetworkConfig::default(),
             virtual_qemu,
             network: TftpNetworkConfig::default(),
             upload_limits: UploadLimitsConfig::default(),
-        }
-    }
-
-    pub async fn load_or_create(path: &Path) -> anyhow::Result<Self> {
-        match fs::read_to_string(path).await {
-            Ok(content) => {
-                let mut config: Self = toml::from_str(&content)
-                    .with_context(|| format!("failed to parse {}", path.display()))?;
-                config.normalize_paths(path)?;
-                config.sync_system_tftpd_hpa_config()?;
-                config.sync_network_defaults();
-                config.validate()?;
-                Ok(config)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut config = Self::default_for_path(path);
-                config.normalize_paths(path)?;
-                config.sync_system_tftpd_hpa_config()?;
-                config.sync_network_defaults();
-                config.validate()?;
-                config.write_to_path(path).await?;
-                Ok(config)
-            }
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    pub async fn write_to_path(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-        fs::write(path, toml::to_string_pretty(self)?)
-            .await
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        Ok(())
-    }
-
-    fn sync_system_tftpd_hpa_config(&mut self) -> anyhow::Result<()> {
-        let TftpConfig::SystemTftpdHpa(cfg) = &mut self.tftp else {
-            return Ok(());
-        };
-
-        match parse_tftpd_hpa_file(&cfg.config_path) {
-            Ok(Some(existing)) => {
-                let existing_dir = if existing.directory.is_absolute() {
-                    existing.directory
-                } else {
-                    PathBuf::from(DEFAULT_SYSTEM_TFTP_ROOT)
-                };
-                cfg.root_dir = existing_dir;
-                if let Some(username) = existing.username {
-                    cfg.username = Some(username);
-                }
-                if let Some(address) = existing.address {
-                    cfg.address = address;
-                }
-                if let Some(options) = existing.options {
-                    cfg.options = options;
-                }
-            }
-            Ok(None) => {
-                cfg.root_dir = PathBuf::from(DEFAULT_SYSTEM_TFTP_ROOT);
-            }
-            Err(err) => return Err(err),
-        }
-
-        Ok(())
-    }
-
-    fn sync_network_defaults(&mut self) {
-        if self.network.interface.trim().is_empty()
-            && let Some(interface) = crate::serial::network::default_non_loopback_interface_name()
-        {
-            self.network.interface = interface;
         }
     }
 
@@ -162,8 +95,6 @@ impl ServerConfig {
             .unwrap_or(current_dir()?);
 
         self.data_dir = absolutize_path(&config_dir, &self.data_dir);
-        self.board_dir = absolutize_path(&config_dir, &self.board_dir);
-        self.dtb_dir = absolutize_path(&config_dir, &self.dtb_dir);
         self.http_boot.root_dir = absolutize_path(&config_dir, &self.http_boot.root_dir);
         self.virtual_qemu.runtime_dir =
             absolutize_path(&config_dir, &self.virtual_qemu.runtime_dir);
@@ -188,15 +119,104 @@ impl ServerConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.edition.is_public() || self.auth.enabled,
+            "public authentication cannot be disabled"
+        );
+        anyhow::ensure!(
+            !self.edition.is_public() || self.listen_addr.ip().is_loopback(),
+            "public user API must use a loopback listener behind the HTTPS gateway"
+        );
+        anyhow::ensure!(
+            !self.security.dev_registration_codes || self.listen_addr.ip().is_loopback(),
+            "development registration codes require a loopback API listener"
+        );
+        self.tftp.validate_for_edition(self.edition)?;
+        if let Some(addr) = self.http_boot.listen_addr {
+            anyhow::ensure!(
+                crate::device_network::is_lan_address(addr.ip())
+                    && addr.port() != 0
+                    && addr != self.listen_addr,
+                "device HTTP listener must bind a separate explicit LAN address"
+            );
+            let base = crate::device_network::http_origin(
+                self.http_boot.public_base_url.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("device HTTP listener requires OSTOOL_HTTP_BOOT_BASE_URL")
+                })?,
+            )?;
+            anyhow::ensure!(
+                base.host_str()
+                    .unwrap()
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()?
+                    == addr.ip()
+                    && base.port_or_known_default() == Some(addr.port()),
+                "device HTTP origin must match the device listener address and port"
+            );
+        }
+        if self
+            .audit
+            .retention_days
+            .is_some_and(|days| days == 0 || days > 3650)
+        {
+            bail!("audit.retention_days must be 1..3650, or omitted to retain all logs");
+        }
+        if !(60..=86400).contains(&self.auth.access_token_ttl_secs)
+            || !(300..=31536000).contains(&self.auth.refresh_token_ttl_secs)
+            || !(60..=1800).contains(&self.auth.device_code_ttl_secs)
+        {
+            bail!(
+                "auth token lifetimes must be access: 60..86400, refresh: 300..31536000, device: 60..1800 seconds"
+            );
+        }
+        if !(1..=100).contains(&self.auth.max_active_sessions) {
+            bail!("auth.max_active_sessions must be 1..100");
+        }
+        if self.database.max_connections == 0 {
+            bail!("database.max_connections must be greater than 0");
+        }
+        for base in self
+            .auth
+            .public_base_url
+            .iter()
+            .chain(&self.auth.allowed_origins)
+        {
+            let url = url::Url::parse(base).context("auth origins must be absolute URLs")?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                bail!(
+                    "auth origins must be HTTP(S) origins without credentials, path, query or fragment"
+                );
+            }
+            let loopback = url.host().is_some_and(|host| match host {
+                url::Host::Domain(host) => host == "localhost",
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            });
+            anyhow::ensure!(
+                !self.edition.is_public() || url.scheme() == "https" || loopback,
+                "authentication origins require HTTPS, except on loopback"
+            );
+            anyhow::ensure!(
+                self.auth.public_base_url.as_ref().is_none_or(|primary| {
+                    url::Url::parse(primary).is_ok_and(|primary| primary.scheme() == url.scheme())
+                }),
+                "authentication origins must use the same scheme as public_base_url"
+            );
+        }
         self.network_test.validate(self.listen_addr)?;
         if self.network.interface.trim().is_empty() {
             bail!(
                 "network.interface must be configured or auto-detected from a non-loopback interface"
             );
         }
-        if self.upload_limits.session_file_max_mib == 0 {
-            bail!("upload_limits.session_file_max_mib must be greater than 0");
-        }
+        self.upload_limits.validate(self.edition)?;
         if self.loader_network.bind_addr.port() != LOADER_DISCOVERY_PORT {
             bail!(
                 "loader_network.bind_addr must use UDP port {}",
@@ -205,6 +225,139 @@ impl ServerConfig {
         }
         self.virtual_qemu.validate()?;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct AuditConfig {
+    pub retention_days: Option<u32>,
+    #[schemars(with = "Vec<String>")]
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+}
+
+/// Local deployments use anonymous HTTP; public deployments require authenticated HTTPS.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Edition {
+    #[default]
+    Local,
+    Public,
+}
+impl Edition {
+    pub fn is_public(self) -> bool {
+        self == Self::Public
+    }
+}
+impl std::str::FromStr for Edition {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "local" => Ok(Self::Local),
+            "public" => Ok(Self::Public),
+            _ => bail!("edition must be local or public"),
+        }
+    }
+}
+
+/// PostgreSQL connection settings shared by local and public editions.
+/// A database URL must be supplied before starting the service.
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct DatabaseConfig {
+    #[serde(skip_serializing)]
+    pub url: Option<String>,
+    pub schema: Option<String>,
+    pub max_connections: u32,
+    pub migrate: bool,
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("schema", &self.schema)
+            .field("max_connections", &self.max_connections)
+            .field("migrate", &self.migrate)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            schema: None,
+            max_connections: 10,
+            migrate: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct AuthConfig {
+    /// Require browser cookies or CLI Bearer credentials in public edition.
+    pub enabled: bool,
+    pub access_token_ttl_secs: u64,
+    pub refresh_token_ttl_secs: u64,
+    pub device_code_ttl_secs: u64,
+    pub allow_registration: bool,
+    pub max_active_sessions: u32,
+    pub public_base_url: Option<String>,
+    /// Additional browser origins explicitly trusted for CSRF checks.
+    pub allowed_origins: Vec<String>,
+    pub bootstrap_admin_username: Option<String>,
+    pub bootstrap_admin_email: Option<String>,
+    #[serde(skip_serializing)]
+    pub bootstrap_admin_password: Option<String>,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("enabled", &self.enabled)
+            .field("allow_registration", &self.allow_registration)
+            .field("public_base_url", &self.public_base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthConfig {
+    /// Canonical user origin; device LAN transports use separate settings.
+    pub fn public_url(&self) -> anyhow::Result<url::Url> {
+        let url = url::Url::parse(
+            self.public_base_url
+                .as_deref()
+                .context("service origin is unavailable")?,
+        )?;
+        let loopback = url.host().is_some_and(|host| match host {
+            url::Host::Domain(host) => host == "localhost",
+            url::Host::Ipv4(ip) => ip.is_loopback(),
+            url::Host::Ipv6(ip) => ip.is_loopback(),
+        });
+        anyhow::ensure!(
+            url.scheme() == "https" || (url.scheme() == "http" && loopback),
+            "service origin requires HTTPS, except on loopback"
+        );
+        Ok(url)
+    }
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_secs: 30 * 24 * 60 * 60,
+            device_code_ttl_secs: 600,
+            allow_registration: true,
+            max_active_sessions: 10,
+            public_base_url: None,
+            allowed_origins: Vec::new(),
+            bootstrap_admin_username: None,
+            bootstrap_admin_email: None,
+            bootstrap_admin_password: None,
+        }
     }
 }
 
@@ -221,7 +374,7 @@ impl Default for NetworkTestConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 3000)),
             max_active_tests: 64,
             max_duration_secs: 3600,
         }
@@ -230,6 +383,10 @@ impl Default for NetworkTestConfig {
 
 impl NetworkTestConfig {
     fn validate(&self, management_addr: SocketAddr) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.enabled || self.listen_addr.ip().is_loopback(),
+            "network test API must use a loopback listener behind the HTTPS gateway"
+        );
         if self.listen_addr.port() == management_addr.port() {
             bail!("network_test.listen_addr must use a different port from listen_addr");
         }
@@ -246,6 +403,8 @@ impl NetworkTestConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct HttpBootConfig {
     pub enabled: bool,
+    #[serde(default)]
+    pub listen_addr: Option<SocketAddr>,
     pub root_dir: PathBuf,
     pub public_base_url: Option<String>,
 }
@@ -260,7 +419,7 @@ pub struct LoaderNetworkConfig {
 impl Default for LoaderNetworkConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             bind_addr: SocketAddr::from(([0, 0, 0, 0], LOADER_DISCOVERY_PORT)),
         }
     }
@@ -334,6 +493,7 @@ impl HttpBootConfig {
     pub fn default_with_root(root_dir: PathBuf) -> Self {
         Self {
             enabled: true,
+            listen_addr: None,
             root_dir,
             public_base_url: None,
         }
@@ -347,15 +507,62 @@ impl Default for HttpBootConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct UploadLimitsConfig {
     pub session_file_max_mib: u32,
+    pub session_total_max_mib: u32,
+    pub session_max_files: u32,
+    pub storage_max_mib: u32,
+    pub max_concurrent_uploads: u32,
+    pub user_max_concurrent_uploads: u32,
+    pub user_total_max_mib: u32,
+    pub upload_timeout_secs: u32,
 }
 
 impl Default for UploadLimitsConfig {
     fn default() -> Self {
         Self {
             session_file_max_mib: 64,
+            session_total_max_mib: 512,
+            session_max_files: 128,
+            storage_max_mib: 4096,
+            max_concurrent_uploads: 4,
+            user_max_concurrent_uploads: 2,
+            user_total_max_mib: 1024,
+            upload_timeout_secs: 300,
         }
+    }
+}
+impl UploadLimitsConfig {
+    pub fn validate(&self, edition: Edition) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=1024).contains(&self.session_file_max_mib),
+            "单文件上限须为 1–1024 MiB"
+        );
+        anyhow::ensure!(
+            self.session_total_max_mib >= self.session_file_max_mib
+                && self.storage_max_mib >= self.session_total_max_mib,
+            "存储总量必须不小于会话容量，会话容量必须不小于单文件上限"
+        );
+        anyhow::ensure!(
+            (1..=10000).contains(&self.session_max_files),
+            "会话文件数须为 1–10000"
+        );
+        anyhow::ensure!(
+            (1..=32).contains(&self.max_concurrent_uploads),
+            "上传并发须为 1–32"
+        );
+        anyhow::ensure!(
+            !edition.is_public()
+                || ((1..=32).contains(&self.user_max_concurrent_uploads)
+                    && self.user_total_max_mib >= self.session_file_max_mib),
+            "账号上传并发须为 1–32，账号容量须不小于单文件上限"
+        );
+        anyhow::ensure!(
+            (15..=3600).contains(&self.upload_timeout_secs),
+            "上传总时限须为 15–3600 秒"
+        );
+        Ok(())
     }
 }
 
@@ -367,6 +574,23 @@ pub enum TftpConfig {
 }
 
 impl TftpConfig {
+    pub fn validate_for_edition(&self, edition: Edition) -> anyhow::Result<()> {
+        if edition.is_public() && self.enabled() {
+            let addr = match self {
+                Self::Builtin(config) => config.bind_addr,
+                Self::SystemTftpdHpa(config) => config
+                    .address
+                    .parse::<SocketAddr>()
+                    .context("public TFTP requires an explicit LAN bind address")?,
+            };
+            anyhow::ensure!(
+                crate::device_network::is_lan_address(addr.ip()),
+                "TFTP must bind an explicit device LAN address, not a public or wildcard address"
+            );
+        }
+        Ok(())
+    }
+
     pub fn enabled(&self) -> bool {
         match self {
             Self::Builtin(cfg) => cfg.enabled,
@@ -404,7 +628,7 @@ pub struct BuiltinTftpConfig {
 impl BuiltinTftpConfig {
     pub fn default_with_root(root_dir: PathBuf) -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             root_dir,
             bind_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 69)),
         }
@@ -427,77 +651,16 @@ pub struct SystemTftpdHpaConfig {
 impl Default for SystemTftpdHpaConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             root_dir: PathBuf::from(DEFAULT_SYSTEM_TFTP_ROOT),
             config_path: PathBuf::from("/etc/default/tftpd-hpa"),
             service_name: "tftpd-hpa".to_string(),
             username: Some("tftp".to_string()),
             address: ":69".to_string(),
-            options: "-l -s -c".to_string(),
+            options: "-l -s --map-file /etc/ostool-server-tftp.rules".to_string(),
             manage_config: false,
             reconcile_on_start: true,
         }
-    }
-}
-
-#[derive(Debug)]
-struct ParsedTftpdHpaConfig {
-    username: Option<String>,
-    directory: PathBuf,
-    address: Option<String>,
-    options: Option<String>,
-}
-
-fn parse_tftpd_hpa_file(path: &Path) -> anyhow::Result<Option<ParsedTftpdHpaConfig>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    let mut username = None;
-    let mut directory = None;
-    let mut address = None;
-    let mut options = None;
-
-    for line in content.lines() {
-        let Some((key, value)) = parse_key_value(line) else {
-            continue;
-        };
-        match key {
-            "TFTP_USERNAME" => username = Some(value),
-            "TFTP_DIRECTORY" => directory = Some(PathBuf::from(value)),
-            "TFTP_ADDRESS" => address = Some(value),
-            "TFTP_OPTIONS" => options = Some(value),
-            _ => {}
-        }
-    }
-
-    let directory = directory.unwrap_or_else(|| PathBuf::from(DEFAULT_SYSTEM_TFTP_ROOT));
-    Ok(Some(ParsedTftpdHpaConfig {
-        username,
-        directory,
-        address,
-        options,
-    }))
-}
-
-fn parse_key_value(line: &str) -> Option<(&str, String)> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    let (key, value) = trimmed.split_once('=')?;
-    Some((key.trim(), unquote(value.trim())))
-}
-
-fn unquote(value: &str) -> String {
-    let mut chars = value.chars();
-    match (chars.next(), value.chars().last()) {
-        (Some('"'), Some('"')) | (Some('\''), Some('\'')) if value.len() >= 2 => {
-            value[1..value.len() - 1].to_string()
-        }
-        _ => value.to_string(),
     }
 }
 
@@ -511,6 +674,10 @@ fn absolutize_path(base_dir: &Path, path: &Path) -> PathBuf {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BoardConfig {
+    #[serde(default)]
+    pub allow_instant_use: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_command: Option<String>,
     pub id: String,
     pub board_type: String,
     #[serde(default)]
@@ -531,6 +698,15 @@ impl BoardConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if let PowerManagementConfig::ZhongshengRelay(relay) = &self.power_management {
+            relay.control.validate().map_err(anyhow::Error::msg)?;
+        }
+        anyhow::ensure!(
+            self.reset_command
+                .as_ref()
+                .is_none_or(|c| !c.trim().is_empty() && c.len() <= 8192),
+            "设备恢复命令不能为空且不能超过 8192 字节"
+        );
         if let BootConfig::Uboot(profile) = &self.boot {
             profile.validate()?;
         }
@@ -621,6 +797,83 @@ pub struct CustomPowerManagement {
 #[serde(deny_unknown_fields)]
 pub struct ZhongshengRelayPowerManagement {
     pub key: SerialPortKey,
+    #[serde(default)]
+    pub control: RelayControl,
+}
+
+/// How the relay controls the board's power input.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RelayControl {
+    #[default]
+    Switch,
+    PowerButton {
+        #[serde(default = "default_relay_press_ms")]
+        power_on_press_ms: u64,
+        #[serde(default = "default_relay_press_ms")]
+        power_off_press_ms: u64,
+    },
+}
+
+// Serde's internally tagged unit variants otherwise ignore extra fields.
+impl<'de> Deserialize<'de> for RelayControl {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+        enum WireControl {
+            Switch {},
+            PowerButton {
+                #[serde(default = "default_relay_press_ms")]
+                power_on_press_ms: u64,
+                #[serde(default = "default_relay_press_ms")]
+                power_off_press_ms: u64,
+            },
+        }
+        Ok(match WireControl::deserialize(deserializer)? {
+            WireControl::Switch {} => Self::Switch,
+            WireControl::PowerButton {
+                power_on_press_ms,
+                power_off_press_ms,
+            } => Self::PowerButton {
+                power_on_press_ms,
+                power_off_press_ms,
+            },
+        })
+    }
+}
+
+fn default_relay_press_ms() -> u64 {
+    200
+}
+
+impl RelayControl {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::PowerButton {
+            power_on_press_ms,
+            power_off_press_ms,
+        } = self
+        {
+            for (name, value) in [
+                ("power_on_press_ms", power_on_press_ms),
+                ("power_off_press_ms", power_off_press_ms),
+            ] {
+                if !(50..=1000).contains(value) {
+                    return Err(format!("relay {name} must be between 50 and 1000 ms"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_power_button(&self) -> bool {
+        matches!(self, Self::PowerButton { .. })
+    }
+}
+
+impl PowerManagementConfig {
+    pub fn is_power_button(&self) -> bool {
+        matches!(self, Self::ZhongshengRelay(relay) if relay.control.is_power_button())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -813,13 +1066,55 @@ impl From<AxloaderSerialFlowControl> for httpboot_protocol::SerialFlowControl {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relay_control_validation_and_round_trip() {
+        for (on, off, valid) in [
+            (50, 1000, true),
+            (1000, 50, true),
+            (49, 200, false),
+            (200, 1001, false),
+        ] {
+            let value = serde_json::json!({"mode":"power_button","power_on_press_ms":on,"power_off_press_ms":off});
+            let control: super::RelayControl = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(control.validate().is_ok(), valid);
+            assert_eq!(serde_json::to_value(control).unwrap(), value);
+        }
+        for value in [
+            serde_json::json!({"mode":"power_button","power_on_press_ms":-1}),
+            serde_json::json!({"mode":"power_button","power_off_press_ms":50.5}),
+            serde_json::json!({"mode":"unknown"}),
+            serde_json::json!({"mode":"switch","power_on_press_ms":200}),
+            serde_json::json!({"mode":"power_button","typo":200}),
+        ] {
+            assert!(serde_json::from_value::<super::RelayControl>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn relay_control_configuration_contract() {
+        let key = serde_json::json!({"kind": "usb_path", "value": "/dev/test"});
+        let old: super::ZhongshengRelayPowerManagement =
+            serde_json::from_value(serde_json::json!({"key": key})).unwrap();
+        assert_eq!(
+            serde_json::to_value(old).unwrap()["control"],
+            serde_json::json!({"mode": "switch"})
+        );
+        let button: super::ZhongshengRelayPowerManagement = serde_json::from_value(
+            serde_json::json!({"key":key,"control":{"mode":"power_button"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(button).unwrap()["control"],
+            serde_json::json!({"mode":"power_button","power_on_press_ms":200,"power_off_press_ms":200})
+        );
+    }
+
     use std::{
         net::SocketAddr,
         path::{Path, PathBuf},
     };
 
     use serde_json::json;
-    use tempfile::tempdir;
 
     use super::{
         AxloaderSerialFlowControl, AxloaderSerialParameters, AxloaderSerialParity,
@@ -830,21 +1125,66 @@ mod tests {
     };
 
     #[test]
+    fn local_upload_settings_ignore_inactive_account_quotas() {
+        let mut limits = super::UploadLimitsConfig {
+            session_file_max_mib: 128,
+            user_total_max_mib: 64,
+            ..Default::default()
+        };
+        assert!(limits.validate(super::Edition::Local).is_ok());
+        assert!(limits.validate(super::Edition::Public).is_err());
+        limits.user_total_max_mib = 256;
+        assert!(limits.validate(super::Edition::Public).is_ok());
+        limits.session_total_max_mib = 64;
+        assert!(limits.validate(super::Edition::Local).is_err());
+        assert!(limits.validate(super::Edition::Public).is_err());
+    }
+
+    #[test]
+    fn local_network_services_are_allowed_but_public_services_require_authentication() {
+        let mut config = ServerConfig::default();
+        config.network.interface = "lo".into();
+        config.tftp = super::TftpConfig::Builtin(super::BuiltinTftpConfig {
+            enabled: true,
+            ..super::BuiltinTftpConfig::default_with_root("/tmp/local-tftp".into())
+        });
+        config.loader_network.enabled = true;
+        config.validate().unwrap();
+        config.edition = super::Edition::Public;
+        config.auth.enabled = true;
+        assert!(config.validate().unwrap_err().to_string().contains("TFTP"));
+        if let super::TftpConfig::Builtin(tftp) = &mut config.tftp {
+            tftp.bind_addr = "192.168.10.2:69".parse().unwrap();
+        }
+        config.validate().unwrap();
+        config.listen_addr = "0.0.0.0:2999".parse().unwrap();
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("public user API")
+        );
+    }
+
+    #[test]
     fn server_config_round_trip_includes_network() {
         let config = ServerConfig::default();
         let encoded = toml::to_string_pretty(&config).unwrap();
         let decoded: ServerConfig = toml::from_str(&encoded).unwrap();
-        assert_eq!(decoded.listen_addr, SocketAddr::from(([0, 0, 0, 0], 2999)));
+        assert_eq!(
+            decoded.listen_addr,
+            SocketAddr::from(([127, 0, 0, 1], 2999))
+        );
         assert_eq!(
             decoded.network_test.listen_addr,
-            SocketAddr::from(([0, 0, 0, 0], 3000))
+            SocketAddr::from(([127, 0, 0, 1], 3000))
         );
         assert!(decoded.network_test.enabled);
         assert_eq!(decoded.network_test.max_active_tests, 64);
         assert_eq!(decoded.network_test.max_duration_secs, 3600);
         assert_eq!(decoded.network.interface, "");
         assert_eq!(decoded.upload_limits.session_file_max_mib, 64);
-        assert!(decoded.dtb_dir.ends_with("dtbs"));
         assert!(decoded.http_boot.root_dir.ends_with("http-boot"));
     }
 
@@ -854,8 +1194,6 @@ mod tests {
             r#"
 listen_addr = "0.0.0.0:2999"
 data_dir = ".ostool-server"
-board_dir = ".ostool-server/boards"
-dtb_dir = ".ostool-server/dtbs"
 
 [tftp]
 provider = "builtin"
@@ -923,8 +1261,6 @@ interface = "eth0"
             r#"
 listen_addr = "0.0.0.0:2999"
 data_dir = ".ostool-server"
-board_dir = ".ostool-server/boards"
-dtb_dir = ".ostool-server/dtbs"
 
 [http_boot]
 enabled = true
@@ -955,30 +1291,9 @@ interface = "eth0"
         let config = ServerConfig::default_for_path(Path::new("/etc/ostool-server/config.toml"));
         assert_eq!(config.data_dir, PathBuf::from("/var/lib/ostool-server"));
         assert_eq!(
-            config.board_dir,
-            PathBuf::from("/var/lib/ostool-server/boards")
-        );
-        assert_eq!(config.dtb_dir, PathBuf::from("/var/lib/ostool-server/dtbs"));
-        assert_eq!(
             config.http_boot.root_dir,
             PathBuf::from("/var/lib/ostool-server/http-boot")
         );
-    }
-
-    #[tokio::test]
-    async fn write_to_path_persists_default_port_2999() {
-        let temp = tempdir().unwrap();
-        let path = temp.path().join("config.toml");
-        let mut config =
-            ServerConfig::default_for_path(Path::new("/etc/ostool-server/config.toml"));
-        config.network.interface = "eth0".into();
-
-        config.write_to_path(&path).await.unwrap();
-
-        let content = std::fs::read_to_string(path).unwrap();
-        assert!(content.contains("listen_addr = \"0.0.0.0:2999\""));
-        assert!(content.contains("session_file_max_mib = 64"));
-        assert!(content.contains("[http_boot]"));
     }
 
     #[test]
@@ -1029,7 +1344,7 @@ board_power_off_cmd = "shutdown"
     }
 
     #[test]
-    fn board_config_defaults_legacy_uboot_network_mode_to_dhcp() {
+    fn board_config_defaults_uboot_network_mode_to_dhcp() {
         let config = r#"
 id = "demo"
 board_type = "demo"
@@ -1117,6 +1432,8 @@ network_mode = "static_ip"
     #[test]
     fn board_config_serialization_omits_removed_fields() {
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "demo-1".into(),
             board_type: "demo".into(),
             tags: vec!["lab".into()],
@@ -1176,6 +1493,8 @@ bootm_addr = "0x82200000"
     #[test]
     fn board_config_round_trip_supports_httpboot_boot() {
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "uefi-http-01".into(),
             board_type: "x86_64-uefi-http".into(),
             tags: vec!["uefi-http".into()],
@@ -1271,6 +1590,8 @@ bootm_addr = "0x82200000"
             flow_control: AxloaderSerialFlowControl::RtsCts,
         };
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "uefi-http-serial".into(),
             board_type: "x86_64-uefi-http".into(),
             tags: vec![],
@@ -1302,6 +1623,8 @@ bootm_addr = "0x82200000"
     #[test]
     fn physical_httpboot_rejects_host_unsupported_serial_modes() {
         let mut board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "uefi-http-serial-invalid".into(),
             board_type: "x86_64-uefi-http".into(),
             tags: vec![],
@@ -1340,6 +1663,8 @@ bootm_addr = "0x82200000"
     #[test]
     fn httpboot_board_requires_persistent_network_identity() {
         let mut board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "uefi-http-01".into(),
             board_type: "x86_64-uefi-http".into(),
             tags: vec![],
@@ -1372,6 +1697,8 @@ bootm_addr = "0x82200000"
     #[test]
     fn qemu_board_requires_httpboot_and_derives_virtual_serial() {
         let mut board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "qemu-01".into(),
             board_type: "qemu-x86_64".into(),
             tags: vec![],
@@ -1437,12 +1764,15 @@ mac = "1c:69:7a:dc:f3:47"
     #[test]
     fn board_config_round_trip_supports_relay_power_management_key() {
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "demo-relay".into(),
             board_type: "demo".into(),
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::ZhongshengRelay(
                 ZhongshengRelayPowerManagement {
+                    control: Default::default(),
                     key: SerialPortKey {
                         kind: SerialPortKeyKind::SerialNumber,
                         value: "relay-key".into(),
@@ -1491,4 +1821,37 @@ kind = "pxe"
             "unexpected error: {message}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn authentication_origins_require_explicit_secure_configuration() {
+    let mut config = ServerConfig {
+        edition: Edition::Public,
+        ..Default::default()
+    };
+    config.network.interface = "lo".into();
+    config.auth.public_base_url = Some("https://192.168.20.10:3443".into());
+    config.auth.allowed_origins = vec![
+        "https://127.0.0.1:3443".into(),
+        "https://boards.example.com".into(),
+    ];
+    config.validate().unwrap();
+    for invalid in [
+        "http://192.168.20.10",
+        "https://example.com/path",
+        "https://user@example.com",
+        "https://example.com?x=1",
+        "https://example.com#x",
+        "file:///tmp",
+        "http://localhost:3443",
+    ] {
+        config.auth.allowed_origins = vec![invalid.into()];
+        assert!(config.validate().is_err(), "{invalid}");
+    }
+    config.auth.public_base_url = Some("http://127.0.0.1:2999".into());
+    config.auth.allowed_origins = vec!["http://localhost:2999".into()];
+    config.validate().unwrap();
+    config.auth.public_base_url = Some("http://192.168.20.10:2999".into());
+    assert!(config.validate().is_err());
 }

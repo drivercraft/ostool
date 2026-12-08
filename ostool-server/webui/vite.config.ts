@@ -7,20 +7,49 @@ import { defineConfig } from "vite";
 const outDir = process.env.OSTOOL_SERVER_WEB_DIST_DIR ?? "../web/dist";
 
 export default defineConfig({
-  base: "/admin/",
-  plugins: [react(), tailwindcss()],
+  base: "/",
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: "independent-admin-entry",
+      configureServer(server) {
+        server.middlewares.use((request, _response, next) => {
+          const pathname = request.url?.split("?")[0] ?? "";
+          if (
+            /^\/(qcl|admin)(\/|$)/.test(pathname) &&
+            request.headers.accept?.includes("text/html")
+          ) {
+            request.url = "/admin/index.html";
+          }
+          next();
+        });
+      },
+    },
+  ],
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
     },
   },
-  server: { proxy: { "/api": "http://127.0.0.1:4175" } },
+  server: {
+    proxy: {
+      "/api": "http://127.0.0.1:4175",
+      "/oauth": "http://127.0.0.1:4175",
+    },
+  },
   build: {
     outDir,
     emptyOutDir: true,
+    rollupOptions: {
+      input: {
+        website: fileURLToPath(new URL("./index.html", import.meta.url)),
+        admin: fileURLToPath(new URL("./admin/index.html", import.meta.url)),
+      },
+    },
   },
   test: {
     environment: "jsdom",
-    exclude: ["e2e/**", "**/node_modules/**", "**/dist/**"],
+    include: ["src/**/*.test.ts"],
   },
 });
