@@ -628,6 +628,12 @@ export const api = {
       `/api/v1/admin/power-actions/${encodeURIComponent(id)}`,
     );
   },
+  recoverPowerAction(id: string) {
+    return request<import("./events").PowerResult>(
+      `/api/v1/admin/power-actions/${encodeURIComponent(id)}/recover`,
+      { method: "POST" },
+    );
+  },
   createVirtualDevice(macAddress?: string) {
     return request<VirtualDeviceSummary>("/api/v1/admin/virtual-devices", {
       method: "POST",

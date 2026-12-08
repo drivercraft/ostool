@@ -89,6 +89,21 @@ impl ApiError {
             message,
         )
     }
+
+    pub(crate) fn power_button_failed(detail: String, release_confirmed: bool) -> Self {
+        let code = if release_confirmed {
+            "power_button_failed"
+        } else {
+            "power_button_release_unconfirmed"
+        };
+        log::error!("API {code}: {detail}");
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code,
+            message: crate::power::relay_button_failure_message(release_confirmed).into(),
+            retry_after: None,
+        }
+    }
 }
 
 impl IntoResponse for ApiError {

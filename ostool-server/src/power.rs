@@ -4,13 +4,15 @@ use anyhow::Context;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_modbus::{
-    Slave,
-    client::{Client, Writer, rtu},
+    Request, Response, Slave,
+    client::{Client, rtu},
 };
 use tokio_serial::{DataBits, Parity, SerialPortBuilderExt, StopBits};
 
 use crate::{
-    config::{BoardConfig, CustomPowerManagement, PowerManagementConfig, SerialPortKeyKind},
+    config::{
+        BoardConfig, CustomPowerManagement, PowerManagementConfig, RelayControl, SerialPortKeyKind,
+    },
     process::run_admin_shell_command,
     serial::discovery::resolve_serial_key,
 };
@@ -45,6 +47,42 @@ pub enum PowerActionError {
     Execution(#[from] anyhow::Error),
 }
 
+/// Details of an unsuccessful button pulse, retained inside `PowerActionError::Execution`.
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct RelayButtonExecutionError {
+    pub press_attempted: bool,
+    pub release_confirmed: bool,
+    pub message: String,
+}
+
+impl RelayButtonExecutionError {
+    pub(crate) fn requires_inspection(&self) -> bool {
+        self.press_attempted || !self.release_confirmed
+    }
+}
+
+pub(crate) fn relay_button_failure_message(release_confirmed: bool) -> &'static str {
+    if release_confirmed {
+        "按键操作失败，触点已释放，请核对设备状态"
+    } else {
+        "按键释放未确认，请检查继电器连接并核对设备状态"
+    }
+}
+
+/// Restore a safe output without pressing a configured power button.
+pub async fn execute_power_recovery_for_board(
+    board: &BoardConfig,
+) -> Result<String, PowerActionError> {
+    execute_power_recovery(&board.power_management).await
+}
+
+pub(crate) async fn execute_power_recovery(
+    power_management: &PowerManagementConfig,
+) -> Result<String, PowerActionError> {
+    execute_power_action_inner(power_management, PowerAction::Off, true).await
+}
+
 pub async fn execute_power_action_for_board(
     board: &BoardConfig,
     action: PowerAction,
@@ -55,6 +93,14 @@ pub async fn execute_power_action_for_board(
 pub async fn execute_power_action(
     power_management: &PowerManagementConfig,
     action: PowerAction,
+) -> Result<String, PowerActionError> {
+    execute_power_action_inner(power_management, action, false).await
+}
+
+async fn execute_power_action_inner(
+    power_management: &PowerManagementConfig,
+    action: PowerAction,
+    recovery: bool,
 ) -> Result<String, PowerActionError> {
     match power_management {
         PowerManagementConfig::Custom(CustomPowerManagement {
@@ -80,6 +126,10 @@ pub async fn execute_power_action(
                     "board power management relay serial key is not configured".to_string(),
                 ));
             }
+            relay
+                .control
+                .validate()
+                .map_err(PowerActionError::InvalidConfig)?;
             let resolved_serial = resolve_serial_key(&relay.key).map_err(|err| {
                 PowerActionError::Execution(anyhow::anyhow!(
                     "failed to resolve relay serial device for {} `{}`: {err}",
@@ -87,7 +137,13 @@ pub async fn execute_power_action(
                     relay.key.value
                 ))
             })?;
-            run_zhongsheng_relay_action(&resolved_serial.current_device_path, action).await?;
+            run_zhongsheng_relay_action(
+                &resolved_serial.current_device_path,
+                action,
+                &relay.control,
+                recovery,
+            )
+            .await?;
             Ok(format!(
                 "executed Zhongsheng relay {} via {}",
                 action.label(),
@@ -100,7 +156,12 @@ pub async fn execute_power_action(
     }
 }
 
-async fn run_zhongsheng_relay_action(serial_port: &str, action: PowerAction) -> anyhow::Result<()> {
+async fn run_zhongsheng_relay_action(
+    serial_port: &str,
+    action: PowerAction,
+    control: &RelayControl,
+    recovery: bool,
+) -> anyhow::Result<()> {
     let transport = tokio_serial::new(serial_port, ZHONGSHENG_RELAY_BAUD_RATE)
         .data_bits(DataBits::Eight)
         .exclusive(false)
@@ -110,7 +171,11 @@ async fn run_zhongsheng_relay_action(serial_port: &str, action: PowerAction) -> 
         .open_native_async()
         .with_context(|| format!("failed to open relay serial port {serial_port}"))?;
 
-    write_zhongsheng_relay_action(transport, action).await
+    if control.is_power_button() && !recovery {
+        write_zhongsheng_relay_button(transport, action, control).await
+    } else {
+        write_zhongsheng_relay_action(transport, action).await
+    }
 }
 
 fn relay_serial_key_kind_label(kind: &SerialPortKeyKind) -> &'static str {
@@ -127,21 +192,84 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut context = rtu::attach_slave(transport, Slave(ZHONGSHENG_RELAY_SLAVE_ID));
-    let coil = matches!(action, PowerAction::On);
-
-    tokio::time::timeout(
-        ZHONGSHENG_RELAY_TIMEOUT,
-        context.write_single_coil(ZHONGSHENG_RELAY_COIL_ADDRESS, coil),
-    )
-    .await
-    .context("timed out writing Zhongsheng relay coil")?
-    .context("failed to write Zhongsheng relay coil")?
-    .context("Zhongsheng relay rejected coil write")?;
+    write_relay_coil(&mut context, matches!(action, PowerAction::On)).await?;
 
     if let Err(err) = context.disconnect().await {
         log::debug!("failed to close Zhongsheng relay Modbus session: {err}");
     }
 
+    Ok(())
+}
+
+async fn write_relay_coil(
+    context: &mut tokio_modbus::client::Context,
+    coil: bool,
+) -> anyhow::Result<()> {
+    let response = tokio::time::timeout(
+        ZHONGSHENG_RELAY_TIMEOUT,
+        context.call(Request::WriteSingleCoil(
+            ZHONGSHENG_RELAY_COIL_ADDRESS,
+            coil,
+        )),
+    )
+    .await
+    .context("timed out writing Zhongsheng relay coil")?
+    .context("failed to write Zhongsheng relay coil")?
+    .context("Zhongsheng relay rejected coil write")?;
+    anyhow::ensure!(
+        response == Response::WriteSingleCoil(ZHONGSHENG_RELAY_COIL_ADDRESS, coil),
+        "Zhongsheng relay coil acknowledgement does not match requested output"
+    );
+    Ok(())
+}
+
+async fn write_zhongsheng_relay_button<T>(
+    transport: T,
+    action: PowerAction,
+    control: &RelayControl,
+) -> anyhow::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    control.validate().map_err(anyhow::Error::msg)?;
+    let RelayControl::PowerButton {
+        power_on_press_ms,
+        power_off_press_ms,
+    } = control
+    else {
+        anyhow::bail!("power button control is required");
+    };
+    let mut context = rtu::attach_slave(transport, Slave(ZHONGSHENG_RELAY_SLAVE_ID));
+    if let Err(error) = write_relay_coil(&mut context, false).await {
+        return Err(RelayButtonExecutionError {
+            press_attempted: false,
+            release_confirmed: false,
+            message: format!("{error:#}"),
+        }
+        .into());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Once this write starts, a missing acknowledgement cannot prove the relay stayed open.
+    let press_result = write_relay_coil(&mut context, true).await;
+    let duration = match action {
+        PowerAction::On => power_on_press_ms,
+        PowerAction::Off => power_off_press_ms,
+    };
+    tokio::time::sleep(Duration::from_millis(*duration)).await;
+    let release_result = write_relay_coil(&mut context, false).await;
+    let release_confirmed = release_result.is_ok();
+    let first_error = press_result.err().or_else(|| release_result.err());
+    if let Err(err) = context.disconnect().await {
+        log::debug!("failed to close Zhongsheng relay Modbus session: {err}");
+    }
+    if let Some(error) = first_error {
+        return Err(RelayButtonExecutionError {
+            press_attempted: true,
+            release_confirmed,
+            message: format!("{error:#}"),
+        }
+        .into());
+    }
     Ok(())
 }
 
@@ -264,6 +392,7 @@ mod tests {
         let (relay_port, _client, server, mut requests, stop_tx) = spawn_relay_test_server();
         let board = board_with_power_management(PowerManagementConfig::ZhongshengRelay(
             ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::UsbPath,
                     value: relay_port.clone(),
@@ -300,6 +429,7 @@ mod tests {
     async fn relay_power_management_rejects_empty_key() {
         let board = board_with_power_management(PowerManagementConfig::ZhongshengRelay(
             ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::UsbPath,
                     value: String::new(),
@@ -321,6 +451,7 @@ mod tests {
     async fn relay_power_management_reports_resolution_failures() {
         let board = board_with_power_management(PowerManagementConfig::ZhongshengRelay(
             ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::UsbPath,
                     value: "/definitely/missing/relay-device".into(),
@@ -337,22 +468,152 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn button_action_uses_three_coil_writes() {
+        let (path, _client, server, mut requests, stop) = spawn_relay_test_server();
+        let board = board_with_power_management(PowerManagementConfig::ZhongshengRelay(
+            ZhongshengRelayPowerManagement {
+                key: SerialPortKey {
+                    kind: SerialPortKeyKind::UsbPath,
+                    value: path,
+                },
+                control: crate::config::RelayControl::PowerButton {
+                    power_on_press_ms: 50,
+                    power_off_press_ms: 100,
+                },
+            },
+        ));
+        execute_power_action_for_board(&board, PowerAction::On)
+            .await
+            .unwrap();
+        let mut actual = vec![];
+        while let Ok(request) = requests.try_recv() {
+            actual.push(request.2);
+        }
+        assert_eq!(actual, vec![false, true, false]);
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    fn button_control() -> crate::config::RelayControl {
+        crate::config::RelayControl::PowerButton {
+            power_on_press_ms: 50,
+            power_off_press_ms: 100,
+        }
+    }
+
+    #[tokio::test]
+    async fn button_pulses_release_press_release_with_action_durations() {
+        for (action, hold) in [(PowerAction::On, 50), (PowerAction::Off, 100)] {
+            let timeline = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (_, client, server, mut requests, stop) =
+                spawn_timed_relay_test_server(None, None, timeline.clone());
+            let operation = tokio::spawn(async move {
+                super::write_zhongsheng_relay_button(client, action, &button_control()).await
+            });
+            assert!(!requests.recv().await.unwrap().2);
+            assert!(requests.recv().await.unwrap().2);
+            assert!(!requests.recv().await.unwrap().2);
+            operation.await.unwrap().unwrap();
+            let times = timeline.lock().unwrap().clone();
+            assert_eq!(times.len(), 3);
+            assert!(times[1].duration_since(times[0]) >= Duration::from_millis(200));
+            assert!(times[2].duration_since(times[1]) >= Duration::from_millis(hold));
+            assert!(requests.try_recv().is_err());
+            let _ = stop.send(());
+            server.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn button_recovery_only_releases() {
+        let (path, _client, server, mut requests, stop) = spawn_relay_test_server();
+        let board = board_with_power_management(PowerManagementConfig::ZhongshengRelay(
+            ZhongshengRelayPowerManagement {
+                key: SerialPortKey {
+                    kind: SerialPortKeyKind::UsbPath,
+                    value: path,
+                },
+                control: button_control(),
+            },
+        ));
+        super::execute_power_recovery_for_board(&board)
+            .await
+            .unwrap();
+        assert!(!requests.recv().await.unwrap().2);
+        assert!(requests.try_recv().is_err());
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn button_failure_preserves_first_error_and_release_status() {
+        for (fail, skip, expected, attempted, confirmed) in [
+            (Some(0), None, vec![false], false, false),
+            (None, Some(0), vec![false], false, false),
+            (None, Some(1), vec![false, true, false], true, true),
+            (Some(2), None, vec![false, true, false], true, false),
+            (None, Some(2), vec![false, true, false], true, false),
+            (Some(2), Some(1), vec![false, true, false], true, false),
+            (None, Some(102), vec![false, true, false], true, false),
+        ] {
+            let (_, client, server, mut requests, stop) =
+                spawn_scripted_relay_test_server(fail, skip);
+            let err =
+                super::write_zhongsheng_relay_button(client, PowerAction::On, &button_control())
+                    .await
+                    .unwrap_err();
+            let detail = err
+                .downcast_ref::<super::RelayButtonExecutionError>()
+                .unwrap();
+            assert_eq!(detail.press_attempted, attempted);
+            assert_eq!(detail.release_confirmed, confirmed);
+            if skip == Some(1) {
+                assert!(detail.message.contains("timed out"));
+            }
+            let mut actual = vec![];
+            while let Ok(request) = requests.try_recv() {
+                actual.push(request.2);
+            }
+            assert_eq!(actual, expected);
+            let _ = stop.send(());
+            server.await.unwrap().unwrap();
+        }
+    }
+
     #[derive(Clone)]
     struct RecordingRelayService {
         requests: mpsc::UnboundedSender<(u8, u16, bool)>,
+        timeline: std::sync::Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_at: Option<usize>,
+        skip_at: Option<usize>,
     }
 
     impl Service for RecordingRelayService {
         type Request = SlaveRequest<'static>;
-        type Response = Response;
+        type Response = Option<Response>;
         type Exception = ExceptionCode;
         type Future = future::Ready<std::result::Result<Self::Response, Self::Exception>>;
 
         fn call(&self, req: Self::Request) -> Self::Future {
             match req.request {
                 Request::WriteSingleCoil(address, coil) => {
+                    self.timeline
+                        .lock()
+                        .unwrap()
+                        .push(tokio::time::Instant::now());
                     self.requests.send((req.slave, address, coil)).unwrap();
-                    future::ready(Ok(Response::WriteSingleCoil(address, coil)))
+                    let index = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if self.fail_at == Some(index) {
+                        future::ready(Err(ExceptionCode::ServerDeviceFailure))
+                    } else if self.skip_at == Some(index) {
+                        future::ready(Ok(None))
+                    } else if self.skip_at == Some(100 + index) {
+                        future::ready(Ok(Some(Response::WriteSingleCoil(address, !coil))))
+                    } else {
+                        future::ready(Ok(Some(Response::WriteSingleCoil(address, coil))))
+                    }
                 }
                 _ => future::ready(Err(ExceptionCode::IllegalFunction)),
             }
@@ -361,19 +622,48 @@ mod tests {
 
     #[cfg(unix)]
     fn spawn_relay_test_server() -> RelayTestServer {
+        spawn_scripted_relay_test_server(None, None)
+    }
+
+    #[cfg(unix)]
+    fn spawn_scripted_relay_test_server(
+        fail_at: Option<usize>,
+        skip_at: Option<usize>,
+    ) -> RelayTestServer {
+        spawn_timed_relay_test_server(fail_at, skip_at, Default::default())
+    }
+
+    #[cfg(unix)]
+    fn spawn_timed_relay_test_server(
+        fail_at: Option<usize>,
+        skip_at: Option<usize>,
+        timeline: std::sync::Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    ) -> RelayTestServer {
         let (master, mut slave) = TTYPort::pair().unwrap();
         slave.set_exclusive(false).unwrap();
         let slave_path = slave.name().unwrap();
 
         let client = tokio_serial::SerialStream::try_from(slave).unwrap();
+        // Keep a slave descriptor until the fixture is explicitly stopped, so
+        // a successful client disconnect cannot race the server into PTY EIO.
+        let slave_guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&slave_path)
+            .unwrap();
         let server = tokio_serial::SerialStream::try_from(master).unwrap();
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
+            let _slave_guard = slave_guard;
             Server::new(server)
                 .serve_until(
                     RecordingRelayService {
                         requests: request_tx,
+                        timeline,
+                        calls: Default::default(),
+                        fail_at,
+                        skip_at,
                     },
                     async move {
                         let _ = stop_rx.await;

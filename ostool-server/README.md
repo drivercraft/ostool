@@ -1090,3 +1090,32 @@ Documents are revisioned PostgreSQL records, preserved on board rename and remov
 Readers need `devices.read`; publishing needs `devices.manage` in public edition. Local edition retains anonymous administration.
 `/devices/:boardId` presents only this authored content and the public device projection.
 Device cards have parallel detail/application actions. The application owns one viewport with device information on the left and the form/calendar on the right, stacking on mobile with internal scrolling.
+
+
+### Relay switch and power button modes
+
+Zhongsheng relay configurations retain `kind: "zhongsheng_relay"` and the existing `key`. Omitted `control` defaults to `{"mode":"switch"}`, preserving direct power switching. To simulate a power button:
+
+```json
+{
+  "kind": "zhongsheng_relay",
+  "key": { "kind": "serial_number", "value": "relay-serial" },
+  "control": {
+    "mode": "power_button",
+    "power_on_press_ms": 200,
+    "power_off_press_ms": 200
+  }
+}
+```
+
+Both durations default to 200 ms and must be integers from 50 to 1000 ms. Switch mode accepts only `{"mode":"switch"}`; button duration fields and unknown fields are rejected. The admin board summary and existing SSE stream include `control`. The editor preserves button durations and sends only fields for the selected mode.
+
+The relay has no physical power feedback: actual board power remains `unknown`. Success means the button action completed, not that the board is on or electrically disconnected. A power-on press in an unknown state can shut down a running board. The 200 ms setting was validated only on the current SE3588 Linux setup. With Type-C connected, shutdown may automatically restart the board; on battery alone it remained shut down during a 40-second observation. Configure board Linux with `HandlePowerKey=poweroff` and exit `evtest --grab`. Normal shutdown is not promised for U-Boot or an OS that does not handle the power key.
+
+Server startup only releases relays configured as buttons. Failure or cancellation attempts release without another press. Button actions are non-idempotent: reuse of the same `request_id` suppresses duplicate presses only within the current server process. Do not automatically replay unknown actions after a server restart. Existing CLI power calls internally generate one UUID per action; no restart command was added.
+
+Session `POST /api/v1/sessions/{id}/board/power-on` and `power-off` accept optional JSON `{"request_id":"unique-id"}` (1–128 bytes). Button mode requires it (missing: 400); replaying the same ID and action does not press again, while changing the action returns 409. Existing switch calls without a body remain supported.
+
+An uncertain admin button test keeps its relay and associated boards unavailable across server restarts. After checking the contacts and the board's state, use **释放触点并解除占用** on the Boards page. The recovery request only opens the contacts and clears the hold after the relay acknowledges it. Session power errors report whether contact release was confirmed.
+
+Upgrade accepts old JSON without `control`. Older servers do not understand `control`, and their startup Off pass visits all boards, including disabled ones. Before rollback, physically isolate the relay connection or prepare a separate configuration that excludes button boards. Keep production records; setting `disabled` alone does not isolate the board from old startup behavior.

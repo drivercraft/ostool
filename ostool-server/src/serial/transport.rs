@@ -19,6 +19,12 @@ const QUEUE_CHUNKS: usize = 64;
 const CONTROL_MESSAGES: usize = 8;
 pub(super) const MAX_COMMAND_SIZE: usize = CHUNK_SIZE * QUEUE_CHUNKS;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum End {
+    Finished,
+    PeerClosed,
+}
+
 pub(super) struct Link<'a, F> {
     pub ready: watch::Receiver<bool>,
     pub heartbeat: F,
@@ -30,7 +36,7 @@ pub(super) async fn run<R, W, S, I, E, F, H>(
     ws_sender: &mut S,
     ws_receiver: &mut I,
     link: Link<'_, F>,
-) -> anyhow::Result<()>
+) -> anyhow::Result<End>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -106,7 +112,7 @@ where
                 Message::Text(text) => {
                     let control: ClientControlMessage = serde_json::from_str(&text)?;
                     match control.kind.as_str() {
-                        "close" => return Ok::<(), anyhow::Error>(()),
+                        "close" => return Ok::<_, anyhow::Error>(End::Finished),
                         "tx" => Some(decode_serial_payload(control)?),
                         "command" => {
                             let (state, session) =
@@ -117,7 +123,7 @@ where
                         other => anyhow::bail!("unsupported websocket control type `{other}`"),
                     }
                 }
-                Message::Close(_) => return Ok(()),
+                Message::Close(_) => return Ok(End::PeerClosed),
                 Message::Ping(payload) => {
                     control_tx
                         .try_send(Message::Pong(payload))
@@ -143,7 +149,7 @@ where
             heartbeat().await;
             tokio::task::yield_now().await;
         }
-        Ok(())
+        Ok(End::Finished)
     };
     let write_serial = async {
         let mut ready = ready;
@@ -164,10 +170,10 @@ where
     // These futures borrow the transports, so cancellation drops every worker
     // before the caller can reunite/close the serial port. Nothing is detached.
     tokio::select! {
-        result = read_serial => result,
-        result = write_websocket => result,
+        result = read_serial => result.map(|_| End::Finished),
+        result = write_websocket => result.map(|_| End::Finished),
         result = read_websocket => result,
-        result = write_serial => result,
+        result = write_serial => result.map(|_| End::Finished),
     }
 }
 

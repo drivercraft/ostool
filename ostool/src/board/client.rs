@@ -543,7 +543,8 @@ impl BoardServerClient {
                 Method::POST,
                 self.endpoint(&format!("/api/v1/sessions/{session_id}/board/power-on")),
             )
-            .await?;
+            .await?
+            .json(&serde_json::json!({"request_id": uuid::Uuid::new_v4().to_string()}));
         let response = self.send(request).await?;
         self.decode_empty(response).await
     }
@@ -554,7 +555,8 @@ impl BoardServerClient {
                 Method::POST,
                 self.endpoint(&format!("/api/v1/sessions/{session_id}/board/power-off")),
             )
-            .await?;
+            .await?
+            .json(&serde_json::json!({"request_id": uuid::Uuid::new_v4().to_string()}));
         let response = self.send(request).await?;
         self.decode_empty(response).await
     }

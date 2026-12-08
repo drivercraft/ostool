@@ -3125,6 +3125,7 @@ dependencies = [
  "trybuild",
  "uboot-shell",
  "url",
+ "uuid",
 ]
 
 [[package]]

@@ -99,9 +99,18 @@ export interface CustomPowerManagement {
   power_off_cmd: string;
 }
 
+export type RelayControl =
+  | { mode: "switch" }
+  | {
+      mode: "power_button";
+      power_on_press_ms: number;
+      power_off_press_ms: number;
+    };
+
 export interface ZhongshengRelayPowerManagement {
   kind: "zhongsheng_relay";
   key: SerialPortKey;
+  control?: RelayControl;
 }
 
 export interface QemuPowerManagement {
@@ -171,6 +180,7 @@ export type AdminPowerSummary =
   | {
       kind: "zhongsheng_relay";
       key: SerialPortKey;
+      control?: RelayControl;
       resolved_device_path: string | null;
     }
   | { kind: "qemu"; virtual_device_id: string };

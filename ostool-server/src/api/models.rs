@@ -55,6 +55,7 @@ pub enum AdminPowerSummary {
     Custom,
     ZhongshengRelay {
         key: SerialPortKey,
+        control: crate::RelayControl,
         resolved_device_path: Option<String>,
     },
     Qemu {
@@ -67,6 +68,7 @@ impl From<&PowerManagementConfig> for AdminPowerSummary {
             PowerManagementConfig::Custom(_) => Self::Custom,
             PowerManagementConfig::ZhongshengRelay(relay) => Self::ZhongshengRelay {
                 key: relay.key.clone(),
+                control: relay.control.clone(),
                 resolved_device_path: crate::serial::discovery::resolve_serial_key(&relay.key)
                     .ok()
                     .map(|p| p.current_device_path),

@@ -112,6 +112,29 @@ impl Database {
             .bind(name).bind(serde_json::to_value(value)?).execute(&self.pool).await?;
         Ok(())
     }
+    pub(crate) async fn records_with_prefix<T: serde::de::DeserializeOwned>(
+        &self,
+        prefix: &str,
+    ) -> anyhow::Result<Vec<T>> {
+        let records: Vec<Value> =
+            sqlx::query_scalar("SELECT payload FROM server_records WHERE starts_with(name, $1)")
+                .bind(prefix)
+                .fetch_all(&self.pool)
+                .await?;
+        records
+            .into_iter()
+            .map(|record| serde_json::from_value(record).map_err(Into::into))
+            .collect()
+    }
+
+    pub(crate) async fn delete_record(&self, name: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM server_records WHERE name = $1")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn connect(config: &DatabaseConfig) -> anyhow::Result<Self> {
         let Some(url) = config.url.as_deref().filter(|url| !url.trim().is_empty()) else {
             bail!("PostgreSQL is required (OSTOOL_DATABASE_URL)");
