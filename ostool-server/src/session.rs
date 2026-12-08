@@ -121,6 +121,7 @@ impl Session {
 
 #[derive(Debug)]
 pub struct SessionState {
+    pub(crate) power_actions: Arc<crate::power_session::SessionPower>,
     pub uboot: crate::serial::uboot::UbootSession,
     pub shell_commands: RwLock<std::collections::BTreeMap<uuid::Uuid, String>>,
     pub(crate) upload_gate: Arc<Mutex<()>>,
@@ -198,6 +199,7 @@ impl SessionState {
     ) -> Arc<Self> {
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         Arc::new(Self {
+            power_actions: Arc::default(),
             uboot: Default::default(),
             shell_commands: Default::default(),
             upload_gate: Arc::new(Mutex::new(())),

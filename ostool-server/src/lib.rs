@@ -18,6 +18,7 @@ pub mod network_test;
 pub mod ota;
 pub mod persistence;
 pub mod power;
+pub(crate) mod power_session;
 pub mod process;
 pub mod security;
 pub mod serial;
@@ -34,9 +35,9 @@ pub use config::{
     AuthConfig, AxloaderSerialFlowControl, AxloaderSerialParameters, AxloaderSerialParity,
     AxloaderSerialStopBits, BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig,
     CustomPowerManagement, DatabaseConfig, LoaderNetworkConfig, PowerManagementConfig, PxeProfile,
-    SerialConfig, SerialPortKey, SerialPortKeyKind, ServerConfig, SystemTftpdHpaConfig, TftpConfig,
-    TftpNetworkConfig, UbootNetworkMode, UbootProfile, UefiHttpProfile, UploadLimitsConfig,
-    VirtualQemuConfig, ZhongshengRelayPowerManagement,
+    RelayControl, SerialConfig, SerialPortKey, SerialPortKeyKind, ServerConfig,
+    SystemTftpdHpaConfig, TftpConfig, TftpNetworkConfig, UbootNetworkMode, UbootProfile,
+    UefiHttpProfile, UploadLimitsConfig, VirtualQemuConfig, ZhongshengRelayPowerManagement,
 };
 pub use persistence::{BoardStore, DtbFile, DtbStore};
 pub use state::{AppState, BoardLeaseState, build_app_state};

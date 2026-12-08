@@ -5,9 +5,85 @@ import {
   buildRequestPayload,
   validateForm,
   buildPowerManagementConfig,
+  type BoardEditorFormState,
 } from "@/apps/admin/board-form";
 import type { BoardConfig } from "@/types/api";
 describe("board configuration contracts", () => {
+  it("defaults old relay configurations to switch and serializes only switch fields", () => {
+    const form = boardToFormState({
+      ...buildRequestPayload(defaultFormState()),
+      id: "old-relay",
+      power_management: {
+        kind: "zhongsheng_relay",
+        key: { kind: "serial_number", value: "relay" },
+      },
+    } as BoardConfig);
+    expect(form.relay_control_mode).toBe("switch");
+    expect(form.power_on_press_ms).toBe(200);
+    expect(form.power_off_press_ms).toBe(200);
+    expect(buildPowerManagementConfig(form)).toEqual({
+      kind: "zhongsheng_relay",
+      key: { kind: "serial_number", value: "relay" },
+      control: { mode: "switch" },
+    });
+  });
+  it("preserves button durations when editing and excludes them after switching mode", () => {
+    const power = {
+      kind: "zhongsheng_relay" as const,
+      key: { kind: "serial_number" as const, value: "relay" },
+      control: {
+        mode: "power_button" as const,
+        power_on_press_ms: 150,
+        power_off_press_ms: 350,
+      },
+    };
+    const form = boardToFormState({
+      ...buildRequestPayload(defaultFormState()),
+      id: "button",
+      power_management: power,
+    } as BoardConfig);
+    expect(buildRequestPayload(form).power_management).toEqual(power);
+    form.relay_control_mode = "switch";
+    expect(buildPowerManagementConfig(form)).toEqual({
+      ...power,
+      control: { mode: "switch" },
+    });
+    form.relay_control_mode = "power_button";
+    expect(buildPowerManagementConfig(form)).toEqual(power);
+  });
+  it.each([49, 1001, 50.5, NaN, Infinity])(
+    "rejects invalid button duration %s for both actions",
+    (duration) => {
+      const form: BoardEditorFormState = {
+        ...defaultFormState(),
+        board_type: "arm",
+        disabled: true,
+        power_management_kind: "zhongsheng_relay" as const,
+        relay_serial_key_value: "relay",
+        relay_control_mode: "power_button" as const,
+      };
+      form.power_on_press_ms = duration;
+      expect(validateForm(form)).toContain("开机按压时长");
+      form.power_on_press_ms = 50;
+      form.power_off_press_ms = duration;
+      expect(validateForm(form)).toContain("关机按压时长");
+      form.relay_control_mode = "switch";
+      expect(validateForm(form)).toBe("");
+    },
+  );
+  it.each([50, 200, 1000])("accepts button duration %s", (duration) => {
+    const form: BoardEditorFormState = {
+      ...defaultFormState(),
+      board_type: "arm",
+      disabled: true,
+      power_management_kind: "zhongsheng_relay" as const,
+      relay_serial_key_value: "relay",
+      relay_control_mode: "power_button" as const,
+      power_on_press_ms: duration,
+      power_off_press_ms: duration,
+    };
+    expect(validateForm(form)).toBe("");
+  });
   it.each(["new", "New", "NEW", ".", "..", " new "])(
     "rejects reserved board ID %s",
     (id) => {
@@ -115,6 +191,7 @@ describe("board configuration contracts", () => {
     };
     expect(buildRequestPayload(boardToFormState(b))).toEqual({
       ...b,
+      power_management: { ...b.power_management, control: { mode: "switch" } },
       reset_command: b.reset_command,
       allow_instant_use: false,
       network_identity: null,

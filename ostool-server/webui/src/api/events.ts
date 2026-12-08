@@ -19,8 +19,10 @@ import type {
 export interface PowerResult {
   id: string;
   action: "on" | "off";
-  state: "running" | "succeeded" | "failed";
+  state: "running" | "succeeded" | "failed" | "recovered";
   message: string | null;
+  recovery_required: boolean;
+  relay_key: import("@/types/api").SerialPortKey | null;
 }
 export interface Runtime {
   lease_state: "idle" | "using" | "releasing" | "error";

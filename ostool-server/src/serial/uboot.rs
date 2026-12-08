@@ -267,7 +267,7 @@ pub(super) async fn run<R, W, S, I, E, F, H>(
     receiver: &mut I,
     link: super::transport::Link<'_, F>,
     request: PrepareRequest,
-) -> anyhow::Result<()>
+) -> anyhow::Result<super::transport::End>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -521,8 +521,9 @@ where
                 message=receiver.next()=>match message {
                     Some(Ok(Message::Ping(bytes)))=>sender.send(Message::Pong(bytes)).await?,
                     Some(Ok(Message::Pong(_)))=>{},
-                    Some(Ok(Message::Close(_)))|None=>return Ok(()),
-                    Some(Ok(Message::Text(text))) if serde_json::from_str::<serde_json::Value>(&text).ok().is_some_and(|v|v["type"]=="close")=>return Ok(()),
+                    Some(Ok(Message::Close(_)))=>return Ok(super::transport::End::PeerClosed),
+                    None=>return Ok(super::transport::End::Finished),
+                    Some(Ok(Message::Text(text))) if serde_json::from_str::<serde_json::Value>(&text).ok().is_some_and(|v|v["type"]=="close")=>return Ok(super::transport::End::Finished),
                     Some(Err(error))=>return Err(error.into()),
                     _=>anyhow::bail!("serial input is unavailable during managed boot"),
                 }

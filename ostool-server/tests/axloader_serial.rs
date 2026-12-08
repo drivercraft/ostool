@@ -286,6 +286,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
         tags: vec![],
         serial: None,
         power_management: PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
+            control: Default::default(),
             key: SerialPortKey {
                 kind: SerialPortKeyKind::UsbPath,
                 value: relay_path.clone(),

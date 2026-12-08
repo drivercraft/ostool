@@ -94,6 +94,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/power-actions/{id}",
             get(crate::admin_power::get),
         )
+        .route(
+            "/api/v1/admin/power-actions/{id}/recover",
+            post(crate::admin_power::recover),
+        )
         .route("/", get(serve_page))
         .route("/admin", get(serve_page))
         .route("/admin/", get(serve_page))
@@ -286,12 +290,13 @@ async fn build_admin_overview(
 ) -> AdminOverviewResponse {
     let boards = state.boards.read().await;
     let runtimes = state.board_runtimes.read().await;
-    let board_types = summarize_board_types(&boards, &runtimes);
+    let board_types = summarize_board_types(&boards, &runtimes, &state.admin_power);
     let board_count_total = boards.len();
     let disabled_board_count = boards.values().filter(|board| board.disabled).count();
     let board_count_available = boards
         .values()
         .filter(|board| !board.disabled)
+        .filter(|board| !state.admin_power.is_busy(&board.power_management))
         .filter(|board| {
             runtimes
                 .get(&board.id)
@@ -1101,6 +1106,7 @@ fn normalize_power_management_config(
         }
         PowerManagementConfig::ZhongshengRelay(relay) => {
             normalize_serial_key_value(&mut relay.key, "power_management.key.value")?;
+            relay.control.validate().map_err(ApiError::bad_request)?;
         }
         PowerManagementConfig::Qemu { virtual_device_id } => {
             normalize_required_string(virtual_device_id, "power_management.virtual_device_id")?;
@@ -1568,7 +1574,11 @@ async fn list_board_types(
         .map(|(id, board)| (id.clone(), board.clone()))
         .collect();
     let runtimes = state.board_runtimes.read().await;
-    Ok(axum::Json(summarize_board_types(&visible, &runtimes)))
+    Ok(axum::Json(summarize_board_types(
+        &visible,
+        &runtimes,
+        &state.admin_power,
+    )))
 }
 
 async fn create_session(
@@ -2077,18 +2087,38 @@ async fn serial_ws(
     }))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionPowerRequest {
+    request_id: Option<String>,
+}
+
 async fn power_on_board(
     Path(session_id): Path<String>,
     State(state): State<AppState>,
+    payload: Option<axum::Json<SessionPowerRequest>>,
 ) -> Result<axum::Json<ActionResponse>, ApiError> {
-    run_board_power_action(&state, &session_id, true).await
+    run_board_power_action(
+        &state,
+        &session_id,
+        true,
+        payload.as_ref().and_then(|body| body.request_id.as_deref()),
+    )
+    .await
 }
 
 async fn power_off_board(
     Path(session_id): Path<String>,
     State(state): State<AppState>,
+    payload: Option<axum::Json<SessionPowerRequest>>,
 ) -> Result<axum::Json<ActionResponse>, ApiError> {
-    run_board_power_action(&state, &session_id, false).await
+    run_board_power_action(
+        &state,
+        &session_id,
+        false,
+        payload.as_ref().and_then(|body| body.request_id.as_deref()),
+    )
+    .await
 }
 
 async fn get_http_boot_file(
@@ -2634,12 +2664,13 @@ async fn run_board_power_action(
     state: &AppState,
     session_id: &str,
     power_on: bool,
+    request_id: Option<&str>,
 ) -> Result<axum::Json<ActionResponse>, ApiError> {
     let session = state
         .session_state(session_id)
         .await
         .ok_or_else(|| ApiError::not_found("session board not found"))?;
-    if session.is_releasing() {
+    if session.is_releasing() || session.is_stop_requested() {
         return Err(ApiError::conflict(format!(
             "session `{session_id}` is releasing"
         )));
@@ -2654,6 +2685,28 @@ async fn run_board_power_action(
     } else {
         PowerAction::Off
     };
+    if board.power_management.is_power_button() {
+        let id = request_id
+            .ok_or_else(|| ApiError::bad_request("power button actions require request_id"))?;
+        state
+            .execute_session_power_action(
+                session,
+                crate::power_session::Request::Explicit { id, action },
+            )
+            .await
+            .map_err(|error| match error.kind {
+                crate::power_session::ErrorKind::BadRequest => ApiError::bad_request(error.message),
+                crate::power_session::ErrorKind::Conflict => ApiError::conflict(error.message),
+                crate::power_session::ErrorKind::Execution => match error.release_confirmed {
+                    Some(released) => ApiError::power_button_failed(error.message, released),
+                    None => ApiError::internal(error.message),
+                },
+            })?;
+        return Ok(axum::Json(ActionResponse {
+            ok: true,
+            message: "按键动作完成；实际电源状态未确认".into(),
+        }));
+    }
     state
         .execute_board_power_action(&board, action)
         .await
@@ -2780,6 +2833,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
 fn summarize_board_types(
     boards: &BTreeMap<String, BoardConfig>,
     runtimes: &BTreeMap<String, crate::state::BoardRuntimeState>,
+    power: &crate::admin_power::AdminPower,
 ) -> Vec<BoardTypeSummary> {
     let mut aggregate = BTreeMap::<String, (BTreeSet<String>, usize, usize)>::new();
     for board in boards.values().filter(|board| !board.disabled) {
@@ -2794,6 +2848,7 @@ fn summarize_board_types(
             .get(&board.id)
             .map(|runtime| runtime.lease_state == BoardLeaseState::Idle)
             .unwrap_or(false)
+            && !power.is_busy(&board.power_management)
         {
             entry.2 += 1;
         }
@@ -3415,6 +3470,222 @@ mod tests {
         let _ = server.await.unwrap();
     }
 
+    #[cfg(unix)]
+    fn button_test_board(relay_port: String) -> BoardConfig {
+        let mut board = sample_board("button-relay");
+        board.serial = None;
+        board.boot = BootConfig::Pxe(Default::default());
+        board.power_management =
+            PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
+                key: SerialPortKey {
+                    kind: SerialPortKeyKind::UsbPath,
+                    value: relay_port,
+                },
+                control: crate::config::RelayControl::PowerButton {
+                    power_on_press_ms: 50,
+                    power_off_press_ms: 50,
+                },
+            });
+        board
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_admin_power(state: &crate::AppState) -> serde_json::Value {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let result = serde_json::to_value(&state.admin_power.snapshots()[0]).unwrap();
+                if result["state"] != "running" {
+                    return result;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn button_admin_failure_blocks_allocation_until_release_is_confirmed() {
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        let (port, _handle, server, mut writes, stop) = spawn_relay_test_server_rejecting(&[3, 4]);
+        let mut board = button_test_board(port);
+        if let PowerManagementConfig::ZhongshengRelay(relay) = &mut board.power_management {
+            // The legacy resolver accepts raw paths for both USB key kinds.
+            relay.key.kind = SerialPortKeyKind::UsbId;
+        }
+        assert_eq!(
+            create_board(&app, serde_json::to_value(&board).unwrap()).await,
+            StatusCode::CREATED
+        );
+        let action = json!({"request_id":"relay-failure","action":"on","power_management":board.power_management});
+        assert_eq!(
+            post_power(&app, action.clone()).await.status(),
+            StatusCode::ACCEPTED
+        );
+
+        let failed = wait_for_admin_power(&state).await;
+        assert_eq!(failed["state"], "failed");
+        assert!(
+            state
+                .create_session(&board.board_type, &[], None)
+                .await
+                .is_err(),
+            "a board with an unconfirmed button release must not be allocated"
+        );
+        assert_eq!(failed["recovery_required"], true);
+        let restored = crate::admin_power::AdminPower::load(&state.database)
+            .await
+            .unwrap();
+        assert!(restored.is_busy(&board.power_management));
+        assert!(restored.snapshots()[0].recovery_required);
+        let availability = super::summarize_board_types(
+            &*state.boards.read().await,
+            &*state.board_runtimes.read().await,
+            &state.admin_power,
+        );
+        assert_eq!(availability[0].available, 0);
+        let mut retry = action.clone();
+        retry["request_id"] = json!("unsafe-retry");
+        assert_eq!(post_power(&app, retry).await.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            [
+                writes.try_recv().unwrap().2,
+                writes.try_recv().unwrap().2,
+                writes.try_recv().unwrap().2
+            ],
+            [false, true, false]
+        );
+        let mut restarted = state.clone();
+        restarted.admin_power = restored;
+        let mut board_with_reset = board.clone();
+        board_with_reset.reset_command = Some("false".into());
+        restarted.boards = Arc::new(tokio::sync::RwLock::new(BTreeMap::from([(
+            board.id.clone(),
+            board_with_reset,
+        )])));
+        let startup_failures = restarted.power_off_all_boards_on_startup().await;
+        assert_eq!(startup_failures.len(), 1);
+        assert!(startup_failures[0].1.contains("board restore skipped"));
+        assert!(restarted.boards.read().await[&board.id].disabled);
+        // A path-only relay is not touched automatically after process restart.
+        assert!(writes.try_recv().is_err());
+        assert!(restarted.admin_power.is_busy(&board.power_management));
+        for id in [".", "..", "invalid\u{0}id"] {
+            let mut invalid_id = action.clone();
+            invalid_id["request_id"] = json!(id);
+            assert_eq!(
+                post_power(&app, invalid_id).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        for expected in ["failed", "recovered"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/admin/power-actions/relay-failure/recover")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let result = wait_for_admin_power(&state).await;
+            assert_eq!(result["state"], expected);
+            assert_eq!(writes.try_recv().unwrap(), (1, 0, false));
+            assert!(writes.try_recv().is_err());
+            if expected == "failed" {
+                assert_eq!(result["recovery_required"], true);
+                assert!(
+                    state
+                        .create_session(&board.board_type, &[], None)
+                        .await
+                        .is_err()
+                );
+            }
+        }
+        assert!(
+            state
+                .create_session(&board.board_type, &[], None)
+                .await
+                .is_ok()
+        );
+        let restored = crate::admin_power::AdminPower::load(&state.database)
+            .await
+            .unwrap();
+        assert!(!restored.is_busy(&board.power_management));
+        assert!(restored.snapshots().is_empty());
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn button_session_failure_reports_unconfirmed_release() {
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        let (port, _handle, server, mut writes, stop) = spawn_relay_test_server_rejecting(&[3, 4]);
+        let board = button_test_board(port.clone());
+        assert_eq!(
+            create_board(&app, serde_json::to_value(&board).unwrap()).await,
+            StatusCode::CREATED
+        );
+        let session = state
+            .create_session(&board.board_type, &[], None)
+            .await
+            .unwrap();
+        for (id, expected_status, expected_code, expected_message) in [
+            (
+                "button-error",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "power_button_release_unconfirmed",
+                "按键释放未确认",
+            ),
+            (
+                "recovery-error",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "power_button_release_unconfirmed",
+                "按键释放未确认",
+            ),
+            (
+                "recovery-confirmed",
+                StatusCode::CONFLICT,
+                "conflict",
+                "触点已释放",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/sessions/{}/board/power-on", session.id))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({"request_id": id}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["code"], expected_code);
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains(expected_message));
+            assert!(!message.contains(&port));
+        }
+        assert_eq!(
+            std::iter::from_fn(|| writes.try_recv().ok())
+                .map(|write| write.2)
+                .collect::<Vec<_>>(),
+            [false, true, false, false, false]
+        );
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn sse_reconnect_replays_and_failed_power_is_observable() {
         use futures_util::StreamExt;
@@ -3595,6 +3866,8 @@ mod tests {
     #[derive(Clone)]
     struct RecordingRelayService {
         requests: mpsc::UnboundedSender<(u8, u16, bool)>,
+        write_count: Arc<std::sync::atomic::AtomicUsize>,
+        rejected_writes: &'static [usize],
     }
 
     #[cfg(unix)]
@@ -3608,6 +3881,13 @@ mod tests {
             match req.request {
                 ModbusRequest::WriteSingleCoil(address, coil) => {
                     self.requests.send((req.slave, address, coil)).unwrap();
+                    let write = self
+                        .write_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    if self.rejected_writes.contains(&write) {
+                        return future::ready(Err(ExceptionCode::ServerDeviceFailure));
+                    }
                     future::ready(Ok(ModbusResponse::WriteSingleCoil(address, coil)))
                 }
                 _ => future::ready(Err(ExceptionCode::IllegalFunction)),
@@ -3617,6 +3897,11 @@ mod tests {
 
     #[cfg(unix)]
     fn spawn_relay_test_server() -> RelayTestServer {
+        spawn_relay_test_server_rejecting(&[])
+    }
+
+    #[cfg(unix)]
+    fn spawn_relay_test_server_rejecting(rejected_writes: &'static [usize]) -> RelayTestServer {
         let (master, mut slave) = TTYPort::pair().unwrap();
         slave.set_exclusive(false).unwrap();
         let slave_path = slave.name().unwrap();
@@ -3629,6 +3914,8 @@ mod tests {
                 .serve_until(
                     RecordingRelayService {
                         requests: request_tx,
+                        write_count: Default::default(),
+                        rejected_writes,
                     },
                     async move {
                         let _ = stop_rx.await;
@@ -3971,6 +4258,7 @@ mod tests {
         let mut first = sample_board("relay-owner");
         first.power_management =
             PowerManagementConfig::ZhongshengRelay(crate::config::ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::SerialNumber,
                     value: "offline-relay".into(),
@@ -4002,6 +4290,7 @@ mod tests {
         let mut first = sample_board("owner");
         first.power_management =
             PowerManagementConfig::ZhongshengRelay(crate::config::ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::UsbId,
                     value: port.to_string_lossy().into(),
@@ -4011,6 +4300,7 @@ mod tests {
         other.id = "other".into();
         other.power_management =
             PowerManagementConfig::ZhongshengRelay(crate::config::ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::UsbPath,
                     value: alias.to_string_lossy().into(),
@@ -4580,6 +4870,7 @@ mod tests {
         let mut board = sample_board("relay-board");
         board.power_management =
             PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::UsbPath,
                     value: relay_port.clone(),
@@ -4653,6 +4944,7 @@ mod tests {
         board.boot = BootConfig::Pxe(Default::default());
         board.power_management =
             PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::UsbPath,
                     value: relay_port,
@@ -6409,6 +6701,7 @@ mod tests {
         draft.boot = BootConfig::Pxe(crate::config::PxeProfile::default());
         draft.power_management =
             PowerManagementConfig::ZhongshengRelay(crate::config::ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: owner.serial.unwrap().key,
             });
         assert!(ensure_unique_serial_ports(&boards, &draft, None).is_err());

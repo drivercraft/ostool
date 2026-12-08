@@ -370,7 +370,8 @@ Content-Type: application/json
   ```json
   {
     "kind": "zhongsheng_relay",
-    "key": {"kind": "usb_path", "value": "pci-0000:00:14.0-usb-0:2.2"}
+    "key": {"kind": "usb_path", "value": "pci-0000:00:14.0-usb-0:2.2"},
+    "control": {"mode": "switch"}
   }
   ```
 
@@ -380,6 +381,30 @@ Content-Type: application/json
 - 部署升级前必须人工修正旧 `boot_arch`、`uefi_http` 和已删除的 `loader_network.public_base_url`。服务端按当前格式解析错误，不增加迁移分支，也不删除无关历史文件。
 - `httpboot` 板卡必须提供 `network_identity: {"mac_address":"02:00:00:00:00:01"}`。MAC 会规范化为小写六字节冒号格式并在全部板卡配置中保持唯一；重复绑定返回 `409` 和错误码 `mac_already_bound`。`board_type` 始终由管理员填写，不根据 SMBIOS 或架构推断。
 - U-Boot `network_mode` 可为 `dhcp` 或 `static_ip`。未启用 TFTP 或使用 DHCP 时服务端清除静态网络字段；使用 `static_ip` 时 `board_ip` 必填，所有已提供的网络字段必须是 IPv4 地址。`dtb_name` 必须符合单层 DTB 文件名格式，但创建或更新开发板时不会检查对应文件是否已经上传。
+
+#### 中盛继电器按键模式
+
+中盛继电器可选择 `control.mode: "switch"`（缺省，原有电源通断行为）或 `"power_button"`（模拟短按）。按键模式示例：
+
+```json
+{
+  "kind": "zhongsheng_relay",
+  "key": { "kind": "serial_number", "value": "relay-serial" },
+  "control": {
+    "mode": "power_button",
+    "power_on_press_ms": 200,
+    "power_off_press_ms": 200
+  }
+}
+```
+
+两个按压时长各自默认 200 ms，只接受 50–1000 ms 的整数；`switch` 只发送 `{"mode":"switch"}`，不得包含按键时长，未知字段也会被拒绝。旧配置省略 `control` 仍按 `switch` 读取，管理摘要和 SSE 的 `power_management` 同样投影 `control`。
+
+按键动作没有真实电源反馈，实际电源状态始终按 `unknown` 理解；成功仅表示“按键动作完成”，不表示已开机或已断电。未知状态下的开机短按也可能关机。200 ms 只在当前 SE3588 Linux 环境验证：接入 Type-C 时关机可能自动再开，纯电池测试在 40 秒观察内保持关机。板上 Linux 需配置 `HandlePowerKey=poweroff` 并退出 `evtest --grab`；U-Boot 或自研 OS 未处理电源键时，不承诺正常关机。
+
+服务器启动时对按键模式仅释放继电器，不执行按压；失败或取消会尝试释放，不重按。按键动作非幂等，使用同一 `request_id` 去重只在服务器当前进程内有效，重启后不可据此安全重放。CLI 现有开关机调用内部为每次动作生成一次 UUID，没有新增重启命令。
+
+升级可读取不含 `control` 的旧 JSON；旧服务器回滚时不识别 `control`。旧版启动时会遍历全部板卡执行 Off，`disabled` 不能隔离按键板。回滚前必须先隔离继电器物理连接，或准备不含按键板的独立配置；不要删除生产记录。
 
 创建成功返回 `201 Created` 和规范化后的 `BoardConfig`；更新成功返回 `200 OK`。删除请求没有请求体，成功返回 `204 No Content`：
 
@@ -986,7 +1011,17 @@ POST /api/v1/sessions/{session_id}/board/power-on
 POST /api/v1/sessions/{session_id}/board/power-off
 ```
 
-这两个 `BoardServerClient` 方法没有请求体，成功返回 `200 OK`：
+这两个端点接受可选 JSON 请求体：
+
+```json
+{ "request_id": "client-generated-unique-id" }
+```
+
+`request_id` 长度为 1–128 字节。按键模式必须提供（缺少返回 `400`）；同一 ID 和相同动作重放不再按键，同一 ID 改变动作返回 `409`。去重仅限服务器当前进程，进程重启后不能自动重发未知动作。`switch` 模式保留无请求体调用；CLI 现有调用在内部为一次动作生成一次 UUID。没有新增重启端点或命令。
+
+按键失败时，如果释放未确认，返回 `500 power_button_release_unconfirmed`；如果已确认释放但动作失败，返回 `500 power_button_failed`。这两种响应都提示核对板卡状态，底层串口错误仅写入服务器日志。
+
+成功返回 `200 OK`：
 
 ```json
 {
@@ -995,7 +1030,7 @@ POST /api/v1/sessions/{session_id}/board/power-off
 }
 ```
 
-`message` 由具体电源管理实现返回。
+`message` 由具体电源管理实现返回；按键模式为“按键动作完成”，实际电源仍为 `unknown`，不表示已开机或已断电。
 
 ### 上传会话文件
 
@@ -1155,6 +1190,8 @@ WebSocket 连接成功后发送 `opened` 控制消息并自动执行开发板上
 ```
 
 收到客户端 `close`、WebSocket Close 帧、会话释放信号或串口连接结束后，服务端关闭串口并请求释放会话；会话释放流程负责关闭开发板电源。若串口状态已为 `Failed`，关闭和后续状态更新会保留该状态及最初的错误原因，服务端在关闭 WebSocket 前通过 `error.message` 发送该原因。客户端发送 Ping 时服务端回复相同 payload 的 Pong。无法解析的文本消息、缺少 `tx.data` 或不支持的 `encoding` 会终止串口处理。
+
+收到标准 WebSocket Close 帧后，服务端发出底层已排队的关闭确认，保留对端的关闭码和原因，不再追加文本消息。服务端主动正常结束时先发送 `closed` 文本事件，再使用关闭码 `1000`；串口打开或运行失败时先发送 `error`、`closed`，再使用关闭码 `1011`。关闭握手最多等待 1 秒，超时或对端直接断开后仍继续清理串口和释放会话。
 
 ## REST API 错误响应
 

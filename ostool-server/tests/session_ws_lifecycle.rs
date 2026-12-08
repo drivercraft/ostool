@@ -28,7 +28,7 @@ use ostool_server::{
 };
 use serialport::{SerialPort, TTYPort};
 use tokio::{net::TcpStream, sync::oneshot};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 use tower::ServiceExt;
 use url::Url;
 
@@ -44,6 +44,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(25);
 #[derive(Clone, Copy)]
 enum ClientShutdownMode {
     GracefulClose,
+    ProtocolClose,
+    ManagedProtocolClose,
+    ServerStop,
+    ServerStopSilentPeer,
     AbruptDrop,
 }
 
@@ -273,7 +277,7 @@ fn run_delayed_client_write_case() -> Result<()> {
             .send(Message::Text(r#"{"type":"close"}"#.to_string().into()))
             .await
             .context("failed to send websocket close control message")?;
-        wait_for_closed(&mut websocket).await?;
+        wait_for_closed(&mut websocket, CloseCode::Normal).await?;
         wait_for_session_release(&server.app, &created.session_id).await
     })?;
     server.shutdown()
@@ -344,7 +348,9 @@ fn run_ws_lifecycle_case(mode: ClientShutdownMode) -> Result<()> {
         runtime.block_on(run_client_flow(&app, &base_url, mode, serial_ready_tx))
     });
 
-    if let Ok(()) = serial_ready_rx.recv_timeout(Duration::from_secs(3)) {
+    if !matches!(mode, ClientShutdownMode::ManagedProtocolClose)
+        && let Ok(()) = serial_ready_rx.recv_timeout(Duration::from_secs(3))
+    {
         serial_master
             .write_all(EXPECTED_SERIAL_PAYLOAD)
             .context("failed to write PTY payload")?;
@@ -373,6 +379,20 @@ async fn run_client_flow(
 
     let created = create_session(app).await?;
     assert_eq!(created.board_id, TEST_BOARD_ID);
+    if matches!(mode, ClientShutdownMode::ManagedProtocolClose) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!(
+                    "/api/v1/sessions/{}/uboot/prepare",
+                    created.session_id
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"commands":[],"timeout_secs":30}"#))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
     let ws_url = resolve_ws_url(
         base_url,
         created.ws_url.as_deref().context("missing websocket URL")?,
@@ -380,6 +400,12 @@ async fn run_client_flow(
     let (mut websocket, _) = tokio_tungstenite::connect_async(ws_url.as_str())
         .await
         .with_context(|| format!("failed to connect websocket {ws_url}"))?;
+
+    if matches!(mode, ClientShutdownMode::ManagedProtocolClose) {
+        assert_protocol_close(&mut websocket, CloseCode::Away).await?;
+        wait_for_session_release(app, &created.session_id).await?;
+        return Ok(());
+    }
 
     wait_for_opened(&mut websocket).await?;
 
@@ -395,14 +421,90 @@ async fn run_client_flow(
                 .send(Message::Text(r#"{"type":"close"}"#.to_string().into()))
                 .await
                 .context("failed to send websocket close control message")?;
-            wait_for_closed(&mut websocket).await?;
+            wait_for_closed(&mut websocket, CloseCode::Normal).await?;
         }
+        ClientShutdownMode::ProtocolClose => {
+            assert_protocol_close(&mut websocket, CloseCode::Normal).await?;
+        }
+        ClientShutdownMode::ServerStop | ClientShutdownMode::ServerStopSilentPeer => {
+            let delete_app = app.clone();
+            let id = created.session_id.clone();
+            let deleting = tokio::spawn(async move {
+                delete_app
+                    .oneshot(
+                        Request::delete(format!("/api/v1/sessions/{id}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+            });
+            if matches!(mode, ClientShutdownMode::ServerStopSilentPeer) {
+                loop {
+                    let message = tokio::time::timeout(Duration::from_secs(2), websocket.next())
+                        .await?
+                        .context("missing server close frame")??;
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                }
+                // Do not flush the automatically queued Close reply: the server
+                // must time out its handshake and still release the session.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let pending = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/api/v1/sessions/{}", created.session_id))
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(
+                    pending.status(),
+                    StatusCode::OK,
+                    "server discarded the socket before waiting for its Close acknowledgement"
+                );
+                wait_for_session_release_with_timeout(
+                    app,
+                    &created.session_id,
+                    Duration::from_secs(3),
+                )
+                .await?;
+                drop(websocket);
+            } else {
+                wait_for_closed(&mut websocket, CloseCode::Normal).await?;
+            }
+            assert_eq!(deleting.await??.status(), StatusCode::ACCEPTED);
+        }
+        ClientShutdownMode::ManagedProtocolClose => unreachable!(),
         ClientShutdownMode::AbruptDrop => {
             drop(websocket);
         }
     }
 
     wait_for_session_release(app, &created.session_id).await?;
+    Ok(())
+}
+
+async fn assert_protocol_close<S>(
+    websocket: &mut tokio_tungstenite::WebSocketStream<S>,
+    code: CloseCode,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    let requested = CloseFrame {
+        code,
+        reason: "validation close".into(),
+    };
+    websocket
+        .send(Message::Close(Some(requested.clone())))
+        .await?;
+    let reply = tokio::time::timeout(Duration::from_secs(2), websocket.next())
+        .await
+        .context("timed out waiting for protocol close acknowledgement")?
+        .context("connection ended without protocol close acknowledgement")?
+        .context("connection failed before protocol close acknowledgement")?;
+    assert_eq!(reply, Message::Close(Some(requested)));
     Ok(())
 }
 
@@ -519,11 +621,12 @@ where
 }
 
 /// Waits until the serial WebSocket reports closed or the connection closes.
-async fn wait_for_closed<S>(websocket: &mut S) -> Result<()>
+async fn wait_for_closed<S>(websocket: &mut S, expected_code: CloseCode) -> Result<()>
 where
     S: futures_util::Stream<
             Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>,
-        > + Unpin,
+        > + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
 {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut saw_closed_control = false;
@@ -533,13 +636,7 @@ where
             tokio::time::timeout(remaining.max(Duration::from_millis(10)), websocket.next())
                 .await
                 .context("timed out waiting for websocket close")?;
-        let Some(message) = message else {
-            return if saw_closed_control {
-                Ok(())
-            } else {
-                Err(anyhow!("websocket closed before closed control message"))
-            };
-        };
+        let message = message.context("websocket ended without a Close frame")?;
         match message.context("failed to read websocket close message")? {
             Message::Text(text) if text.contains(r#""type":"closed""#) => {
                 saw_closed_control = true;
@@ -547,14 +644,30 @@ where
             Message::Text(text) if text.contains(r#""type":"error""#) => {
                 bail!("received websocket error while waiting for close: {text}");
             }
-            Message::Close(_) => return Ok(()),
+            Message::Close(frame) => {
+                assert!(saw_closed_control, "missing closed application event");
+                assert_eq!(frame.as_ref().map(|f| f.code), Some(expected_code));
+                websocket
+                    .flush()
+                    .await
+                    .context("failed to acknowledge server close")?;
+                return Ok(());
+            }
             _ => {}
         }
     }
 }
 
 async fn wait_for_session_release(app: &Router, session_id: &str) -> Result<()> {
-    let deadline = Instant::now() + FAST_ASSERT_TIMEOUT;
+    wait_for_session_release_with_timeout(app, session_id, FAST_ASSERT_TIMEOUT).await
+}
+
+async fn wait_for_session_release_with_timeout(
+    app: &Router,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
         let response = app
             .clone()
@@ -604,6 +717,66 @@ fn graceful_ws_close_powers_off_and_releases_session() -> Result<()> {
 }
 
 #[test]
+fn protocol_ws_close_acknowledges_and_releases_session() -> Result<()> {
+    run_ws_lifecycle_case(ClientShutdownMode::ProtocolClose)
+}
+
+#[test]
+fn browser_ws_close_reports_1000_and_clean_handshake() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_master, mut handle) = TTYPort::pair()?;
+    handle.set_exclusive(false)?;
+    let path = handle.name().context("missing PTY path")?;
+    drop(handle);
+    let server = spawn_test_server(temp.path(), path)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let created = create_session(&server.app).await?;
+        let url = resolve_ws_url(&server.base_url, created.ws_url.as_deref().unwrap())?;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ws-close.mjs");
+        let output = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::process::Command::new("node")
+                .arg(fixture)
+                .arg(url.as_str())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        anyhow::ensure!(
+            output.status.success(),
+            "browser close failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let closed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(closed["code"], 1000);
+        assert_eq!(closed["wasClean"], true);
+        wait_for_session_release(&server.app, &created.session_id).await
+    });
+    let shutdown = server.shutdown();
+    result?;
+    shutdown
+}
+
+#[test]
+fn managed_boot_protocol_ws_close_acknowledges_and_releases_session() -> Result<()> {
+    run_ws_lifecycle_case(ClientShutdownMode::ManagedProtocolClose)
+}
+
+#[test]
+fn server_stop_completes_ws_close_and_releases_session() -> Result<()> {
+    run_ws_lifecycle_case(ClientShutdownMode::ServerStop)
+}
+
+#[test]
+fn silent_peer_cannot_block_session_release_during_ws_close() -> Result<()> {
+    run_ws_lifecycle_case(ClientShutdownMode::ServerStopSilentPeer)
+}
+
+#[test]
 fn abrupt_ws_drop_powers_off_and_releases_session() -> Result<()> {
     run_ws_lifecycle_case(ClientShutdownMode::AbruptDrop)
 }
@@ -640,7 +813,7 @@ fn serial_open_failure_reports_error_and_releases_session() -> Result<()> {
                 .contains("设备连接失败，请联系管理员"),
             "{text}"
         );
-        wait_for_closed(&mut ws).await?;
+        wait_for_closed(&mut ws, CloseCode::Error).await?;
         wait_for_session_release(&server.app, &created.session_id).await?;
         // A failed open must not leave a lease renewed indefinitely by its client.
         let next = create_session(&server.app).await?;
@@ -742,12 +915,15 @@ fn public_credential_ending_closes_serial(expire_access: bool) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(8), async {
             while let Some(message) = socket.next().await {
                 match message? {
-                    Message::Close(_) => return Ok::<_, anyhow::Error>(()),
-                    Message::Text(text) if text.contains(r#""type":"closed""#) => return Ok(()),
+                    Message::Close(frame) => {
+                        assert_eq!(frame.as_ref().map(|f| f.code), Some(CloseCode::Normal));
+                        socket.flush().await?;
+                        return Ok::<_, anyhow::Error>(());
+                    }
                     _ => {}
                 }
             }
-            Ok(())
+            bail!("serial connection ended without a Close frame")
         })
         .await
         .context("invalid credential did not close serial within 8 seconds")??;

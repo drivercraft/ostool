@@ -698,6 +698,9 @@ impl BoardConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if let PowerManagementConfig::ZhongshengRelay(relay) = &self.power_management {
+            relay.control.validate().map_err(anyhow::Error::msg)?;
+        }
         anyhow::ensure!(
             self.reset_command
                 .as_ref()
@@ -794,6 +797,83 @@ pub struct CustomPowerManagement {
 #[serde(deny_unknown_fields)]
 pub struct ZhongshengRelayPowerManagement {
     pub key: SerialPortKey,
+    #[serde(default)]
+    pub control: RelayControl,
+}
+
+/// How the relay controls the board's power input.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RelayControl {
+    #[default]
+    Switch,
+    PowerButton {
+        #[serde(default = "default_relay_press_ms")]
+        power_on_press_ms: u64,
+        #[serde(default = "default_relay_press_ms")]
+        power_off_press_ms: u64,
+    },
+}
+
+// Serde's internally tagged unit variants otherwise ignore extra fields.
+impl<'de> Deserialize<'de> for RelayControl {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+        enum WireControl {
+            Switch {},
+            PowerButton {
+                #[serde(default = "default_relay_press_ms")]
+                power_on_press_ms: u64,
+                #[serde(default = "default_relay_press_ms")]
+                power_off_press_ms: u64,
+            },
+        }
+        Ok(match WireControl::deserialize(deserializer)? {
+            WireControl::Switch {} => Self::Switch,
+            WireControl::PowerButton {
+                power_on_press_ms,
+                power_off_press_ms,
+            } => Self::PowerButton {
+                power_on_press_ms,
+                power_off_press_ms,
+            },
+        })
+    }
+}
+
+fn default_relay_press_ms() -> u64 {
+    200
+}
+
+impl RelayControl {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::PowerButton {
+            power_on_press_ms,
+            power_off_press_ms,
+        } = self
+        {
+            for (name, value) in [
+                ("power_on_press_ms", power_on_press_ms),
+                ("power_off_press_ms", power_off_press_ms),
+            ] {
+                if !(50..=1000).contains(value) {
+                    return Err(format!("relay {name} must be between 50 and 1000 ms"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_power_button(&self) -> bool {
+        matches!(self, Self::PowerButton { .. })
+    }
+}
+
+impl PowerManagementConfig {
+    pub fn is_power_button(&self) -> bool {
+        matches!(self, Self::ZhongshengRelay(relay) if relay.control.is_power_button())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -986,6 +1066,49 @@ impl From<AxloaderSerialFlowControl> for httpboot_protocol::SerialFlowControl {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relay_control_validation_and_round_trip() {
+        for (on, off, valid) in [
+            (50, 1000, true),
+            (1000, 50, true),
+            (49, 200, false),
+            (200, 1001, false),
+        ] {
+            let value = serde_json::json!({"mode":"power_button","power_on_press_ms":on,"power_off_press_ms":off});
+            let control: super::RelayControl = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(control.validate().is_ok(), valid);
+            assert_eq!(serde_json::to_value(control).unwrap(), value);
+        }
+        for value in [
+            serde_json::json!({"mode":"power_button","power_on_press_ms":-1}),
+            serde_json::json!({"mode":"power_button","power_off_press_ms":50.5}),
+            serde_json::json!({"mode":"unknown"}),
+            serde_json::json!({"mode":"switch","power_on_press_ms":200}),
+            serde_json::json!({"mode":"power_button","typo":200}),
+        ] {
+            assert!(serde_json::from_value::<super::RelayControl>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn relay_control_configuration_contract() {
+        let key = serde_json::json!({"kind": "usb_path", "value": "/dev/test"});
+        let old: super::ZhongshengRelayPowerManagement =
+            serde_json::from_value(serde_json::json!({"key": key})).unwrap();
+        assert_eq!(
+            serde_json::to_value(old).unwrap()["control"],
+            serde_json::json!({"mode": "switch"})
+        );
+        let button: super::ZhongshengRelayPowerManagement = serde_json::from_value(
+            serde_json::json!({"key":key,"control":{"mode":"power_button"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(button).unwrap()["control"],
+            serde_json::json!({"mode":"power_button","power_on_press_ms":200,"power_off_press_ms":200})
+        );
+    }
+
     use std::{
         net::SocketAddr,
         path::{Path, PathBuf},
@@ -1649,6 +1772,7 @@ mac = "1c:69:7a:dc:f3:47"
             serial: None,
             power_management: PowerManagementConfig::ZhongshengRelay(
                 ZhongshengRelayPowerManagement {
+                    control: Default::default(),
                     key: SerialPortKey {
                         kind: SerialPortKeyKind::SerialNumber,
                         value: "relay-key".into(),

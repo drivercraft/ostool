@@ -22,7 +22,10 @@ use crate::{
     persistence::boards::BoardStore,
     persistence::dtbs::DtbStore,
     persistence::postgres::Database,
-    power::{PowerAction, PowerActionError, execute_power_action_for_board},
+    power::{
+        PowerAction, PowerActionError, RelayButtonExecutionError, execute_power_action_for_board,
+        execute_power_recovery_for_board,
+    },
     session::{Session, SessionState, SessionStopReason},
     tftp::service::TftpManager,
     virtual_qemu::VirtualBoardManager,
@@ -31,7 +34,7 @@ use crate::{
 const RELEASE_RETRY_ATTEMPTS: usize = 3;
 const RELEASE_RETRY_DELAY: Duration = Duration::from_millis(200);
 const RELEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-const RELEASE_COMPLETION_TIMEOUT: Duration = Duration::from_secs(12);
+const RELEASE_COMPLETION_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(not(test))]
 const RELEASE_RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(5);
 #[cfg(test)]
@@ -235,6 +238,7 @@ pub async fn build_app_state(
         tftp_manager,
         session_files.clone(),
     ));
+    let admin_power = crate::admin_power::AdminPower::load(&database).await?;
     let state = AppState {
         session_files,
         uploads: crate::uploads::Uploads::default(),
@@ -246,7 +250,7 @@ pub async fn build_app_state(
         database,
         serial_manager,
         admin_events: admin_events.clone(),
-        admin_power: crate::admin_power::AdminPower::default(),
+        admin_power,
         config_path: Arc::new(config_path),
         config: Arc::new(RwLock::new(config)),
         boards: Arc::new(RwLock::new(boards)),
@@ -666,6 +670,34 @@ impl AppState {
         board: &BoardConfig,
         action: PowerAction,
     ) -> Result<String, PowerActionError> {
+        if board.power_management.is_power_button() {
+            // Own the reservation until the pulse has attempted its final release,
+            // even if an HTTP/WebSocket caller stops waiting for the result.
+            let state = self.clone();
+            let board = board.clone();
+            return tokio::spawn(async move {
+                state.execute_board_power_action_inner(&board, action).await
+            })
+            .await
+            .map_err(|error| {
+                PowerActionError::Execution(
+                    RelayButtonExecutionError {
+                        press_attempted: true,
+                        release_confirmed: false,
+                        message: format!("power button worker stopped: {error}"),
+                    }
+                    .into(),
+                )
+            })?;
+        }
+        self.execute_board_power_action_inner(board, action).await
+    }
+
+    async fn execute_board_power_action_inner(
+        &self,
+        board: &BoardConfig,
+        action: PowerAction,
+    ) -> Result<String, PowerActionError> {
         if matches!(board.boot, crate::config::BootConfig::UefiHttp(_))
             && let Some(runtime) = self.board_runtime_status(&board.id).await
             && let Some(id) = runtime.active_session_id
@@ -701,7 +733,42 @@ impl AppState {
             .reserve_power_serial(&board.power_management)
             .await
             .map_err(PowerActionError::Execution)?;
+        if board.power_management.is_power_button()
+            && action == PowerAction::On
+            && let Some(runtime) = self.board_runtime_status(&board.id).await
+            && let Some(id) = runtime.active_session_id
+            && let Some(session) = self.session_state(&id).await
+            && session.is_stop_requested()
+        {
+            return Err(PowerActionError::InvalidConfig(
+                "session is stopping before power button press".into(),
+            ));
+        }
         execute_power_action_for_board(board, action).await
+    }
+
+    pub(crate) async fn recover_board_power(
+        &self,
+        board: &BoardConfig,
+    ) -> Result<String, PowerActionError> {
+        if !board.power_management.is_power_button() {
+            return self
+                .execute_board_power_action(board, PowerAction::Off)
+                .await;
+        }
+        let state = self.clone();
+        let board = board.clone();
+        tokio::spawn(async move {
+            let _reservation = state
+                .reserve_power_serial(&board.power_management)
+                .await
+                .map_err(PowerActionError::Execution)?;
+            execute_power_recovery_for_board(&board).await
+        })
+        .await
+        .map_err(|error| {
+            PowerActionError::Execution(anyhow::anyhow!("power recovery worker stopped: {error}"))
+        })?
     }
 
     pub async fn ensure_data_dirs(&self) -> anyhow::Result<()> {
@@ -712,6 +779,7 @@ impl AppState {
     }
 
     pub async fn power_off_all_boards_on_startup(&self) -> Vec<(String, String)> {
+        self.admin_power.release_interrupted_contacts(self).await;
         let boards = self
             .boards
             .read()
@@ -722,9 +790,22 @@ impl AppState {
         let mut failures = Vec::new();
 
         for board in boards {
+            if self.admin_power.is_busy(&board.power_management) {
+                // Do not run a board's baseline command while the relay is
+                // quarantined. Keep the board disabled until baseline recovery.
+                if board.reset_command.is_some() {
+                    if let Some(stored) = self.boards.write().await.get_mut(&board.id) {
+                        stored.disabled = true;
+                    }
+                    failures.push((
+                        board.id,
+                        "board restore skipped while relay awaits recovery".into(),
+                    ));
+                }
+                continue;
+            }
             let result = async {
-                self.execute_board_power_action(&board, PowerAction::Off)
-                    .await?;
+                self.recover_board_power(&board).await?;
                 self.restore_board(&board).await?;
                 Ok::<_, anyhow::Error>(())
             }
@@ -1067,19 +1148,29 @@ impl AppState {
             }
 
             if !board_powered_off {
-                match retry_release_step(RELEASE_RETRY_ATTEMPTS, RELEASE_RETRY_DELAY, || {
-                    let state = self.clone();
-                    let board = board.clone();
-                    async move {
-                        state
-                            .execute_board_power_action(&board, PowerAction::Off)
-                            .await
-                            .map(|_| ())
-                            .map_err(|err| err.to_string())
-                    }
-                })
-                .await
-                {
+                let outcome = if board.power_management.is_power_button() {
+                    self.execute_session_power_action(
+                        session.clone(),
+                        crate::power_session::Request::Cleanup,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+                } else {
+                    retry_release_step(RELEASE_RETRY_ATTEMPTS, RELEASE_RETRY_DELAY, || {
+                        let state = self.clone();
+                        let board = board.clone();
+                        async move {
+                            state
+                                .execute_board_power_action(&board, PowerAction::Off)
+                                .await
+                                .map(|_| ())
+                                .map_err(|err| err.to_string())
+                        }
+                    })
+                    .await
+                };
+                match outcome {
                     Ok(()) => board_powered_off = true,
                     Err(err) => errors.push(format!("power-off failed: {err}")),
                 }
@@ -1328,11 +1419,306 @@ mod tests {
         }
     }
 
+    fn button_board(port: String) -> BoardConfig {
+        let mut board = sample_board("button-board");
+        board.power_management =
+            PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
+                key: SerialPortKey {
+                    kind: SerialPortKeyKind::UsbPath,
+                    value: port,
+                },
+                control: crate::RelayControl::PowerButton {
+                    power_on_press_ms: 200,
+                    power_off_press_ms: 200,
+                },
+            });
+        board
+    }
+
+    #[test]
+    fn button_board_validation_rejects_out_of_range_duration() {
+        let mut board = button_board("relay".into());
+        for (on, off) in [(49, 200), (200, 1001)] {
+            if let PowerManagementConfig::ZhongshengRelay(relay) = &mut board.power_management {
+                relay.control = crate::RelayControl::PowerButton {
+                    power_on_press_ms: on,
+                    power_off_press_ms: off,
+                };
+            }
+            assert!(board.validate().is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn button_startup_only_releases_even_when_disabled() {
+        let temp = tempdir().unwrap();
+        let state = test_state(temp.path()).await;
+        let (port, _slave, server, mut requests, stop) = spawn_relay_test_server();
+        let mut board = button_board(port);
+        board.disabled = true;
+        state.boards.write().await.insert(board.id.clone(), board);
+        assert!(state.power_off_all_boards_on_startup().await.is_empty());
+        let mut coils = Vec::new();
+        while let Ok((_, _, coil)) = requests.try_recv() {
+            coils.push(coil);
+        }
+        assert_eq!(coils, vec![false]);
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn button_cancelled_caller_still_releases() {
+        let temp = tempdir().unwrap();
+        let state = test_state(temp.path()).await;
+        let (port, _slave, server, mut requests, stop) = spawn_relay_test_server();
+        let board = button_board(port);
+        let task = tokio::spawn(async move {
+            state
+                .execute_board_power_action(&board, crate::power::PowerAction::On)
+                .await
+        });
+        loop {
+            let (_, _, coil) = tokio::time::timeout(Duration::from_secs(3), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if coil {
+                break;
+            }
+        }
+        task.abort();
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), requests.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .2
+        );
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn button_unopened_session_cleanup_never_presses() {
+        let temp = tempdir().unwrap();
+        let state = test_state(temp.path()).await;
+        let (port, _slave, server, mut requests, stop) = spawn_relay_test_server();
+        let board = button_board(port);
+        state
+            .boards
+            .write()
+            .await
+            .insert(board.id.clone(), board.clone());
+        state.sync_board_runtime_states().await;
+        let session = SessionState::new_with_actor(
+            "button-session".into(),
+            board.clone(),
+            None,
+            state.clone(),
+        );
+        state
+            .claim_board_for_session(&board.id, "button-session")
+            .await;
+        state
+            .sessions
+            .write()
+            .await
+            .insert("button-session".into(), session);
+        state
+            .request_session_stop("button-session", SessionStopReason::SerialClosed)
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!first.2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(600), requests.recv())
+                .await
+                .is_err(),
+            "cleanup pressed a board that was never powered on"
+        );
+        state.remove_session("button-session").await.unwrap();
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn button_api_replay_and_cleanup_do_not_press_again() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let temp = tempdir().unwrap();
+        let state = test_state(temp.path()).await;
+        let (port, _slave, server, mut requests, stop) = spawn_relay_test_server();
+        let board = button_board(port);
+        state
+            .boards
+            .write()
+            .await
+            .insert(board.id.clone(), board.clone());
+        state.sync_board_runtime_states().await;
+        let session = SessionState::new_with_actor(
+            "button-api-session".into(),
+            board.clone(),
+            None,
+            state.clone(),
+        );
+        state
+            .claim_board_for_session(&board.id, "button-api-session")
+            .await;
+        state
+            .sessions
+            .write()
+            .await
+            .insert("button-api-session".into(), session.clone());
+        let app = crate::test_support::authenticated_router(&state)
+            .await
+            .unwrap();
+        let post = |action: &str, body: Option<&str>| {
+            let mut request = Request::builder().method("POST").uri(format!(
+                "/api/v1/sessions/button-api-session/board/power-{action}"
+            ));
+            if body.is_some() {
+                request = request.header("content-type", "application/json");
+            }
+            request
+                .body(Body::from(body.unwrap_or_default().to_owned()))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(post("on", None))
+                .await
+                .unwrap()
+                .status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert!(requests.try_recv().is_err());
+        assert_eq!(
+            app.clone()
+                .oneshot(post("on", Some("{}")))
+                .await
+                .unwrap()
+                .status(),
+            axum::http::StatusCode::BAD_REQUEST,
+        );
+        for (action, body, expected) in [
+            ("on", r#"{"request_id":"on"}"#, axum::http::StatusCode::OK),
+            ("on", r#"{"request_id":"on"}"#, axum::http::StatusCode::OK),
+            (
+                "off",
+                r#"{"request_id":"on"}"#,
+                axum::http::StatusCode::CONFLICT,
+            ),
+            ("off", r#"{"request_id":"off"}"#, axum::http::StatusCode::OK),
+            ("off", r#"{"request_id":"off"}"#, axum::http::StatusCode::OK),
+        ] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(post(action, Some(body)))
+                    .await
+                    .unwrap()
+                    .status(),
+                expected
+            );
+        }
+        state
+            .execute_session_power_action(session, crate::power_session::Request::AutomaticOn)
+            .await
+            .unwrap();
+        state.remove_session("button-api-session").await.unwrap();
+        let mut coils = Vec::new();
+        while let Ok((_, _, coil)) = requests.try_recv() {
+            coils.push(coil);
+        }
+        assert_eq!(coils, vec![false, true, false, false, true, false, false]);
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn button_cancelled_session_waiter_retains_the_action_and_reservation() {
+        let temp = tempdir().unwrap();
+        let state = test_state(temp.path()).await;
+        let (port, _slave, server, mut requests, stop) = spawn_relay_test_server();
+        let board = button_board(port);
+        let session = SessionState::new(board.clone(), None);
+        let worker_state = state.clone();
+        let worker_session = session.clone();
+        let task = tokio::spawn(async move {
+            worker_state
+                .execute_session_power_action(
+                    worker_session,
+                    crate::power_session::Request::Explicit {
+                        id: "one",
+                        action: crate::power::PowerAction::On,
+                    },
+                )
+                .await
+        });
+        loop {
+            if tokio::time::timeout(Duration::from_secs(3), requests.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .2
+            {
+                break;
+            }
+        }
+        task.abort();
+        let error = state
+            .execute_session_power_action(
+                session.clone(),
+                crate::power_session::Request::Explicit {
+                    id: "two",
+                    action: crate::power::PowerAction::Off,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, crate::power_session::ErrorKind::Conflict);
+        assert!(
+            state
+                .reserve_power_serial(&board.power_management)
+                .await
+                .is_err()
+        );
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), requests.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .2
+        );
+        state
+            .execute_session_power_action(
+                session,
+                crate::power_session::Request::Explicit {
+                    id: "one",
+                    action: crate::power::PowerAction::On,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(requests.try_recv().is_err());
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
     #[test]
     fn zhongsheng_release_settle_delay_is_ten_seconds() {
         let mut board = sample_board("relay-board");
         board.power_management =
             PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::UsbPath,
                     value: "/dev/ttyUSB0".into(),
@@ -1997,6 +2383,7 @@ mod tests {
             serial: None,
             power_management: PowerManagementConfig::ZhongshengRelay(
                 ZhongshengRelayPowerManagement {
+                    control: Default::default(),
                     key: SerialPortKey {
                         kind: SerialPortKeyKind::UsbPath,
                         value: relay_port,

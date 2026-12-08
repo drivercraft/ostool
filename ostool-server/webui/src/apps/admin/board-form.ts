@@ -30,6 +30,9 @@ export interface BoardEditorFormState {
   power_management_kind: PowerManagementKind;
   power_on_cmd: string;
   power_off_cmd: string;
+  relay_control_mode: "switch" | "power_button";
+  power_on_press_ms: number;
+  power_off_press_ms: number;
   relay_serial_key_kind: SerialPortKeyKind;
   relay_serial_key_value: string;
   virtual_device_id: string;
@@ -72,6 +75,9 @@ export function defaultFormState(): BoardEditorFormState {
     power_management_kind: "custom",
     power_on_cmd: "",
     power_off_cmd: "",
+    relay_control_mode: "switch",
+    power_on_press_ms: 200,
+    power_off_press_ms: 200,
     relay_serial_key_kind: "serial_number",
     relay_serial_key_value: "",
     virtual_device_id: "",
@@ -124,6 +130,12 @@ export function boardToFormState(board: BoardConfig): BoardEditorFormState {
     next.power_off_cmd = board.power_management.power_off_cmd;
   } else if (board.power_management.kind === "zhongsheng_relay") {
     next.power_management_kind = "zhongsheng_relay";
+    const control = board.power_management.control;
+    next.relay_control_mode = control?.mode ?? "switch";
+    if (control?.mode === "power_button") {
+      next.power_on_press_ms = control.power_on_press_ms;
+      next.power_off_press_ms = control.power_off_press_ms;
+    }
     next.relay_serial_key_kind = board.power_management.key.kind;
     next.relay_serial_key_value = board.power_management.key.value;
   } else {
@@ -218,6 +230,14 @@ export function buildPowerManagementConfig(
   if (form.power_management_kind === "zhongsheng_relay") {
     return {
       kind: "zhongsheng_relay",
+      control:
+        form.relay_control_mode === "power_button"
+          ? {
+              mode: "power_button",
+              power_on_press_ms: form.power_on_press_ms,
+              power_off_press_ms: form.power_off_press_ms,
+            }
+          : { mode: "switch" },
       key: {
         kind: form.relay_serial_key_kind,
         value: form.relay_serial_key_value.trim(),
@@ -303,6 +323,19 @@ export function validateForm(form: BoardEditorFormState): string {
     !form.relay_serial_key_value.trim()
   ) {
     errors.push("中盛继电模块必须选择串口设备");
+  }
+  if (
+    form.power_management_kind === "zhongsheng_relay" &&
+    form.relay_control_mode === "power_button"
+  ) {
+    for (const [label, duration] of [
+      ["开机", form.power_on_press_ms],
+      ["关机", form.power_off_press_ms],
+    ] as const) {
+      if (!Number.isInteger(duration) || duration < 50 || duration > 1000) {
+        errors.push(`${label}按压时长必须为 50–1000 ms 的整数`);
+      }
+    }
   }
   if (form.power_management_kind === "qemu") {
     if (!form.virtual_device_id.trim()) {

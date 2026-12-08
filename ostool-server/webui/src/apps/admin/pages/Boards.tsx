@@ -45,6 +45,9 @@ export default function Boards() {
     loaders = useList("loaders"),
     runtimes = useResource("runtimes") ?? {},
     virtual = useResource("virtual");
+  const pendingRecovery = useList("power_actions").filter(
+    (action) => action.recovery_required,
+  );
   const [query, setQuery] = useListQuery();
   const view =
     queryFilter(
@@ -211,6 +214,26 @@ export default function Boards() {
             footer={boardPage.footer}
             scrollKey={boardPage.viewKey}
           >
+            {pendingRecovery.map((action) => (
+              <div
+                key={action.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3"
+              >
+                <div>
+                  <strong>继电器待恢复</strong>
+                  <p className="text-sm text-muted-foreground">
+                    {action.relay_key?.value || action.id} · {action.message}
+                  </p>
+                </div>
+                <ConfirmAction
+                  label="释放触点并解除占用"
+                  description="请先核对继电器接线和板卡状态，确认板卡可重新分配。此操作只释放触点。"
+                  permission="devices.power"
+                  disabled={action.state === "running"}
+                  action={() => api.recoverPowerAction(action.id)}
+                />
+              </div>
+            ))}
             <DataTable
               rowOffset={boardPage.rowOffset}
               headers={[
@@ -280,7 +303,13 @@ export default function Boards() {
                       <>
                         {b.power_management.resolved_device_path ??
                           b.power_management.key.value}
-                        <small>中盛继电器</small>
+                        <small>
+                          中盛继电器 ·{" "}
+                          {b.power_management.control?.mode ?? "switch"}
+                          {b.power_management.control?.mode === "power_button"
+                            ? " · 实际电源未知"
+                            : ""}
+                        </small>
                       </>
                     ) : b.power_management.kind === "qemu" ? (
                       <>

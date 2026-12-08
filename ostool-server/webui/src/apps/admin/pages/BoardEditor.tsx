@@ -857,7 +857,7 @@ function Editor({ board }: { board?: BoardConfig }) {
         <Section
           title="电源管理"
           columns={3}
-          hint="选择模块后可直接上电或下电，无需先保存开发板。"
+          hint="选择模块后可直接测试开关机，无需先保存开发板。"
         >
           <SelectField
             label="电源模块"
@@ -902,6 +902,54 @@ function Editor({ board }: { board?: BoardConfig }) {
             onValue={(v) => chooseSerial(v, true)}
             options={serialOptions(true)}
           />
+          {form.power_management_kind === "zhongsheng_relay" && (
+            <>
+              <SelectField
+                label="继电器控制模式"
+                value={form.relay_control_mode}
+                onValue={(v) =>
+                  set(
+                    "relay_control_mode",
+                    v as BoardEditorFormState["relay_control_mode"],
+                  )
+                }
+                options={[
+                  { value: "switch", label: "电源通断（switch）" },
+                  { value: "power_button", label: "电源按键（power_button）" },
+                ]}
+              />
+              {form.relay_control_mode === "power_button" && (
+                <>
+                  <TextField
+                    label="开机按压时长（ms）"
+                    type="number"
+                    min={50}
+                    max={1000}
+                    step={1}
+                    value={form.power_on_press_ms}
+                    onValue={(v) => set("power_on_press_ms", Number(v))}
+                  />
+                  <TextField
+                    label="关机按压时长（ms）"
+                    type="number"
+                    min={50}
+                    max={1000}
+                    step={1}
+                    value={form.power_off_press_ms}
+                    onValue={(v) => set("power_off_press_ms", Number(v))}
+                  />
+                  <Notice>
+                    按键无真实电源反馈，实际电源状态未知（unknown）；未知状态下开机短按也可能关机。200
+                    ms 仅在当前 SE3588 Linux 验证。Type-C
+                    接入时关机可能自动再开；纯电池测试在 40
+                    秒观察内保持关机。Linux 需设置 HandlePowerKey=poweroff
+                    并退出 evtest --grab；U-Boot 或自研 OS
+                    未处理按键时不承诺正常关机。
+                  </Notice>
+                </>
+              )}
+            </>
+          )}
           <FormGrid columns={2}>
             <div
               className="board-inline-field"
@@ -922,7 +970,12 @@ function Editor({ board }: { board?: BoardConfig }) {
                 disabled={powerBusy}
                 onClick={() => void sendPower("on")}
               >
-                {activeAction === "on" ? "测试中…" : "上电测试"}
+                {activeAction === "on"
+                  ? "测试中…"
+                  : form.power_management_kind === "zhongsheng_relay" &&
+                      form.relay_control_mode === "power_button"
+                    ? "开机按键测试"
+                    : "上电测试"}
               </Button>
             </div>
             <div
@@ -944,7 +997,12 @@ function Editor({ board }: { board?: BoardConfig }) {
                 disabled={powerBusy}
                 onClick={() => void sendPower("off")}
               >
-                {activeAction === "off" ? "测试中…" : "下电测试"}
+                {activeAction === "off"
+                  ? "测试中…"
+                  : form.power_management_kind === "zhongsheng_relay" &&
+                      form.relay_control_mode === "power_button"
+                    ? "关机按键测试"
+                    : "下电测试"}
               </Button>
             </div>
           </FormGrid>
@@ -953,7 +1011,8 @@ function Editor({ board }: { board?: BoardConfig }) {
           kind={result?.state === "failed" ? "error" : "success"}
           message={
             result?.state === "succeeded"
-              ? `${result.action === "on" ? "上电" : "下电"}命令已完成`
+              ? (result.message ??
+                `${result.action === "on" ? "上电" : "下电"}命令已完成`)
               : result?.state === "failed"
                 ? `电源命令失败：${result.message}`
                 : null
@@ -965,7 +1024,7 @@ function Editor({ board }: { board?: BoardConfig }) {
             fullWidth
             value={form.reset_command}
             onValue={(v) => setForm((f) => ({ ...f, reset_command: v }))}
-            hint="在断电后执行的幂等恢复命令。纯 RAM 启动可留空。"
+            hint="在关闭动作完成后执行的幂等恢复命令；按键模式不确认实际断电。纯 RAM 启动可留空。"
             placeholder="可选"
           />
         </Section>

@@ -20,6 +20,8 @@ See [docs/axloader-network-control.md](docs/axloader-network-control.md) for axl
 The local edition only serves the console at `/admin/`, with `/` redirecting to `/admin/overview`; the public edition serves its website at `/` and console at `/qcl/`. The management UI uses React + shadcn/ui. In the new-board form, choose a power module and power it on before selecting a discovered MAC or entering one manually; saving completes the binding. All management pages receive SSE updates and preserve displayed data and drafts across reconnects. See [Admin UI and event protocol](docs/admin-ui.md).
 At startup, incompatible board TOML files move into `quarantine/` under the board directory with their original contents and diagnostic metadata; valid boards continue to load.
 
+Zhongsheng relays support default power switching and optional power button mode (50–1000 ms presses, 200 ms by default). Button mode has no physical power feedback; actual power is unknown. The 200 ms setting was validated only on the current SE3588 Linux setup. See [server documentation](ostool-server/README.md#relay-switch-and-power-button-modes) for configuration, operational limits, and rollback precautions.
+
 **ostool** is a Rust toolset designed specifically for operating system development, aiming to provide OS developers with convenient build, configuration, and startup environments. It's particularly suitable for embedded system development, supporting system testing and debugging through Qemu virtual machines and U-Boot bootloader.
 
 ### ✨ Core Features
