@@ -516,7 +516,7 @@ impl QemuRunner {
             }
         } else {
             if (self.config.boot.initramfs.is_some() || self.config.boot.cmdline.is_some())
-                && !matches!(detected_arch, Architecture::Aarch64 | Architecture::Riscv64)
+                && !direct_host_handoff_supported(detected_arch)
             {
                 anyhow::bail!(
                     "direct QEMU host initramfs/cmdline handoff is unsupported for {detected_arch:?}; use UEFI boot"
@@ -924,14 +924,21 @@ where
     Ok(())
 }
 
+fn direct_host_handoff_supported(arch: Architecture) -> bool {
+    matches!(
+        arch,
+        Architecture::Aarch64 | Architecture::Riscv32 | Architecture::Riscv64
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         QemuConfig, QemuRunInput, QemuRunner, RunQemuOptions, build_default_qemu_config,
-        default_qemu_config_for_cargo, ensure_config_for_cargo, ensure_qemu_config_at_path,
-        infer_target_arch, read_config_from_path, read_qemu_config_at_path,
-        resolve_qemu_config_path_in_dir, run_qemu_with_config, shutdown_qemu_writer_task,
-        timeout_duration, write_qemu_input,
+        default_qemu_config_for_cargo, direct_host_handoff_supported, ensure_config_for_cargo,
+        ensure_qemu_config_at_path, infer_target_arch, read_config_from_path,
+        read_qemu_config_at_path, resolve_qemu_config_path_in_dir, run_qemu_with_config,
+        shutdown_qemu_writer_task, timeout_duration, write_qemu_input,
     };
     use object::Architecture;
     use std::{
@@ -1005,6 +1012,14 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[test]
+    fn direct_host_handoff_accepts_riscv32() {
+        assert!(direct_host_handoff_supported(Architecture::Aarch64));
+        assert!(direct_host_handoff_supported(Architecture::Riscv32));
+        assert!(direct_host_handoff_supported(Architecture::Riscv64));
+        assert!(!direct_host_handoff_supported(Architecture::X86_64));
     }
 
     #[tokio::test]
