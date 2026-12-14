@@ -49,6 +49,7 @@ struct EchoConsole {
     fail_submit_flush: bool,
     corrupt_result: bool,
     failed_result: bool,
+    timestamped: bool,
     echo_prefix: Option<&'static [u8]>,
     repeat_prefix: bool,
     interrupt_reply: Option<&'static [u8]>,
@@ -107,6 +108,8 @@ impl EchoConsole {
                 self.executed.push(line);
                 let reply: &[u8] = if self.failed_result {
                     b"\r\nfailure\r\ncmd-end\r\n=> "
+                } else if acknowledged && self.timestamped {
+                    b"\r\n[   8.879] device-result\r\n[   8.880] cmd-ok\r\n[   8.881] cmd-end\r\n=> "
                 } else if acknowledged && !self.corrupt_result && completed {
                     b"\r\ndevice-result\r\ncmd-ok\r\ncmd-end\r\n=> "
                 } else if acknowledged && !self.corrupt_result {
@@ -116,6 +119,10 @@ impl EchoConsole {
                 };
                 self.reply.extend(reply.iter().map(|&byte| (byte, false)));
             } else {
+                if self.timestamped && self.line.is_empty() {
+                    self.reply
+                        .extend(b"[   8.878] ".iter().map(|&byte| (byte, false)));
+                }
                 self.line.push(byte);
                 if std::mem::take(&mut self.silent_echo) {
                     continue;
@@ -190,6 +197,19 @@ async fn echo_shell(console: &Arc<Mutex<EchoConsole>>) -> UbootShell {
     fixture.aborted_lines = 0;
     fixture.writes.clear();
     shell
+}
+
+#[tokio::test]
+async fn timestamped_echo_and_reply_complete_the_command_once() {
+    let console = Arc::new(Mutex::new(EchoConsole {
+        timestamped: true,
+        ..Default::default()
+    }));
+    let mut shell = echo_shell(&console).await;
+    assert_eq!(shell.cmd("echo safe").await.unwrap(), "device-result");
+    let console = console.lock().unwrap();
+    assert_eq!(console.executed.len(), 1);
+    assert_eq!(console.aborted_lines, 0);
 }
 
 #[tokio::test]
