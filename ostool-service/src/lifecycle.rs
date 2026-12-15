@@ -30,7 +30,7 @@ pub struct Endpoint {
     port: u16,
     instance: Uuid,
     version: u32,
-    token: String,
+    pub(crate) token: String,
 }
 
 pub fn directory() -> anyhow::Result<PathBuf> {

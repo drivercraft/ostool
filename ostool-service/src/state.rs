@@ -132,7 +132,7 @@ pub(crate) async fn build_with_policy(
             virtual_boards: virtual_boards.clone(),
         }));
     let state = AppState {
-        local: policy.startup == PowerPolicy::Preserve,
+        local: matches!(policy.deployment, crate::policy::Deployment::Local),
         jobs: Default::default(),
         policy,
         serial_manager,
@@ -203,6 +203,12 @@ impl AppState {
             {
                 log::error!("session {id} still needs recovery: {e:#}");
             }
+        }
+        if tokio::time::timeout(RELEASE_COMPLETION_TIMEOUT, self.scheduler.drained())
+            .await
+            .is_err()
+        {
+            log::error!("service shutdown timed out waiting for hardware cleanup");
         }
         self.virtual_boards.shutdown().await;
     }

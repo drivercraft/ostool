@@ -8,7 +8,13 @@ pub enum PowerPolicy {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub enum Deployment {
+    Local,
+    Lab,
+}
+#[derive(Debug, Clone, Copy)]
 pub struct SessionPolicy {
+    pub deployment: Deployment,
     pub heartbeat_ttl: Duration,
     pub startup: PowerPolicy,
     pub release: PowerPolicy,
@@ -16,6 +22,7 @@ pub struct SessionPolicy {
 
 impl SessionPolicy {
     pub const LAB: Self = Self {
+        deployment: Deployment::Lab,
         heartbeat_ttl: Duration::seconds(10),
         startup: PowerPolicy::PowerOff,
         release: PowerPolicy::PowerOff,
@@ -23,6 +30,7 @@ impl SessionPolicy {
 
     pub const fn local(heartbeat_ttl: Duration) -> Self {
         Self {
+            deployment: Deployment::Local,
             heartbeat_ttl,
             startup: PowerPolicy::Preserve,
             release: PowerPolicy::Preserve,

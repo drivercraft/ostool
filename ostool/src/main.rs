@@ -31,6 +31,11 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+enum DeviceCommand {
+    Scan,
+}
+
+#[derive(Subcommand, Debug)]
 enum ServiceCommand {
     Start,
     Status,
@@ -40,6 +45,11 @@ enum ServiceCommand {
 
 #[derive(Subcommand, Debug)]
 enum SubCommands {
+    /// Discover ports through the local service.
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
     /// Manage the per-user hardware service.
     Service {
         #[command(subcommand)]
@@ -112,6 +122,10 @@ struct BoardArgs {
 
 #[derive(Subcommand, Debug)]
 enum BoardSubCommands {
+    /// Register a local board from a server board TOML file.
+    Setup {
+        file: PathBuf,
+    },
     Ls(BoardServerArgs),
     Connect(BoardConnectArgs),
     Run(BoardRunArgs),
@@ -322,6 +336,23 @@ async fn try_main() -> Result<()> {
             }
         },
         SubCommands::Board(args) => match args.command {
+            BoardSubCommands::Setup { file } => {
+                let board: ostool_service::BoardConfig =
+                    toml::from_str(&std::fs::read_to_string(file)?)?;
+                let local = ostool_service::lifecycle::connect(true).await?;
+                let response = local
+                    .client()?
+                    .post(format!("{}/api/v1/admin/boards", local.url()))
+                    .json(&board)
+                    .send()
+                    .await?;
+                anyhow::ensure!(
+                    response.status().is_success(),
+                    "board setup failed: {}",
+                    response.text().await?
+                );
+                println!("Registered {}", board.id);
+            }
             BoardSubCommands::Ls(server) => {
                 let global_config = board::load_board_global_config_with_notice()?;
                 let endpoint =
@@ -403,6 +434,20 @@ async fn try_main() -> Result<()> {
                 Some(loaded_build_config.path.as_path()),
             )
             .await?;
+        }
+        SubCommands::Device {
+            command: DeviceCommand::Scan,
+        } => {
+            let local = ostool_service::lifecycle::connect(true).await?;
+            let ports = local
+                .client()?
+                .get(format!("{}/api/v1/admin/serial-ports", local.url()))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&ports)?);
         }
         SubCommands::Axloader { command } => ostool::axloader::execute(command).await?,
         SubCommands::Run { command } => match command {

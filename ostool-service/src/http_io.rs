@@ -2,10 +2,10 @@ use std::{error::Error, fmt};
 
 use reqwest::Response;
 
-pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
-pub(crate) enum ReadBodyError {
+pub enum ReadBodyError {
     TooLarge { limit: usize },
     Read(reqwest::Error),
 }
@@ -28,7 +28,7 @@ impl Error for ReadBodyError {
     }
 }
 
-pub(crate) async fn read_limited_body(
+pub async fn read_limited_body(
     mut response: Response,
     limit: usize,
 ) -> Result<Vec<u8>, ReadBodyError> {

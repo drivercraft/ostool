@@ -62,3 +62,11 @@ pub mod lifecycle;
 pub use ostool_core::qemu::QemuSpec;
 #[cfg(feature = "server")]
 pub use ostool_core::{output_matcher, shell_check};
+#[cfg(feature = "client")]
+pub mod auth;
+#[cfg(feature = "client")]
+pub mod client;
+#[cfg(feature = "client")]
+pub mod global_config;
+#[cfg(feature = "client")]
+pub mod http_io;

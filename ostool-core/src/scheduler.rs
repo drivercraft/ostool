@@ -106,6 +106,26 @@ impl ResourceScheduler {
         .collect()
     }
 
+    /// Wait for cleanup, including upgraded WebSockets outside the HTTP server.
+    pub async fn drained(&self) {
+        let mut events = self.changes.subscribe();
+        loop {
+            if self
+                .state
+                .lock()
+                .unwrap()
+                .held
+                .values()
+                .all(|h| h.runtime.lease_state == BoardLeaseState::Error)
+            {
+                return;
+            }
+            if events.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     pub fn stop(&self) {
         self.state.lock().unwrap().stopped = true;
         self.changes.send_replace(());
@@ -217,6 +237,7 @@ impl ResourceLease {
                 held.runtime.last_release_error = error;
             }
             held.runtime.updated_at = Utc::now();
+            self.changes.send_replace(());
         }
     }
     pub fn cleaned(mut self) {

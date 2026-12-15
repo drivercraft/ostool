@@ -7,6 +7,7 @@ repository = "https://github.com/drivercraft/ostool"
 description = "Shared board service API contracts for ostool"
 
 [dependencies]
+keyring = { version="4.1",optional=true }
 chrono = {version = "0.4.44", features = ["serde"]}
 serde.workspace = true
 ostool-core.workspace = true
@@ -36,6 +37,7 @@ toml = {workspace = true, optional = true}
 uuid = {version = "1", features = ["serde", "v4"], optional = true}
 
 [features]
+client = ["server","dep:keyring","reqwest/form"]
 server = [
     "dep:nix",
     "ostool-core/hardware",

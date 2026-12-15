@@ -4,7 +4,7 @@ use anyhow::{Context as _, bail};
 use chrono::{Duration, Utc};
 use tokio::sync::Mutex;
 
-use crate::board::global_config::{AuthMode, BoardEndpoint};
+use crate::global_config::{AuthMode, BoardEndpoint};
 
 use super::{
     client::{AuthClient, complete_device_login},
