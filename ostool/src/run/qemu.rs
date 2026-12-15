@@ -164,7 +164,12 @@ impl QemuConfig {
     }
 
     fn normalize(&mut self, config_name: &str) -> anyhow::Result<()> {
-        self.boot.validate()?;
+        if self.uefi {
+            self.boot.validate()?;
+        } else {
+            // Direct boot passes -append as one argument to QEMU.
+            self.boot.validate_initramfs_path()?;
+        }
         normalize_shell_check_steps(&mut self.shell_check_steps, config_name).map(drop)
     }
 
@@ -444,8 +449,6 @@ struct QemuRunner {
 
 impl QemuRunner {
     async fn run(&mut self) -> anyhow::Result<()> {
-        self.config.boot.validate()?;
-
         let detected_arch = self.input.arch.ok_or_else(|| {
             anyhow!("Please specify `arch` in QEMU config or provide a valid ELF file.")
         })?;
@@ -478,13 +481,6 @@ impl QemuRunner {
                 } => Some(QemuBootSource::uefi_pflash(code, vars, esp_dir)),
             }
         } else {
-            if (self.config.boot.initramfs.is_some() || self.config.boot.cmdline.is_some())
-                && !matches!(detected_arch, Architecture::Aarch64 | Architecture::Riscv64)
-            {
-                anyhow::bail!(
-                    "direct QEMU host initramfs/cmdline handoff is unsupported for {detected_arch:?}; use UEFI boot"
-                );
-            }
             let initramfs = self
                 .config
                 .boot
@@ -1330,6 +1326,18 @@ fail_regex = []
         .unwrap();
 
         assert!(!config.to_bin);
+    }
+
+    #[test]
+    fn direct_qemu_accepts_cmdline_beyond_firmware_limits() {
+        let mut config = QemuConfig::default();
+        let cmdline = format!("label=测试 {}", "x".repeat(4096));
+        config.boot.cmdline = Some(cmdline.clone());
+        config.normalize("test config").unwrap();
+        assert_eq!(config.boot.cmdline, Some(cmdline));
+
+        config.uefi = true;
+        assert!(config.normalize("test config").is_err());
     }
 
     #[test]

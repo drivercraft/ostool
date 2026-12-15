@@ -39,13 +39,18 @@ impl BootPayloadConfig {
         self.initramfs.as_ref().map(PathBuf::from)
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate_initramfs_path(&self) -> Result<()> {
         anyhow::ensure!(
             self.initramfs
                 .as_ref()
                 .is_none_or(|path| !path.trim().is_empty()),
             "initramfs path cannot be empty"
         );
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_initramfs_path()?;
         anyhow::ensure!(
             self.cmdline
                 .as_ref()
