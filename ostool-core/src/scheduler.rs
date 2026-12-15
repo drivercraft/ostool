@@ -150,6 +150,14 @@ impl ResourceScheduler {
                 continue;
             }
             let resources: Resources = serde_json::from_slice(&std::fs::read(&path)?)?;
+            // Re-establish machine ownership before advertising recovery. A
+            // different service may have acquired the device during downtime.
+            let locks = match &self.lock_root {
+                Some(root) => lock_resources(root, &resources).map_err(|e| {
+                    anyhow::anyhow!("cannot quarantine resources from {}: {e}", path.display())
+                })?,
+                None => Vec::new(),
+            };
             let mut state = self.state.lock().unwrap();
             state.next += 1;
             let id = state.next;
@@ -157,7 +165,7 @@ impl ResourceScheduler {
                 id,
                 Held {
                     resources,
-                    _locks: Vec::new(),
+                    _locks: locks,
                     runtime: BoardRuntimeState {
                         lease_state: BoardLeaseState::Error,
                         last_release_error: Some(format!(
@@ -460,6 +468,41 @@ mod tests {
         let s = restart();
         assert!(s.busy(&keys(&["a"])));
         assert!(!s.busy(&keys(&["b"])));
+    }
+
+    #[tokio::test]
+    async fn restored_quarantine_excludes_other_services() {
+        let dir = tempfile::tempdir().unwrap();
+        let scheduler = || ResourceScheduler {
+            lock_root: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let recovery = dir.path().join("recovery");
+        let keys = Resources::from([ResourceId::Power("shared".into())]);
+        let first = scheduler().with_recovery(recovery.clone()).unwrap();
+        let (_, mut lease) = first
+            .acquire("old".into(), vec![keys.clone()], None)
+            .await
+            .unwrap();
+        lease.activate();
+        drop(lease);
+        drop(first);
+
+        let restored = scheduler().with_recovery(recovery.clone()).unwrap();
+        let other = scheduler();
+        assert!(matches!(
+            other
+                .acquire("other".into(), vec![keys.clone()], None)
+                .await,
+            Err(AcquireError::Busy)
+        ));
+        drop(restored);
+        let (_, held) = other
+            .acquire("other".into(), vec![keys], None)
+            .await
+            .unwrap();
+        assert!(scheduler().with_recovery(recovery).is_err());
+        drop(held);
     }
 
     #[tokio::test]
