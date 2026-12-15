@@ -1,0 +1,3 @@
+[system.Custom]
+build_cmd="rustc --edition=2024 --target aarch64-unknown-none -C link-arg=-Ttext=0x40080000 -C panic=abort src/main.rs -o guest.elf"
+elf_path="guest.elf"

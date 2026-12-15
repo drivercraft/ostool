@@ -11,6 +11,8 @@ pub struct BoardRunRequest {
     board_config: BoardRunConfig,
     options: RunBoardOptions,
     session_files: Vec<SessionFileUpload>,
+    pub(crate) board_id: Option<String>,
+    pub(crate) wait: std::time::Duration,
 }
 
 impl BoardRunRequest {
@@ -19,7 +21,15 @@ impl BoardRunRequest {
             board_config,
             options,
             session_files: Vec::new(),
+            board_id: None,
+            wait: std::time::Duration::from_secs(60),
         }
+    }
+
+    pub fn with_allocation(mut self, board_id: Option<String>, wait: std::time::Duration) -> Self {
+        self.board_id = board_id;
+        self.wait = wait;
+        self
     }
 
     pub fn with_session_files(

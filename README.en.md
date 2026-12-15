@@ -33,13 +33,16 @@ At startup, incompatible board TOML files move into `quarantine/` under the boar
 
 ## 🏗️ Project Architecture
 
-ostool uses Rust workspace architecture, containing the following core modules:
+The CLI handles builds and terminal interaction. The service runs programs, controls devices and releases resources. Local and Lab share runtime code and keep separate sessions and job histories. Boards sharing a power channel must take turns, while independent boards can run concurrently. See the [runtime guide and architecture diagram (Chinese)](docs/runtime.md).
 
 ### Core Components
 
 | Component | Description | Primary Use |
 |-----------|-------------|-------------|
 | **ostool** | Main toolkit | CLI tools for building and running systems |
+| **ostool-core** | Hardware runtime components | Resource scheduling, job history, discovery, power control and artifact storage |
+| **ostool-service** | Shared service and client | Sessions, jobs, files, consoles and deployment policy |
+| **ostool-server** | Lab service | Hardware components, HTTP endpoints and admin UI |
 | **jkconfig** | Configuration editor | TUI configuration editing interface |
 | **fitimage** | FIT image builder | U-Boot compatible boot image generation |
 | **uboot-shell** | U-Boot communication | Serial communication and command execution |
@@ -62,10 +65,24 @@ ostool uses Rust workspace architecture, containing the following core modules:
 cargo install ostool
 
 # Or build from source
-git clone https://github.com/ZR233/ostool.git
+git clone https://github.com/drivercraft/ostool.git
 cd ostool
-cargo install --path .
+cargo install --locked --path ostool
 ```
+
+### Local and Lab services
+
+The first use of local hardware or QEMU starts a per-user service. Build-only commands need no service. The default installation skips the Web UI and requires neither Node, pnpm nor systemd. Existing HTTP(S) endpoints still select the configured lab. Connection failures are reported. To switch to Local, set `server = "local://service/"` in the global configuration below, remove the port override and disable remote OAuth. Local connections always use a private user credential. An explicit `--server local://service/` ignores inherited remote port and OAuth settings without changing saved configuration. Omit `--port` when using Local.
+
+```sh
+ostool service status
+ostool run qemu
+ostool job --server local://service/ list
+ostool job --server local://service/ log JOB_ID
+ostool service stop
+```
+
+Run `ostool device scan`, verify the device identity, then register the board with `ostool board setup board.toml`. Use `ostool board run --board ID --wait-timeout 60s` to wait for that board. Optional `ostool studio` uses the prebuilt admin UI. See [architecture, deployment and migration](docs/runtime.md).
 
 ### Basic Usage
 
@@ -357,7 +374,7 @@ interface = "eth0"
 board_ip = "192.168.1.100"
 ```
 
-`BootPayloadConfig.cmdline` and `initramfs` are independent optional fields. They are top-level runtime settings for QEMU, board, and U-Boot configurations rather than build settings. `initramfs` is the **host** archive, separate from a Linux guest initrd. Direct AArch64/RISC-V QEMU boot passes it with `-initrd` and passes `cmdline` with `-append`; x86 uses `EFI/BOOT/initramfs.cpio` and `cmdline.txt` on the UEFI ESP, not the Linux x86 boot protocol for a bare ELF. U-Boot includes the archive as a FIT ramdisk and sets `bootargs` before booting. FIT generation removes inherited `linux,initrd-start/end` properties and any exactly matching memory reservation from the input DTB. If the FIT contains a ramdisk, U-Boot writes the range for this boot. The serial command path rejects a `cmdline` containing a single quote. For board HTTP Boot, the archive and kernel belong to the same session and the server records the archive size and SHA-256. Device control supports only v7: `/api/v1/status` reports `protocol_version: 7`, and every boot, serial, and OTA mutation plus the CLI-to-server files/kernel uploads carry `X-Axloader-Protocol-Version: 7`. Missing or incorrect versions return the fixed `unsupported_protocol` error before body parsing, serial takeover, or mutation. The server owns transfer, length/digest, session, epoch, and binding checks; axloader checks the ELF machine, format, load ranges, and its local EFI entry using the target's own rules. Cmdline is passed through EFI LoadOptions and initramfs through the TGOS `BootPayload` table. The archive limit is 256 MiB and the command-line limit is 4095 printable ASCII bytes. Firmware and kernels on physical boards must implement the corresponding handoff.
+`BootPayloadConfig.cmdline` and `initramfs` are independent optional fields. They are top-level runtime settings for QEMU, board, and U-Boot configurations rather than build settings. `initramfs` is the **host** archive, separate from a Linux guest initrd. For direct boot, ostool passes `cmdline` as `-append` and `initramfs` as `-initrd`. Support depends on the QEMU machine and kernel image. HTTP Boot command-line length and character restrictions do not apply to direct boot. With UEFI enabled, ostool writes `EFI/BOOT/cmdline.txt` and `EFI/BOOT/initramfs.cpio` on the ESP. U-Boot includes the archive as a FIT ramdisk and sets `bootargs` before booting. FIT generation removes inherited `linux,initrd-start/end` properties and any exactly matching memory reservation from the input DTB. If the FIT contains a ramdisk, U-Boot writes the range for this boot. The serial command path rejects a `cmdline` containing a single quote. For board HTTP Boot, the archive and kernel belong to the same session and the server records the archive size and SHA-256. Device control supports only v7: `/api/v1/status` reports `protocol_version: 7`, and every boot, serial, and OTA mutation plus the CLI-to-server files/kernel uploads carry `X-Axloader-Protocol-Version: 7`. Missing or incorrect versions return the fixed `unsupported_protocol` error before body parsing, serial takeover, or mutation. The server owns transfer, length/digest, session, epoch, and binding checks; axloader checks the ELF machine, format, load ranges, and its local EFI entry using the target's own rules. Cmdline is passed through EFI LoadOptions and initramfs through the TGOS `BootPayload` table. The archive limit is 256 MiB and the command-line limit is 4095 printable ASCII bytes. Firmware and kernels on physical boards must implement the corresponding handoff.
 
 HTTP Boot does not persist `boot_arch` and does not migrate old configuration; `httpboot` is the only current wire/config kind. The CLI uploads the actual file bytes and sends no architecture, image-format, or entry headers. It does not reject `Architecture::Unknown`, an unlisted `e_machine`, or ELF32 on the host. Axloader's `arch` is an open nonempty display string and is shown verbatim; identity and association continue to use MAC, `boot_epoch`, and the serial ID/binding. An incompatible real image is rejected by the device with an open `{code,message}` error, and the host preserves the first terminal failure.
 
@@ -418,7 +435,7 @@ baud_rate = "${env:BAUD_RATE:-115200}"
 
 ```toml
 [board]
-server = "http://localhost:2999"
+server = "local://service/"
 auth_mode = "disabled"
 ```
 
@@ -428,7 +445,7 @@ Use the TUI editor to update it:
 ostool board config
 ```
 
-`server` should be a complete URL including `http://` or `https://`; the optional `port` overrides the URL port. For legacy LAN configurations, a bare IPv4 or IPv6 address is interpreted as `http://`. The base release's persisted `server_ip` / `port` pair is also migrated to `server` / `port` when read; the next configuration save writes only the new format. Bare host names are not supported. Project-local `.board.toml` `server` / `port` fields still apply to `ostool board run`, with precedence lower than CLI flags and higher than the global config.
+A remote `server` should be a complete URL including `http://` or `https://`; the optional `port` overrides the URL port. For legacy LAN configurations, a bare IPv4 or IPv6 address is interpreted as `http://`. The base release's persisted `server_ip` / `port` pair is also migrated to `server` / `port` when read; the next configuration save writes only the new format. Bare host names are not supported. Project-local `.board.toml` `server` / `port` fields still apply to `ostool board run`, with precedence lower than CLI flags and higher than the global config.
 
 `ostool board connect -b <BOARD_TYPE>` allocates any available board of that type; pass `--board-id <BOARD_ID>` as well when you need to connect a specific board.
 
@@ -624,7 +641,7 @@ ostool --workdir /path/to/kernel run qemu
 sudo setcap cap_net_bind_service=+eip $(which ostool)
 ```
 
-When using a system TFTP root on Linux (`/srv/tftp` by default), ostool stages
+With a network interface and no `net.tftp_dir`, the service serves only the current FIT on that interface during transfer. When using an existing Linux TFTP root (e.g. `net.tftp_dir = "/srv/tftp"`), ostool stages
 FIT images under `/srv/tftp/ostool` and removes the staging directory with the
 regular user's permissions after each run. Configure a dedicated group for
 this directory:
@@ -740,7 +757,7 @@ We welcome community contributions! Please follow these steps:
 ### Development Environment Setup
 
 ```bash
-git clone https://github.com/ZR233/ostool.git
+git clone https://github.com/drivercraft/ostool.git
 cd ostool
 cargo build
 cargo test

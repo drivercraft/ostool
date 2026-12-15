@@ -14,12 +14,14 @@ import {
   NetworkIcon,
   SettingsIcon,
   MenuIcon,
+  TerminalIcon,
 } from "lucide-react";
-import { admin, useConnection, useErrors } from "@/api/events";
+import { admin, useConnection, useErrors, useResource } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/sonner";
 import { Notice } from "@/components/forms";
+const Jobs = lazy(() => import("./pages/Jobs"));
 const Boards = lazy(() => import("./pages/Boards"));
 const BoardEditor = lazy(() => import("./pages/BoardEditor"));
 const Overview = lazy(() => import("./pages/Overview"));
@@ -35,6 +37,7 @@ const navigation = [
   ["overview", "总览", LayoutDashboardIcon],
   ["boards", "开发板", CircuitBoardIcon],
   ["dtbs", "DTB", FileIcon],
+  ["jobs", "运行任务", TerminalIcon],
   ["sessions", "会话租约", ClockIcon],
   ["tftp", "TFTP", NetworkIcon],
   ["server", "Server 配置", SettingsIcon],
@@ -42,6 +45,7 @@ const navigation = [
 export default function App() {
   const connection = useConnection(),
     errors = useErrors();
+  const caps = useResource("capabilities");
   const [menu, setMenu] = useState(false);
   useEffect(() => {
     admin.connect();
@@ -61,20 +65,30 @@ export default function App() {
           </Button>
         </header>
         <aside className={menu ? "sidebar expanded" : "sidebar"}>
-          <NavLink to="/overview" className="brand">
+          <NavLink
+            to={caps?.mode === "local" ? "/jobs" : "/overview"}
+            className="brand"
+          >
             ostool
           </NavLink>
           <nav aria-label="主导航">
-            {navigation.map(([path, label, Icon]) => (
-              <NavLink
-                key={path}
-                to={`/${path}`}
-                onClick={() => setMenu(false)}
-              >
-                <Icon aria-hidden="true" />
-                {label}
-              </NavLink>
-            ))}
+            {navigation
+              .filter(([path]) =>
+                path === "jobs"
+                  ? caps?.jobs
+                  : caps?.lab_admin !== false ||
+                    !["tftp", "server", "overview"].includes(path),
+              )
+              .map(([path, label, Icon]) => (
+                <NavLink
+                  key={path}
+                  to={`/${path}`}
+                  onClick={() => setMenu(false)}
+                >
+                  <Icon aria-hidden="true" />
+                  {label}
+                </NavLink>
+              ))}
           </nav>
           <div className="connection" role="status">
             <span
@@ -109,12 +123,21 @@ export default function App() {
           ))}
           <Suspense fallback={<Skeleton className="h-48 w-full" />}>
             <Routes>
-              <Route path="/" element={<Navigate replace to="/overview" />} />
+              <Route
+                path="/"
+                element={
+                  <Navigate
+                    replace
+                    to={caps?.mode === "local" ? "/jobs" : "/overview"}
+                  />
+                }
+              />
               <Route path="/overview" element={<Overview />} />
               <Route path="/boards" element={<Boards />} />
               <Route path="/boards/new" element={<BoardEditor />} />
               <Route path="/boards/:boardId" element={<BoardEditor />} />
               <Route path="/dtbs" element={<Dtbs />} />
+              <Route path="/jobs" element={<Jobs />} />
               <Route path="/sessions" element={<Sessions />} />
               <Route path="/tftp" element={<Tftp />} />
               <Route path="/server" element={<Server />} />

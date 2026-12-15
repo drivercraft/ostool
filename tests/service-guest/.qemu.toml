@@ -1,0 +1,7 @@
+args=["-machine","virt","-cpu","cortex-a57","-nographic","-monitor","none","-net","none"]
+uefi=false
+fail_regex=["PANIC"]
+timeout=8
+[[shell_check_steps]]
+shell_prefix="OSTOOL-GUEST"
+success_regex=["CHECK-PASSED"]

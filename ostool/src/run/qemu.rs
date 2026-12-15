@@ -23,26 +23,19 @@
 
 use std::{
     ffi::OsString,
-    io::{self, ErrorKind},
+    io,
     path::Path,
     path::PathBuf,
-    process::Stdio,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use anyhow::{Context, anyhow};
-#[cfg(windows)]
-use colored::Colorize;
+
 use object::Architecture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
-use tokio::{
-    fs,
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command as TokioCommand,
-    sync::mpsc,
-};
+use tokio::{fs, sync::mpsc};
 
 use crate::{
     artifact::state::OutputArtifacts,
@@ -54,12 +47,9 @@ use crate::{
     project::variables::{self, VariableScope},
     project::{ProjectLayout, metadata},
     run::{
-        execution::{RunnerExecutionSummary, RunnerExitStatus, timeout_duration},
-        output_matcher::{FailStreamMatcher, compile_fail_regexes, print_fail_match},
+        execution::{RunnerExecutionSummary, RunnerExitStatus},
         qemu_plan::{QemuBootSource, QemuCommandPlanInput, build_qemu_command_plan},
-        shell_check::{
-            ShellCheckDriver, ShellCheckMatcher, ShellCheckStep, normalize_shell_check_steps,
-        },
+        shell_check::{ShellCheckStep, normalize_shell_check_steps},
     },
     sterm::{AsyncTerminal, TerminalConfig},
     utils::PathResultExt,
@@ -168,23 +158,19 @@ impl QemuConfig {
             .map(|arg| variables::expand_variables(arg, scope))
             .collect::<anyhow::Result<Vec<_>>>()?;
         for step in &mut self.shell_check_steps {
-            step.replace_strings(scope)?;
+            crate::run::shell_check::replace_strings(step, scope)?;
         }
         Ok(())
     }
 
     fn normalize(&mut self, config_name: &str) -> anyhow::Result<()> {
-        self.boot.validate()?;
-        normalize_shell_check_steps(&mut self.shell_check_steps, config_name).map(drop)
-    }
-
-    fn shell_check_matcher(&self) -> anyhow::Result<Option<ShellCheckMatcher>> {
-        if self.shell_check_steps.is_empty() {
-            return Ok(None);
+        if self.uefi {
+            self.boot.validate()?;
+        } else {
+            // Direct boot passes -append as one argument to QEMU.
+            self.boot.validate_initramfs_path()?;
         }
-        let mut steps = self.shell_check_steps.clone();
-        let resolved = normalize_shell_check_steps(&mut steps, "QEMU runtime config")?;
-        Ok(Some(ShellCheckMatcher::from_steps(resolved)?))
+        normalize_shell_check_steps(&mut self.shell_check_steps, config_name).map(drop)
     }
 
     fn requires_bin_artifact(&self) -> bool {
@@ -344,7 +330,6 @@ pub(crate) async fn run_qemu_with_config(
         input,
         config,
         dtbdump: run_args.dtb_dump,
-        fail_regex: vec![],
     };
     runner.run().await
 }
@@ -460,14 +445,10 @@ struct QemuRunner {
     input: QemuRunInput,
     config: QemuConfig,
     dtbdump: bool,
-    fail_regex: Vec<regex::Regex>,
 }
 
 impl QemuRunner {
     async fn run(&mut self) -> anyhow::Result<()> {
-        self.prepare_regex()?;
-        self.config.boot.validate()?;
-
         let detected_arch = self.input.arch.ok_or_else(|| {
             anyhow!("Please specify `arch` in QEMU config or provide a valid ELF file.")
         })?;
@@ -479,22 +460,7 @@ impl QemuRunner {
         }
         .to_string();
 
-        #[allow(unused_mut)]
-        let mut qemu_executable = format!("qemu-system-{arch}");
-
-        #[cfg(windows)]
-        {
-            println!("{}", "Checking for QEMU executable on Windows...".blue());
-            // Windows 特殊处理
-            let msys2 =
-                PathBuf::from("C:\\msys64\\ucrt64\\bin").join(format!("{qemu_executable}.exe"));
-
-            if msys2.exists() {
-                println!("Using QEMU executable from MSYS2: {}", msys2.display());
-                qemu_executable = msys2.to_string_lossy().to_string();
-            }
-        }
-
+        let qemu_executable = format!("qemu-system-{arch}");
         let dtb_dump_path = if self.dtbdump {
             Some(
                 prepare_qemu_dtb_dump(default_qemu_dtb_dump_path())
@@ -515,13 +481,6 @@ impl QemuRunner {
                 } => Some(QemuBootSource::uefi_pflash(code, vars, esp_dir)),
             }
         } else {
-            if (self.config.boot.initramfs.is_some() || self.config.boot.cmdline.is_some())
-                && !direct_host_handoff_supported(detected_arch)
-            {
-                anyhow::bail!(
-                    "direct QEMU host initramfs/cmdline handoff is unsupported for {detected_arch:?}; use UEFI boot"
-                );
-            }
             let initramfs = self
                 .config
                 .boot
@@ -546,121 +505,58 @@ impl QemuRunner {
             debug: self.input.debug,
             boot_source,
         });
-        let mut cmd = plan.render(&self.input.process_context);
-        cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+        let cmd = plan.render(&self.input.process_context);
         cmd.print_cmd();
-        let mut child = TokioCommand::from(cmd.into_std()).spawn()?;
+        let spec = ostool_service::QemuSpec {
+            arch,
+            cwd: self.input.process_context.workdir().canonicalize()?,
+            workspace: self.input.process_context.workspace_dir().to_path_buf(),
+            args: cmd
+                .get_args()
+                .map(|s| {
+                    s.to_str()
+                        .map(str::to_owned)
+                        .context("non UTF-8 QEMU argument")
+                })
+                .collect::<anyhow::Result<_>>()?,
+            timeout_secs: self.config.timeout,
+            fail_regex: self.config.fail_regex.clone(),
+            shell_check_steps: self.config.shell_check_steps.clone(),
+        };
         let started_at = Instant::now();
-        let stdin = child.stdin.take().context("failed to capture QEMU stdin")?;
-        let stdout = child
-            .stdout
-            .take()
-            .context("failed to capture QEMU stdout")?;
-        let stderr = child
-            .stderr
-            .take()
-            .context("failed to capture QEMU stderr")?;
-
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (outbound_tx, mut outbound_rx) =
-            mpsc::unbounded_channel::<crate::sterm::TerminalInput>();
+        let (inbound_tx, inbound_rx) = mpsc::channel(256);
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
         let stderr_capture = Arc::new(Mutex::new(Vec::<u8>::new()));
-
-        let stdout_task = tokio::spawn(read_child_stream(stdout, inbound_tx.clone(), None));
-        let stderr_task = tokio::spawn(read_child_stream(
-            stderr,
+        let attachment = tokio::spawn(super::attachment::run(
+            "qemu",
+            spec,
             inbound_tx,
-            Some(stderr_capture.clone()),
+            outbound_rx,
+            stopped,
+            stderr_capture.clone(),
         ));
-        let write_task = tokio::spawn(async move {
-            let mut stdin = stdin;
-            while let Some(input) = outbound_rx.recv().await {
-                write_qemu_input(&mut stdin, input).await?;
-            }
-            Ok::<(), anyhow::Error>(())
-        });
 
-        let matcher = Arc::new(Mutex::new(FailStreamMatcher::new(self.fail_regex.clone())));
-        let shell_check_driver = self
-            .config
-            .shell_check_matcher()?
-            .map(ShellCheckDriver::new);
-        let match_result = Arc::new(Mutex::new(None));
         let terminal = AsyncTerminal::new(TerminalConfig {
             intercept_exit_sequence: false,
-            timeout: timeout_duration(self.config.timeout),
+            timeout: None,
             timeout_label: "QEMU".to_string(),
         });
-
         let terminal_result = terminal
-            .run_with_write_ack(inbound_rx, outbound_tx, {
-                let matcher = matcher.clone();
-                let shell_check_driver = shell_check_driver.clone();
-                let match_result = match_result.clone();
-                move |handle, chunk| {
-                    let mut matcher = matcher.lock().unwrap();
-                    for byte in chunk {
-                        if let Some(matched) = matcher.observe_byte(*byte) {
-                            print_fail_match(&matched);
-                            let mut result = match_result.lock().unwrap();
-                            *result = Some(matched);
-                            handle.stop_after(crate::run::output_matcher::MATCH_DRAIN_DURATION);
-                        }
-                    }
-
-                    if let Some(shell_check_driver) = shell_check_driver.as_ref() {
-                        shell_check_driver.observe_chunk(handle, chunk);
-                    }
-
-                    if matcher.should_stop() {
-                        handle.stop();
-                    }
-                }
-            })
+            .run_with_write_ack(inbound_rx, outbound_tx, |_, _| {})
             .await;
-
-        let writer_error = shutdown_qemu_writer_task(write_task).await.err();
-
-        let shell_check_completed = shell_check_driver
-            .as_ref()
-            .is_some_and(ShellCheckDriver::completed);
-        let shell_check_failure = shell_check_driver
-            .as_ref()
-            .and_then(ShellCheckDriver::completion_error);
-        let should_kill = matcher.lock().unwrap().should_stop()
-            || shell_check_completed
-            || shell_check_failure.is_some()
-            || writer_error.is_some()
-            || terminal_result.is_err();
-        if should_kill
-            && child
-                .try_wait()
-                .context("failed to query QEMU process status")?
-                .is_none()
-            && let Err(err) = child.kill().await
-            && err.kind() != ErrorKind::InvalidInput
-        {
-            return Err(err.into());
-        }
-
-        let status = child.wait().await?;
-        let _ = stdout_task.await;
-        let _ = stderr_task.await;
+        let _ = stop.send(());
+        let outcome = attachment.await.context("QEMU attachment task failed")?;
+        let (code, writer_error) = match outcome {
+            Ok(code) => (code, None),
+            Err(error) => (None, Some(error)),
+        };
 
         let stderr = stderr_capture.lock().unwrap().clone();
-        RunnerExecutionSummary::new(
-            "QEMU",
-            RunnerExitStatus::process(status),
-            started_at.elapsed(),
-        )
-        .with_terminal_error(terminal_result.err().or(writer_error))
-        .with_shell_check_error(shell_check_failure)
-        .with_shell_check_completed(shell_check_completed)
-        .with_fail_match(match_result.lock().unwrap().take())
-        .with_stderr_log(&stderr)
-        .into_result()
+        RunnerExecutionSummary::new("QEMU", RunnerExitStatus::Remote(code), started_at.elapsed())
+            .with_terminal_error(terminal_result.err().or(writer_error))
+            .with_stderr_log(&stderr)
+            .into_result()
     }
 
     async fn prepare_uefi(&self) -> anyhow::Result<Option<UefiBootConfig>> {
@@ -814,13 +710,9 @@ impl QemuRunner {
             Arch::X64 => "BOOTX64.EFI",
         }
     }
-
-    fn prepare_regex(&mut self) -> anyhow::Result<()> {
-        self.fail_regex = compile_fail_regexes(&self.config.fail_regex)?;
-        Ok(())
-    }
 }
 
+#[cfg(test)]
 async fn write_qemu_input<W>(
     writer: &mut W,
     input: crate::sterm::TerminalInput,
@@ -828,6 +720,7 @@ async fn write_qemu_input<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
+    use tokio::io::AsyncWriteExt;
     if let Err(error) = writer.write_all(input.bytes()).await {
         input.acknowledge_failed(format!("failed to write QEMU stdin: {error}"));
         return Err(error).context("failed to write QEMU stdin");
@@ -840,10 +733,11 @@ where
     Ok(())
 }
 
+#[cfg(test)]
 async fn shutdown_qemu_writer_task(
     mut task: tokio::task::JoinHandle<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(1), &mut task).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => Err(anyhow!("QEMU stdin writer task join error: {error}")),
         Err(_) => {
@@ -900,46 +794,16 @@ pub(crate) fn resolve_qemu_config_path_in_dir(
     Ok(search_dir.join(default_filename))
 }
 
-async fn read_child_stream<R>(
-    mut reader: R,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
-    capture: Option<Arc<Mutex<Vec<u8>>>>,
-) -> anyhow::Result<()>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut buffer = [0u8; 1024];
-    loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        if let Some(capture) = capture.as_ref() {
-            capture.lock().unwrap().extend_from_slice(&buffer[..read]);
-        }
-        if tx.send(buffer[..read].to_vec()).is_err() {
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn direct_host_handoff_supported(arch: Architecture) -> bool {
-    matches!(
-        arch,
-        Architecture::Aarch64 | Architecture::Riscv32 | Architecture::Riscv64
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         QemuConfig, QemuRunInput, QemuRunner, RunQemuOptions, build_default_qemu_config,
-        default_qemu_config_for_cargo, direct_host_handoff_supported, ensure_config_for_cargo,
-        ensure_qemu_config_at_path, infer_target_arch, read_config_from_path,
-        read_qemu_config_at_path, resolve_qemu_config_path_in_dir, run_qemu_with_config,
-        shutdown_qemu_writer_task, timeout_duration, write_qemu_input,
+        default_qemu_config_for_cargo, ensure_config_for_cargo, ensure_qemu_config_at_path,
+        infer_target_arch, read_config_from_path, read_qemu_config_at_path,
+        resolve_qemu_config_path_in_dir, run_qemu_with_config, shutdown_qemu_writer_task,
+        write_qemu_input,
     };
+    use crate::run::execution::timeout_duration;
     use object::Architecture;
     use std::{
         path::{Path, PathBuf},
@@ -1012,14 +876,6 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
-    }
-
-    #[test]
-    fn direct_host_handoff_accepts_riscv32() {
-        assert!(direct_host_handoff_supported(Architecture::Aarch64));
-        assert!(direct_host_handoff_supported(Architecture::Riscv32));
-        assert!(direct_host_handoff_supported(Architecture::Riscv64));
-        assert!(!direct_host_handoff_supported(Architecture::X86_64));
     }
 
     #[tokio::test]
@@ -1473,6 +1329,18 @@ fail_regex = []
     }
 
     #[test]
+    fn direct_qemu_accepts_cmdline_beyond_firmware_limits() {
+        let mut config = QemuConfig::default();
+        let cmdline = format!("label=测试 {}", "x".repeat(4096));
+        config.boot.cmdline = Some(cmdline.clone());
+        config.normalize("test config").unwrap();
+        assert_eq!(config.boot.cmdline, Some(cmdline));
+
+        config.uefi = true;
+        assert!(config.normalize("test config").is_err());
+    }
+
+    #[test]
     fn qemu_config_normalize_rejects_shell_check_without_prefix() {
         let mut config = QemuConfig {
             shell_check_steps: vec![ShellCheckStep {
@@ -1582,7 +1450,6 @@ shell_check_steps = [
             input,
             config: QemuConfig::default(),
             dtbdump: false,
-            fail_regex: vec![],
         };
 
         let resolved = runner

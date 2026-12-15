@@ -1,7 +1,7 @@
 pub mod client;
 pub mod config;
 pub mod config_tui;
-pub mod global_config;
+pub use ostool_service::global_config;
 pub mod request;
 pub mod serial_stream;
 pub mod session;
@@ -49,7 +49,7 @@ pub async fn fetch_board_types(server: &str, port: u16) -> anyhow::Result<Vec<Bo
 pub async fn fetch_board_types_endpoint(
     endpoint: BoardEndpoint,
 ) -> anyhow::Result<Vec<BoardTypeSummary>> {
-    let client = BoardServerClient::new_with_endpoint(endpoint)?;
+    let client = BoardServerClient::connect(endpoint).await?;
     let mut boards = client
         .list_board_types()
         .await
@@ -224,7 +224,7 @@ pub async fn acquire_board_session_endpoint(
     endpoint: BoardEndpoint,
     board_type: &str,
 ) -> anyhow::Result<(BoardServerClient, BoardSession)> {
-    let client = BoardServerClient::new_with_endpoint(endpoint)?;
+    let client = BoardServerClient::connect(endpoint).await?;
     let session = BoardSession::acquire(client.clone(), board_type)
         .await
         .with_context(|| format!("failed to acquire board type `{board_type}`"))?;
@@ -236,7 +236,7 @@ pub async fn acquire_board_session_endpoint_with_board_id(
     board_type: &str,
     board_id: &str,
 ) -> anyhow::Result<(BoardServerClient, BoardSession)> {
-    let client = BoardServerClient::new_with_endpoint(endpoint)?;
+    let client = BoardServerClient::connect(endpoint).await?;
     let session = BoardSession::acquire_with_board_id(client.clone(), board_type, board_id)
         .await
         .with_context(|| {
@@ -454,6 +454,8 @@ pub async fn run_prepared_board_with_request(
     request: BoardRunRequest,
 ) -> anyhow::Result<()> {
     let scope = invocation.variable_scope()?;
+    let board_id = request.board_id.clone();
+    let wait = request.wait;
     let (mut board_config, options, session_files) = request.into_parts();
     board_config.apply_overrides(
         &scope,
@@ -474,8 +476,14 @@ pub async fn run_prepared_board_with_request(
         .map(|loaded| &loaded.board)
         .unwrap_or(&default_global_config);
     let endpoint = board_config.resolve_endpoint(None, None, global_config)?;
-    let (client, session) =
-        acquire_board_session_endpoint(endpoint, &board_config.board_type).await?;
+    let client = BoardServerClient::connect(endpoint).await?;
+    let session = BoardSession::acquire_waiting(
+        client.clone(),
+        &board_config.board_type,
+        board_id.as_deref(),
+        wait,
+    )
+    .await?;
     print_allocated_board_session(&session, &board_config.board_type);
 
     let setup_result = async {
