@@ -532,7 +532,8 @@ impl QemuRunner {
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let stderr_capture = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let attachment = tokio::spawn(super::qemu_attachment::run(
+        let attachment = tokio::spawn(super::attachment::run(
+            "qemu",
             spec,
             inbound_tx,
             outbound_rx,

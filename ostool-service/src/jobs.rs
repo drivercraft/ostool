@@ -27,6 +27,7 @@ use tokio::{
 pub enum Event {
     Started { id: String },
     Flushed,
+    Notice { message: String },
     Exit { code: Option<i32> },
     Failed { message: String },
 }
@@ -36,7 +37,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/jobs", get(list))
         .route("/api/v1/jobs/{id}", get(status).delete(cancel))
         .route("/api/v1/jobs/{id}/log", get(log))
-        .route("/api/v1/jobs/qemu/ws", get(attach))
+        .route("/api/v1/jobs/{kind}/ws", get(attach))
 }
 fn find(state: &AppState, id: &str) -> Result<Job, ApiError> {
     state
@@ -65,18 +66,22 @@ async fn cancel(
     Ok(Json(job.snapshot()))
 }
 async fn attach(
+    Path(kind): Path<String>,
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, ApiError> {
-    if !state.local {
-        return Err(ApiError::bad_request(
-            "host QEMU arguments require the local service",
-        ));
+    if !state.local || !matches!(kind.as_str(), "axloader" | "qemu") {
+        return Err(ApiError::bad_request("unsupported local job"));
     }
     Ok(ws
         .max_message_size(1024 * 1024)
         .on_upgrade(move |mut socket| async move {
-            let event = match run(&state, &mut socket).await {
+            let result = if kind == "axloader" {
+                crate::axloader::run(&state, &mut socket).await
+            } else {
+                run(&state, &mut socket).await
+            };
+            let event = match result {
                 Ok(code) => Event::Exit { code },
                 Err(e) => Event::Failed {
                     message: format!("{e:#}"),
@@ -86,7 +91,7 @@ async fn attach(
         }))
 }
 
-async fn send(socket: &mut WebSocket, event: Event) -> anyhow::Result<()> {
+pub(crate) async fn send(socket: &mut WebSocket, event: Event) -> anyhow::Result<()> {
     timeout(
         Duration::from_secs(5),
         socket.send(Message::Text(serde_json::to_string(&event)?.into())),

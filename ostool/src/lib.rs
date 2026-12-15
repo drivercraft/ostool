@@ -38,8 +38,6 @@ mod artifact;
 mod boot;
 pub use boot::payload::BootPayloadConfig;
 
-use ostool_service::http_io;
-
 /// Authentication gateway client, secure credential storage, and token lifecycle management.
 pub use ostool_service::auth;
 

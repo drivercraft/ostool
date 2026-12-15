@@ -1,7 +1,7 @@
 use crate::sterm::TerminalInput;
 use anyhow::{Context, ensure};
 use futures::{SinkExt, StreamExt};
-use ostool_service::{QemuSpec, jobs::Event, lifecycle};
+use ostool_service::{jobs::Event, lifecycle};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{
@@ -9,8 +9,9 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-pub(super) async fn run(
-    spec: QemuSpec,
+pub(crate) async fn run(
+    kind: &'static str,
+    spec: impl serde::Serialize,
     inbound: mpsc::Sender<Vec<u8>>,
     mut outbound: mpsc::UnboundedReceiver<TerminalInput>,
     mut stop: oneshot::Receiver<()>,
@@ -18,7 +19,7 @@ pub(super) async fn run(
 ) -> anyhow::Result<Option<i32>> {
     let endpoint = lifecycle::connect(true).await?;
     let mut request = format!(
-        "{}/api/v1/jobs/qemu/ws",
+        "{}/api/v1/jobs/{kind}/ws",
         endpoint.url().replacen("http:", "ws:", 1)
     )
     .into_client_request()?;
@@ -46,27 +47,28 @@ pub(super) async fn run(
                     pending=Some(input);
                 }else{closed=true}
             }
-            message=ws.next()=>match message.context("QEMU service disconnected before exit")?? {
+            message=ws.next()=>match message.context("{kind} service disconnected before exit")?? {
                 Message::Text(text)=>match serde_json::from_str::<Event>(&text)? {
-                    Event::Started{id}=>{started=true;log::info!("QEMU job {id}");}
+                    Event::Started{id}=>{started=true;log::info!("{kind} job {id}");}
+                    Event::Notice{message}=>eprintln!("{message}"),
                     Event::Exit{code}=>return Ok(code),
-                    Event::Flushed=>pending.take().context("unexpected QEMU write acknowledgement")?.acknowledge_flushed(),
+                    Event::Flushed=>pending.take().context("unexpected {kind} write acknowledgement")?.acknowledge_flushed(),
                     Event::Failed{message}=>{
                         if let Some(input)=pending.take(){input.acknowledge_failed(&message)}
                         anyhow::bail!("{message}")
                     }
                 },
                 Message::Binary(frame)=>{
-                    ensure!(matches!(frame.first(),Some(1|2)),"invalid QEMU stream");
+                    ensure!(matches!(frame.first(),Some(1|2)),"invalid {kind} stream");
                     if frame[0]==2{
                         let mut capture=stderr.lock().unwrap();
                         let limit=(256*1024usize).saturating_sub(capture.len());
                         capture.extend(frame[1..].iter().take(limit));
                     }
 
-                    if let Err(mpsc::error::TrySendError::Full(_))=inbound.try_send(frame[1..].to_vec()){anyhow::bail!("terminal overflow: QEMU evidence incomplete")}
+                    if let Err(mpsc::error::TrySendError::Full(_))=inbound.try_send(frame[1..].to_vec()){anyhow::bail!("terminal overflow: {kind} evidence incomplete")}
                 }
-                Message::Close(_)=>anyhow::bail!("QEMU attachment closed without status"),
+                Message::Close(_)=>anyhow::bail!("{kind} attachment closed without status"),
                 _=>{}
             }
         }

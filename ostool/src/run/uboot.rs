@@ -18,11 +18,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
 };
-use tokio_serial::SerialPortBuilderExt;
-use tokio_util::compat::{
-    FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt, TokioAsyncReadCompatExt,
-    TokioAsyncWriteCompatExt,
-};
+
+use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use uboot_shell::UbootShell;
 
 use crate::{
@@ -628,6 +625,7 @@ trait RunnerBackend {
 }
 
 struct LocalBackend {
+    console_tasks: Option<SerialStreamTasks>,
     config: LocalUbootConfig,
     /// Host-side reset command, taken from `UbootConfig::board_reset_cmd`.
     reset_cmd: Option<String>,
@@ -657,6 +655,7 @@ impl LocalBackend {
             linux_tftp_staging: Vec::new(),
             existing_tftp_dir: None,
             builtin_tftp_started: false,
+            console_tasks: None,
         }
     }
 }
@@ -782,16 +781,30 @@ impl RunnerBackend for LocalBackend {
             .ok_or_else(|| anyhow!("local U-Boot backend missing parsed baud rate"))?;
 
         info!("Opening serial port: {serial} @ {baud_rate}");
-        let serial = tokio_serial::new(serial, baud_rate)
-            .timeout(Duration::from_millis(200))
-            .open_native_async()
-            .with_context(|| format!("failed to open serial port {serial}"))?;
-        let (rx, tx) = tokio::io::split(serial);
-
-        Ok(ConsoleTransport {
-            tx: Box::new(tx.compat_write()),
-            rx: Box::new(rx.compat()),
-        })
+        let local = ostool_service::lifecycle::connect(true).await?;
+        let mut url = reqwest::Url::parse(&local.url())?;
+        url.set_scheme("ws")
+            .map_err(|_| anyhow!("invalid service URL"))?;
+        url.set_path("/api/v1/console/ws");
+        url.query_pairs_mut()
+            .append_pair("port", serial)
+            .append_pair("baud", &baud_rate.to_string())
+            .append_pair(
+                "power_hooks",
+                &(self.reset_cmd.is_some() || self.power_off_cmd.is_some()).to_string(),
+            );
+        let (tx, rx, tasks) = connect_serial_stream(
+            url,
+            Some(
+                local
+                    .authorization()
+                    .trim_start_matches("Bearer ")
+                    .to_string(),
+            ),
+        )
+        .await?;
+        self.console_tasks = Some(tasks);
+        Ok(ConsoleTransport { tx, rx })
     }
 
     async fn after_console_open(&mut self, context: &ProcessContext) -> anyhow::Result<()> {
@@ -843,6 +856,9 @@ impl RunnerBackend for LocalBackend {
     }
 
     async fn finish_console(&mut self) -> anyhow::Result<()> {
+        if let Some(tasks) = self.console_tasks.take() {
+            tasks.shutdown_with_timeout(Duration::from_secs(3)).await?;
+        }
         Ok(())
     }
 
@@ -1719,6 +1735,7 @@ mod tests {
             linux_tftp_staging: Vec::new(),
             existing_tftp_dir: None,
             builtin_tftp_started: false,
+            console_tasks: None,
         }
     }
 

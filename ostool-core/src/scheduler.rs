@@ -237,7 +237,7 @@ impl ResourceLease {
                 held.runtime.last_release_error = error;
             }
             held.runtime.updated_at = Utc::now();
-            self.changes.send_replace(());
+            self.scheduler.changes.send_replace(());
         }
     }
     pub fn cleaned(mut self) {

@@ -70,6 +70,7 @@ const DTB_UPLOAD_MAX_MIB: u32 = 10;
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(crate::jobs::routes())
+        .route("/api/v1/console/ws", get(crate::serial::attachment::open))
         .merge(super::ota::routes())
         .route("/api/v1/admin/events", get(crate::admin_events::subscribe))
         .route(
