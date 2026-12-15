@@ -22,6 +22,7 @@ const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_millis(300);
 const RECOVERY_READ_BATCH: usize = 256;
 const MAX_ATTEMPTS: usize = 3;
+const TIMESTAMP_MAX_LEN: usize = 24;
 const OK: &str = "cmd-ok";
 const END: &str = "cmd-end";
 
@@ -118,8 +119,8 @@ impl UbootShell {
         for attempt in 1..=MAX_ATTEMPTS {
             let started = Instant::now();
             self.command_phase = CommandPhase::Dirty;
-            match self.send_command_body(&wire_command, started).await {
-                Ok(()) => {}
+            let timestamped = match self.send_command_body(&wire_command, started).await {
+                Ok(timestamped) => timestamped,
                 Err(SendFailure::Echo(err)) => {
                     warn!("U-Boot command echo failed on attempt {attempt}: {err}");
                     self.recover_command_prompt().await.map_err(|recovery| {
@@ -144,7 +145,7 @@ impl UbootShell {
                     self.command_phase = CommandPhase::Uncertain;
                     return Err(stage_error("early line ending during echo", err));
                 }
-            }
+            };
             // Must precede even polling write_all: a failing/cancelled write may
             // already have delivered the newline to the target.
             self.command_phase = CommandPhase::Uncertain;
@@ -158,7 +159,7 @@ impl UbootShell {
             )
             .await
             .map_err(|err| stage_error("newline submission failed", err))?;
-            return self.command_result().await;
+            return self.command_result(timestamped).await;
         }
         unreachable!("MAX_ATTEMPTS is nonzero")
     }
@@ -167,7 +168,8 @@ impl UbootShell {
         &mut self,
         command: &str,
         started: Instant,
-    ) -> std::result::Result<(), SendFailure> {
+    ) -> std::result::Result<bool, SendFailure> {
+        let mut timestamped = false;
         for (offset, expected) in command.bytes().enumerate() {
             bounded(
                 SEND_TIMEOUT.saturating_sub(started.elapsed()),
@@ -180,7 +182,7 @@ impl UbootShell {
             .await
             .map_err(SendFailure::Transport)?;
             let limit = ECHO_TIMEOUT.min(SEND_TIMEOUT.saturating_sub(started.elapsed()));
-            bounded(limit, "command echo", async {
+            timestamped |= bounded(limit, "command echo", async {
                 Ok(self
                     .expect_echo(offset, expected, Instant::now() + limit)
                     .await)
@@ -188,7 +190,7 @@ impl UbootShell {
             .await
             .map_err(SendFailure::Echo)??;
         }
-        Ok(())
+        Ok(timestamped)
     }
 
     async fn expect_echo(
@@ -196,7 +198,7 @@ impl UbootShell {
         offset: usize,
         expected: u8,
         deadline: Instant,
-    ) -> std::result::Result<(), SendFailure> {
+    ) -> std::result::Result<bool, SendFailure> {
         // ECMA-48 CSI grammar: parameters, intermediates, then one final byte.
         enum Csi {
             Ordinary,
@@ -205,6 +207,7 @@ impl UbootShell {
             Intermediates,
         }
         let mut state = Csi::Ordinary;
+        let mut timestamped = false;
         loop {
             // A continuously ready stream must not starve the timer's poll.
             if Instant::now() >= deadline {
@@ -216,23 +219,14 @@ impl UbootShell {
                     ),
                 )));
             }
-            let mut byte = [0];
-            self.rx().read_exact(&mut byte).await.map_err(|err| {
-                if err.kind() == ErrorKind::TimedOut {
-                    SendFailure::Echo(err)
-                } else {
-                    SendFailure::Transport(err)
-                }
-            })?;
-            let actual = byte[0];
-            if matches!(actual, b'\r' | b'\n') {
-                self.command_phase = CommandPhase::Uncertain;
-                return Err(SendFailure::EarlyExecution(echo_mismatch(
-                    offset, expected, actual,
-                )));
-            }
+            let actual = self.read_echo_byte(offset, expected).await?;
             state = match state {
-                Csi::Ordinary if actual == expected => return Ok(()),
+                Csi::Ordinary if actual == expected => return Ok(timestamped),
+                Csi::Ordinary if offset == 0 && actual == b'[' && !timestamped => {
+                    self.read_echo_timestamp(expected).await?;
+                    timestamped = true;
+                    Csi::Ordinary
+                }
                 Csi::Ordinary if actual == 0x1b => Csi::Escape,
                 Csi::Escape if actual == b'[' => Csi::Parameters,
                 Csi::Parameters if (0x30..=0x3f).contains(&actual) => Csi::Parameters,
@@ -247,14 +241,64 @@ impl UbootShell {
         }
     }
 
-    async fn command_result(&mut self) -> Result<String> {
+    async fn read_echo_byte(
+        &mut self,
+        offset: usize,
+        expected: u8,
+    ) -> std::result::Result<u8, SendFailure> {
+        let mut byte = [0];
+        self.rx().read_exact(&mut byte).await.map_err(|err| {
+            if err.kind() == ErrorKind::TimedOut {
+                SendFailure::Echo(err)
+            } else {
+                SendFailure::Transport(err)
+            }
+        })?;
+        let actual = byte[0];
+        if matches!(actual, b'\r' | b'\n') {
+            self.command_phase = CommandPhase::Uncertain;
+            return Err(SendFailure::EarlyExecution(echo_mismatch(
+                offset, expected, actual,
+            )));
+        }
+        Ok(actual)
+    }
+
+    async fn read_echo_timestamp(&mut self, expected: u8) -> std::result::Result<(), SendFailure> {
+        let mut stamp = Vec::new();
+        loop {
+            let actual = self.read_echo_byte(0, expected).await?;
+            if actual == b']' {
+                break;
+            }
+            if stamp.len() == TIMESTAMP_MAX_LEN || !matches!(actual, b' ' | b'0'..=b'9' | b'.') {
+                return Err(SendFailure::Echo(echo_mismatch(0, expected, b'[')));
+            }
+            stamp.push(actual);
+        }
+        if !std::str::from_utf8(&stamp).is_ok_and(is_board_timestamp)
+            || self.read_echo_byte(0, expected).await? != b' '
+        {
+            return Err(SendFailure::Echo(echo_mismatch(0, expected, b'[')));
+        }
+        Ok(())
+    }
+
+    async fn command_result(&mut self, timestamped: bool) -> Result<String> {
         let reply = self
             .read_prompt_reply()
             .await
             .map_err(|err| stage_error("command reply failed", err))?;
         let mut lines: Vec<_> = reply
             .lines()
-            .map(|line| line.trim_end_matches('\r'))
+            .map(|line| {
+                let line = line.trim_end_matches('\r');
+                if timestamped {
+                    strip_board_timestamp(line)
+                } else {
+                    line
+                }
+            })
             .collect();
         if lines.pop() != Some(END) {
             return Err(Error::new(
@@ -424,6 +468,28 @@ fn echo_mismatch(offset: usize, expected: u8, actual: u8) -> Error {
              0x{actual:02x}"
         ),
     )
+}
+
+fn is_board_timestamp(stamp: &str) -> bool {
+    stamp.len() <= TIMESTAMP_MAX_LEN
+        && stamp
+            .trim_start_matches(' ')
+            .split_once('.')
+            .is_some_and(|(seconds, fraction)| {
+                !seconds.is_empty()
+                    && !fraction.is_empty()
+                    && seconds
+                        .bytes()
+                        .chain(fraction.bytes())
+                        .all(|byte| byte.is_ascii_digit())
+            })
+}
+
+fn strip_board_timestamp(line: &str) -> &str {
+    line.strip_prefix('[')
+        .and_then(|line| line.split_once("] "))
+        .filter(|(stamp, _)| is_board_timestamp(stamp))
+        .map_or(line, |(_, content)| content)
 }
 
 #[cfg(test)]
