@@ -1,0 +1,3 @@
+[workspace]
+# Publish new workspace crates together with the dependency versions from the release PR.
+release_always = false
