@@ -37,6 +37,7 @@ struct Record {
     snapshot: Snapshot,
     cancel: watch::Sender<bool>,
     log: VecDeque<u8>,
+    check: Option<Result<(), (Phase, String)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +84,17 @@ impl Job {
     pub fn log(&self) -> Vec<u8> {
         self.0.lock().unwrap().log.iter().copied().collect()
     }
+    /// Record the authoritative check before sending its result to a client.
+    /// Its close frame can race the acknowledgement. Finalize only after cleanup.
+    pub fn begin_check(&self) {
+        self.0.lock().unwrap().check = Some(Err((
+            Phase::Failed,
+            "console closed before checks completed".into(),
+        )));
+    }
+    pub fn complete_check(&self, result: Result<(), (Phase, String)>) {
+        self.0.lock().unwrap().check = Some(result);
+    }
     pub fn finish(
         &self,
         phase: Phase,
@@ -94,6 +106,14 @@ impl Job {
         if record.finished() {
             return;
         }
+        let (phase, error) = match record.check.take() {
+            Some(Err((expected, reason)))
+                if phase != Phase::Canceled && (error.is_none() || expected == Phase::TimedOut) =>
+            {
+                (expected, Some(reason))
+            }
+            _ => (phase, error),
+        };
         record.snapshot.phase = phase;
         record.snapshot.exit_code = code;
         record.snapshot.error = error;
@@ -111,7 +131,12 @@ impl Record {
 }
 
 #[derive(Clone)]
-pub struct Jobs(Arc<Mutex<VecDeque<Job>>>, watch::Sender<()>);
+pub struct Jobs(Arc<Mutex<History>>, watch::Sender<()>);
+#[derive(Default)]
+struct History {
+    entries: VecDeque<Job>,
+    closed: bool,
+}
 impl Default for Jobs {
     fn default() -> Self {
         Self(Default::default(), watch::channel(()).0)
@@ -122,7 +147,9 @@ impl Jobs {
         self.1.subscribe()
     }
     pub fn submit(&self, session_id: String, kind: &str) -> anyhow::Result<Job> {
-        let mut jobs = self.0.lock().unwrap();
+        let mut history = self.0.lock().unwrap();
+        anyhow::ensure!(!history.closed, "service is shutting down");
+        let jobs = &mut history.entries;
         if jobs.len() >= 128 {
             let index = jobs
                 .iter()
@@ -145,25 +172,47 @@ impl Jobs {
             },
             cancel: watch::channel(false).0,
             log: VecDeque::new(),
+            check: None,
         })));
         jobs.push_back(job.clone());
         self.1.send_replace(());
         Ok(job)
     }
     pub fn snapshots(&self) -> Vec<Snapshot> {
-        self.0.lock().unwrap().iter().map(Job::snapshot).collect()
+        self.0
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .map(Job::snapshot)
+            .collect()
     }
     pub fn get(&self, id: &str) -> Option<Job> {
         self.0
             .lock()
             .unwrap()
+            .entries
             .iter()
             .find(|j| j.0.lock().unwrap().snapshot.id == id)
             .cloned()
     }
     pub fn cancel_all(&self) {
-        for job in self.0.lock().unwrap().iter() {
+        let mut history = self.0.lock().unwrap();
+        history.closed = true;
+        for job in &history.entries {
             job.cancel()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shutdown_closes_admission_and_cancels_existing_jobs() {
+        let jobs = super::Jobs::default();
+        let job = jobs.submit("session".into(), "qemu").unwrap();
+        jobs.cancel_all();
+        assert!(*job.subscribe_cancel().borrow());
+        assert!(jobs.submit("late".into(), "qemu").is_err());
     }
 }

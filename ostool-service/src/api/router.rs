@@ -71,14 +71,40 @@ fn capabilities(state: &AppState) -> serde_json::Value {
     serde_json::json!({"mode":if state.local{"local"}else{"lab"},"jobs":true,"host_qemu":state.local,"lab_admin":!state.local})
 }
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let router = if state.local {
+        Router::new()
+    } else {
+        Router::new()
+            .merge(super::ota::routes())
+            .route(
+                "/api/v1/admin/virtual-devices",
+                get(list_virtual_devices).post(create_virtual_device),
+            )
+            .route(
+                "/api/v1/admin/virtual-devices/{device_id}",
+                delete(delete_virtual_device),
+            )
+            .route(
+                "/api/v1/admin/tftp",
+                get(get_tftp_config).put(update_tftp_config),
+            )
+            .route("/api/v1/admin/tftp/status", get(get_tftp_status))
+            .route("/api/v1/admin/tftp/reconcile", post(reconcile_tftp))
+            .route(
+                "/api/v1/admin/server-config",
+                get(get_server_config).put(update_server_config),
+            )
+    };
+    router
         .route(
             "/api/v1/capabilities",
             get(|State(state): State<AppState>| async move { axum::Json(capabilities(&state)) }),
         )
         .merge(crate::jobs::routes())
-        .route("/api/v1/console/ws", get(crate::serial::attachment::open))
-        .merge(super::ota::routes())
+        .route(
+            "/api/v1/console/uboot/ws",
+            get(crate::serial::attachment::open),
+        )
         .route("/api/v1/admin/events", get(crate::admin_events::subscribe))
         .route(
             "/api/v1/admin/power-actions",
@@ -99,14 +125,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/admin/overview", get(get_admin_overview))
         .route("/api/v1/admin/boards", get(list_boards).post(create_board))
         .route("/api/v1/admin/loader-devices", get(list_loader_devices))
-        .route(
-            "/api/v1/admin/virtual-devices",
-            get(list_virtual_devices).post(create_virtual_device),
-        )
-        .route(
-            "/api/v1/admin/virtual-devices/{device_id}",
-            delete(delete_virtual_device),
-        )
         .route("/api/v1/admin/dtbs", get(list_dtbs).post(create_dtb))
         .route("/api/v1/admin/serial-ports", get(list_serial_ports))
         .route(
@@ -137,16 +155,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/sessions/{session_id}",
             delete(delete_admin_session),
-        )
-        .route(
-            "/api/v1/admin/tftp",
-            get(get_tftp_config).put(update_tftp_config),
-        )
-        .route("/api/v1/admin/tftp/status", get(get_tftp_status))
-        .route("/api/v1/admin/tftp/reconcile", post(reconcile_tftp))
-        .route(
-            "/api/v1/admin/server-config",
-            get(get_server_config).put(update_server_config),
         )
         .route("/api/v1/board-types", get(list_board_types))
         .route("/api/v1/sessions", post(create_session))
@@ -180,6 +188,7 @@ pub fn build_router(state: AppState) -> Router {
             get(get_serial_status),
         )
         .route("/api/v1/sessions/{session_id}/serial/ws", get(serial_ws))
+        .route("/api/v1/sessions/{session_id}/uboot/ws", get(serial_ws))
         .route("/api/v1/sessions/{session_id}/retain", post(retain_session))
         .route(
             "/api/v1/sessions/{session_id}/board/power-on",
@@ -1538,6 +1547,7 @@ async fn retain_session(
 }
 
 async fn serial_ws(
+    uri: axum::http::Uri,
     Path(session_id): Path<String>,
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
@@ -1554,6 +1564,10 @@ async fn serial_ws(
         return Err(ApiError::conflict("session is releasing"));
     }
 
+    let uboot = uri.path().ends_with("/uboot/ws");
+    if uboot && !matches!(board.boot, BootConfig::Uboot(_)) {
+        return Err(ApiError::bad_request("session has no U-Boot backend"));
+    }
     if !session.try_set_serial_connected() {
         return Err(ApiError::conflict("serial websocket already connected"));
     }
@@ -1561,7 +1575,7 @@ async fn serial_ws(
     let failed = session.clone();
     Ok(ws
         .on_failed_upgrade(move |_| failed.clear_serial_connected())
-        .on_upgrade(move |socket| run_serial_ws(socket, state, session)))
+        .on_upgrade(move |socket| run_serial_ws(socket, state, session, uboot)))
 }
 
 async fn power_on_board(
@@ -2765,6 +2779,21 @@ mod tests {
     #[tokio::test]
     async fn unbound_power_action_requires_neither_board_nor_mac() {
         let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        let path = state
+            .config
+            .read()
+            .await
+            .data_dir
+            .join("power-presets.json");
+        let preset = json!({"power_on_cmd":"true","power_off_cmd":"true"});
+        let untrusted = json!({"request_id":"untrusted","action":"on","power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}});
+        assert_eq!(
+            post_power(&app, untrusted).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        tokio::fs::write(path, json!([preset]).to_string())
+            .await
+            .unwrap();
         let response = app.oneshot(Request::builder()
             .method("POST").uri("/api/v1/admin/power-actions")
             .header("content-type", "application/json")
@@ -2815,6 +2844,7 @@ mod tests {
             streams.push(stream);
         }
         let request = json!({"request_id":"repeat", "action":"on", "power_management":{"kind":"custom","power_on_cmd":format!("printf x >> '{}'", path.display()),"power_off_cmd":"true"}});
+        tokio::fs::write(path.with_file_name("power-presets.json"),json!([{"power_on_cmd":request["power_management"]["power_on_cmd"],"power_off_cmd":"true"}]).to_string()).await.unwrap();
         assert_eq!(
             post_power(&app, request.clone()).await.status(),
             StatusCode::ACCEPTED

@@ -76,3 +76,5 @@ pub mod global_config;
 pub mod http_io;
 #[cfg(feature = "server")]
 pub mod studio;
+#[cfg(feature = "server")]
+pub mod uboot;

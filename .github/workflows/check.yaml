@@ -79,7 +79,7 @@ jobs:
         targets: aarch64-unknown-none
     - uses: Swatinem/rust-cache@v2.9.1
     - if: runner.os == 'Linux'
-      run: sudo apt-get update && sudo apt-get install -y libudev-dev qemu-system-aarch64
+      run: sudo apt-get update && sudo apt-get install -y libudev-dev qemu-system-aarch64 device-tree-compiler
     - if: runner.os == 'Windows'
       run: |
         choco install qemu -y --no-progress
@@ -90,7 +90,9 @@ jobs:
     - run: cargo test --locked -p ostool-core --lib scheduler
     - run: cargo test --locked -p ostool-service --features client --lib client::tests
     - if: runner.os == 'Linux'
-      run: python3 tests/local_service.py target/debug/ostool
+      run: |
+        python3 tests/local_service.py target/debug/ostool
+        python3 tests/uboot_service.py target/debug/ostool
     - if: runner.os == 'Windows'
       timeout-minutes: 4
       run: python3 -u tests/local_service.py target/debug/ostool.exe

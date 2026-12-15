@@ -108,7 +108,7 @@ async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Option<
         anyhow::bail!("expected QEMU request")
     };
     let spec: QemuSpec = serde_json::from_str(&request)?;
-    let checks = Checks::new(&spec)?;
+    let checks = Checks::new(&spec.shell_check_steps, &spec.fail_regex, "QEMU")?;
     let session = uuid::Uuid::new_v4().to_string();
     let resources = spec.resources(&session)?;
     let (_, mut lease) = state
@@ -184,23 +184,27 @@ use ostool_core::{
 };
 use tokio::time::{Instant, sleep, sleep_until};
 
-enum Completion {
+pub(crate) enum Completion {
     Exited,
     Passed,
     Canceled,
 }
 
-struct Checks {
+pub(crate) struct Checks {
     fail: FailStreamMatcher,
     sequence: Option<ShellCheckMatcher>,
     step: Option<(usize, Instant)>,
     drain: Option<Instant>,
 }
 impl Checks {
-    fn new(spec: &QemuSpec) -> anyhow::Result<Self> {
-        let steps = normalize_shell_check_steps(&mut spec.shell_check_steps.clone(), "QEMU")?;
+    pub(crate) fn new(
+        steps: &[ostool_core::shell_check::ShellCheckStep],
+        fail: &[String],
+        label: &str,
+    ) -> anyhow::Result<Self> {
+        let steps = normalize_shell_check_steps(&mut steps.to_vec(), label)?;
         Ok(Self {
-            fail: FailStreamMatcher::new(compile_fail_regexes(&spec.fail_regex)?),
+            fail: FailStreamMatcher::new(compile_fail_regexes(fail)?),
             sequence: if steps.is_empty() {
                 None
             } else {
@@ -210,10 +214,10 @@ impl Checks {
             drain: None,
         })
     }
-    async fn observe(
+    pub(crate) async fn observe(
         &mut self,
         bytes: &[u8],
-        stdin: &mut tokio::process::ChildStdin,
+        stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> anyhow::Result<()> {
         for byte in bytes {
             if let Some(matched) = self.fail.observe_byte(*byte) {
@@ -271,7 +275,7 @@ impl Checks {
         }
         Ok(())
     }
-    async fn deadline(&self) -> anyhow::Result<Completion> {
+    pub(crate) async fn deadline(&self) -> anyhow::Result<Completion> {
         if let Some(end) = self.drain {
             sleep_until(end).await;
             return Ok(Completion::Passed);

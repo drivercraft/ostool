@@ -11,7 +11,7 @@ use ostool_core::{
     job::{Job, Phase},
     resource::ResourceId,
 };
-use ostool_serial::{NativeBackend, PortLocator, SerialBackend, SerialIo};
+use ostool_serial::{NativeBackend, PortLocator, SerialBackend};
 use serde::Deserialize;
 use std::time::Duration;
 use tokio::{
@@ -24,7 +24,9 @@ pub(crate) struct ConsoleRequest {
     port: String,
     baud: u32,
     #[serde(default)]
-    power_hooks: bool,
+    hooks: Option<String>,
+    #[serde(default)]
+    tftp: bool,
 }
 
 pub(crate) async fn open(
@@ -56,7 +58,16 @@ pub(crate) async fn open(
         serial_number: None,
     };
     let mut keys = ostool_core::scheduler::Resources::from([ResourceId::SerialLocator(name)]);
-    if query.power_hooks {
+    let hooks = query
+        .hooks
+        .as_deref()
+        .map(crate::uboot::LocalHooks::consume)
+        .transpose()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if query.tftp {
+        keys.insert(ResourceId::Network("udp:69".into()));
+    }
+    if hooks.is_some() {
         keys.insert(ResourceId::UnidentifiedCustomPower);
     }
     let session = uuid::Uuid::new_v4().to_string();
@@ -77,22 +88,57 @@ pub(crate) async fn open(
     Ok(ws
         .max_message_size(65536)
         .on_upgrade(move |mut socket| async move {
-            let Ok(job) = state.jobs.submit(session, "serial") else {
+            let Ok(job) = state.jobs.submit(session, "uboot") else {
                 return;
             };
             lease.activate();
-            let result = if job.running() {
-                pump(&mut socket, &job, &mut *serial).await
+            let started = job.running();
+            let reset = if started && let Some(h) = &hooks {
+                h.run(h.reset.as_deref()).await
+            } else {
+                Ok(())
+            };
+            let result = if let Err(e) = reset {
+                Err(e)
+            } else if started {
+                let (wire, mut host) = tokio::io::duplex(64 * 1024);
+                tokio::select! {
+                    r=pump(&mut socket,&job,&mut host)=>r,
+                    r=crate::uboot::serve(&mut *serial,wire,&job,query.tftp)=>r.map(|_|Phase::Succeeded),
+                }
             } else {
                 Ok(Phase::Canceled)
             };
             lease.releasing();
             drop(serial);
             drop(reservation);
-            lease.cleaned();
+            let cleanup = if started && let Some(h) = &hooks {
+                h.run(h.power_off.as_deref())
+                    .await
+                    .err()
+                    .map(|e| format!("{e:#}"))
+            } else {
+                None
+            };
+            if let Some(error) = &cleanup {
+                lease.quarantine(error.clone())
+            } else {
+                lease.cleaned();
+            }
+
             let phase = result.as_ref().copied().unwrap_or(Phase::Failed);
             let error = result.err().map(|e| format!("{e:#}"));
-            job.finish(phase, None, error.clone(), None);
+            job.finish(
+                if cleanup.is_some() {
+                    Phase::Failed
+                } else {
+                    phase
+                },
+                None,
+                error.clone(),
+                cleanup.clone(),
+            );
+            let error = error.or(cleanup);
             let event = if let Some(message) = error {
                 serde_json::json!({"type":"error","message":message})
             } else {
@@ -109,7 +155,7 @@ pub(crate) async fn open(
 async fn pump(
     socket: &mut WebSocket,
     job: &Job,
-    serial: &mut dyn SerialIo,
+    serial: &mut tokio::io::DuplexStream,
 ) -> anyhow::Result<Phase> {
     let mut cancel = job.subscribe_cancel();
     let mut buf = [0; 8192];
@@ -119,7 +165,7 @@ async fn pump(
             result=serial.read(&mut buf)=>{
                 let n=result?;
                 anyhow::ensure!(n!=0,"serial EOF");
-                job.output(&buf[..n]);
+
                 timeout(Duration::from_secs(5),socket.send(Message::Binary(buf[..n].to_vec().into()))).await??;
             }
             input=socket.recv()=>match input.transpose()?{

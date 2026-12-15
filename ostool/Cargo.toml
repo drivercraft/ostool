@@ -57,11 +57,9 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serialport = "4.6"
 tempfile = "3"
-tftpd = "0.5"
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = { workspace = true }
-uboot-shell = { version = "0.2", path = "../uboot-shell" }
 url = { workspace = true }
 
 lzma-rs = "0.3"

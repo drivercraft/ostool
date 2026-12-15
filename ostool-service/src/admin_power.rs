@@ -105,6 +105,30 @@ pub async fn create(
             return Err(ApiError::bad_request("manual power requires an operator"));
         }
         PowerManagementConfig::Custom(config) => {
+            let configured = state.boards.read().await.values().any(|board|
+                matches!(&board.power_management, PowerManagementConfig::Custom(saved) if saved == config));
+            if !configured {
+                let path = state
+                    .config
+                    .read()
+                    .await
+                    .data_dir
+                    .join("power-presets.json");
+                let presets: Vec<ostool_core::config::CustomPowerManagement> =
+                    match tokio::fs::read(path).await {
+                        Ok(bytes) => serde_json::from_slice(&bytes)
+                            .map_err(|_| ApiError::bad_request("invalid power-presets.json"))?,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                        Err(_) => {
+                            return Err(ApiError::bad_request("cannot read power-presets.json"));
+                        }
+                    };
+                if !presets.contains(config) {
+                    return Err(ApiError::bad_request(
+                        "custom power must match a saved board or power-presets.json",
+                    ));
+                }
+            }
             let command = match request.action {
                 Action::On => &config.power_on_cmd,
                 Action::Off => &config.power_off_cmd,
@@ -189,15 +213,6 @@ async fn run(state: &AppState, request: &PowerRequest) -> anyhow::Result<String>
         .reserve_power_serial(&request.power_management)
         .await?;
     match &request.power_management {
-        #[cfg(target_os = "linux")]
-        PowerManagementConfig::Custom(config) => {
-            let command = match action {
-                PowerAction::On => &config.power_on_cmd,
-                PowerAction::Off => &config.power_off_cmd,
-            };
-            crate::process::run_admin_shell_command(command).await?;
-            Ok("power command completed".into())
-        }
         PowerManagementConfig::Qemu { virtual_device_id } => match action {
             PowerAction::On => {
                 let device = state

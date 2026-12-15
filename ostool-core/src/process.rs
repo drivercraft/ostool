@@ -2,6 +2,13 @@ use anyhow::{Context, bail};
 use tokio::process::Command;
 
 pub async fn run_shell_command(command: &str) -> anyhow::Result<()> {
+    run_power_hook(command, None).await
+}
+
+pub async fn run_power_hook(
+    command: &str,
+    context: Option<(&std::path::Path, &std::path::Path, Option<&std::path::Path>)>,
+) -> anyhow::Result<()> {
     if command.trim().is_empty() {
         return Ok(());
     }
@@ -16,15 +23,53 @@ pub async fn run_shell_command(command: &str) -> anyhow::Result<()> {
         process
     };
 
-    let status = process
-        .status()
-        .await
-        .with_context(|| format!("failed to start command `{command}`"))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        bail!("command `{command}` exited with status {status}");
+    if let Some((cwd, workspace, elf)) = context {
+        process.current_dir(cwd).env("WORKSPACE_FOLDER", workspace);
+        if let Some(elf) = elf {
+            process.env("KERNEL_ELF", elf);
+        }
+    }
+    #[cfg(unix)]
+    process.process_group(0);
+    let mut child = process
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .context("start power command")?;
+    #[cfg(windows)]
+    let group = crate::qemu::windows_group::Group::attach(&child)?;
+    #[cfg(target_os = "linux")]
+    let pid = child.id().context("missing power command pid")?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait()).await;
+    #[cfg(target_os = "linux")]
+    {
+        use nix::{
+            sys::signal::{Signal, killpg},
+            unistd::Pid,
+        };
+        if let Err(e) = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL)
+            && e != nix::errno::Errno::ESRCH
+        {
+            return Err(e.into());
+        }
+    }
+    #[cfg(windows)]
+    group.terminate()?;
+    match result {
+        Ok(status) => {
+            let status = status?;
+            anyhow::ensure!(
+                status.success(),
+                "power command exited with status {status}"
+            );
+            Ok(())
+        }
+        Err(_) => {
+            #[cfg(not(any(windows, target_os = "linux")))]
+            child.start_kill()?;
+            child.wait().await.context("reap timed out power command")?;
+            bail!("power command timed out after 60 seconds")
+        }
     }
 }
 
@@ -51,38 +96,5 @@ pub async fn run_program_command(program: &str, args: &[&str]) -> anyhow::Result
             program,
             args.join(" ")
         );
-    }
-}
-
-/// Bound explicit admin commands without killing an unrelated process group.
-/// The group is created by this invocation and reaped before releasing ownership.
-#[cfg(target_os = "linux")]
-pub async fn run_admin_shell_command(command: &str) -> anyhow::Result<()> {
-    use nix::{
-        sys::signal::{Signal, killpg},
-        unistd::Pid,
-    };
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .context("start power command")?;
-    let pid = child.id().context("power command has no process id")?;
-    match tokio::time::timeout(std::time::Duration::from_secs(60), child.wait()).await {
-        Ok(status) => {
-            if status?.success() {
-                Ok(())
-            } else {
-                anyhow::bail!("power command failed")
-            }
-        }
-        Err(_) => {
-            // SIGKILL the group even if the shell has descendants holding IO.
-            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
-            child.wait().await.context("reap timed out power command")?;
-            anyhow::bail!("power command timed out after 60 seconds")
-        }
     }
 }

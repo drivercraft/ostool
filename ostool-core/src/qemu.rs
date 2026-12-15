@@ -128,10 +128,10 @@ impl ManagedQemu {
 }
 
 #[cfg(windows)]
-mod windows_group {
+pub(crate) mod windows_group {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::JobObjects::*;
-    pub(super) struct Group(OwnedHandle);
+    pub(crate) struct Group(OwnedHandle);
     impl Group {
         pub fn attach(child: &tokio::process::Child) -> std::io::Result<Self> {
             // SAFETY: the new handle is immediately owned and both handles stay
@@ -147,7 +147,7 @@ mod windows_group {
                 if SetInformationJobObject(
                     raw,
                     JobObjectExtendedLimitInformation,
-                    (&limits as *const _ as *const std::ffi::c_void),
+                    &limits as *const _ as *const std::ffi::c_void,
                     std::mem::size_of_val(&limits) as u32,
                 ) == 0
                     || AssignProcessToJobObject(

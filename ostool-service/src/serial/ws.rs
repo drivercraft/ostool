@@ -91,13 +91,17 @@ pub async fn run_serial_ws(
     socket: WebSocket,
     state: AppState,
     session: std::sync::Arc<SessionState>,
+    uboot: bool,
 ) {
     let session_id = session.snapshot().await.id;
     use ostool_core::job::Phase;
-    let result = match state.jobs.submit(session_id.clone(), "console") {
+    let result = match state
+        .jobs
+        .submit(session_id.clone(), if uboot { "uboot" } else { "console" })
+    {
         Ok(job) => {
             let result = if job.running() {
-                run_serial_ws_inner(socket, &state, session.clone(), &job).await
+                run_serial_ws_inner(socket, &state, session.clone(), &job, uboot).await
             } else {
                 Ok(())
             };
@@ -139,6 +143,7 @@ async fn run_serial_ws_inner(
     state: &AppState,
     session: std::sync::Arc<SessionState>,
     job: &ostool_core::job::Job,
+    uboot: bool,
 ) -> anyhow::Result<()> {
     let session_id = session.snapshot().await.id;
     let board = session.board().clone();
@@ -187,7 +192,7 @@ async fn run_serial_ws_inner(
     }
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
-    let (mut serial_rx, mut serial_tx) = tokio::io::split(port);
+
     let mut canceled = job.subscribe_cancel();
     let power_linked =
         !state.local && !matches!(board.power_management, crate::PowerManagementConfig::Manual);
@@ -203,17 +208,40 @@ async fn run_serial_ws_inner(
 
     let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
     let result = {
-        let transport = super::transport::run(
-            &mut serial_rx,
-            &mut serial_tx,
-            &mut ws_sender,
-            &mut ws_receiver,
-            ready_rx,
-            Some(job),
-            || async {
+        let transport = async {
+            let heartbeat = || async {
                 let _ = session.heartbeat().await;
-            },
-        );
+            };
+            if uboot {
+                let (wire, host) = tokio::io::duplex(64 * 1024);
+                let (mut rx, mut tx) = tokio::io::split(host);
+                let bridge = super::transport::run(
+                    &mut rx,
+                    &mut tx,
+                    &mut ws_sender,
+                    &mut ws_receiver,
+                    ready_rx,
+                    None,
+                    heartbeat,
+                );
+                tokio::select! {
+                    r=bridge=>r,
+                    r=crate::uboot::serve(&mut port,wire,job,false)=>r,
+                }
+            } else {
+                let (mut rx, mut tx) = tokio::io::split(&mut port);
+                super::transport::run(
+                    &mut rx,
+                    &mut tx,
+                    &mut ws_sender,
+                    &mut ws_receiver,
+                    ready_rx,
+                    Some(job),
+                    heartbeat,
+                )
+                .await
+            }
+        };
         let power_on = async {
             let Some(task) = power_on_task.as_mut() else {
                 ready_tx.send_replace(true);
@@ -266,7 +294,7 @@ async fn run_serial_ws_inner(
 
     let result =
         finalize_power_linked_session(state, &board, power_linked, power_on_task, result).await;
-    let mut port = serial_rx.unsplit(serial_tx);
+
     preserve_result_after_serial_cleanup(&session_id, result, &mut port).await
 }
 

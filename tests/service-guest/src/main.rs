@@ -5,6 +5,16 @@ core::arch::global_asm!(
 .section .text.entry
 .global _start
 _start:
+// Arm64 Image header used by U-Boot bootm.
+b entry
+.long 0
+.quad 0x80000
+.quad 0x20000
+.quad 0
+.space 24
+.long 0x644d5241
+.long 0
+entry:
 mov x0, #0x9000000
 adr x1, msg
 1:

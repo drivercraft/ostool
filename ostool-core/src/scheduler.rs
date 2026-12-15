@@ -25,7 +25,7 @@ pub enum AcquireError {
 
 #[derive(Debug)]
 struct Held {
-    locks: Vec<std::fs::File>,
+    _locks: Vec<std::fs::File>,
     resources: Resources,
     runtime: BoardRuntimeState,
 }
@@ -193,33 +193,6 @@ impl ResourceScheduler {
         choices: Vec<Resources>,
         until: Option<Instant>,
     ) -> Result<(usize, ResourceLease), AcquireError> {
-        let (index, lease) = self.reserve(owner, choices, until).await?;
-        if let Some(root) = self.lock_root.clone() {
-            let keys = lease.resources();
-            let locks = tokio::task::spawn_blocking(move || lock_resources(&root, &keys))
-                .await
-                .map_err(|_| AcquireError::Unavailable)??;
-            let mut state = self.state.lock().unwrap();
-            if state.stopped {
-                return Err(AcquireError::Stopped);
-            }
-            if until.is_some_and(|d| Instant::now() >= d) {
-                return Err(AcquireError::Timeout);
-            }
-            state
-                .held
-                .get_mut(&lease.id)
-                .expect("reservation lives through lock acquisition")
-                .locks = locks;
-        }
-        Ok((index, lease))
-    }
-    async fn reserve(
-        &self,
-        owner: String,
-        choices: Vec<Resources>,
-        until: Option<Instant>,
-    ) -> Result<(usize, ResourceLease), AcquireError> {
         if choices.is_empty() || choices.iter().any(Resources::is_empty) {
             return Err(AcquireError::Empty);
         }
@@ -240,47 +213,78 @@ impl ResourceScheduler {
             }
         };
         loop {
-            {
+            let mut external_busy = false;
+            for (index, keys) in choices.iter().enumerate() {
+                {
+                    let state = self.state.lock().unwrap();
+                    if state.stopped {
+                        return Err(AcquireError::Stopped);
+                    }
+                    if until.is_some_and(|d| Instant::now() >= d) {
+                        return Err(AcquireError::Timeout);
+                    }
+                    if state.blocked(waiter.id, keys) {
+                        continue;
+                    }
+                }
+                // The FIFO waiter protects this set locally while OS locks are
+                // tried outside the mutex. Never hold a subset across retries.
+                let locks = if let Some(root) = self.lock_root.clone() {
+                    let keys = keys.clone();
+                    match tokio::task::spawn_blocking(move || lock_resources(&root, &keys))
+                        .await
+                        .map_err(|_| AcquireError::Unavailable)?
+                    {
+                        Ok(locks) => locks,
+                        Err(AcquireError::Busy) => {
+                            external_busy = true;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    Vec::new()
+                };
                 let mut state = self.state.lock().unwrap();
                 if state.stopped {
                     return Err(AcquireError::Stopped);
                 }
-                if until.is_some_and(|deadline| Instant::now() >= deadline) {
+                if until.is_some_and(|d| Instant::now() >= d) {
                     return Err(AcquireError::Timeout);
                 }
-                if let Some(index) = choices
-                    .iter()
-                    .position(|keys| !state.blocked(waiter.id, keys))
-                {
-                    state.held.insert(
-                        waiter.id,
-                        Held {
-                            locks: Vec::new(),
-                            resources: choices[index].clone(),
-                            runtime: BoardRuntimeState {
-                                active_session_id: Some(owner),
-                                lease_state: BoardLeaseState::Using,
-                                ..Default::default()
-                            },
-                        },
-                    );
-                    return Ok((
-                        index,
-                        ResourceLease {
-                            scheduler: self.clone(),
-                            id: waiter.id,
-                            active: false,
-                        },
-                    ));
+                if state.blocked(waiter.id, keys) {
+                    continue;
                 }
+                state.held.insert(
+                    waiter.id,
+                    Held {
+                        _locks: locks,
+                        resources: keys.clone(),
+                        runtime: BoardRuntimeState {
+                            active_session_id: Some(owner),
+                            lease_state: BoardLeaseState::Using,
+                            ..Default::default()
+                        },
+                    },
+                );
+                return Ok((
+                    index,
+                    ResourceLease {
+                        scheduler: self.clone(),
+                        id: waiter.id,
+                        active: false,
+                    },
+                ));
             }
             let Some(deadline) = until else {
                 return Err(AcquireError::Busy);
             };
-            tokio::time::timeout_at(deadline, events.changed())
-                .await
-                .map_err(|_| AcquireError::Timeout)?
-                .map_err(|_| AcquireError::Stopped)?;
+            // File locks in another process cannot notify this watch channel.
+            tokio::select! {
+                _=tokio::time::sleep_until(deadline)=>return Err(AcquireError::Timeout),
+                _=tokio::time::sleep(std::time::Duration::from_millis(100)), if external_busy=>{},
+                event=events.changed()=>event.map_err(|_|AcquireError::Stopped)?,
+            }
         }
     }
 }
@@ -363,6 +367,16 @@ mod tests {
                 .unwrap_err(),
             AcquireError::Busy
         );
+        let (index, alternative) = b
+            .acquire(
+                "b".into(),
+                vec![[power("z")].into(), [power("b")].into()],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(index, 1);
+        drop(alternative);
         let (_, other) = a
             .acquire("c".into(), vec![[power("a")].into()], None)
             .await

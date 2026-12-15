@@ -7,6 +7,10 @@ repository = "https://github.com/drivercraft/ostool"
 description = "Shared board service API contracts for ostool"
 
 [dependencies]
+uboot-shell = {version="0.2",path="../uboot-shell",optional=true}
+tokio-util = {version="0.7",features=["compat"],optional=true}
+futures = {version="0.3",optional=true}
+tempfile = {version="3",optional=true}
 keyring = { version="4.1",optional=true }
 chrono = {version = "0.4.44", features = ["serde"]}
 serde.workspace = true
@@ -39,6 +43,7 @@ uuid = {version = "1", features = ["serde", "v4"], optional = true}
 [features]
 client = ["server","dep:keyring","reqwest/form"]
 server = [
+    "dep:uboot-shell","dep:tokio-util","dep:futures","dep:tempfile",
     "dep:nix",
     "ostool-core/hardware",
     "dep:anyhow",

@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use colored::Colorize;
-use indicatif::{ProgressBar, ProgressState, ProgressStyle};
+
 use log::info;
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
 use schemars::JsonSchema;
@@ -19,8 +19,9 @@ use tokio::{
     sync::mpsc,
 };
 
+#[cfg(test)]
+use ostool_service::uboot::{build_network_boot_request, new_uboot_shell, quote_uboot_bootargs};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
-use uboot_shell::UbootShell;
 
 use crate::{
     artifact::state::OutputArtifacts,
@@ -47,37 +48,12 @@ use crate::{
         output_matcher::{
             FailStreamMatcher, MATCH_DRAIN_DURATION, compile_fail_regexes, print_fail_match,
         },
-        shell_check::{
-            ShellCheckDriver, ShellCheckMatcher, ShellCheckStep, normalize_shell_check_steps,
-        },
+        shell_check::{ShellCheckStep, normalize_shell_check_steps},
         tftp,
     },
     sterm::{AsyncTerminal, TerminalConfig},
     utils::PathResultExt,
 };
-
-/// Keep a dead serial console from holding a board runner forever when no
-/// positive U-Boot timeout is configured.
-const DEFAULT_UBOOT_SHELL_TIMEOUT: Duration = Duration::from_secs(300);
-
-fn quote_uboot_bootargs(cmdline: &str) -> anyhow::Result<String> {
-    anyhow::ensure!(
-        !cmdline.contains('\''),
-        "U-Boot bootargs cannot contain single quotes"
-    );
-    Ok(format!("'{cmdline}'"))
-}
-
-async fn new_uboot_shell<Tx, Rx>(tx: Tx, rx: Rx, timeout: Duration) -> anyhow::Result<UbootShell>
-where
-    Tx: futures::io::AsyncWrite + Send + Unpin + 'static,
-    Rx: futures::io::AsyncRead + Send + Unpin + 'static,
-{
-    tokio::time::timeout(timeout, UbootShell::new(tx, rx))
-        .await
-        .with_context(|| format!("timed out waiting for U-Boot shell after {timeout:?}"))?
-        .context("failed to initialize U-Boot shell")
-}
 
 #[derive(Debug, Clone, Serialize, JsonSchema, Default)]
 pub struct UbootConfig {
@@ -285,15 +261,6 @@ impl UbootConfig {
     fn normalize(&mut self, config_name: &str) -> anyhow::Result<()> {
         self.boot.validate()?;
         normalize_shell_check_steps(&mut self.shell_check_steps, config_name).map(drop)
-    }
-
-    fn shell_check_matcher(&self) -> anyhow::Result<Option<ShellCheckMatcher>> {
-        if self.shell_check_steps.is_empty() {
-            return Ok(None);
-        }
-        let mut steps = self.shell_check_steps.clone();
-        let resolved = normalize_shell_check_steps(&mut steps, "U-Boot runtime config")?;
-        Ok(Some(ShellCheckMatcher::from_steps(resolved)?))
     }
 }
 
@@ -566,12 +533,6 @@ struct Runner<B> {
     backend: B,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NetworkBootRequest {
-    bootfile: String,
-    bootcmd: String,
-}
-
 struct ConsoleTransport {
     tx: BoxedAsyncWrite,
     rx: BoxedAsyncRead,
@@ -594,6 +555,7 @@ struct ResolvedRuntime {
     fit_load_addr: Option<u64>,
     bootm_addr: Option<u64>,
     use_tftp: bool,
+    builtin_tftp: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -613,15 +575,16 @@ trait RunnerBackend {
         input: &UbootRunInput,
         config: &UbootConfig,
     ) -> anyhow::Result<PreparedDtb>;
-    async fn open_console(&mut self) -> anyhow::Result<ConsoleTransport>;
-    async fn after_console_open(&mut self, context: &ProcessContext) -> anyhow::Result<()>;
+    async fn open_console(&mut self, _context: &ProcessContext)
+    -> anyhow::Result<ConsoleTransport>;
+    async fn after_console_open(&mut self, _context: &ProcessContext) -> anyhow::Result<()>;
     async fn stage_fit_image(
         &mut self,
         fit_artifact: &BootArtifact,
         runtime: &ResolvedRuntime,
     ) -> anyhow::Result<StagedBootArtifact>;
     async fn finish_console(&mut self) -> anyhow::Result<()>;
-    async fn after_run(&mut self, context: &ProcessContext) -> anyhow::Result<()>;
+    async fn after_run(&mut self, _context: &ProcessContext) -> anyhow::Result<()>;
 }
 
 struct LocalBackend {
@@ -664,7 +627,7 @@ impl LocalBackend {
 impl RunnerBackend for LocalBackend {
     async fn resolve_runtime(
         &mut self,
-        input: &UbootRunInput,
+        _input: &UbootRunInput,
         _config: &UbootConfig,
     ) -> anyhow::Result<ResolvedRuntime> {
         let baud_rate = self
@@ -700,36 +663,11 @@ impl RunnerBackend for LocalBackend {
                     address: None,
                     options: None,
                 })
-            } else if self.config.net.is_some() && server_ip.is_some() {
-                Some(tftp::ensure_linux_tftpd_hpa()?)
             } else {
                 None
             };
         }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            if existing_tftp_dir.is_none()
-                && let Some(ip) = server_ip.as_ref()
-            {
-                info!("TFTP server IP: {ip}");
-                tftp::run_tftp_server(input.process_context.workdir(), &input.artifacts)?;
-                self.builtin_tftp_started = true;
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            if self.linux_system_tftp.is_none()
-                && existing_tftp_dir.is_none()
-                && let Some(ip) = server_ip.as_ref()
-            {
-                info!("TFTP server IP: {ip}");
-                tftp::run_tftp_server(input.process_context.workdir(), &input.artifacts)?;
-                self.builtin_tftp_started = true;
-            }
-        }
-
+        self.builtin_tftp_started = existing_tftp_dir.is_none() && server_ip.is_some();
         Ok(ResolvedRuntime {
             server_ip,
             netmask: self.config.net.as_ref().and_then(|net| net.netmask.clone()),
@@ -756,6 +694,7 @@ impl RunnerBackend for LocalBackend {
                 .and_then(|net| net.board_ip.as_ref())
                 .is_some(),
             use_tftp: self.config.net.is_some(),
+            builtin_tftp: self.builtin_tftp_started,
             ..Default::default()
         })
     }
@@ -770,7 +709,10 @@ impl RunnerBackend for LocalBackend {
         })
     }
 
-    async fn open_console(&mut self) -> anyhow::Result<ConsoleTransport> {
+    async fn open_console(
+        &mut self,
+        _context: &ProcessContext,
+    ) -> anyhow::Result<ConsoleTransport> {
         let serial = self
             .config
             .serial
@@ -785,14 +727,34 @@ impl RunnerBackend for LocalBackend {
         let mut url = reqwest::Url::parse(&local.url())?;
         url.set_scheme("ws")
             .map_err(|_| anyhow!("invalid service URL"))?;
-        url.set_path("/api/v1/console/ws");
+        url.set_path("/api/v1/console/uboot/ws");
         url.query_pairs_mut()
             .append_pair("port", serial)
-            .append_pair("baud", &baud_rate.to_string())
-            .append_pair(
-                "power_hooks",
-                &(self.reset_cmd.is_some() || self.power_off_cmd.is_some()).to_string(),
+            .append_pair("baud", &baud_rate.to_string());
+        if self.builtin_tftp_started {
+            url.query_pairs_mut().append_pair("tftp", "true");
+        }
+        let hooks = if self.reset_cmd.is_some() || self.power_off_cmd.is_some() {
+            let file = ostool_service::uboot::LocalHooks {
+                reset: self.reset_cmd.clone(),
+                power_off: self.power_off_cmd.clone(),
+                cwd: _context.workdir().into(),
+                workspace: _context.workspace_dir().into(),
+                elf: _context.kernel_elf().map(PathBuf::from),
+            }
+            .stage()?;
+            url.query_pairs_mut().append_pair(
+                "hooks",
+                file.path()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .context("invalid hook filename")?,
             );
+            Some(file)
+        } else {
+            None
+        };
         let (tx, rx, tasks) = connect_serial_stream(
             url,
             Some(
@@ -803,17 +765,13 @@ impl RunnerBackend for LocalBackend {
             ),
         )
         .await?;
+        drop(hooks);
         self.console_tasks = Some(tasks);
         Ok(ConsoleTransport { tx, rx })
     }
 
-    async fn after_console_open(&mut self, context: &ProcessContext) -> anyhow::Result<()> {
+    async fn after_console_open(&mut self, _context: &ProcessContext) -> anyhow::Result<()> {
         println!("Waiting for board on power or reset...");
-        if let Some(cmd) = self.reset_cmd.as_deref()
-            && !cmd.trim().is_empty()
-        {
-            crate::process::shell_run_cmd(context, cmd)?;
-        }
         Ok(())
     }
 
@@ -862,20 +820,13 @@ impl RunnerBackend for LocalBackend {
         Ok(())
     }
 
-    async fn after_run(&mut self, context: &ProcessContext) -> anyhow::Result<()> {
+    async fn after_run(&mut self, _context: &ProcessContext) -> anyhow::Result<()> {
         let mut cleanup_failures = Vec::new();
         for prepared in self.linux_tftp_staging.drain(..) {
             let target = prepared.target_dir().display().to_string();
             if let Err(err) = tftp::cleanup_linux_tftp_staging(&prepared) {
                 cleanup_failures.push(format!("{target}: {err:#}"));
             }
-        }
-
-        if let Some(cmd) = self.power_off_cmd.as_deref()
-            && !cmd.trim().is_empty()
-            && let Err(err) = crate::process::shell_run_cmd(context, cmd)
-        {
-            log::warn!("board power-off command failed: {err:#}");
         }
 
         if cleanup_failures.is_empty() {
@@ -996,6 +947,7 @@ impl RunnerBackend for RemoteBackend {
             fit_load_addr: parse_addr_int(profile.fit_load_addr.as_ref()),
             bootm_addr: parse_addr_int(profile.bootm_addr.as_ref()),
             use_tftp: profile.use_tftp,
+            builtin_tftp: false,
         })
     }
 
@@ -1075,7 +1027,10 @@ impl RunnerBackend for RemoteBackend {
         })
     }
 
-    async fn open_console(&mut self) -> anyhow::Result<ConsoleTransport> {
+    async fn open_console(
+        &mut self,
+        _context: &ProcessContext,
+    ) -> anyhow::Result<ConsoleTransport> {
         let serial_status = self
             .serial_status
             .as_ref()
@@ -1085,7 +1040,12 @@ impl RunnerBackend for RemoteBackend {
             .as_deref()
             .or(self.session.ws_url.as_deref())
             .ok_or_else(|| anyhow!("server did not return a serial websocket URL"))?;
-        let ws_url = self.client.resolve_ws_url(ws_url)?;
+        let mut ws_url = self.client.resolve_ws_url(ws_url)?;
+        let prefix = ws_url
+            .path()
+            .strip_suffix("/serial/ws")
+            .context("board service has no U-Boot transport")?;
+        ws_url.set_path(&format!("{prefix}/uboot/ws"));
         let (tx, rx, tasks) =
             connect_serial_stream(ws_url, self.client.websocket_authorization().await?).await?;
         self.console_tasks = Some(tasks);
@@ -1239,98 +1199,42 @@ where
         if let Some(interface) = runtime.interface.as_deref() {
             info!("Using network interface hint: {interface}");
         }
-        let ConsoleTransport { tx, rx } = self.backend.open_console().await?;
+        let ConsoleTransport { tx, rx } = self
+            .backend
+            .open_console(&self.input.process_context)
+            .await?;
         self.backend
             .after_console_open(&self.input.process_context)
             .await?;
 
-        let mut net_ok = false;
-        let shell_timeout =
-            timeout_duration(self.config.timeout).unwrap_or(DEFAULT_UBOOT_SHELL_TIMEOUT);
-        info!("Waiting for U-Boot shell response (timeout: {shell_timeout:?})...");
-        let mut uboot = new_uboot_shell(tx, rx, shell_timeout).await?;
-        uboot.set_env("autoload", "yes").await?;
-
-        if let Some(ref cmds) = self.config.uboot_cmd {
-            for cmd in cmds.iter() {
-                info!("Running U-Boot command: {cmd}");
-                uboot.cmd(cmd).await?;
-            }
-        }
-
-        if let Some(ref gatewayip) = runtime.gateway_ip {
-            uboot.set_env("gatewayip", gatewayip).await?;
-        }
-
-        if let Some(ref netmask) = runtime.netmask {
-            uboot.set_env("netmask", netmask).await?;
-        }
-
-        if runtime.static_ip
-            && let Some(ref board_ip) = runtime.board_ip
-        {
-            uboot.set_env("ipaddr", board_ip).await?;
-        }
-
-        if let Some(ref ip) = runtime.server_ip
-            && let Ok(output) = uboot.cmd("net list").await
-        {
-            let device_list = output.strip_prefix("net list").unwrap_or(&output).trim();
-
-            if device_list.is_empty() {
-                let _ = uboot.cmd("bootdev hunt ethernet").await;
-            }
-
-            info!("Board network ok");
-
-            uboot.set_env("serverip", ip.clone()).await?;
-            net_ok = true;
-        }
-
-        let mut fdt_load_addr = None;
-        if let Ok(addr) = uboot.env_int("fdt_addr_r").await {
-            fdt_load_addr = Some(addr as u64);
-        }
-
-        let _ramfs_load_addr = uboot.env_int("ramdisk_addr_r").await.ok();
-
-        let kernel_entry = if let Some(entry) = self
-            .config
-            .kernel_load_addr_int()
-            .or(runtime.kernel_load_addr)
-        {
-            info!("Using configured kernel load address: {entry:#x}");
-            entry
-        } else if let Ok(entry) = uboot.env_int("kernel_addr_r").await {
-            info!("Using $kernel_addr_r as kernel entry: {entry:#x}");
-            entry as u64
-        } else if let Ok(entry) = uboot.env_int("loadaddr").await {
-            info!("Using $loadaddr as kernel entry: {entry:#x}");
-            entry as u64
-        } else {
-            return Err(anyhow!("Cannot determine kernel entry address"));
+        use ostool_service::uboot::{Addresses, Plan, Transfer, receive, send};
+        let mut serial_rx = rx.compat();
+        let mut serial_tx = tx.compat_write();
+        let plan = Plan {
+            steps: self.config.shell_check_steps.clone(),
+            fail_regex: self.config.fail_regex.clone(),
+            timeout: self.config.timeout,
+            commands: self.config.uboot_cmd.clone(),
+            cmdline: self.config.boot.cmdline.clone(),
+            server_ip: runtime.server_ip.clone(),
+            netmask: runtime.netmask.clone(),
+            gateway_ip: runtime.gateway_ip.clone(),
+            board_ip: runtime.board_ip.clone(),
+            static_ip: runtime.static_ip,
+            kernel_load_addr: self
+                .config
+                .kernel_load_addr_int()
+                .or(runtime.kernel_load_addr),
+            fit_load_addr: self.config.fit_load_addr_int().or(runtime.fit_load_addr),
         };
-
-        let mut fit_loadaddr = if let Ok(addr) = uboot.env_int("kernel_comp_addr_r").await {
-            info!("image load to kernel_comp_addr_r: {addr:#x}");
-            addr as u64
-        } else if let Ok(addr) = uboot.env_int("kernel_addr_c").await {
-            info!("image load to kernel_addr_c: {addr:#x}");
-            addr as u64
-        } else {
-            let addr = (kernel_entry + 0x02000000) & 0xffff_ffff_ff00_0000;
-            info!("No kernel_comp_addr_r or kernel_addr_c, use calculated address: {addr:#x}");
-            addr
-        };
-
-        if let Some(fit_load_addr_int) = self.config.fit_load_addr_int().or(runtime.fit_load_addr) {
-            fit_loadaddr = fit_load_addr_int;
-        }
-
-        uboot
-            .set_env("loadaddr", format!("{fit_loadaddr:#x}"))
-            .await?;
-
+        self.config.boot.validate()?;
+        send(&mut serial_tx, &plan).await?;
+        let Addresses {
+            kernel_entry,
+            fit_loadaddr,
+            fdt_load_addr,
+            net_ok,
+        } = receive(&mut serial_rx).await?;
         info!("fitimage loadaddr: {fit_loadaddr:#x}");
         info!("kernel entry: {kernel_entry:#x}");
         if let Some(ref dtb_path) = prepared_dtb.fit_source {
@@ -1359,51 +1263,47 @@ where
             .await?;
 
         let bootm_arg = self.resolved_bootm_arg(fit_loadaddr, &runtime);
-        let bootcmd = if let Some(fitname) = prepared.bootfile() {
-            if let Some(request) = build_network_boot_request(
-                runtime.static_ip,
-                net_ok,
-                prepared.network_transfer_ready(),
-                fitname,
-                bootm_arg,
-            ) {
-                uboot.set_env("bootfile", &request.bootfile).await?;
-                request.bootcmd
-            } else {
-                info!("No network boot request available, using loady to upload FIT image...");
-                Self::uboot_loady(&mut uboot, fit_loadaddr as usize, fit_artifact.path()).await?;
-                self.serial_bootm_command(bootm_arg)
-            }
-        } else {
-            info!("No TFTP config, using loady to upload FIT image...");
-            Self::uboot_loady(&mut uboot, fit_loadaddr as usize, fit_artifact.path()).await?;
-            self.serial_bootm_command(bootm_arg)
+        let transfer = Transfer {
+            builtin_tftp: runtime.builtin_tftp,
+            bootm_arg,
+            bootfile: prepared
+                .bootfile()
+                .filter(|_| prepared.network_transfer_ready() && (runtime.static_ip || net_ok))
+                .map(ToOwned::to_owned),
         };
-
-        if let Some(cmdline) = self.config.boot.cmdline.as_deref() {
-            self.config.boot.validate()?;
-            uboot
-                .set_env("bootargs", quote_uboot_bootargs(cmdline)?)
+        send(&mut serial_tx, &transfer).await?;
+        if transfer.bootfile.is_none() || transfer.builtin_tftp {
+            ostool_service::uboot::upload(&mut serial_tx, &mut serial_rx, fit_artifact.path())
                 .await?;
         }
-        info!("Booting kernel with command: {bootcmd}");
-        uboot.cmd_without_reply(&bootcmd).await?;
+        receive::<()>(&mut serial_rx).await?;
 
         println!("{}", "Interacting with U-Boot shell...".green());
+
+        if !self.config.shell_check_steps.is_empty() {
+            use ostool_service::uboot::CheckResponse;
+            use std::io::Write;
+            loop {
+                match receive(&mut serial_rx).await? {
+                    CheckResponse::Output(bytes) => {
+                        io::stdout().write_all(&bytes)?;
+                        io::stdout().flush()?;
+                    }
+                    CheckResponse::Finished(result) => {
+                        let ack = send(&mut serial_tx, &()).await;
+                        result.map_err(anyhow::Error::msg)?;
+                        return ack;
+                    }
+                }
+            }
+        }
 
         let matcher = Arc::new(Mutex::new(FailStreamMatcher::new(self.fail_regex.clone())));
 
         let res = Arc::new(Mutex::new(None));
         let res_clone = res.clone();
         let matcher_clone = matcher.clone();
-        let shell_check_driver = self
-            .config
-            .shell_check_matcher()?
-            .map(ShellCheckDriver::new);
-        let shell_check_driver_clone = shell_check_driver.clone();
-        let mut serial_rx = uboot.rx.take().unwrap().compat();
-        let mut serial_tx = uboot.tx.take().unwrap().compat_write();
-        drop(uboot);
+
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (outbound_tx, mut outbound_rx) =
             mpsc::unbounded_channel::<crate::sterm::TerminalInput>();
@@ -1450,10 +1350,6 @@ where
                     }
                 }
 
-                if let Some(shell_check_driver) = shell_check_driver_clone.as_ref() {
-                    shell_check_driver.observe_chunk(h, chunk);
-                }
-
                 if matcher.should_stop() {
                     h.stop();
                 }
@@ -1491,20 +1387,12 @@ where
 
         {
             let mut res_lock = res.lock().unwrap();
-            let shell_check_completed = shell_check_driver
-                .as_ref()
-                .is_some_and(ShellCheckDriver::completed);
-            let shell_check_failure = shell_check_driver
-                .as_ref()
-                .and_then(ShellCheckDriver::completion_error);
             RunnerExecutionSummary::new(
                 "kernel boot",
                 RunnerExitStatus::not_available(),
                 started_at.elapsed(),
             )
             .with_terminal_error(terminal_result.err())
-            .with_shell_check_error(shell_check_failure)
-            .with_shell_check_completed(shell_check_completed)
             .with_fail_match(res_lock.take())
             .into_result()?;
         }
@@ -1526,47 +1414,6 @@ where
                     .or(runtime.fit_load_addr)
                     .map(|_| fit_loadaddr)
             })
-    }
-
-    fn serial_bootm_command(&self, bootm_arg: Option<u64>) -> String {
-        bootm_command(bootm_arg)
-    }
-
-    async fn uboot_loady(
-        uboot: &mut UbootShell,
-        addr: usize,
-        file: impl Into<PathBuf>,
-    ) -> anyhow::Result<()> {
-        println!("{}", "\r\nsend file".green());
-
-        let pb = ProgressBar::new(100);
-        pb.set_style(
-            ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] \
-                 {bytes}/{total_bytes} ({eta})",
-            )
-            .unwrap()
-            .with_key(
-                "eta",
-                |state: &ProgressState, w: &mut dyn core::fmt::Write| {
-                    write!(w, "{:.1}s", state.eta().as_secs_f64()).unwrap()
-                },
-            )
-            .progress_chars("#>-"),
-        );
-
-        let res = uboot
-            .loady(addr, file, |x, a| {
-                pb.set_length(a as _);
-                pb.set_position(x as _);
-            })
-            .await?;
-
-        pb.finish_with_message("upload done");
-
-        println!("{res}");
-        println!("send ok");
-        Ok(())
     }
 }
 
@@ -1624,42 +1471,6 @@ fn fit_artifact_path(fit_artifact: &BootArtifact) -> anyhow::Result<&Path> {
     }
 
     Ok(fit_artifact.path())
-}
-
-fn build_network_boot_request(
-    static_ip: bool,
-    net_ok: bool,
-    network_transfer_ready: bool,
-    fitname: &str,
-    bootm_arg: Option<u64>,
-) -> Option<NetworkBootRequest> {
-    if !network_transfer_ready {
-        return None;
-    }
-
-    if static_ip {
-        return Some(NetworkBootRequest {
-            bootfile: fitname.to_string(),
-            bootcmd: format!("tftp {fitname} && {}", bootm_command(bootm_arg)),
-        });
-    }
-
-    if net_ok {
-        return Some(NetworkBootRequest {
-            bootfile: fitname.to_string(),
-            bootcmd: format!("dhcp {fitname} && {}", bootm_command(bootm_arg)),
-        });
-    }
-
-    None
-}
-
-fn bootm_command(bootm_arg: Option<u64>) -> String {
-    if let Some(addr) = bootm_arg {
-        format!("bootm {addr:#x}")
-    } else {
-        "bootm".to_string()
-    }
 }
 
 #[cfg(test)]
@@ -1942,7 +1753,10 @@ mod tests {
             unreachable!()
         }
 
-        async fn open_console(&mut self) -> anyhow::Result<super::ConsoleTransport> {
+        async fn open_console(
+            &mut self,
+            _context: &crate::process::ProcessContext,
+        ) -> anyhow::Result<super::ConsoleTransport> {
             unreachable!()
         }
 
@@ -2358,7 +2172,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn local_backend_power_off_runs_after_cleanup_failure() {
+    async fn client_cleanup_never_runs_power_hooks_without_a_service_lease() {
         let temp = tempfile::tempdir().unwrap();
         write_single_crate_manifest(temp.path());
         let tftp_root = temp.path().join("tftp-root");
@@ -2373,7 +2187,7 @@ mod tests {
         let context = make_invocation(temp.path()).process_context().unwrap();
         backend.after_run(&context).await.unwrap_err();
 
-        assert!(marker.exists());
+        assert!(!marker.exists());
         assert!(backend.linux_tftp_staging.is_empty());
     }
 

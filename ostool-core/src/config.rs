@@ -107,7 +107,7 @@ pub enum PowerManagementConfig {
     Qemu { virtual_device_id: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(PartialEq, Eq, Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CustomPowerManagement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,

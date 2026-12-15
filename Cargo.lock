@@ -2795,14 +2795,12 @@ dependencies = [
  "sha2 0.11.0",
  "tar",
  "tempfile",
- "tftpd",
  "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite 0.28.0",
  "tokio-util",
  "toml",
  "trybuild",
- "uboot-shell",
  "url",
 ]
 
@@ -2905,6 +2903,7 @@ dependencies = [
  "base64",
  "chrono",
  "fs4",
+ "futures",
  "futures-util",
  "httpboot-protocol",
  "keyring",
@@ -2927,8 +2926,10 @@ dependencies = [
  "tokio-modbus",
  "tokio-serial",
  "tokio-tungstenite 0.28.0",
+ "tokio-util",
  "toml",
  "tower",
+ "uboot-shell",
  "url",
  "uuid",
 ]
