@@ -43,6 +43,43 @@ pub enum Request {
     /// Explicitly allow direct network boot without a serial tunnel.
     Continue { device: String },
 }
+const MAX_BOOT_BYTES: u64 = 512 * 1024 * 1024;
+async fn read_artifact(path: PathBuf, limit: u64) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        path.is_absolute(),
+        "expected an absolute local artifact path"
+    );
+    let meta = tokio::fs::metadata(&path).await?;
+    anyhow::ensure!(
+        meta.is_file() && (1..=limit).contains(&meta.len()),
+        "invalid boot artifact or size exceeds remaining limit"
+    );
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    anyhow::ensure!(
+        bytes.len() as u64 == meta.len(),
+        "artifact length changed while reading"
+    );
+    Ok(bytes)
+}
+
+// During setup there is no input owner yet. A client close must suppress
+// any subsequent grant, even if serial discovery completes concurrently.
+async fn interrupted(socket: &mut WebSocket, cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            _=cancel.wait_for(|v|*v)=>return,
+            incoming=socket.recv()=>match incoming {
+                Some(Ok(Message::Ping(_)|Message::Pong(_)))=>{},
+                _=>return,
+            }
+        }
+    }
+}
 pub async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Option<i32>> {
     let Some(Ok(Message::Text(text))) = timeout(Duration::from_secs(5), socket.recv()).await?
     else {
@@ -54,6 +91,16 @@ pub async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Opt
             device.trim_end_matches('/').to_string()
         }
     };
+    let url = url::Url::parse(&device)?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "expected a device HTTP(S) URL without credentials, query or fragment"
+    );
     let client = AxloaderClient::http()?;
     let mut observed = fetch_status(&client, &device).await?;
     ensure_v7(&observed)?;
@@ -72,13 +119,6 @@ pub async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Opt
     let mut cleanup = None;
     let result = async {
         anyhow::ensure!(task.running(), "job canceled");
-        send(
-            socket,
-            Event::Started {
-                id: task.snapshot().id,
-            },
-        )
-        .await?;
         resources.activate();
         execute(
             state,
@@ -94,6 +134,12 @@ pub async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Opt
         .await
     }
     .await;
+    resources.releasing();
+    if let Some(reason) = &cleanup {
+        resources.quarantine(reason.clone())
+    } else {
+        resources.cleaned()
+    }
     let phase = if result.is_err() || cleanup.is_some() {
         Phase::Failed
     } else if *cancel.borrow() {
@@ -108,11 +154,9 @@ pub async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Opt
         cleanup.clone(),
     );
     if let Some(reason) = cleanup {
-        resources.quarantine(reason.clone());
         result?;
         bail!("{reason}")
     }
-    resources.cleaned();
     result?;
     Ok(Some(0))
 }
@@ -152,91 +196,110 @@ async fn execute(
         {
             binding = current.clone();
         }
-        grant(client, device, &observed.boot_epoch, &binding).await?;
+        tokio::select! {
+            biased;
+            _=interrupted(socket,cancel)=>{task.cancel();return Ok(())},
+            result=grant(client, device, &observed.boot_epoch, &binding)=>result?,
+        }
         send(socket,Event::Notice{message:format!("Direct network continue accepted (no serial tunnel)\nX-Boot-Epoch: {}\nX-Serial-Binding: {}",observed.boot_epoch,binding.binding_id)}).await?;
         return Ok(());
     };
-    let kernel = tokio::fs::read(kernel).await?;
+    let kernel = read_artifact(kernel, MAX_BOOT_BYTES).await?;
     let initramfs = match initramfs {
-        Some(path) => Some(tokio::fs::read(path).await?),
+        Some(path) => Some(read_artifact(path, MAX_BOOT_BYTES - kernel.len() as u64).await?),
         None => None,
     };
     let manager = &state.serial_manager;
     let cli_deadline = Instant::now() + CLI_BIND_TIMEOUT;
     let mut generation = 0_u64;
-    let (binding, parameters, mut lease, owner) = loop {
-        anyhow::ensure!(mac == observed.mac_address, "axloader device changed");
-        if *cancel.borrow() {
-            return Ok(());
-        }
-        let serial = observed
-            .serial
-            .as_ref()
-            .context("device did not report serial status")?;
-        if !serial.ready {
-            if Instant::now() >= cli_deadline {
-                anyhow::bail!(
-                    "automatic serial unavailable before deadline: {:?}",
-                    serial.error
-                );
-            }
-            sleep(Duration::from_millis(250)).await;
-            *observed = fetch_status(client, device).await?;
-            ensure_v7(observed)?;
-            continue;
-        }
-        let parameters = effective_parameters(serial.parameters);
-        ostool_serial::validate_host_parameters(parameters)?;
-        binding = SerialBinding {
-            serial_id: serial.serial_id.clone(),
-            binding_id: format!("{:032x}", binding_nonce()),
-            mode: SerialBindingMode::Bound,
-        };
-        let owner = binding.binding_id.clone();
-        generation = generation
-            .checked_add(1)
-            .context("serial binding generation exhausted")?;
-        let remaining = cli_deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            anyhow::bail!("serial identity did not become available before deadline");
-        }
-        match manager
-            .bind(BindRequest {
-                owner: owner.clone(),
-                generation,
-                mac_address: observed.mac_address,
-                boot_epoch: observed.boot_epoch.clone(),
-                serial_id: binding.serial_id.clone(),
-                parameters,
-                deadline: Instant::now() + remaining.min(Duration::from_secs(5)),
-            })
-            .await
-        {
-            Ok(lease) => break (binding, parameters, lease, owner),
-            Err(error) if retryable_bind_error(&error) => {
+    let owner = task.snapshot().id;
+    let prepare = async {
+        let selected = loop {
+            anyhow::ensure!(mac == observed.mac_address, "axloader device changed");
+
+            let serial = observed
+                .serial
+                .as_ref()
+                .context("device did not report serial status")?;
+            if !serial.ready {
                 if Instant::now() >= cli_deadline {
-                    anyhow::bail!("serial identity discovery failed before deadline: {error}");
+                    anyhow::bail!(
+                        "automatic serial unavailable before deadline: {:?}",
+                        serial.error
+                    );
                 }
                 sleep(Duration::from_millis(250)).await;
                 *observed = fetch_status(client, device).await?;
                 ensure_v7(observed)?;
+                continue;
             }
-            Err(error) => return Err(error.into()),
-        }
+            let parameters = effective_parameters(serial.parameters);
+            ostool_serial::validate_host_parameters(parameters)?;
+            let binding = SerialBinding {
+                serial_id: serial.serial_id.clone(),
+                binding_id: format!("{:032x}", binding_nonce()),
+                mode: SerialBindingMode::Bound,
+            };
+            generation = generation
+                .checked_add(1)
+                .context("serial binding generation exhausted")?;
+            let remaining = cli_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("serial identity did not become available before deadline");
+            }
+            match manager
+                .bind(BindRequest {
+                    owner: owner.clone(),
+                    generation,
+                    mac_address: observed.mac_address,
+                    boot_epoch: observed.boot_epoch.clone(),
+                    serial_id: binding.serial_id.clone(),
+                    parameters,
+                    deadline: Instant::now() + remaining.min(Duration::from_secs(5)),
+                })
+                .await
+            {
+                Ok(lease) => break (binding, parameters, lease),
+                Err(error) if retryable_bind_error(&error) => {
+                    if Instant::now() >= cli_deadline {
+                        anyhow::bail!("serial identity discovery failed before deadline: {error}");
+                    }
+                    sleep(Duration::from_millis(250)).await;
+                    *observed = fetch_status(client, device).await?;
+                    ensure_v7(observed)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        Ok::<_, anyhow::Error>(selected)
+    };
+    let (binding, parameters, mut lease) = tokio::select! {
+        biased;
+        _=interrupted(socket,cancel)=>{
+            task.cancel();
+            *cleanup=manager.wait_owner_released(&owner).await.err().map(|e|e.to_string());
+            return Ok(())
+        },
+        result=prepare=>result?,
     };
     log::info!(
         "Serial identity verified on {} with {:?}",
         lease.locator().name,
         parameters
     );
-    if let Err(error) = grant(client, device, &observed.boot_epoch, &binding).await {
+    let granted = tokio::select! {
+        biased;
+        _=interrupted(socket,cancel)=>{task.cancel();None},
+        result=grant(client, device, &observed.boot_epoch, &binding)=>Some(result),
+    };
+    if !matches!(granted, Some(Ok(()))) {
         drop(lease);
         *cleanup = manager
             .wait_owner_released(&owner)
             .await
             .err()
             .map(|e| e.to_string());
-        return Err(error);
+        return granted.unwrap_or(Ok(()));
     }
     lease.confirm();
     let job = DeviceBootJob {
@@ -290,6 +353,13 @@ async fn execute(
         std::future::pending::<anyhow::Result<()>>().await
     };
     let console = async {
+        send(
+            socket,
+            Event::Started {
+                id: task.snapshot().id,
+            },
+        )
+        .await?;
         let mut bytes = [0; 4096];
         loop {
             tokio::select! {
@@ -313,7 +383,7 @@ async fn execute(
             }
         }
     };
-    let result = tokio::select! {result=boot=>result,result=console=>result,_=cancel.wait_for(|v|*v)=>Ok(())};
+    let result = tokio::select! {biased; _=cancel.wait_for(|v|*v)=>Ok(()),result=console=>result,result=boot=>result};
     drop(lease);
     let release_result = manager.wait_owner_released(&owner).await;
     // Revocation is best effort: after handoff this endpoint no longer exists.

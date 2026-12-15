@@ -1,5 +1,11 @@
 # 管理界面与事件协议
 
+## 本机 Studio 和电源权限
+
+`ostool studio` 打开同一份管理界面的任务页。使用 [Local 部署方法](runtime.md) 安装静态文件。任务详情展示实时日志、截断提示和取消结果。Local 不提供 Lab 的集中 OTA、虚拟设备和系统服务管理路由。
+
+自定义电源动作必须与已保存的板卡配置完全匹配。尚未登记板卡时，可由管理员在数据目录的 `power-presets.json` 中预先保存允许使用的配置数组，例如 `[{"resource_id":"rack1-3","power_on_cmd":"rackctl on 3","power_off_cmd":"rackctl off 3"}]`。请替换示例命令并限制文件写权限。未配置受控电源的板卡选择 `manual`。共享继电器通道使用同一个 `resource_id`，未指定标识的自定义电源按共用通道串行执行。
+
 ## 操作流程
 
 管理后台位于 `/admin/`，保留总览、开发板、DTB、会话租约、TFTP、Server 配置。

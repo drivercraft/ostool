@@ -1,11 +1,22 @@
 # `ostool` 后端服务 API
 
-`ostool` 同时支持认证模式和本地局域网模式，两种模式连接不同的后端：
+Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先通过 `GET /api/v1/capabilities` 查询 `mode`、`jobs`、`host_qemu` 和 `lab_admin`。本机默认地址 `local://service/` 由客户端发现，端口动态分配，HTTP 和 WebSocket 都要求当前用户凭证。远端支持受信局域网和 OAuth 网关。下文关于免认证的说明只适用于显式配置的局域网 HTTP 服务。参见[部署与升级](runtime.md)。
 
-- 本地局域网模式使用 `auth_mode = "disabled"`，`ostool` 直接连接 `ostool-server`。`ostool-server` 提供 Board REST API、串口 WebSocket、Management API 和管理后台，不提供登录认证功能。
-- 认证模式使用 `auth_mode = "required"`，`ostool` 连接独立的认证后端。该后端提供 OAuth Device Authorization API，并以相同的 Board REST 和串口 WebSocket 契约提供受认证的开发板服务。
+| 方法和路径 | 用途 |
+| --- | --- |
+| `GET /api/v1/jobs`、`GET /api/v1/jobs/{id}` | 当前实例中的任务快照，最多 128 条，只淘汰已结束任务 |
+| `DELETE /api/v1/jobs/{id}` | 请求取消，等待终态后再判断是否释放成功 |
+| `GET /api/v1/jobs/{id}/log` | 最近 256 KiB 原始输出。`bytes` 是累计字节数，`log_truncated` 表示前缀缺失 |
+| `GET /api/v1/admin/events` | SSE 快照与增量，包含任务状态。重连时按实例和修订号恢复，必要时重新获取快照 |
+| `POST /api/v1/sessions/{id}/retain` | Local 显式保留，最后一次心跳后一小时过期。可重连或 DELETE 主动释放 |
+| `GET /api/v1/sessions/{id}/uboot/ws` | U-Boot 控制与 FIT 传输。普通原始串口仍使用 `serial/ws` |
+| `GET /api/v1/console/uboot/ws` | Local 临时串口，使用端口和波特率，不要求预登记 |
+| `GET /api/v1/jobs/{kind}/ws` | Local 的 `qemu` 或 `axloader` 运行连接。Lab 不接受客户端的宿主机参数 |
+| `GET /api/v1/service`、`POST /api/v1/service/stop` | Local 原生客户端查询实例和版本、停止服务 |
 
-本文同时记录上述两类后端使用的接口契约，并不表示单个后端实现文中的全部接口。`ostool` CLI 只调用 OAuth、Board REST 和串口 WebSocket；`/api/v1/admin/...` 及管理后台属于 `ostool-server`，供本地管理使用。
+任务从 `queued` 进入 `running`，取消期间是 `canceling`。终态为 `succeeded`、`failed`、`timed_out` 或 `canceled`。检查 `error`、`exit_code` 和独立记录的 `cleanup_error`。任务日志属于当前服务实例，长期证据需在淘汰或退出前保存。
+
+U-Boot WS 的二进制消息组成连续字节流。控制帧为大端 u32 长度和 UTF-8 JSON（上限 64 KiB）。客户端先发 Plan，服务返回 Addresses，客户端制作 FIT 并发 Transfer。串口及内置 TFTP 使用大端 u64 长度、分块数据和 SHA-256，每 32 KiB 或最后一块后服务返回剩余字节数。镜像限制 512 MiB。服务发出启动命令后回复 JSON null。交互模式随后传输原始串口字节，自动测试模式返回 Output 和 Finished，客户端确认 Finished。字段见 [共享类型](../ostool-service/src/uboot.rs)。旧服务器缺少该路径时应升级，客户端不会改为直连硬件。
 
 服务地址来自全局或项目配置中的 `board.server`（完整 URL，可包含路径前缀），可被命令行 `--server` 覆盖；可选的 `board.port` 或 `--port` 用于覆盖 URL 中的端口。`auth_mode = "disabled"` 时该地址指向局域网 `ostool-server`；`auth_mode = "required"` 时该地址指向认证后端，OAuth 和受认证的 Board API 共用这个 Base URL。为兼容旧的局域网配置，`board.server` 为裸 IPv4 或 IPv6 地址时客户端自动补为 `http://`。基线版本写出的 `board.server_ip` / `board.port` 也会在读取时迁移为 `board.server` / `board.port`，下一次保存配置时只写新格式；无 scheme 的主机名不支持。
 

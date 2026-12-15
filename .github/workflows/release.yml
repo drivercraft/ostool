@@ -44,12 +44,26 @@ jobs:
           node-version: 24
 
       - name: Run release-plz
+        id: release
         uses: release-plz/action@v0.5
         with:
           command: release
         env: &release_env
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+      - name: Attach prebuilt Studio to the CLI release
+        if: steps.release.outputs.releases_created == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASES: ${{ steps.release.outputs.releases }}
+        run: |
+          tag=$(jq -r '.[] | select(.package_name == "ostool") | .tag' <<< "$RELEASES")
+          if [[ -z "$tag" ]]; then exit 0; fi
+          pnpm --dir ostool-server/webui install --frozen-lockfile
+          pnpm --dir ostool-server/webui build
+          tar -C ostool-server/web/dist -czf ostool-studio.tar.gz .
+          gh release upload "$tag" ostool-studio.tar.gz
 
   release-plz-pr:
     name: Release-plz PR

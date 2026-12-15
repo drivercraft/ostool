@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -105,3 +106,61 @@ with tempfile.TemporaryDirectory() as temp:
         os.chdir(previous)
         cli("service", "stop", check=True)
     assert not metadata.exists()
+
+    # Kill only the service we spawn as a direct child. QEMU owns the test
+    # listener until the native process group / Job Object releases it.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    service = subprocess.Popen([binary, "service", "run"], stdin=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 10
+        while not metadata.exists():
+            assert service.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        endpoint = json.loads(metadata.read_bytes())
+        base = f"http://127.0.0.1:{endpoint['port']}"
+        os.chdir(guest)
+        Path(".qemu.toml").write_text(pending.replace(
+            "args=[", f'args=["-gdb","tcp:127.0.0.1:{port}",').replace("timeout=8", "timeout=30"))
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            result = pool.submit(cli, "run", "qemu")
+            deadline = time.monotonic() + 20
+            while not any(j["bytes"] for j in jobs().values()):
+                assert not result.done() and time.monotonic() < deadline
+                time.sleep(0.05)
+            with socket.socket() as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("QEMU did not own its listener")
+            service.kill()
+            service.wait(timeout=5)
+            assert result.result().returncode != 0
+        deadline = time.monotonic() + 5
+        while True:
+            with socket.socket() as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+        previous_instance = endpoint["instance"]
+        cli("service", "start", check=True)
+        try:
+            endpoint = json.loads(metadata.read_bytes())
+            base = f"http://127.0.0.1:{endpoint['port']}"
+            assert previous_instance != endpoint["instance"]
+            assert jobs() == {}
+            scenario("succeeded", config)
+        finally:
+            cli("service", "stop", check=True)
+    finally:
+        os.chdir(previous)
+        if service.poll() is None:
+            service.kill()
+            service.wait(timeout=5)

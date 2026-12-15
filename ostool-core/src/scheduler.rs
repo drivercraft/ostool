@@ -53,6 +53,7 @@ impl State {
 #[derive(Debug, Clone)]
 pub struct ResourceScheduler {
     lock_root: Option<std::path::PathBuf>,
+    recovery: Option<std::path::PathBuf>,
     state: Arc<Mutex<State>>,
     changes: watch::Sender<()>,
 }
@@ -61,6 +62,7 @@ impl Default for ResourceScheduler {
     fn default() -> Self {
         Self {
             lock_root: None,
+            recovery: None,
             state: Default::default(),
             changes: watch::channel(()).0,
         }
@@ -139,6 +141,38 @@ impl ResourceScheduler {
         })
     }
 
+    /// Restore incomplete operations as quarantined sets, never as runnable work.
+    pub fn with_recovery(mut self, root: std::path::PathBuf) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(&root)?;
+        for entry in std::fs::read_dir(&root)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let resources: Resources = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let mut state = self.state.lock().unwrap();
+            state.next += 1;
+            let id = state.next;
+            state.held.insert(
+                id,
+                Held {
+                    resources,
+                    _locks: Vec::new(),
+                    runtime: BoardRuntimeState {
+                        lease_state: BoardLeaseState::Error,
+                        last_release_error: Some(format!(
+                            "verify hardware before clearing {}",
+                            path.display()
+                        )),
+                        ..Default::default()
+                    },
+                },
+            );
+        }
+        self.recovery = Some(root);
+        Ok(self)
+    }
+
     pub fn busy(&self, keys: &Resources) -> bool {
         self.state.lock().unwrap().blocked(u64::MAX, keys)
     }
@@ -181,6 +215,9 @@ impl ResourceScheduler {
         }
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.state.lock().unwrap().stopped
+    }
     pub fn stop(&self) {
         self.state.lock().unwrap().stopped = true;
         self.changes.send_replace(());
@@ -245,6 +282,22 @@ impl ResourceScheduler {
                 } else {
                     Vec::new()
                 };
+                let marker = if let Some(root) = &self.recovery
+                    && keys
+                        .iter()
+                        .any(|k| !matches!(k, ResourceId::Qemu(_) | ResourceId::Network(_)))
+                {
+                    let path = root.join(format!("{}.json", uuid::Uuid::new_v4()));
+                    let keys = keys.clone();
+                    Some(
+                        tokio::task::spawn_blocking(move || Recovery::publish(path, &keys))
+                            .await
+                            .map_err(|_| AcquireError::Unavailable)?
+                            .map_err(|_| AcquireError::Unavailable)?,
+                    )
+                } else {
+                    None
+                };
                 let mut state = self.state.lock().unwrap();
                 if state.stopped {
                     return Err(AcquireError::Stopped);
@@ -272,6 +325,7 @@ impl ResourceScheduler {
                     ResourceLease {
                         scheduler: self.clone(),
                         id: waiter.id,
+                        marker,
                         active: false,
                     },
                 ));
@@ -289,12 +343,40 @@ impl ResourceScheduler {
     }
 }
 
+#[derive(Debug)]
+struct Recovery {
+    path: std::path::PathBuf,
+    preserve: bool,
+}
+impl Recovery {
+    fn publish(path: std::path::PathBuf, keys: &Resources) -> std::io::Result<Self> {
+        let temp = path.with_extension("tmp");
+        let file = std::fs::File::create_new(&temp)?;
+        serde_json::to_writer(&file, keys)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(temp, &path)?;
+        Ok(Self {
+            path,
+            preserve: false,
+        })
+    }
+}
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        if !self.preserve {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// A reservation rolls back on cancellation before activation. Once I/O may
 /// have started, only confirmed cleanup can make these resources available.
 #[derive(Debug)]
 pub struct ResourceLease {
     scheduler: ResourceScheduler,
     id: u64,
+    marker: Option<Recovery>,
     active: bool,
 }
 
@@ -335,8 +417,13 @@ impl ResourceLease {
 impl Drop for ResourceLease {
     fn drop(&mut self) {
         if self.active {
+            if let Some(marker) = self.marker.as_mut() {
+                // Leave the file for diagnosis after process restart.
+                marker.preserve = true;
+            }
             self.quarantine("owner dropped without confirmed cleanup".into());
         } else {
+            drop(self.marker.take());
             let held = self.scheduler.state.lock().unwrap().held.remove(&self.id);
             drop(held);
             self.scheduler.changes.send_replace(());
@@ -348,6 +435,33 @@ impl Drop for ResourceLease {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[tokio::test]
+    async fn only_unconfirmed_hardware_is_quarantined_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let restart = || {
+            ResourceScheduler::default()
+                .with_recovery(dir.path().into())
+                .unwrap()
+        };
+        let s = restart();
+        let (_, mut held) = s
+            .acquire("x".into(), vec![keys(&["a"])], None)
+            .await
+            .unwrap();
+        held.activate();
+        let (_, mut done) = s
+            .acquire("y".into(), vec![keys(&["b"])], None)
+            .await
+            .unwrap();
+        done.activate();
+        done.cleaned();
+        drop(held);
+        drop(s);
+        let s = restart();
+        assert!(s.busy(&keys(&["a"])));
+        assert!(!s.busy(&keys(&["b"])));
+    }
+
     #[tokio::test]
     async fn services_cannot_lease_the_same_channel_and_failed_sets_roll_back() {
         let root = tempfile::tempdir().unwrap();

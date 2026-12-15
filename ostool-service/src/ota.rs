@@ -114,6 +114,15 @@ struct Observation {
 }
 
 impl OtaStore {
+    pub(crate) fn inactive(data_dir: &Path) -> Self {
+        Self {
+            root: data_dir.join("loader-ota"),
+            image_catalog: Default::default(),
+            jobs: Default::default(),
+            observations: Default::default(),
+        }
+    }
+
     pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
         let root = data_dir.join("loader-ota");
         fs::create_dir_all(root.join("images"))?;

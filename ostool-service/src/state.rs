@@ -98,7 +98,19 @@ pub(crate) async fn build_with_policy(
     let (release_tx, release_rx) = mpsc::unbounded_channel();
 
     let admin_events = crate::admin_events::AdminEvents::default();
-    let ota = OtaStore::open(&config.data_dir)?;
+    let local = matches!(policy.deployment, crate::policy::Deployment::Local);
+    let ota = if local {
+        OtaStore::inactive(&config.data_dir)
+    } else {
+        OtaStore::open(&config.data_dir)?
+    };
+    let scheduler = if cfg!(test) {
+        ResourceScheduler::default()
+    } else if local {
+        ResourceScheduler::machine()?.with_recovery(config.data_dir.join("recovery"))?
+    } else {
+        ResourceScheduler::machine()?
+    };
     let mut virtual_boards = VirtualBoardManager::new(config.virtual_qemu.clone());
     virtual_boards.set_events(admin_events.clone());
     if virtual_boards.enabled() {
@@ -123,7 +135,7 @@ pub(crate) async fn build_with_policy(
             virtual_boards: virtual_boards.clone(),
         }));
     let state = AppState {
-        local: matches!(policy.deployment, crate::policy::Deployment::Local),
+        local,
         jobs: Default::default(),
         policy,
         serial_manager,
@@ -132,12 +144,7 @@ pub(crate) async fn build_with_policy(
         config_path: Arc::new(config_path),
         config: Arc::new(RwLock::new(config)),
         boards: Arc::new(RwLock::new(boards)),
-        // Unit fixtures represent independent hosts with synthetic device identities.
-        scheduler: if cfg!(test) {
-            ResourceScheduler::default()
-        } else {
-            ResourceScheduler::machine()?
-        },
+        scheduler,
         sessions: Arc::new(RwLock::new(BTreeMap::new())),
         loader_registry: LoaderRegistry::on_change(move || admin_events.invalidate(&["loaders"])),
         ota,
@@ -160,7 +167,9 @@ pub(crate) async fn build_with_policy(
 
     tokio::spawn(run_release_coordinator(state.clone(), release_rx));
 
-    state.loader_registry.start_deadlines();
+    if !state.local {
+        state.loader_registry.start_deadlines();
+    }
     Ok(state)
 }
 
@@ -277,6 +286,10 @@ impl AppState {
             return Err(Error::NoAvailableBoard);
         }
         let mut sessions = self.sessions.write().await;
+        if self.scheduler.is_stopped() || deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
+            return Err(Error::NoAvailableBoard);
+        }
         let session =
             SessionState::new_with_actor(id.clone(), board.clone(), client_name, self.clone());
         session.install_lease(lease);

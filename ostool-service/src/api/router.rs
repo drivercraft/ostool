@@ -241,23 +241,11 @@ async fn build_admin_overview(
     state: &AppState,
     tftp_status: crate::tftp::status::TftpStatus,
 ) -> AdminOverviewResponse {
-    let boards = state.boards.read().await;
-    let runtimes = state.scheduler.board_states(boards.keys().cloned());
-    let board_types = summarize_board_types(&boards, &runtimes);
+    let boards = state.boards.read().await.clone();
     let board_count_total = boards.len();
     let disabled_board_count = boards.values().filter(|board| board.disabled).count();
-    let board_count_available = boards
-        .values()
-        .filter(|board| !board.disabled)
-        .filter(|board| {
-            runtimes
-                .get(&board.id)
-                .map(|runtime| runtime.lease_state == BoardLeaseState::Idle)
-                .unwrap_or(false)
-        })
-        .count();
-    drop(runtimes);
-    drop(boards);
+    let board_types = summarize_board_types(boards, state.scheduler.clone()).await;
+    let board_count_available = board_types.iter().map(|row| row.available).sum();
 
     let config = state.config.read().await.clone();
     AdminOverviewResponse {
@@ -1203,9 +1191,8 @@ async fn reconcile_tftp(
 async fn list_board_types(
     State(state): State<AppState>,
 ) -> Result<axum::Json<Vec<BoardTypeSummary>>, ApiError> {
-    let boards = state.boards.read().await;
-    let runtimes = state.scheduler.board_states(boards.keys().cloned());
-    let result = summarize_board_types(&boards, &runtimes);
+    let boards = state.boards.read().await.clone();
+    let result = summarize_board_types(boards, state.scheduler.clone()).await;
     Ok(axum::Json(result))
 }
 
@@ -2255,37 +2242,37 @@ fn hex_sha256(bytes: &[u8]) -> String {
     hex
 }
 
-fn summarize_board_types(
-    boards: &BTreeMap<String, BoardConfig>,
-    runtimes: &BTreeMap<String, crate::state::BoardRuntimeState>,
+async fn summarize_board_types(
+    boards: BTreeMap<String, BoardConfig>,
+    scheduler: ostool_core::scheduler::ResourceScheduler,
 ) -> Vec<BoardTypeSummary> {
-    let mut aggregate = BTreeMap::<String, (BTreeSet<String>, usize, usize)>::new();
-    for board in boards.values().filter(|board| !board.disabled) {
-        let entry = aggregate
-            .entry(board.board_type.clone())
-            .or_insert_with(|| (BTreeSet::new(), 0, 0));
-        for tag in &board.tags {
-            entry.0.insert(tag.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut aggregate = BTreeMap::<String, (BTreeSet<String>, usize, usize)>::new();
+        for board in boards.values().filter(|board| !board.disabled) {
+            let entry = aggregate
+                .entry(board.board_type.clone())
+                .or_insert_with(|| (BTreeSet::new(), 0, 0));
+            for tag in &board.tags {
+                entry.0.insert(tag.clone());
+            }
+            entry.1 += 1;
+            if !scheduler.busy(&ostool_core::resource::board_resources(board)) {
+                entry.2 += 1;
+            }
         }
-        entry.1 += 1;
-        if runtimes
-            .get(&board.id)
-            .map(|runtime| runtime.lease_state == BoardLeaseState::Idle)
-            .unwrap_or(false)
-        {
-            entry.2 += 1;
-        }
-    }
 
-    aggregate
-        .into_iter()
-        .map(|(board_type, (tags, total, available))| BoardTypeSummary {
-            board_type,
-            tags: tags.into_iter().collect(),
-            total,
-            available,
-        })
-        .collect::<Vec<_>>()
+        aggregate
+            .into_iter()
+            .map(|(board_type, (tags, total, available))| BoardTypeSummary {
+                board_type,
+                tags: tags.into_iter().collect(),
+                total,
+                available,
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .expect("board availability worker panicked")
 }
 
 async fn session_snapshots(state: &AppState) -> Vec<crate::session::Session> {
@@ -2899,6 +2886,17 @@ mod tests {
             let response = post_power(&app, json!({"request_id": action, "action":action, "power_management":board["power_management"]})).await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
         }
+        tokio::fs::write(
+            state
+                .config
+                .read()
+                .await
+                .data_dir
+                .join("power-presets.json"),
+            json!([{"power_on_cmd":"echo on","power_off_cmd":"echo off"}]).to_string(),
+        )
+        .await
+        .unwrap();
         let different_command = post_power(&app, json!({
             "request_id":"different", "action":"on",
             "power_management":{"kind":"custom","power_on_cmd":"echo on","power_off_cmd":"echo off"}
@@ -2927,7 +2925,19 @@ mod tests {
     #[tokio::test]
     async fn sse_reconnect_replays_and_failed_power_is_observable() {
         use futures_util::StreamExt;
-        let app = test_router().await;
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        tokio::fs::write(
+            state
+                .config
+                .read()
+                .await
+                .data_dir
+                .join("power-presets.json"),
+            json!([{"power_on_cmd":"exit 17","power_off_cmd":"true"}]).to_string(),
+        )
+        .await
+        .unwrap();
+
         let response = app
             .clone()
             .oneshot(
@@ -4358,7 +4368,8 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value[0]["board_type"], "rk3568");
         assert_eq!(value[0]["total"], 2);
-        assert_eq!(value[0]["available"], 1);
+        // Both boards refer to the same legacy power channel.
+        assert_eq!(value[0]["available"], 0);
         assert_eq!(value[0]["tags"], json!(["lab-a", "lab-b", "usbboot"]));
     }
 

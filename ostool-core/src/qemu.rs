@@ -83,6 +83,23 @@ impl QemuSpec {
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            let service = std::process::id() as i32;
+            // SAFETY: the child performs only async-signal-safe syscalls before exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    use nix::libc;
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != service {
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child = cmd.spawn().context("start QEMU")?;
         #[cfg(windows)]
         let group = windows_group::Group::attach(&child)?;

@@ -89,7 +89,7 @@ pub struct BoardPowerStatusSnapshot {
 /// Conflict keys for the existing administrative power operations. A configured
 /// selector survives disconnects. A locator also matches other selectors for
 /// the same open device, but is only meaningful in the current enumeration.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ResourceId {
     Board(String),
     Boot(String),
