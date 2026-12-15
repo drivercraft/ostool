@@ -391,6 +391,7 @@ mod tests {
             auth_mode: AuthMode::Disabled,
         };
         loaded.save().unwrap();
+        assert!(path.with_extension("toml.bak").is_file());
 
         let reloaded = LoadedBoardGlobalConfig::load_or_create_at(&path).unwrap();
         assert!(!reloaded.created);
@@ -423,10 +424,11 @@ mod tests {
                 .unwrap()
                 .base_url
                 .as_str(),
-            "local://service/"
+            "http://localhost:2999/"
         );
 
         loaded.save().unwrap();
+        assert!(path.with_extension("toml.bak").is_file());
         let content = std::fs::read_to_string(path).unwrap();
         assert!(content.contains("server = \"http://localhost\""));
         assert!(!content.contains("server_ip"));

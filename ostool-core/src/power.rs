@@ -102,9 +102,11 @@ pub async fn execute_power_action(
 }
 
 async fn run_zhongsheng_relay_action(serial_port: &str, action: PowerAction) -> anyhow::Result<()> {
-    let transport = tokio_serial::new(serial_port, ZHONGSHENG_RELAY_BAUD_RATE)
+    let builder = tokio_serial::new(serial_port, ZHONGSHENG_RELAY_BAUD_RATE);
+    #[cfg(unix)]
+    let builder = builder.exclusive(false);
+    let transport = builder
         .data_bits(DataBits::Eight)
-        .exclusive(false)
         .parity(Parity::None)
         .stop_bits(StopBits::One)
         .timeout(ZHONGSHENG_RELAY_TIMEOUT)

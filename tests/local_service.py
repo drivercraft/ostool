@@ -49,7 +49,9 @@ def scenario(phase, config):
     else:
         run = cli("run", "qemu")
     current = jobs()
-    key, = current.keys() - before
+    created = current.keys() - before
+    assert len(created) == 1, (run.stdout, run.stderr, created)
+    key, = created
     job = current[key]
     assert job["phase"] == phase, (job, run.stderr)
     assert (run.returncode == 0) == (phase == "succeeded"), run.stderr
