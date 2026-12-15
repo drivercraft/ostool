@@ -64,3 +64,32 @@ jobs:
       run: pnpm --dir ostool-server/webui test:e2e
     - name: Publish dry run
       run: cargo publish --workspace --dry-run --locked
+
+  headless:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v6.0.2
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+        targets: aarch64-unknown-none
+    - uses: Swatinem/rust-cache@v2.9.1
+    - if: runner.os == 'Linux'
+      run: sudo apt-get update && sudo apt-get install -y libudev-dev qemu-system-aarch64
+    - if: runner.os == 'Windows'
+      run: |
+        choco install qemu -y --no-progress
+        "C:\Program Files\qemu" >> $env:GITHUB_PATH
+    - run: cargo fmt --all -- --check
+    - run: cargo clippy --locked -p ostool -p ostool-core -p ostool-service --features ostool-service/client
+    - run: cargo build --locked -p ostool --bin ostool
+    - run: cargo test --locked -p ostool-core --lib scheduler
+    - run: cargo test --locked -p ostool-service --features client --lib client::tests
+    - if: runner.os == 'Linux'
+      run: python3 tests/local_service.py target/debug/ostool
+    - if: runner.os == 'Windows'
+      run: python3 tests/local_service.py target/debug/ostool.exe
