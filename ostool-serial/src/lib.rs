@@ -18,11 +18,13 @@ use tokio::{
 };
 
 mod manager;
+#[cfg(feature = "native")]
 mod native;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native"))]
 mod physical;
+#[cfg(feature = "native")]
 pub use native::{NativeBackend, validate_host_parameters};
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native"))]
 pub use physical::PhysicalSerial;
 
 pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;

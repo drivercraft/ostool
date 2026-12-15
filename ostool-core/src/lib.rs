@@ -10,7 +10,7 @@ pub mod config;
 pub mod discovery;
 #[cfg(feature = "hardware")]
 pub mod dtb_store;
-#[cfg(feature = "hardware")]
+#[cfg(feature = "jobs")]
 pub mod job;
 #[cfg(feature = "hardware")]
 pub mod loader;

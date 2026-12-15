@@ -1,28 +1,35 @@
 //! Single-user process discovery. The locked file is never replaced. Connection
 //! metadata is published only after the listener and runtime are ready.
+#[cfg(feature = "server")]
 use crate::{
     AppState, BuiltinTftpConfig, ServerConfig, TftpConfig, policy::SessionPolicy,
     tftp::service::build_tftp_manager,
 };
 use anyhow::{Context, ensure};
+#[cfg(feature = "server")]
 use axum::{
     Json,
     extract::{Request, State},
-    http::{StatusCode, header},
+    http::StatusCode,
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use reqwest::header;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    net::Ipv4Addr,
     path::PathBuf,
     process::Stdio,
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::watch, time::Instant};
+use tokio::time::Instant;
 use uuid::Uuid;
+#[cfg(feature = "server")]
+use {
+    std::net::Ipv4Addr,
+    tokio::{net::TcpListener, sync::watch},
+};
 
 const VERSION: u32 = 1;
 #[derive(Clone, Serialize, Deserialize)]
@@ -213,6 +220,7 @@ pub async fn connect(start: bool) -> anyhow::Result<Endpoint> {
     }
 }
 
+#[cfg(feature = "server")]
 async fn authorize(
     State((endpoint, studio)): State<(Endpoint, crate::studio::Studio)>,
     request: Request,
@@ -239,6 +247,7 @@ async fn authorize(
     next.run(request).await
 }
 
+#[cfg(feature = "server")]
 pub async fn run() -> anyhow::Result<()> {
     let root = directory()?;
     let lock = lock_file()?;
@@ -258,11 +267,13 @@ pub async fn run() -> anyhow::Result<()> {
         version: VERSION,
         token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
     };
-    let mut config = ServerConfig::default();
-    config.listen_addr = listener.local_addr()?;
-    config.data_dir = root.clone();
-    config.board_dir = root.join("boards");
-    config.dtb_dir = root.join("dtbs");
+    let mut config = ServerConfig {
+        listen_addr: listener.local_addr()?,
+        data_dir: root.clone(),
+        board_dir: root.join("boards"),
+        dtb_dir: root.join("dtbs"),
+        ..Default::default()
+    };
     config.http_boot.root_dir = root.join("http-boot");
     config.loader_network.enabled = false;
     config.network_test.enabled = false;
@@ -316,6 +327,7 @@ pub async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "server")]
 pub async fn expire_sessions(state: AppState) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;

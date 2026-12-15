@@ -16,7 +16,7 @@ chrono = {version = "0.4.44", features = ["serde"]}
 serde.workspace = true
 anyhow.workspace = true
 httpboot-protocol = {workspace = true, optional = true}
-ostool-serial = {workspace = true, optional = true}
+ostool-serial = {workspace = true, features=["native"], optional = true}
 schemars = {workspace = true, optional = true}
 log = {workspace = true, optional = true}
 tokio = {workspace = true, optional = true}
@@ -31,7 +31,9 @@ nix = { version = "0.30", features = ["signal", "process"], optional = true }
 
 [features]
 default = ["hardware"]
+jobs = ["dep:tokio", "dep:uuid"]
 hardware = [
+    "jobs",
     "dep:sha2",
     "dep:regex",
     "dep:windows-sys",
@@ -44,11 +46,9 @@ hardware = [
     "dep:serde_json",
     "dep:serialport",
     "dep:thiserror",
-    "dep:tokio",
     "dep:tokio-modbus",
     "dep:tokio-serial",
     "dep:toml",
-    "dep:uuid",
 ]
 
 [dev-dependencies]

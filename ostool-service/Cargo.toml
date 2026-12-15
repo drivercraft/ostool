@@ -41,11 +41,29 @@ toml = {workspace = true, optional = true}
 uuid = {version = "1", features = ["serde", "v4"], optional = true}
 
 [features]
-client = ["server","dep:keyring","reqwest/form"]
+client = [
+    "ostool-core/jobs",
+    "dep:ostool-serial",
+    "dep:anyhow",
+    "dep:fs4",
+    "dep:httpboot-protocol",
+    "dep:keyring",
+    "dep:log",
+    "dep:nix",
+    "dep:reqwest",
+    "dep:schemars",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:tokio",
+    "dep:toml",
+    "dep:uuid",
+    "reqwest/form",
+]
 server = [
     "dep:uboot-shell","dep:tokio-util","dep:futures","dep:tempfile",
     "dep:nix",
     "ostool-core/hardware",
+    "ostool-serial/native",
     "dep:anyhow",
     "dep:async-trait",
     "dep:axum",

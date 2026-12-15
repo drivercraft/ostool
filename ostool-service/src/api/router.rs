@@ -1547,7 +1547,8 @@ async fn serial_ws(
     if !board.serial_available() {
         return Err(ApiError::conflict("board has no serial configuration"));
     }
-    if session.is_releasing() {
+    let operation = session.boot_operation.lock().await;
+    if session.is_releasing() || session.is_stop_requested() {
         return Err(ApiError::conflict("session is releasing"));
     }
 
@@ -1559,6 +1560,7 @@ async fn serial_ws(
         return Err(ApiError::conflict("serial websocket already connected"));
     }
 
+    drop(operation);
     let failed = session.clone();
     Ok(ws
         .on_failed_upgrade(move |_| failed.clear_serial_connected())
@@ -2112,6 +2114,9 @@ async fn run_board_power_action(
         return Err(ApiError::conflict(format!(
             "session `{session_id}` is releasing"
         )));
+    }
+    if session.is_serial_connected() {
+        return Err(ApiError::conflict("serial controller is active"));
     }
     let board = state
         .session_board(session_id)
@@ -3581,6 +3586,35 @@ mod tests {
             .unwrap();
         let boards: Vec<BoardConfig> = serde_json::from_slice(&boards_body).unwrap();
         assert_eq!(boards[0].id, "demo-board-renamed");
+    }
+
+    #[tokio::test]
+    async fn serial_controller_excludes_concurrent_power_requests() {
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        let board = sample_board("controlled");
+        assert_eq!(
+            create_board(&app, serde_json::to_value(&board).unwrap()).await,
+            StatusCode::CREATED
+        );
+        let session = state
+            .create_session(&board.board_type, &[], None)
+            .await
+            .unwrap();
+        let controller = state.session_state(&session.id).await.unwrap();
+        assert!(controller.try_set_serial_connected());
+        assert!(!controller.try_set_serial_connected());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/sessions/{}/board/power-off", session.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        controller.clear_serial_connected();
     }
 
     #[tokio::test]

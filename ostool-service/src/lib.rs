@@ -56,7 +56,7 @@ pub use state::{AppState, BoardLeaseState, build_app_state};
 
 #[cfg(feature = "server")]
 pub mod jobs;
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", feature = "client"))]
 pub mod lifecycle;
 #[cfg(feature = "server")]
 pub use ostool_core::qemu::QemuSpec;
@@ -72,7 +72,7 @@ mod axloader_client;
 pub mod client;
 #[cfg(feature = "client")]
 pub mod global_config;
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", feature = "client"))]
 pub mod http_io;
 #[cfg(feature = "server")]
 pub mod studio;

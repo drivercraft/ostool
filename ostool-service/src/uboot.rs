@@ -476,3 +476,33 @@ impl LocalHooks {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_corruption_before_starting_ymodem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.fit");
+        let (mut host, mut wire) = tokio::io::duplex(128);
+        let client = async {
+            host.write_u64(3).await.unwrap();
+            host.write_all(b"FIT").await.unwrap();
+            assert_eq!(host.read_u64().await.unwrap(), 0);
+            host.write_all(&[0; 32]).await.unwrap();
+        };
+        let (_, result) = tokio::join!(client, download(&mut wire, &path));
+        assert!(result.unwrap_err().to_string().contains("digest mismatch"));
+    }
+
+    #[tokio::test]
+    async fn rejects_unbounded_lengths_before_creating_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.fit");
+        let (mut host, mut wire) = tokio::io::duplex(128);
+        host.write_u64(MAX_FIT + 1).await.unwrap();
+        assert!(download(&mut wire, &path).await.is_err());
+        assert!(!path.exists());
+    }
+}
