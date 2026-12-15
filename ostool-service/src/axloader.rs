@@ -118,7 +118,9 @@ pub async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Opt
     let mut cancel = task.subscribe_cancel();
     let mut cleanup = None;
     let result = async {
-        anyhow::ensure!(task.running(), "job canceled");
+        if !task.running() {
+            return Ok(());
+        }
         resources.activate();
         execute(
             state,
@@ -140,9 +142,17 @@ pub async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Opt
     } else {
         resources.cleaned()
     }
+    finish_job(&task, result, cleanup)
+}
+
+fn finish_job(
+    task: &Job,
+    result: anyhow::Result<()>,
+    cleanup: Option<String>,
+) -> anyhow::Result<Option<i32>> {
     let phase = if result.is_err() || cleanup.is_some() {
         Phase::Failed
-    } else if *cancel.borrow() {
+    } else if *task.subscribe_cancel().borrow() {
         Phase::Canceled
     } else {
         Phase::Succeeded
@@ -158,6 +168,7 @@ pub async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Opt
         bail!("{reason}")
     }
     result?;
+    anyhow::ensure!(phase != Phase::Canceled, "axloader job canceled");
     Ok(Some(0))
 }
 
@@ -469,6 +480,18 @@ mod tests {
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         sync::oneshot,
     };
+
+    #[test]
+    fn canceled_axloader_never_reports_success_to_the_client() {
+        let job = ostool_core::job::Jobs::default()
+            .submit("session".into(), "axloader")
+            .unwrap();
+        assert!(job.running());
+        job.cancel();
+        let exit = super::finish_job(&job, Ok(()), None);
+        assert_eq!(job.snapshot().phase, super::Phase::Canceled);
+        assert!(exit.is_err(), "canceled attachment reported {exit:?}");
+    }
 
     #[test]
     fn missing_firmware_parameters_use_protocol_defaults() {

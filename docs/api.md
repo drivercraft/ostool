@@ -14,7 +14,7 @@ Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先
 | `GET /api/v1/jobs/{kind}/ws` | Local 的 `qemu` 或 `axloader` 运行连接。Lab 不接受客户端的宿主机参数 |
 | `GET /api/v1/service`、`POST /api/v1/service/stop` | Local 原生客户端查询实例和版本、停止服务 |
 
-任务从 `queued` 进入 `running`，取消期间是 `canceling`。终态为 `succeeded`、`failed`、`timed_out` 或 `canceled`。检查 `error`、`exit_code` 和独立记录的 `cleanup_error`。任务日志属于当前服务实例，长期证据需在淘汰或退出前保存。
+任务从 `queued` 进入 `running`，取消期间是 `canceling`。终态为 `succeeded`、`failed`、`timed_out` 或 `canceled`。检查 `error`、`exit_code` 和独立记录的 `cleanup_error`。排队期间取消的 QEMU 任务不会启动子进程。Local 的 QEMU 和 axloader 任务取消并成功清理后，连接仍在的调用方会收到失败事件，任务记录中的终态为 `canceled`。清理失败时请同时检查 `cleanup_error`。任务日志属于当前服务实例，长期证据需在淘汰或退出前保存。
 
 U-Boot WS 的二进制消息组成连续字节流。控制帧为大端 u32 长度和 UTF-8 JSON（上限 64 KiB）。客户端先发 Plan，服务返回 Addresses，客户端制作 FIT 并发 Transfer。串口及内置 TFTP 使用大端 u64 长度、分块数据和 SHA-256，每 32 KiB 或最后一块后服务返回剩余字节数。镜像限制 512 MiB。服务发出启动命令后回复 JSON null。交互模式随后传输原始串口字节，自动测试模式返回 Output 和 Finished，客户端确认 Finished。字段见 [共享类型](../ostool-service/src/uboot.rs)。旧服务器缺少该路径时应升级，客户端不会改为直连硬件。
 

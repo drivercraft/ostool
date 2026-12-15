@@ -116,16 +116,9 @@ async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Option<
         .acquire(session.clone(), vec![resources], None)
         .await?;
     let job = state.jobs.submit(session, "qemu")?;
-    let mut qemu = match spec.spawn() {
-        Ok(qemu) => qemu,
-        Err(e) => {
-            job.finish(Phase::Failed, None, Some(format!("{e:#}")), None);
-            return Err(e);
-        }
-    };
+    let mut qemu = start_qemu(&job, || spec.spawn())?;
     lease.activate();
     let result = async {
-        ensure!(job.running(), "job canceled before startup");
         send(
             socket,
             Event::Started {
@@ -343,4 +336,29 @@ async fn pump(
         "QEMU exited before shell check completed"
     );
     Ok(Completion::Exited)
+}
+
+fn start_qemu(
+    job: &Job,
+    spawn: impl FnOnce() -> anyhow::Result<ManagedQemu>,
+) -> anyhow::Result<ManagedQemu> {
+    if !job.running() {
+        job.finish(Phase::Canceled, None, None, None);
+        anyhow::bail!("QEMU job canceled before startup");
+    }
+    spawn().inspect_err(|e| job.finish(Phase::Failed, None, Some(format!("{e:#}")), None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_cancellation_prevents_qemu_spawn() {
+        let jobs = ostool_core::job::Jobs::default();
+        let job = jobs.submit("session".into(), "qemu").unwrap();
+        jobs.cancel_all();
+        assert!(start_qemu(&job, || panic!("canceled job started QEMU")).is_err());
+        assert_eq!(job.snapshot().phase, Phase::Canceled);
+    }
 }
