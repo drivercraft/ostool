@@ -2819,6 +2819,7 @@ dependencies = [
  "nix 0.30.1",
  "nusb",
  "ostool-serial",
+ "regex",
  "schemars",
  "serde",
  "serde_json",
@@ -2830,6 +2831,7 @@ dependencies = [
  "tokio-serial",
  "toml",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2898,11 +2900,37 @@ dependencies = [
 name = "ostool-service"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64",
  "chrono",
+ "fs4",
+ "futures-util",
+ "httpboot-protocol",
+ "log",
+ "mime_guess",
+ "network-interface",
+ "nix 0.30.1",
  "ostool-core",
+ "ostool-serial",
+ "reqwest",
+ "schemars",
  "serde",
  "serde_json",
+ "serialport",
+ "sha2 0.10.9",
+ "tempfile",
+ "tftpd",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-modbus",
+ "tokio-serial",
+ "tokio-tungstenite 0.28.0",
+ "toml",
+ "tower",
  "url",
+ "uuid",
 ]
 
 [[package]]

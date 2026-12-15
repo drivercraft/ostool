@@ -31,7 +31,20 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+enum ServiceCommand {
+    Start,
+    Status,
+    Stop,
+    Run,
+}
+
+#[derive(Subcommand, Debug)]
 enum SubCommands {
+    /// Manage the per-user hardware service.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
     Axloader {
         #[command(subcommand)]
         command: ostool::axloader::AxloaderCommand,
@@ -246,6 +259,18 @@ async fn try_main() -> Result<()> {
     let Cli { manifest, command } = Cli::parse();
 
     match command {
+        SubCommands::Service { command } => {
+            use ostool_service::lifecycle;
+            match command {
+                ServiceCommand::Run => lifecycle::run().await?,
+                ServiceCommand::Stop => lifecycle::connect(false).await?.stop().await?,
+                ServiceCommand::Status | ServiceCommand::Start => {
+                    let endpoint =
+                        lifecycle::connect(matches!(command, ServiceCommand::Start)).await?;
+                    println!("ostool service running at {}", endpoint.url());
+                }
+            }
+        }
         SubCommands::Login(args) => {
             let global_config = board::load_board_global_config_with_notice()?;
             let endpoint = resolve_auth_endpoint(

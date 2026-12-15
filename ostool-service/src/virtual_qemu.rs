@@ -14,7 +14,7 @@ use anyhow::{Context, bail};
 use httpboot_protocol::MacAddress;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
-    net::{TcpListener, UnixStream},
+    net::TcpListener,
     process::{Child, Command},
     sync::{Mutex, RwLock, broadcast, mpsc, watch},
     task::JoinHandle,
@@ -93,7 +93,7 @@ impl VirtualBoardManager {
         });
     }
     pub fn enabled(&self) -> bool {
-        self.config.enabled
+        cfg!(target_os = "linux") && self.config.enabled
     }
 
     pub async fn create_device(
@@ -407,6 +407,7 @@ impl VirtualBoardManager {
             return Ok(());
         }
 
+        #[cfg(unix)]
         let _ = qmp_quit(&runtime.qmp_path).await;
         if let Some(child) = runtime.child.as_mut()
             && timeout(QEMU_STOP_TIMEOUT, child.wait()).await.is_err()
@@ -585,8 +586,9 @@ fn child_is_running(child: &mut Option<Child>) -> anyhow::Result<bool> {
     Ok(child.try_wait()?.is_none())
 }
 
+#[cfg(unix)]
 async fn qmp_quit(path: &Path) -> anyhow::Result<()> {
-    let mut stream = UnixStream::connect(path).await?;
+    let mut stream = tokio::net::UnixStream::connect(path).await?;
     let mut greeting = [0u8; 4096];
     let _ = timeout(Duration::from_secs(1), stream.read(&mut greeting)).await;
     stream

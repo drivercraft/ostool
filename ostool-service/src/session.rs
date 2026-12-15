@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, RwLock, mpsc, watch};
 
 use crate::{config::BoardConfig, state::AppState};
 
-pub const SESSION_TTL: Duration = ostool_service::policy::SessionPolicy::LAB.heartbeat_ttl;
+pub const SESSION_TTL: Duration = crate::policy::SessionPolicy::LAB.heartbeat_ttl;
 
 const SESSION_STATE_ACTIVE: u8 = 0;
 const SESSION_STATE_RELEASING: u8 = 1;

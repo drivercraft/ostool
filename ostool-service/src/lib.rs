@@ -1,3 +1,64 @@
-//! Shared contracts for board service clients and transports.
+//! Shared transport, client contracts and hardware service assembly.
+#[cfg(feature = "server")]
+pub mod admin_events;
+#[cfg(feature = "server")]
+pub mod admin_power;
 pub mod api;
+mod contract;
 pub mod policy;
+
+#[cfg(feature = "server")]
+pub use ostool_core::board_pool;
+#[cfg(feature = "server")]
+pub use ostool_core::board_store;
+#[cfg(feature = "server")]
+pub mod config;
+#[cfg(feature = "server")]
+pub mod device;
+#[cfg(feature = "server")]
+pub use ostool_core::dtb_store;
+#[cfg(feature = "server")]
+pub mod http_boot;
+#[cfg(feature = "server")]
+pub mod loader;
+#[cfg(feature = "server")]
+pub mod ota;
+#[cfg(feature = "server")]
+pub use ostool_core::power;
+#[cfg(feature = "server")]
+pub use ostool_core::process;
+#[cfg(feature = "server")]
+pub mod serial;
+#[cfg(feature = "server")]
+pub mod session;
+#[cfg(feature = "server")]
+pub mod state;
+#[cfg(feature = "server")]
+pub mod tftp;
+#[cfg(feature = "server")]
+pub mod virtual_qemu;
+
+#[cfg(feature = "server")]
+pub use api::router::build_router;
+#[cfg(feature = "server")]
+pub use config::{
+    AxloaderSerialFlowControl, AxloaderSerialParameters, AxloaderSerialParity,
+    AxloaderSerialStopBits, BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig,
+    CustomPowerManagement, LoaderNetworkConfig, PowerManagementConfig, PxeProfile, SerialConfig,
+    SerialPortKey, SerialPortKeyKind, ServerConfig, SystemTftpdHpaConfig, TftpConfig,
+    TftpNetworkConfig, UbootNetworkMode, UbootProfile, UefiHttpProfile, UploadLimitsConfig,
+    VirtualQemuConfig, ZhongshengRelayPowerManagement,
+};
+#[cfg(feature = "server")]
+pub use dtb_store::{DtbFile, DtbStore};
+#[cfg(feature = "server")]
+pub use state::{AppState, BoardLeaseState, build_app_state};
+
+#[cfg(feature = "server")]
+pub mod jobs;
+#[cfg(feature = "server")]
+pub mod lifecycle;
+#[cfg(feature = "server")]
+pub use ostool_core::qemu::QemuSpec;
+#[cfg(feature = "server")]
+pub use ostool_core::{output_matcher, shell_check};

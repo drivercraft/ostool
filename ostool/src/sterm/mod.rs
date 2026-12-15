@@ -153,6 +153,20 @@ struct KeyProcessor {
     state: KeySequenceState,
 }
 
+pub(crate) trait TerminalStream {
+    fn next_chunk(&mut self) -> impl std::future::Future<Output = Option<Vec<u8>>> + Send;
+}
+impl TerminalStream for mpsc::Receiver<Vec<u8>> {
+    async fn next_chunk(&mut self) -> Option<Vec<u8>> {
+        self.recv().await
+    }
+}
+impl TerminalStream for mpsc::UnboundedReceiver<Vec<u8>> {
+    async fn next_chunk(&mut self) -> Option<Vec<u8>> {
+        self.recv().await
+    }
+}
+
 impl AsyncTerminal {
     pub fn new(config: TerminalConfig) -> Self {
         let key_processor = KeyProcessor::new(config.intercept_exit_sequence);
@@ -177,7 +191,7 @@ impl AsyncTerminal {
 
     pub(crate) async fn run_with_write_ack<F>(
         self,
-        inbound_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        inbound_rx: impl TerminalStream,
         outbound_tx: mpsc::UnboundedSender<TerminalInput>,
         on_byte: F,
     ) -> anyhow::Result<()>
@@ -220,7 +234,7 @@ impl AsyncTerminal {
 
     async fn run_with_output_sender<W, F>(
         self,
-        mut inbound_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        mut inbound_rx: impl TerminalStream,
         outbound_tx: TerminalOutboundSender,
         mut output: W,
         mut on_byte: F,
@@ -242,7 +256,7 @@ impl AsyncTerminal {
 
     async fn run_with_output_mode<W, F>(
         mut self,
-        inbound_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        inbound_rx: &mut impl TerminalStream,
         outbound_tx: TerminalOutboundSender,
         output: &mut W,
         on_chunk: &mut F,
@@ -304,7 +318,7 @@ impl AsyncTerminal {
     async fn run_loop<W, F>(
         &mut self,
         handle: &TerminalHandle,
-        inbound_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        inbound_rx: &mut impl TerminalStream,
         events: &mut Option<Input>,
         output: &mut W,
         on_chunk: &mut F,
@@ -331,7 +345,7 @@ impl AsyncTerminal {
             });
 
             tokio::select! {
-                maybe_chunk = inbound_rx.recv() => {
+                maybe_chunk = inbound_rx.next_chunk() => {
                     match maybe_chunk {
                         Some(chunk) => {
                             write_output(output, &chunk)?;

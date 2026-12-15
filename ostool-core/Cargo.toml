@@ -7,6 +7,7 @@ repository = "https://github.com/drivercraft/ostool"
 description = "Hardware resources, board configuration and artifact storage for ostool"
 
 [dependencies]
+regex = {version="1", optional=true}
 toml = {workspace = true, optional = true}
 serde_json = {workspace = true, optional = true}
 uuid = {version = "1", features = ["v4"], optional = true}
@@ -30,6 +31,8 @@ nix = { version = "0.30", features = ["signal", "process"], optional = true }
 [features]
 default = ["hardware"]
 hardware = [
+    "dep:regex",
+    "dep:windows-sys",
     "dep:httpboot-protocol",
     "dep:log",
     "dep:nix",
@@ -49,3 +52,6 @@ hardware = [
 [dev-dependencies]
 tempfile = "3"
 tokio-modbus = {version = "0.17.0", default-features = false, features = ["rtu-server"]}
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = {version="0.61",features=["Win32_Foundation","Win32_Security","Win32_System_JobObjects","Win32_System_Threading"],optional=true}

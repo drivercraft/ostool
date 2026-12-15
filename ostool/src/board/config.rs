@@ -227,7 +227,7 @@ impl BoardRunConfig {
             })
             .transpose()?;
         for step in &mut self.shell_check_steps {
-            step.replace_strings(scope)?;
+            crate::run::shell_check::replace_strings(step, scope)?;
         }
         self.server = self
             .server

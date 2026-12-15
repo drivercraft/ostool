@@ -3,17 +3,22 @@
 //! Runners still expose `anyhow::Result<()>`; this module keeps the internal
 //! success/failure mapping reusable for future system-test aggregation.
 
-use std::{process::ExitStatus, time::Duration};
+#[cfg(test)]
+use std::process::ExitStatus;
+use std::time::Duration;
 
 use crate::run::output_matcher::FailMatch;
 
 #[derive(Debug)]
 pub(crate) enum RunnerExitStatus {
+    #[cfg(test)]
     Process(ExitStatus),
+    Remote(Option<i32>),
     NotAvailable,
 }
 
 impl RunnerExitStatus {
+    #[cfg(test)]
     pub(crate) fn process(status: ExitStatus) -> Self {
         Self::Process(status)
     }
@@ -107,6 +112,15 @@ impl RunnerExecutionSummary {
             return Ok(());
         }
 
+        if let RunnerExitStatus::Remote(code) = exit_status
+            && code != Some(0)
+        {
+            anyhow::bail!(
+                "QEMU exited with status {code:?}: {}",
+                stderr_log.unwrap_or_default()
+            );
+        }
+        #[cfg(test)]
         if let RunnerExitStatus::Process(status) = exit_status
             && !status.success()
         {

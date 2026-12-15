@@ -12,5 +12,64 @@ serde.workspace = true
 ostool-core.workspace = true
 url.workspace = true
 
+anyhow = {workspace = true, optional = true}
+async-trait = {version = "0.1", optional = true}
+axum = {version = "0.8", features = ["ws"], optional = true}
+base64 = {version = "0.22", optional = true}
+futures-util = {version = "0.3", optional = true}
+fs4 = {version = "1.1", optional = true}
+httpboot-protocol = { workspace = true, optional = true}
+ostool-serial = { workspace = true, optional = true}
+log = {workspace = true, optional = true}
+mime_guess = {version = "2", optional = true}
+network-interface = {version = "2", optional = true}
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"], optional = true}
+schemars = {workspace = true, features = ["derive"], optional = true}
+serde_json = {workspace = true, optional = true}
+serialport = {version = "4.6", optional = true}
+sha2 = {version = "0.10", optional = true}
+tftpd = {version = "0.5", optional = true}
+thiserror = {workspace = true, optional = true}
+tokio = {workspace = true, features = ["full"], optional = true}
+tokio-serial = {version = "5.4", optional = true}
+toml = {workspace = true, optional = true}
+uuid = {version = "1", features = ["serde", "v4"], optional = true}
+
+[features]
+server = [
+    "dep:nix",
+    "ostool-core/hardware",
+    "dep:anyhow",
+    "dep:async-trait",
+    "dep:axum",
+    "dep:base64",
+    "dep:fs4",
+    "dep:futures-util",
+    "dep:httpboot-protocol",
+    "dep:ostool-serial",
+    "dep:log",
+    "dep:mime_guess",
+    "dep:network-interface",
+    "dep:reqwest",
+    "dep:schemars",
+    "dep:serde_json",
+    "dep:serialport",
+    "dep:sha2",
+    "dep:tftpd",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:tokio-serial",
+    "dep:toml",
+    "dep:uuid",
+]
+
 [dev-dependencies]
 serde_json.workspace = true
+nix = {version="0.30", features=["term"]}
+tempfile = "3"
+tokio-modbus = {version = "0.17.0", default-features = false, features = ["rtu", "rtu-server"]}
+tokio-tungstenite = "0.28"
+tower = {version = "0.5", features = ["util"]}
+
+[target.'cfg(unix)'.dependencies]
+nix = {version="0.30", features=["user"],optional=true}

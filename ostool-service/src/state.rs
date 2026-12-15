@@ -6,10 +6,10 @@ use std::{
     time::Duration,
 };
 
+use crate::policy::{PowerPolicy, SessionPolicy};
 use anyhow::Context;
 use chrono::Utc;
 use ostool_core::{resource::board_resources, scheduler::ResourceScheduler};
-use ostool_service::policy::{PowerPolicy, SessionPolicy};
 use tokio::sync::{Mutex, RwLock, mpsc};
 
 use crate::{
@@ -59,6 +59,8 @@ fn release_settle_delay(board: &BoardConfig) -> Option<Duration> {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) local: bool,
+    pub jobs: ostool_core::job::Jobs,
     pub(crate) policy: SessionPolicy,
     pub serial_manager: ostool_serial::SerialManager,
     pub admin_events: crate::admin_events::AdminEvents,
@@ -86,7 +88,7 @@ pub async fn build_app_state(
     build_with_policy(config_path, config, tftp_manager, SessionPolicy::LAB).await
 }
 
-async fn build_with_policy(
+pub(crate) async fn build_with_policy(
     config_path: PathBuf,
     config: ServerConfig,
     tftp_manager: Arc<dyn TftpManager>,
@@ -130,6 +132,8 @@ async fn build_with_policy(
             virtual_boards: virtual_boards.clone(),
         }));
     let state = AppState {
+        local: policy.startup == PowerPolicy::Preserve,
+        jobs: Default::default(),
         policy,
         serial_manager,
         admin_events: admin_events.clone(),
@@ -178,6 +182,31 @@ async fn run_release_coordinator(
 }
 
 impl AppState {
+    pub async fn shutdown(&self) {
+        self.scheduler.stop();
+        self.jobs.cancel_all();
+        let ids = self
+            .sessions
+            .read()
+            .await
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in &ids {
+            self.request_session_stop(id, SessionStopReason::Dropped)
+                .await;
+        }
+        for id in ids {
+            if let Err(e) = self
+                .wait_for_session_removed(&id, RELEASE_COMPLETION_TIMEOUT)
+                .await
+            {
+                log::error!("session {id} still needs recovery: {e:#}");
+            }
+        }
+        self.virtual_boards.shutdown().await;
+    }
+
     pub async fn create_session(
         &self,
         board_type: &str,

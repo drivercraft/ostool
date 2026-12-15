@@ -23,7 +23,7 @@ name = "ostool-server"
 path = "src/main.rs"
 
 [dependencies]
-ostool-service.workspace = true
+ostool-service = {workspace = true, features = ["server"]}
 ostool-core = {workspace = true, features = ["hardware"]}
 anyhow = {workspace = true}
 async-trait = "0.1"

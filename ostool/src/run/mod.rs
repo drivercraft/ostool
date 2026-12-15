@@ -16,6 +16,7 @@ pub(crate) mod httpboot_board;
 
 /// QEMU emulator runner with UEFI/OVMF support.
 pub mod qemu;
+mod qemu_attachment;
 
 /// Crate-private runner execution summaries.
 pub(crate) mod execution;

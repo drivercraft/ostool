@@ -1,0 +1,154 @@
+//! Bounded operation history. A cancellation request is distinct from cleanup.
+use serde::Serialize;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::watch;
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Queued,
+    Running,
+    Canceling,
+    Succeeded,
+    Failed,
+    Canceled,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Snapshot {
+    pub id: String,
+    pub session_id: String,
+    pub kind: String,
+    pub phase: Phase,
+    pub error: Option<String>,
+    pub cleanup_error: Option<String>,
+    pub exit_code: Option<i32>,
+    pub bytes: u64,
+    pub log_truncated: bool,
+}
+
+#[derive(Debug)]
+struct Record {
+    snapshot: Snapshot,
+    cancel: watch::Sender<bool>,
+    log: VecDeque<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Job(Arc<Mutex<Record>>);
+impl Job {
+    pub fn snapshot(&self) -> Snapshot {
+        self.0.lock().unwrap().snapshot.clone()
+    }
+    pub fn subscribe_cancel(&self) -> watch::Receiver<bool> {
+        self.0.lock().unwrap().cancel.subscribe()
+    }
+    pub fn cancel(&self) {
+        let mut record = self.0.lock().unwrap();
+        if matches!(record.snapshot.phase, Phase::Running | Phase::Queued) {
+            record.snapshot.phase = Phase::Canceling;
+            record.cancel.send_replace(true);
+        }
+    }
+    pub fn running(&self) -> bool {
+        let mut record = self.0.lock().unwrap();
+        if record.snapshot.phase != Phase::Queued {
+            return false;
+        }
+        record.snapshot.phase = Phase::Running;
+        true
+    }
+    pub fn output(&self, bytes: &[u8]) {
+        const LIMIT: usize = 256 * 1024;
+        let mut record = self.0.lock().unwrap();
+        record.snapshot.bytes += bytes.len() as u64;
+        let excess = (record.log.len() + bytes.len()).saturating_sub(LIMIT);
+        if excess > 0 {
+            record.snapshot.log_truncated = true;
+            let remove = excess.min(record.log.len());
+            record.log.drain(..remove);
+        }
+        record
+            .log
+            .extend(&bytes[bytes.len().saturating_sub(LIMIT)..]);
+    }
+    pub fn log(&self) -> Vec<u8> {
+        self.0.lock().unwrap().log.iter().copied().collect()
+    }
+    pub fn finish(
+        &self,
+        phase: Phase,
+        code: Option<i32>,
+        error: Option<String>,
+        cleanup_error: Option<String>,
+    ) {
+        let mut record = self.0.lock().unwrap();
+        if record.finished() {
+            return;
+        }
+        record.snapshot.phase = phase;
+        record.snapshot.exit_code = code;
+        record.snapshot.error = error;
+        record.snapshot.cleanup_error = cleanup_error;
+    }
+}
+impl Record {
+    fn finished(&self) -> bool {
+        !matches!(
+            self.snapshot.phase,
+            Phase::Queued | Phase::Running | Phase::Canceling
+        )
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct Jobs(Arc<Mutex<VecDeque<Job>>>);
+impl Jobs {
+    pub fn submit(&self, session_id: String, kind: &str) -> anyhow::Result<Job> {
+        let mut jobs = self.0.lock().unwrap();
+        if jobs.len() >= 128 {
+            let index = jobs
+                .iter()
+                .position(|j| j.0.lock().unwrap().finished())
+                .ok_or_else(|| anyhow::anyhow!("too many active jobs"))?;
+            jobs.remove(index);
+        }
+        let job = Job(Arc::new(Mutex::new(Record {
+            snapshot: Snapshot {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_id,
+                kind: kind.into(),
+                phase: Phase::Queued,
+                error: None,
+                cleanup_error: None,
+                exit_code: None,
+                bytes: 0,
+                log_truncated: false,
+            },
+            cancel: watch::channel(false).0,
+            log: VecDeque::new(),
+        })));
+        jobs.push_back(job.clone());
+        Ok(job)
+    }
+    pub fn snapshots(&self) -> Vec<Snapshot> {
+        self.0.lock().unwrap().iter().map(Job::snapshot).collect()
+    }
+    pub fn get(&self, id: &str) -> Option<Job> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|j| j.0.lock().unwrap().snapshot.id == id)
+            .cloned()
+    }
+    pub fn cancel_all(&self) {
+        for job in self.0.lock().unwrap().iter() {
+            job.cancel()
+        }
+    }
+}

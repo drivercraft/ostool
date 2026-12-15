@@ -30,7 +30,7 @@ pub struct BoardTypeSummary {
     pub available: usize,
 }
 
-pub use ostool_service::api::*;
+pub use crate::contract::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionDetailResponse {

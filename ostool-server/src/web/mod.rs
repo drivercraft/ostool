@@ -48,3 +48,87 @@ fn asset_response(path: String) -> Response {
     );
     response
 }
+
+pub fn routes() -> axum::Router {
+    use axum::{response::Redirect, routing::get};
+    axum::Router::new()
+        .route(
+            "/",
+            get(|| async { Redirect::temporary("/admin/overview") }),
+        )
+        .route("/admin", get(serve_admin_index))
+        .route("/admin/", get(serve_admin_index))
+        .route("/admin/assets/{*path}", get(serve_admin_asset))
+        .route("/admin/{*path}", get(serve_admin_history))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{first_asset_path, routes};
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+    #[tokio::test]
+    async fn admin_route_serves_embedded_index() {
+        let app: Router = routes();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html"
+        );
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("ostool-server 管理台"));
+    }
+
+    #[tokio::test]
+    async fn admin_asset_route_serves_embedded_asset() {
+        let asset_path = first_asset_path().expect("missing built frontend asset");
+        let app: Router = routes();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/admin/{asset_path}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key(header::CONTENT_TYPE));
+    }
+
+    #[tokio::test]
+    async fn admin_history_fallback_serves_index() {
+        let app: Router = routes();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/boards/demo-board")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("id=\"app\""));
+    }
+}

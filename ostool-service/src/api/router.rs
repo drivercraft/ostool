@@ -5,7 +5,7 @@ use axum::{
     body::{Bytes, to_bytes},
     extract::{Path, Request, State, WebSocketUpgrade},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Redirect, Response},
+    response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
 use futures_util::future::join_all;
@@ -63,13 +63,13 @@ use crate::{
         service::build_tftp_manager,
         status::resolve_interface_ipv4,
     },
-    web::{serve_admin_asset, serve_admin_history, serve_admin_index},
 };
 
 const DTB_UPLOAD_MAX_MIB: u32 = 10;
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .merge(crate::jobs::routes())
         .merge(super::ota::routes())
         .route("/api/v1/admin/events", get(crate::admin_events::subscribe))
         .route(
@@ -80,14 +80,6 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/power-actions/{id}",
             get(crate::admin_power::get),
         )
-        .route(
-            "/",
-            get(|| async { Redirect::temporary("/admin/overview") }),
-        )
-        .route("/admin", get(serve_admin_index))
-        .route("/admin/", get(serve_admin_index))
-        .route("/admin/assets/{*path}", get(serve_admin_asset))
-        .route("/admin/{*path}", get(serve_admin_history))
         .route(
             "/boot/sessions/{session_id}/{*path}",
             get(get_http_boot_file),
@@ -2706,7 +2698,6 @@ mod tests {
         session::SessionLifecycleState,
         state::BoardLeaseState,
         tftp::service::{TftpManager, build_tftp_manager},
-        web::first_asset_path,
     };
 
     #[cfg(unix)]
@@ -3091,67 +3082,6 @@ mod tests {
         });
 
         (slave_path, slave, task, request_rx, stop_tx)
-    }
-
-    #[tokio::test]
-    async fn admin_route_serves_embedded_index() {
-        let app: Router = test_router().await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/admin")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "text/html"
-        );
-
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains("ostool-server 管理台"));
-    }
-
-    #[tokio::test]
-    async fn admin_asset_route_serves_embedded_asset() {
-        let asset_path = first_asset_path().expect("missing built frontend asset");
-        let app: Router = test_router().await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/admin/{asset_path}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(response.headers().contains_key(header::CONTENT_TYPE));
-    }
-
-    #[tokio::test]
-    async fn admin_history_fallback_serves_index() {
-        let app: Router = test_router().await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/admin/boards/demo-board")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains("id=\"app\""));
     }
 
     #[tokio::test]
