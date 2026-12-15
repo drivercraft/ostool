@@ -1,0 +1,14 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0](https://github.com/drivercraft/ostool/releases/tag/ostool-core-v0.1.0) - 2026-12-15
+
+### Other
+
+- *(ostool)* 统一硬件运行时、资源调度与 Local / Lab 服务（#228） ([#230](https://github.com/drivercraft/ostool/pull/230))
