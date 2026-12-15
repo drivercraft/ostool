@@ -33,14 +33,14 @@ axloader 网络控制（唯一 v7 协议、串口自动绑定、反向 OTA）、
 
 ## 🏗️ 项目架构
 
-ostool 采用 Rust 工作空间架构，包含以下核心模块：
+CLI 负责编译和终端交互，服务负责运行程序、控制设备和回收资源。本机服务和实验室服务使用同一套运行时代码，各自维护会话与任务。两块板共用电源通道时需要排队，使用独立资源的板卡可以并行。详见[中文运行时指南与架构图](docs/runtime.md)。
 
 ### 核心组件
 
 | 组件 | 功能描述 | 主要用途 |
 |------|----------|----------|
 | **ostool** | 主要工具包 | CLI 工具，构建和运行系统 |
-| **ostool-core** | 硬件运行时组件 | 板卡配置、设备发现、电源控制与产物存储 |
+| **ostool-core** | 硬件运行时组件 | 资源调度、任务记录、设备发现、电源控制与产物存储 |
 | **ostool-service** | 共享服务与客户端 | 会话、任务、文件、串口和部署策略 |
 | **ostool-server** | 实验室服务 | 装配硬件组件、HTTP 接口和管理后台 |
 | **jkconfig** | 配置编辑器 | TUI 配置编辑界面 |
@@ -72,13 +72,13 @@ cargo install --locked --path ostool
 
 ### 本机与实验室共用服务
 
-首次运行会自动启动当前用户的本机服务。只编译项目无需启动服务。默认安装不构建 Web UI，也不要求 Node、pnpm 或 systemd。已有 HTTP(S) 地址仍指向原实验室，连接失败会报错。需要切换到本机时，在下方全局配置中使用 `local://service/`，删除端口覆盖并关闭远端 OAuth。本机连接始终需要用户私有凭证。
+首次使用本机硬件或运行 QEMU 时，CLI 会自动启动当前用户的本机服务。只编译项目无需启动服务。默认安装不构建 Web UI，也不要求 Node、pnpm 或 systemd。已有 HTTP(S) 地址仍指向原实验室，连接失败会报错。需要切换到本机时，在下方全局配置中使用 `local://service/`，删除端口覆盖并关闭远端 OAuth。本机连接始终需要用户私有凭证。
 
 ```sh
 ostool service status
 ostool run qemu
-ostool job list
-ostool job log JOB_ID
+ostool job --server local://service/ list
+ostool job --server local://service/ log JOB_ID
 ostool service stop
 ```
 

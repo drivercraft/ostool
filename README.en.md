@@ -33,14 +33,14 @@ At startup, incompatible board TOML files move into `quarantine/` under the boar
 
 ## 🏗️ Project Architecture
 
-ostool uses Rust workspace architecture, containing the following core modules:
+The CLI handles builds and terminal interaction. The service runs programs, controls devices and releases resources. Local and Lab share runtime code and keep separate sessions and job histories. Boards sharing a power channel must take turns, while independent boards can run concurrently. See the [runtime guide and architecture diagram (Chinese)](docs/runtime.md).
 
 ### Core Components
 
 | Component | Description | Primary Use |
 |-----------|-------------|-------------|
 | **ostool** | Main toolkit | CLI tools for building and running systems |
-| **ostool-core** | Hardware runtime components | Board configuration, discovery, power control and artifact storage |
+| **ostool-core** | Hardware runtime components | Resource scheduling, job history, discovery, power control and artifact storage |
 | **ostool-service** | Shared service and client | Sessions, jobs, files, consoles and deployment policy |
 | **ostool-server** | Lab service | Hardware components, HTTP endpoints and admin UI |
 | **jkconfig** | Configuration editor | TUI configuration editing interface |
@@ -72,13 +72,13 @@ cargo install --locked --path ostool
 
 ### Local and Lab services
 
-The first run starts a per-user service. Build-only commands need no service. The default installation skips the Web UI and requires neither Node, pnpm nor systemd. Existing HTTP(S) endpoints still select the configured lab. Connection failures are reported. To switch to Local, set `server = "local://service/"` in the global configuration below, remove the port override and disable remote OAuth. Local connections always use a private user credential.
+The first use of local hardware or QEMU starts a per-user service. Build-only commands need no service. The default installation skips the Web UI and requires neither Node, pnpm nor systemd. Existing HTTP(S) endpoints still select the configured lab. Connection failures are reported. To switch to Local, set `server = "local://service/"` in the global configuration below, remove the port override and disable remote OAuth. Local connections always use a private user credential.
 
 ```sh
 ostool service status
 ostool run qemu
-ostool job list
-ostool job log JOB_ID
+ostool job --server local://service/ list
+ostool job --server local://service/ log JOB_ID
 ostool service stop
 ```
 
