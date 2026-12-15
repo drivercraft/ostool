@@ -1,6 +1,6 @@
 //! Unbound, explicit power commands. No board/session is created by this API.
 use crate::{
-    AppState, BoardLeaseState, PowerManagementConfig,
+    AppState, PowerManagementConfig,
     api::error::ApiError,
     power::{PowerAction, execute_power_action},
 };
@@ -9,10 +9,10 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use ostool_core::resource::{ResourceId, power_resources};
+use ostool_core::resource::power_resources;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex},
 };
 
@@ -38,16 +38,16 @@ pub struct PowerResult {
 #[derive(Default)]
 struct Actions {
     records: BTreeMap<String, (PowerRequest, PowerResult)>,
-    busy: BTreeSet<ResourceId>,
 }
 #[derive(Clone, Default)]
 pub struct AdminPower(Arc<Mutex<Actions>>);
 
-impl AdminPower {
-    pub fn is_busy(&self, config: &PowerManagementConfig) -> bool {
-        let resources = power_resources(config);
-        !self.0.lock().unwrap().busy.is_disjoint(&resources)
+impl AppState {
+    pub(crate) fn power_busy(&self, config: &PowerManagementConfig) -> bool {
+        self.scheduler.busy(&power_resources(config))
     }
+}
+impl AdminPower {
     pub fn snapshots(&self) -> Vec<PowerResult> {
         self.0
             .lock()
@@ -126,22 +126,16 @@ pub async fn create(
         }
     }
     let resource_keys = power_resources(&request.power_management);
-    let boards = state.boards.read().await;
-    let runtimes = state.board_runtimes.read().await;
-    for board in boards.values() {
-        if !resource_keys.is_disjoint(&power_resources(&board.power_management))
-            && runtimes
-                .get(&board.id)
-                .is_some_and(|r| r.lease_state != BoardLeaseState::Idle)
-        {
-            return Err(ApiError::conflict(format!(
-                "power resource belongs to busy board `{}`",
-                board.id
-            )));
-        }
-    }
-    drop(runtimes);
-    drop(boards);
+    let (_, mut lease) = state
+        .scheduler
+        .acquire(
+            format!("admin:{}", request.request_id),
+            vec![resource_keys],
+            None,
+        )
+        .await
+        .map_err(|_| ApiError::conflict("power resource is busy"))?;
+    lease.activate();
     let result = PowerResult {
         id: request.request_id.clone(),
         action: request.action,
@@ -150,10 +144,6 @@ pub async fn create(
     };
     {
         let mut actions = state.admin_power.0.lock().unwrap();
-        if !actions.busy.is_disjoint(&resource_keys) {
-            return Err(ApiError::conflict("power resource has a running action"));
-        }
-        actions.busy.extend(resource_keys.clone());
         actions.records.insert(
             request.request_id.clone(),
             (request.clone(), result.clone()),
@@ -178,9 +168,8 @@ pub async fn create(
                 Ok(message) => message,
                 Err(error) => format!("{error:#}"),
             });
-            for key in resource_keys {
-                actions.busy.remove(&key);
-            }
+            lease.releasing();
+            lease.cleaned();
         }
         job_state
             .admin_events

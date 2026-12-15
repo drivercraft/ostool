@@ -39,7 +39,7 @@ use crate::{
             UpdateServerConfigRequest, VirtualDeviceSummary, VirtualDevicesResponse,
         },
     },
-    board_pool::{BoardAllocationStatus, BoardAllocationWithIdStatus},
+    board_pool::BoardAllocationWithIdStatus,
     config::{
         BoardConfig, BootConfig, PowerManagementConfig, ServerConfig, TftpConfig, UbootNetworkMode,
     },
@@ -232,7 +232,7 @@ async fn build_admin_overview(
     tftp_status: crate::tftp::status::TftpStatus,
 ) -> AdminOverviewResponse {
     let boards = state.boards.read().await;
-    let runtimes = state.board_runtimes.read().await;
+    let runtimes = state.scheduler.board_states(boards.keys().cloned());
     let board_types = summarize_board_types(&boards, &runtimes);
     let board_count_total = boards.len();
     let disabled_board_count = boards.values().filter(|board| board.disabled).count();
@@ -405,7 +405,7 @@ async fn create_board(
     let _inventory_guard = state.board_inventory_gate.lock().await;
     let board = build_board_config_for_create(&state, request).await?;
     validate_board_config(&board)?;
-    if state.admin_power.is_busy(&board.power_management) {
+    if state.power_busy(&board.power_management) {
         return Err(ApiError::conflict("power resource has a running action"));
     }
     validate_virtual_binding(&state, &board, true).await?;
@@ -434,7 +434,7 @@ async fn create_board(
         .write()
         .await
         .insert(board.id.clone(), board.clone());
-    state.sync_board_runtime_states().await;
+
     state.refresh_serial_exclusions().await?;
     Ok((StatusCode::CREATED, axum::Json(board)))
 }
@@ -447,13 +447,13 @@ async fn update_board(
     let _inventory_guard = state.board_inventory_gate.lock().await;
     let board = build_board_config_for_update(&state, &board_id, request).await?;
     validate_board_config(&board)?;
-    if state.admin_power.is_busy(&board.power_management) {
+    if state.power_busy(&board.power_management) {
         return Err(ApiError::conflict("power resource has a running action"));
     }
     let existing_board = state.boards.read().await.get(&board_id).cloned();
     if existing_board
         .as_ref()
-        .is_some_and(|b| state.admin_power.is_busy(&b.power_management))
+        .is_some_and(|b| state.power_busy(&b.power_management))
     {
         return Err(ApiError::conflict("power resource has a running action"));
     }
@@ -513,7 +513,7 @@ async fn update_board(
         boards.remove(&board_id);
         boards.insert(board.id.clone(), board.clone());
     }
-    state.sync_board_runtime_states().await;
+
     state.refresh_serial_exclusions().await?;
 
     Ok(axum::Json(board))
@@ -671,7 +671,7 @@ async fn delete_virtual_device(
     State(state): State<AppState>,
 ) -> Result<StatusCode, ApiError> {
     let _inventory_guard = state.board_inventory_gate.lock().await;
-    if state.admin_power.is_busy(&PowerManagementConfig::Qemu {
+    if state.power_busy(&PowerManagementConfig::Qemu {
         virtual_device_id: device_id.clone(),
     }) {
         return Err(ApiError::conflict("power resource has a running action"));
@@ -870,6 +870,7 @@ fn normalize_power_management_config(
 ) -> Result<(), ApiError> {
     match power_management {
         PowerManagementConfig::Custom(custom) => {
+            normalize_optional_string(&mut custom.resource_id);
             normalize_required_string(&mut custom.power_on_cmd, "power_management.power_on_cmd")?;
             normalize_required_string(&mut custom.power_off_cmd, "power_management.power_off_cmd")?;
         }
@@ -1043,7 +1044,7 @@ async fn delete_board(
 ) -> Result<StatusCode, ApiError> {
     let _inventory_guard = state.board_inventory_gate.lock().await;
     if let Some(board) = state.boards.read().await.get(&board_id)
-        && state.admin_power.is_busy(&board.power_management)
+        && state.power_busy(&board.power_management)
     {
         return Err(ApiError::conflict("power resource has a running action"));
     }
@@ -1062,7 +1063,7 @@ async fn delete_board(
     }
     state.board_store.delete_board(&board_id).await?;
     state.boards.write().await.remove(&board_id);
-    state.sync_board_runtime_states().await;
+
     state.refresh_serial_exclusions().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1192,7 +1193,7 @@ async fn list_board_types(
     State(state): State<AppState>,
 ) -> Result<axum::Json<Vec<BoardTypeSummary>>, ApiError> {
     let boards = state.boards.read().await;
-    let runtimes = state.board_runtimes.read().await;
+    let runtimes = state.scheduler.board_states(boards.keys().cloned());
     let result = summarize_board_types(&boards, &runtimes);
     Ok(axum::Json(result))
 }
@@ -1211,50 +1212,52 @@ async fn create_session(
         ));
     }
 
-    let session = match board_id {
-        Some(board_id) => state
-            .create_session_with_board_id(
-                &request.board_type,
-                board_id,
-                &request.required_tags,
-                request.client_name.clone(),
-            )
-            .await
-            .map_err(|err| match err {
-                BoardAllocationWithIdStatus::BoardTypeNotFound => {
-                    ApiError::not_found(format!("board type `{}` not found", request.board_type))
-                }
-                BoardAllocationWithIdStatus::BoardNotFound => {
-                    ApiError::not_found(format!("board `{board_id}` not found"))
-                }
-                BoardAllocationWithIdStatus::BoardTypeMismatch {
-                    board_id,
-                    board_type,
-                    actual_board_type,
-                } => ApiError::bad_request(format!(
-                    "board `{board_id}` has type `{actual_board_type}`, not `{board_type}`"
-                )),
-                BoardAllocationWithIdStatus::NoAvailableBoard => {
-                    ApiError::conflict(format!("board `{board_id}` is not available"))
-                }
-            })?,
-        None => state
-            .create_session(
-                &request.board_type,
-                &request.required_tags,
-                request.client_name.clone(),
-            )
-            .await
-            .map_err(|err| match err {
-                BoardAllocationStatus::BoardTypeNotFound => {
-                    ApiError::not_found(format!("board type `{}` not found", request.board_type))
-                }
-                BoardAllocationStatus::NoAvailableBoard => ApiError::conflict(format!(
-                    "no available board for type `{}`",
-                    request.board_type
-                )),
-            })?,
+    let deadline = match request.wait_timeout_ms {
+        None | Some(0) => None,
+        Some(ms) => Some(
+            tokio::time::Instant::now()
+                .checked_add(std::time::Duration::from_millis(ms))
+                .ok_or_else(|| ApiError::bad_request("wait_timeout_ms out of range"))?,
+        ),
     };
+    let session = state
+        .create_session_inner(
+            &request.board_type,
+            board_id,
+            &request.required_tags,
+            request.client_name,
+            deadline,
+        )
+        .await
+        .map_err(|error| match error {
+            BoardAllocationWithIdStatus::BoardTypeNotFound => {
+                ApiError::not_found(format!("board type `{}` not found", request.board_type))
+            }
+            BoardAllocationWithIdStatus::BoardNotFound => ApiError::not_found(format!(
+                "board `{}` not found",
+                board_id.unwrap_or_default()
+            )),
+            BoardAllocationWithIdStatus::BoardTypeMismatch {
+                board_id,
+                board_type,
+                actual_board_type,
+            } => ApiError::bad_request(format!(
+                "board `{board_id}` has type `{actual_board_type}`, not `{board_type}`"
+            )),
+            BoardAllocationWithIdStatus::NoAvailableBoard
+                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) =>
+            {
+                ApiError::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "wait_timeout",
+                    "resource wait timed out",
+                )
+            }
+            BoardAllocationWithIdStatus::NoAvailableBoard => ApiError::conflict(match board_id {
+                Some(id) => format!("board `{id}` is not available"),
+                None => format!("no available board for type `{}`", request.board_type),
+            }),
+        })?;
 
     let board = state
         .session_board(&session.id)
@@ -2085,7 +2088,8 @@ async fn run_board_power_action(
         .session_state(session_id)
         .await
         .ok_or_else(|| ApiError::not_found("session board not found"))?;
-    if session.is_releasing() {
+    let _operation = session.boot_operation.lock().await;
+    if session.is_releasing() || session.is_stop_requested() {
         return Err(ApiError::conflict(format!(
             "session `{session_id}` is releasing"
         )));
@@ -2644,7 +2648,11 @@ pub(crate) async fn admin_topic(
         "power_actions" => serde_json::to_value(state.admin_power.snapshots()),
         "runtimes" => {
             let mut values = BTreeMap::new();
-            for (id, r) in state.board_runtimes.read().await.iter() {
+            for (id, r) in state
+                .scheduler
+                .board_states(state.boards.read().await.keys().cloned())
+                .iter()
+            {
                 values.insert(id.clone(), serde_json::json!({"lease_state":r.lease_state,"active_session_id":r.active_session_id,"last_release_error":r.last_release_error,"updated_at":r.updated_at}));
             }
             serde_json::to_value(values)
@@ -3009,6 +3017,7 @@ mod tests {
                 resolved_usb_path: None,
             }),
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),
@@ -3223,6 +3232,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),
@@ -3580,6 +3590,7 @@ mod tests {
         let app = test_router().await;
         let mut board = sample_board("power-board");
         board.power_management = PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "printf power-on >/dev/null".into(),
             power_off_cmd: "printf power-off >/dev/null".into(),
         });
@@ -3663,6 +3674,7 @@ mod tests {
         let mut board = sample_board("release-board");
         board.serial = None;
         board.power_management = PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "printf power-on >/dev/null".into(),
             power_off_cmd: "sh -c 'sleep 1'".into(),
         });
@@ -4958,6 +4970,7 @@ mod tests {
             disabled: false,
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),

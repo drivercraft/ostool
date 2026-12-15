@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::Context;
 use chrono::Utc;
+use ostool_core::{resource::board_resources, scheduler::ResourceScheduler};
 use ostool_service::policy::{PowerPolicy, SessionPolicy};
 use tokio::sync::{Mutex, RwLock, mpsc};
 
@@ -65,7 +66,7 @@ pub struct AppState {
     pub config_path: Arc<PathBuf>,
     pub config: Arc<RwLock<ServerConfig>>,
     pub boards: Arc<RwLock<BTreeMap<String, BoardConfig>>>,
-    pub board_runtimes: Arc<RwLock<BTreeMap<String, BoardRuntimeState>>>,
+    pub scheduler: ResourceScheduler,
     pub sessions: Arc<RwLock<BTreeMap<String, Arc<SessionState>>>>,
     pub loader_registry: LoaderRegistry,
     pub ota: OtaStore,
@@ -100,7 +101,7 @@ async fn build_with_policy(
     let dtb_store = Arc::new(DtbStore::new(config.dtb_dir.clone()));
     dtb_store.ensure_dir().await?;
     let boards = board_store.load_all().await?;
-    let board_runtimes = initial_board_runtimes(&boards);
+
     let (release_tx, release_rx) = mpsc::unbounded_channel();
 
     let admin_events = crate::admin_events::AdminEvents::default();
@@ -136,7 +137,7 @@ async fn build_with_policy(
         config_path: Arc::new(config_path),
         config: Arc::new(RwLock::new(config)),
         boards: Arc::new(RwLock::new(boards)),
-        board_runtimes: Arc::new(RwLock::new(board_runtimes)),
+        scheduler: ResourceScheduler::default(),
         sessions: Arc::new(RwLock::new(BTreeMap::new())),
         loader_registry: LoaderRegistry::on_change(move || admin_events.invalidate(&["loaders"])),
         ota,
@@ -164,15 +165,6 @@ async fn build_with_policy(
     Ok(state)
 }
 
-fn initial_board_runtimes(
-    boards: &BTreeMap<String, BoardConfig>,
-) -> BTreeMap<String, BoardRuntimeState> {
-    boards
-        .keys()
-        .map(|board_id| (board_id.clone(), BoardRuntimeState::default()))
-        .collect()
-}
-
 async fn run_release_coordinator(
     state: AppState,
     mut release_rx: mpsc::UnboundedReceiver<ReleaseJob>,
@@ -192,7 +184,7 @@ impl AppState {
         required_tags: &[String],
         client_name: Option<String>,
     ) -> Result<Session, BoardAllocationStatus> {
-        self.create_session_inner(board_type, None, required_tags, client_name)
+        self.create_session_inner(board_type, None, required_tags, client_name, None)
             .await
             .map_err(|status| match status {
                 BoardAllocationWithIdStatus::BoardTypeNotFound => {
@@ -215,64 +207,77 @@ impl AppState {
         required_tags: &[String],
         client_name: Option<String>,
     ) -> Result<Session, BoardAllocationWithIdStatus> {
-        self.create_session_inner(board_type, Some(board_id), required_tags, client_name)
+        self.create_session_inner(board_type, Some(board_id), required_tags, client_name, None)
             .await
     }
 
-    async fn create_session_inner(
+    pub(crate) async fn create_session_inner(
         &self,
         board_type: &str,
         board_id: Option<&str>,
         required_tags: &[String],
         client_name: Option<String>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Session, BoardAllocationWithIdStatus> {
-        loop {
-            let _inventory_guard = self.board_inventory_gate.lock().await;
+        use BoardAllocationWithIdStatus as Error;
+        let choices = {
             let boards = self.boards.read().await;
-            let runtimes = self.board_runtimes.read().await;
-            let mut unavailable_board_ids = runtimes
-                .iter()
-                .filter(|(_, runtime)| runtime.lease_state != BoardLeaseState::Idle)
-                .map(|(board_id, _)| board_id.clone())
-                .collect::<BTreeSet<_>>();
-            for board in boards.values() {
-                if self.admin_power.is_busy(&board.power_management) {
-                    unavailable_board_ids.insert(board.id.clone());
-                }
-            }
-            let board = match board_id {
-                Some(board_id) => allocate_board_with_board_id(
+            if let Some(id) = board_id {
+                vec![allocate_board_with_board_id(
                     &boards,
-                    &unavailable_board_ids,
+                    &BTreeSet::new(),
                     board_type,
-                    board_id,
+                    id,
                     required_tags,
-                )?,
-                None => allocate_board(&boards, &unavailable_board_ids, board_type, required_tags)
-                    .map_err(|status| match status {
-                        BoardAllocationStatus::BoardTypeNotFound => {
-                            BoardAllocationWithIdStatus::BoardTypeNotFound
-                        }
-                        BoardAllocationStatus::NoAvailableBoard => {
-                            BoardAllocationWithIdStatus::NoAvailableBoard
-                        }
-                    })?,
-            };
-            drop(runtimes);
-            drop(boards);
-
-            let session_id = uuid::Uuid::new_v4().to_string();
-            if !self.claim_board_for_session(&board.id, &session_id).await {
-                continue;
+                )?]
+            } else {
+                allocate_board(&boards, &BTreeSet::new(), board_type, required_tags).map_err(
+                    |e| match e {
+                        BoardAllocationStatus::BoardTypeNotFound => Error::BoardTypeNotFound,
+                        BoardAllocationStatus::NoAvailableBoard => Error::NoAvailableBoard,
+                    },
+                )?;
+                boards
+                    .values()
+                    .filter(|b| {
+                        !b.disabled
+                            && b.board_type == board_type
+                            && required_tags.iter().all(|t| b.tags.contains(t))
+                    })
+                    .cloned()
+                    .collect()
             }
-
-            let session =
-                SessionState::new_with_actor(session_id, board, client_name.clone(), self.clone());
-            let info = session.snapshot().await;
-            self.sessions.write().await.insert(info.id.clone(), session);
-            self.admin_events.invalidate(&["sessions"]);
-            return Ok(info);
+        };
+        let (choices, sets) = tokio::task::spawn_blocking(move || {
+            let sets = choices.iter().map(board_resources).collect();
+            (choices, sets)
+        })
+        .await
+        .map_err(|_| Error::NoAvailableBoard)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let (index, lease) = self
+            .scheduler
+            .acquire(id.clone(), sets, deadline)
+            .await
+            .map_err(|_| Error::NoAvailableBoard)?;
+        let board = &choices[index];
+        // Inventory can change while queued. Do not start I/O against stale bindings.
+        let _inventory = self.board_inventory_gate.lock().await;
+        let boards = self.boards.read().await;
+        let current = boards.get(&board.id).ok_or(Error::NoAvailableBoard)?;
+        if serde_json::to_value(current).unwrap() != serde_json::to_value(board).unwrap()
+            || board_resources(current) != lease.resources()
+        {
+            return Err(Error::NoAvailableBoard);
         }
+        let mut sessions = self.sessions.write().await;
+        let session =
+            SessionState::new_with_actor(id.clone(), board.clone(), client_name, self.clone());
+        session.install_lease(lease);
+        sessions.insert(id, session.clone());
+        self.admin_events.invalidate(&["runtimes", "sessions"]);
+        drop(sessions);
+        Ok(session.snapshot().await)
     }
 
     pub async fn get_session(&self, session_id: &str) -> Option<Session> {
@@ -370,7 +375,12 @@ impl AppState {
     }
 
     pub async fn board_runtime_status(&self, board_id: &str) -> Option<BoardRuntimeStatusSnapshot> {
-        self.board_runtimes.read().await.get(board_id).cloned()
+        if !self.boards.read().await.contains_key(board_id) {
+            return None;
+        }
+        self.scheduler
+            .board_states(std::iter::once(board_id.to_owned()))
+            .remove(board_id)
     }
 
     pub async fn refresh_serial_exclusions(&self) -> anyhow::Result<()> {
@@ -502,111 +512,22 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn sync_board_runtime_states(&self) {
-        let boards = self.boards.read().await;
-        let mut runtimes = self.board_runtimes.write().await;
-        let mut next = BTreeMap::new();
-        for board_id in boards.keys() {
-            let runtime = runtimes.remove(board_id).unwrap_or_default();
-            next.insert(board_id.clone(), runtime);
-        }
-        *runtimes = next;
-    }
-
-    pub async fn claim_board_for_session(&self, board_id: &str, session_id: &str) -> bool {
-        let mut runtimes = self.board_runtimes.write().await;
-        let Some(runtime) = runtimes.get_mut(board_id) else {
-            return false;
-        };
-        if runtime.lease_state != BoardLeaseState::Idle {
-            return false;
-        }
-
-        runtime.lease_state = BoardLeaseState::Using;
-        runtime.active_session_id = Some(session_id.to_string());
-        runtime.last_release_error = None;
-        runtime.updated_at = Utc::now();
-        self.admin_events.invalidate(&["runtimes"]);
-        true
-    }
-
-    pub async fn transition_board_to_releasing(
-        &self,
-        board_id: &str,
-        session_id: &str,
-    ) -> anyhow::Result<()> {
-        let mut runtimes = self.board_runtimes.write().await;
-        let runtime = runtimes
-            .get_mut(board_id)
-            .ok_or_else(|| anyhow::anyhow!("board runtime `{board_id}` not found"))?;
-
-        if runtime.lease_state == BoardLeaseState::Releasing
-            && runtime.active_session_id.as_deref() == Some(session_id)
-        {
-            return Ok(());
-        }
-
-        if runtime.lease_state != BoardLeaseState::Using
-            || runtime.active_session_id.as_deref() != Some(session_id)
-        {
-            anyhow::bail!(
-                "board `{board_id}` is not owned by session `{session_id}` during release transition"
-            );
-        }
-
-        runtime.lease_state = BoardLeaseState::Releasing;
-        runtime.updated_at = Utc::now();
-        self.admin_events.invalidate(&["runtimes"]);
-        Ok(())
-    }
-
     pub async fn complete_session_release(
         &self,
         board_id: &str,
         session_id: &str,
     ) -> anyhow::Result<()> {
-        let mut runtimes = self.board_runtimes.write().await;
-        let runtime = runtimes
-            .get_mut(board_id)
-            .ok_or_else(|| anyhow::anyhow!("board runtime `{board_id}` not found"))?;
-
-        if runtime.active_session_id.as_deref() != Some(session_id) {
-            anyhow::bail!("board `{board_id}` is no longer associated with session `{session_id}`");
-        }
-
         let mut sessions = self.sessions.write().await;
-        if !sessions.contains_key(session_id) {
-            anyhow::bail!("session `{session_id}` disappeared before board release completed");
-        }
-
-        runtime.lease_state = BoardLeaseState::Idle;
-        runtime.active_session_id = None;
-        runtime.last_release_error = None;
-        runtime.updated_at = Utc::now();
-        self.admin_events.invalidate(&["runtimes"]);
+        let session = sessions
+            .get(session_id)
+            .context("session missing during cleanup")?;
+        anyhow::ensure!(
+            session.board().id == board_id && session.is_releasing(),
+            "invalid session release"
+        );
+        session.finish_release()?;
         sessions.remove(session_id);
-        Ok(())
-    }
-
-    pub async fn mark_board_error(
-        &self,
-        board_id: &str,
-        session_id: &str,
-        error: String,
-    ) -> anyhow::Result<()> {
-        let mut runtimes = self.board_runtimes.write().await;
-        let runtime = runtimes
-            .get_mut(board_id)
-            .ok_or_else(|| anyhow::anyhow!("board runtime `{board_id}` not found"))?;
-
-        if runtime.active_session_id.as_deref() != Some(session_id) {
-            anyhow::bail!("board `{board_id}` is no longer associated with session `{session_id}`");
-        }
-
-        runtime.lease_state = BoardLeaseState::Error;
-        runtime.last_release_error = Some(error);
-        runtime.updated_at = Utc::now();
-        self.admin_events.invalidate(&["runtimes"]);
+        self.admin_events.invalidate(&["sessions", "runtimes"]);
         Ok(())
     }
 
@@ -650,6 +571,9 @@ impl AppState {
             job.reason
         );
 
+        // The shutdown signal cancels pending transfers. A new owner must not
+        // race the last write, even when the initiating HTTP request is gone.
+        let _operation = session.boot_operation.lock().await;
         let mut session_tasks_stopped = false;
         let mut power_complete = self.policy.release == PowerPolicy::Preserve;
         let mut release_settled = false;
@@ -668,7 +592,7 @@ impl AppState {
                 }
             }
 
-            if !power_complete {
+            if session_tasks_stopped && !power_complete {
                 match retry_release_step(RELEASE_RETRY_ATTEMPTS, RELEASE_RETRY_DELAY, || {
                     let state = self.clone();
                     let board = board.clone();
@@ -696,7 +620,7 @@ impl AppState {
                 release_settled = true;
             }
 
-            if !tftp_cleaned {
+            if session_tasks_stopped && !tftp_cleaned {
                 match retry_release_step(RELEASE_RETRY_ATTEMPTS, RELEASE_RETRY_DELAY, || {
                     let manager = self.tftp_manager.clone();
                     let session_id = snapshot.id.clone();
@@ -733,16 +657,8 @@ impl AppState {
             }
 
             let message = errors.join("; ");
-            if let Err(err) = self
-                .mark_board_error(&snapshot.board_id, &snapshot.id, message.clone())
-                .await
-            {
-                log::warn!(
-                    "failed to mark board `{}` error after releasing session `{}`: {err:#}",
-                    snapshot.board_id,
-                    snapshot.id
-                );
-            }
+            session.quarantine(message.clone());
+            self.admin_events.invalidate(&["runtimes"]);
             log::warn!(
                 "release for session `{}` failed and will retry in {:?}: {}",
                 snapshot.id,
@@ -860,6 +776,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),
@@ -1062,11 +979,12 @@ mod tests {
         let marker = temp.path().join("powered-off");
         let mut board = sample_board("local");
         board.power_management = PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: String::new(),
             power_off_cmd: format!("touch '{}'", marker.display()),
         });
         state.boards.write().await.insert(board.id.clone(), board);
-        state.sync_board_runtime_states().await;
+
         assert!(state.power_off_all_boards_on_startup().await.is_empty());
         let session = state.create_session("demo", &[], None).await.unwrap();
         assert_eq!(session.expires_at - session.created_at, ttl);
@@ -1090,6 +1008,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_boards_share_one_power_channel_while_an_independent_board_runs() {
+        let temp = tempdir().unwrap();
+        let state = test_state_with_policy(
+            temp.path(),
+            super::SessionPolicy::local(chrono::Duration::minutes(2)),
+        )
+        .await;
+        for (id, channel) in [("a", "shared"), ("b", "shared"), ("c", "other")] {
+            let mut board = sample_board(id);
+            let PowerManagementConfig::Custom(power) = &mut board.power_management else {
+                unreachable!()
+            };
+            power.resource_id = Some(channel.into());
+            state.boards.write().await.insert(id.into(), board);
+        }
+        let a = state
+            .create_session_with_board_id("demo", "a", &[], None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            state
+                .create_session_with_board_id("demo", "b", &[], None)
+                .await,
+            Err(super::BoardAllocationWithIdStatus::NoAvailableBoard)
+        ));
+        let c = state.create_session("demo", &[], None).await.unwrap();
+        assert_eq!(c.board_id, "c");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (b, removed) = tokio::join!(
+            state.create_session_inner("demo", Some("b"), &[], None, Some(deadline)),
+            state.remove_session(&a.id)
+        );
+        assert!(removed.unwrap().is_some());
+        let b = b.unwrap();
+        assert_eq!(b.board_id, "b");
+        state.remove_session(&c.id).await.unwrap();
+        state.remove_session(&b.id).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn create_session_claims_board_runtime() {
         let temp = tempdir().unwrap();
         let root = temp.path().to_path_buf();
@@ -1099,7 +1057,6 @@ mod tests {
             .write()
             .await
             .insert("board-1".into(), sample_board("board-1"));
-        state.sync_board_runtime_states().await;
 
         let session = state.create_session("demo", &[], None).await.unwrap();
         let runtime = state.board_runtime_status("board-1").await.unwrap();
@@ -1120,7 +1077,7 @@ mod tests {
             .write()
             .await
             .insert("board-1".into(), sample_board("board-1"));
-        state.sync_board_runtime_states().await;
+
         let session = state.create_session("demo", &[], None).await.unwrap();
         let handle = state.session_state(&session.id).await.unwrap();
         handle.set_serial_connected(true);
@@ -1149,11 +1106,20 @@ mod tests {
             .write()
             .await
             .insert(board.id.clone(), board.clone());
-        state.sync_board_runtime_states().await;
+
         let session =
             SessionState::new_with_actor("session-1".into(), board.clone(), None, state.clone());
         let mut shutdown = session.subscribe_shutdown();
-        state.claim_board_for_session(&board.id, "session-1").await;
+        let (_, lease) = state
+            .scheduler
+            .acquire(
+                "session-1".into(),
+                vec![super::board_resources(&board)],
+                None,
+            )
+            .await
+            .unwrap();
+        session.install_lease(lease);
         state
             .sessions
             .write()
@@ -1195,6 +1161,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "printf on >/dev/null".into(),
                 power_off_cmd: format!("printf off >> {}", power_log.display()),
             }),
@@ -1208,10 +1175,19 @@ mod tests {
             .write()
             .await
             .insert(board.id.clone(), board.clone());
-        state.sync_board_runtime_states().await;
+
         let session =
             SessionState::new_with_actor("session-1".into(), board.clone(), None, state.clone());
-        state.claim_board_for_session(&board.id, "session-1").await;
+        let (_, lease) = state
+            .scheduler
+            .acquire(
+                "session-1".into(),
+                vec![super::board_resources(&board)],
+                None,
+            )
+            .await
+            .unwrap();
+        session.install_lease(lease);
         state
             .sessions
             .write()
@@ -1262,6 +1238,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "printf on >/dev/null".into(),
                 power_off_cmd: "printf off >/dev/null".into(),
             }),
@@ -1275,10 +1252,19 @@ mod tests {
             .write()
             .await
             .insert(board.id.clone(), board.clone());
-        state.sync_board_runtime_states().await;
+
         let session =
             SessionState::new_with_actor("session-1".into(), board.clone(), None, state.clone());
-        state.claim_board_for_session(&board.id, "session-1").await;
+        let (_, lease) = state
+            .scheduler
+            .acquire(
+                "session-1".into(),
+                vec![super::board_resources(&board)],
+                None,
+            )
+            .await
+            .unwrap();
+        session.install_lease(lease);
         state
             .sessions
             .write()
@@ -1318,6 +1304,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "printf on >/dev/null".into(),
                 power_off_cmd: format!("printf 'off\\n' >> {}", power_log.display()),
             }),
@@ -1331,10 +1318,19 @@ mod tests {
             .write()
             .await
             .insert(board.id.clone(), board.clone());
-        state.sync_board_runtime_states().await;
+
         let session =
             SessionState::new_with_actor("session-1".into(), board.clone(), None, state.clone());
-        state.claim_board_for_session(&board.id, "session-1").await;
+        let (_, lease) = state
+            .scheduler
+            .acquire(
+                "session-1".into(),
+                vec![super::board_resources(&board)],
+                None,
+            )
+            .await
+            .unwrap();
+        session.install_lease(lease);
         state
             .sessions
             .write()
@@ -1380,10 +1376,19 @@ mod tests {
             .write()
             .await
             .insert(board.id.clone(), board.clone());
-        state.sync_board_runtime_states().await;
+
         let session =
             SessionState::new_with_actor("session-1".into(), board.clone(), None, state.clone());
-        state.claim_board_for_session(&board.id, "session-1").await;
+        let (_, lease) = state
+            .scheduler
+            .acquire(
+                "session-1".into(),
+                vec![super::board_resources(&board)],
+                None,
+            )
+            .await
+            .unwrap();
+        session.install_lease(lease);
         state
             .sessions
             .write()

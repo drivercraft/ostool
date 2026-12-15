@@ -83,6 +83,11 @@ pub struct BoardPowerStatusSnapshot {
 /// the same open device, but is only meaningful in the current enumeration.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResourceId {
+    Board(String),
+    Boot(String),
+    Debug(String),
+    Network(String),
+    Power(String),
     Serial(SerialPortKey),
     SerialLocator(String),
     Qemu(String),
@@ -94,7 +99,13 @@ pub enum ResourceId {
 pub fn power_resources(power: &PowerManagementConfig) -> std::collections::BTreeSet<ResourceId> {
     use std::collections::BTreeSet;
     match power {
-        PowerManagementConfig::Custom(_) => BTreeSet::from([ResourceId::UnidentifiedCustomPower]),
+        PowerManagementConfig::Custom(config) => BTreeSet::from([config
+            .resource_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| ResourceId::Power(id.into()))
+            .unwrap_or(ResourceId::UnidentifiedCustomPower)]),
         PowerManagementConfig::Qemu { virtual_device_id } => {
             BTreeSet::from([ResourceId::Qemu(virtual_device_id.clone())])
         }
@@ -117,6 +128,7 @@ mod tests {
     fn different_commands_cannot_prove_independent_controllers() {
         let custom = |on: &str| {
             power_resources(&PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: on.into(),
                 power_off_cmd: format!("{on} off"),
             }))
@@ -159,4 +171,19 @@ mod tests {
             )]
         );
     }
+}
+
+pub fn board_resources(board: &crate::config::BoardConfig) -> crate::scheduler::Resources {
+    let mut keys = power_resources(&board.power_management);
+    keys.insert(ResourceId::Board(board.id.clone()));
+    if let Some(network) = &board.network_identity {
+        keys.insert(ResourceId::Boot(network.mac_address.to_string()));
+    }
+    if let Some(serial) = &board.serial {
+        keys.insert(ResourceId::Serial(serial.key.clone()));
+        if let Ok(port) = locator_for_key(&serial.key) {
+            keys.insert(ResourceId::SerialLocator(port.name));
+        }
+    }
+    keys
 }

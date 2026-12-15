@@ -101,6 +101,7 @@ impl Session {
 
 #[derive(Debug)]
 pub struct SessionState {
+    lease: std::sync::Mutex<Option<ostool_core::scheduler::ResourceLease>>,
     pub serial_runtime: Arc<crate::serial::runtime::SessionSerialRuntime>,
     boot_generation: watch::Sender<u64>,
     info: RwLock<Session>,
@@ -170,6 +171,7 @@ impl SessionState {
     ) -> Arc<Self> {
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         Arc::new(Self {
+            lease: Default::default(),
             serial_runtime: Arc::default(),
             boot_generation: watch::channel(0).0,
             heartbeat_ttl: ttl,
@@ -191,6 +193,26 @@ impl SessionState {
         })
     }
 
+    pub(crate) fn install_lease(&self, mut lease: ostool_core::scheduler::ResourceLease) {
+        let mut slot = self.lease.lock().unwrap();
+        assert!(slot.is_none());
+        lease.activate();
+        *slot = Some(lease);
+    }
+    pub(crate) fn quarantine(&self, reason: String) {
+        if let Some(lease) = self.lease.lock().unwrap().as_ref() {
+            lease.quarantine(reason);
+        }
+    }
+    pub(crate) fn finish_release(&self) -> anyhow::Result<()> {
+        self.lease
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("lease already released"))?
+            .cleaned();
+        Ok(())
+    }
     pub fn subscribe_boot_generation(&self) -> watch::Receiver<u64> {
         self.boot_generation.subscribe()
     }
@@ -422,16 +444,10 @@ async fn run_session_actor(
         session.signal_shutdown();
         let snapshot = session.snapshot().await;
 
-        if let Err(err) = app_state
-            .transition_board_to_releasing(&snapshot.board_id, &snapshot.id)
-            .await
-        {
-            log::warn!(
-                "failed to mark board `{}` releasing for session `{}`: {err}",
-                snapshot.board_id,
-                snapshot.id
-            );
+        if let Some(lease) = session.lease.lock().unwrap().as_ref() {
+            lease.releasing();
         }
+        app_state.admin_events.invalidate(&["runtimes"]);
 
         if let Err(err) = app_state.enqueue_release(session.clone(), reason) {
             log::warn!(
@@ -460,6 +476,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),

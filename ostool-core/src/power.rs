@@ -60,6 +60,7 @@ pub async fn execute_power_action(
         PowerManagementConfig::Custom(CustomPowerManagement {
             power_on_cmd,
             power_off_cmd,
+            ..
         }) => {
             let command = match action {
                 PowerAction::On => power_on_cmd,
@@ -194,6 +195,7 @@ mod tests {
     async fn custom_power_management_executes_commands() {
         let board =
             board_with_power_management(PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "printf power-on >/dev/null".into(),
                 power_off_cmd: "printf power-off >/dev/null".into(),
             }));

@@ -433,6 +433,7 @@ function Editor({ board }: { board?: BoardConfig }) {
             />
             {form.power_management_kind === "custom" && (
               <>
+                {text("resource_id", "电源资源 ID（共享同一通道时填写相同值）")}
                 {text("power_on_cmd", "上电命令")}
                 {text("power_off_cmd", "下电命令")}
               </>

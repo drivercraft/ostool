@@ -19,4 +19,6 @@ pub mod process;
 #[cfg(feature = "hardware")]
 pub mod resource;
 #[cfg(feature = "hardware")]
+pub mod scheduler;
+#[cfg(feature = "hardware")]
 pub mod session;

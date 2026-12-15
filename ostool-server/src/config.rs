@@ -821,6 +821,7 @@ network_mode = "static_ip"
             tags: vec!["lab".into()],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),
@@ -880,6 +881,7 @@ bootm_addr = "0x82200000"
             tags: vec!["uefi-http".into()],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "true".into(),
                 power_off_cmd: "true".into(),
             }),
@@ -975,6 +977,7 @@ bootm_addr = "0x82200000"
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "true".into(),
                 power_off_cmd: "true".into(),
             }),
@@ -1006,6 +1009,7 @@ bootm_addr = "0x82200000"
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "true".into(),
                 power_off_cmd: "true".into(),
             }),
@@ -1044,6 +1048,7 @@ bootm_addr = "0x82200000"
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "true".into(),
                 power_off_cmd: "true".into(),
             }),

@@ -108,6 +108,8 @@ pub enum PowerManagementConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CustomPowerManagement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
     pub power_on_cmd: String,
     pub power_off_cmd: String,
 }

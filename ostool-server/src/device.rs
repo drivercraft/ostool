@@ -1261,7 +1261,7 @@ mod tests {
     use crate::{
         BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
         PowerManagementConfig, ServerConfig, TftpConfig, UefiHttpProfile, build_app_state,
-        session::SessionBootCommand, state::BoardRuntimeState, tftp::service::build_tftp_manager,
+        session::SessionBootCommand, tftp::service::build_tftp_manager,
     };
 
     fn command(initramfs: bool, cmdline: bool) -> SessionBootCommand {
@@ -1512,6 +1512,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "true".into(),
                 power_off_cmd: "true".into(),
             }),
@@ -1523,11 +1524,7 @@ mod tests {
             disabled: false,
         };
         state.boards.write().await.insert(board.id.clone(), board);
-        state
-            .board_runtimes
-            .write()
-            .await
-            .insert("board-1".into(), BoardRuntimeState::default());
+
         let created = state
             .create_session_with_board_id(
                 "x86_64-uefi-http",
@@ -1757,6 +1754,7 @@ mod tests {
                 tags: vec![],
                 serial: None,
                 power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                    resource_id: None,
                     power_on_cmd: "true".into(),
                     power_off_cmd: "true".into(),
                 }),
@@ -1768,11 +1766,7 @@ mod tests {
                 disabled: false,
             },
         );
-        state
-            .board_runtimes
-            .write()
-            .await
-            .insert("board-1".into(), BoardRuntimeState::default());
+
         state
     }
 

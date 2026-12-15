@@ -82,6 +82,7 @@ fn sample_board_with_power_on(serial_port: String, power_on_cmd: String) -> Boar
             resolved_usb_path: None,
         }),
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd,
             power_off_cmd: "true".into(),
         }),

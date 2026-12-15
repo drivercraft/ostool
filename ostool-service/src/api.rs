@@ -13,6 +13,8 @@ pub struct CreateSessionRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateSessionRequestWithBoardId {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_timeout_ms: Option<u64>,
     pub board_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_id: Option<String>,

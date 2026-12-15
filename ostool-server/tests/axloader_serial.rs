@@ -256,6 +256,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
         tags: vec![],
         serial: None,
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "true".into(),
             power_off_cmd: "true".into(),
         }),
@@ -291,7 +292,6 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
         disabled: false,
     };
     state.boards.write().await.insert(relay.id.clone(), relay);
-    state.sync_board_runtime_states().await;
     state.refresh_serial_exclusions().await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = listener.local_addr().unwrap();

@@ -454,6 +454,8 @@ pub async fn run_prepared_board_with_request(
     request: BoardRunRequest,
 ) -> anyhow::Result<()> {
     let scope = invocation.variable_scope()?;
+    let board_id = request.board_id.clone();
+    let wait = request.wait;
     let (mut board_config, options, session_files) = request.into_parts();
     board_config.apply_overrides(
         &scope,
@@ -474,8 +476,14 @@ pub async fn run_prepared_board_with_request(
         .map(|loaded| &loaded.board)
         .unwrap_or(&default_global_config);
     let endpoint = board_config.resolve_endpoint(None, None, global_config)?;
-    let (client, session) =
-        acquire_board_session_endpoint(endpoint, &board_config.board_type).await?;
+    let client = BoardServerClient::new_with_endpoint(endpoint)?;
+    let session = BoardSession::acquire_waiting(
+        client.clone(),
+        &board_config.board_type,
+        board_id.as_deref(),
+        wait,
+    )
+    .await?;
     print_allocated_board_session(&session, &board_config.board_type);
 
     let setup_result = async {

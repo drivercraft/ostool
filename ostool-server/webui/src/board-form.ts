@@ -26,6 +26,7 @@ export interface BoardEditorFormState {
   axloader_stop_bits: "one" | "one_point_five" | "two";
   axloader_flow_control: "none" | "rts_cts";
   power_management_kind: PowerManagementKind;
+  resource_id: string;
   power_on_cmd: string;
   power_off_cmd: string;
   relay_serial_key_kind: SerialPortKeyKind;
@@ -66,6 +67,7 @@ export function defaultFormState(): BoardEditorFormState {
     axloader_stop_bits: "one",
     axloader_flow_control: "none",
     power_management_kind: "custom",
+    resource_id: "",
     power_on_cmd: "",
     power_off_cmd: "",
     relay_serial_key_kind: "serial_number",
@@ -114,6 +116,7 @@ export function boardToFormState(board: BoardConfig): BoardEditorFormState {
 
   if (board.power_management.kind === "custom") {
     next.power_management_kind = "custom";
+    next.resource_id = board.power_management.resource_id ?? "";
     next.power_on_cmd = board.power_management.power_on_cmd;
     next.power_off_cmd = board.power_management.power_off_cmd;
   } else if (board.power_management.kind === "zhongsheng_relay") {
@@ -204,6 +207,7 @@ export function buildPowerManagementConfig(
   if (form.power_management_kind === "custom") {
     return {
       kind: "custom",
+      ...(form.resource_id.trim() ? { resource_id: form.resource_id.trim() } : {}),
       power_on_cmd: form.power_on_cmd.trim(),
       power_off_cmd: form.power_off_cmd.trim(),
     };

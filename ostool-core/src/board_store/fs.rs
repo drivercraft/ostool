@@ -231,6 +231,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "true".into(),
                 power_off_cmd: "true".into(),
             }),
@@ -380,6 +381,7 @@ mac_address = "02:00:00:00:00:42"
             tags: vec!["usb".into()],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),

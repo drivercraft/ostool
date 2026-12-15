@@ -779,6 +779,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: String::new(),
                 power_off_cmd: format!("printf 'off\\n' >> {}", output_path.display()),
             }),
@@ -811,6 +812,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: String::new(),
                 power_off_cmd: format!("printf 'off\\n' >> {}", output_path.display()),
             }),

@@ -146,8 +146,30 @@ impl CargoSelectorArgs {
     }
 }
 
+fn parse_resource_wait(value: &str) -> Result<std::time::Duration, String> {
+    let (number, scale) = if let Some(ms) = value.strip_suffix("ms") {
+        (ms, 1)
+    } else if let Some(minutes) = value.strip_suffix('m') {
+        (minutes, 60000)
+    } else {
+        (value.strip_suffix('s').unwrap_or(value), 1000)
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(scale))
+        .map(std::time::Duration::from_millis)
+        .ok_or_else(|| "expected an integer with ms, s or m".into())
+}
+
 #[derive(Args, Debug)]
 struct BoardRunArgs {
+    /// Allocate this exact board ID within the selected type.
+    #[arg(long, alias = "board-id")]
+    board: Option<String>,
+    /// Time to wait for resources (e.g. 500ms, 60s, 2m). Zero returns Busy immediately.
+    #[arg(long,default_value="60s",value_parser=parse_resource_wait)]
+    wait_timeout: std::time::Duration,
     /// Path to the build configuration file
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -309,18 +331,30 @@ async fn try_main() -> Result<()> {
                 )?;
                 let board_config =
                     load_board_config(&mut invocation, args.board_config.as_deref()).await?;
-                board::run_board(
+                build::prepare_with_config(
                     &mut invocation,
                     &loaded_build_config.config,
                     Some(loaded_build_config.path.as_path()),
-                    &board_config,
+                    false,
+                )
+                .await?;
+                let root = args
+                    .board_config
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(invocation.workspace_dir());
+                let request = board::BoardRunRequest::new(
+                    board_config.clone(),
                     board::RunBoardOptions {
                         board_type: args.board_type,
                         server: args.server.server,
                         port: args.server.port,
                     },
                 )
-                .await?;
+                .with_allocation(args.board, args.wait_timeout)
+                .with_session_files(root, &board_config.session_files)?;
+                board::run_prepared_board_with_request(&mut invocation, request).await?;
             }
             BoardSubCommands::Config => {
                 board::config()?;

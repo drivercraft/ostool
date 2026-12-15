@@ -221,7 +221,7 @@ impl BoardServerClient {
         &self,
         board_type: &str,
     ) -> Result<SessionCreatedResponse, BoardServerClientError> {
-        self.create_session_inner(board_type, None).await
+        self.create_session_waiting(board_type, None, None).await
     }
 
     pub async fn create_session_with_board_id(
@@ -237,18 +237,21 @@ impl BoardServerClient {
                 message: "board_id must not be empty when provided".to_string(),
             });
         }
-        self.create_session_inner(board_type, Some(board_id)).await
+        self.create_session_waiting(board_type, Some(board_id), None)
+            .await
     }
 
-    async fn create_session_inner(
+    pub async fn create_session_waiting(
         &self,
         board_type: &str,
         board_id: Option<&str>,
+        wait_timeout_ms: Option<u64>,
     ) -> Result<SessionCreatedResponse, BoardServerClientError> {
         let response = self
             .request(Method::POST, self.endpoint("/api/v1/sessions"))
             .await?
             .json(&CreateSessionRequestWithBoardId {
+                wait_timeout_ms,
                 board_type: board_type.to_string(),
                 board_id: board_id.map(ToOwned::to_owned),
                 required_tags: vec![],
