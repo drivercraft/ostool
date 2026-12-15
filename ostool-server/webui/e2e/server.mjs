@@ -30,6 +30,12 @@ enabled = true
 bind_addr = "127.0.0.1:2998"
 `,
 );
+// Pre-authorize only the harmless commands used by the unbound power test.
+await mkdir(join(root, "data"), { recursive: true });
+await writeFile(
+  join(root, "data", "power-presets.json"),
+  JSON.stringify([{ power_on_cmd: "true", power_off_cmd: "true" }]),
+);
 await mkdir(join(root, "boards"), { recursive: true });
 await writeFile(
   join(root, "boards", "legacy.toml"),
