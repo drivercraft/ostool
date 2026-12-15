@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/drivercraft/ostool/compare/ostool-server-v0.10.1...ostool-server-v0.11.0) - 2026-12-15
+
+### Other
+
+- *(ostool)* 统一硬件运行时、资源调度与 Local / Lab 服务（#228） ([#230](https://github.com/drivercraft/ostool/pull/230))
+
 ## [0.10.1](https://github.com/drivercraft/ostool/compare/ostool-server-v0.10.0...ostool-server-v0.10.1) - 2026-11-11
 
 ### Other
