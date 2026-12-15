@@ -17,6 +17,8 @@ use std::{
 use tokio::sync::{Notify, watch};
 
 pub const TOPICS: &[&str] = &[
+    "jobs",
+    "capabilities",
     "boards",
     "quarantined_boards",
     "runtimes",
@@ -152,6 +154,15 @@ impl AdminEvents {
     pub(crate) fn start(&self, state: AppState) {
         let events = self.clone();
         events.invalidate(TOPICS);
+        let updates = events.clone();
+        let mut jobs = state.jobs.subscribe();
+        tokio::spawn(async move {
+            while jobs.changed().await.is_ok() {
+                // Coalesce byte bursts without putting a slow subscriber on the IO path.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                updates.invalidate(&["jobs"]);
+            }
+        });
         tokio::spawn(async move {
             loop {
                 events.wake.notified().await;

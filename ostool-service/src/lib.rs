@@ -72,3 +72,5 @@ pub mod client;
 pub mod global_config;
 #[cfg(feature = "server")]
 pub mod http_io;
+#[cfg(feature = "server")]
+pub mod studio;

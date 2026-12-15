@@ -213,14 +213,27 @@ pub async fn connect(start: bool) -> anyhow::Result<Endpoint> {
     }
 }
 
-async fn authorize(State(endpoint): State<Endpoint>, request: Request, next: Next) -> Response {
-    if request.headers().contains_key(header::ORIGIN)
-        || request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            != Some(endpoint.authorization().as_str())
-    {
+async fn authorize(
+    State((endpoint, studio)): State<(Endpoint, crate::studio::Studio)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let origin = headers.get(header::ORIGIN);
+    let native = origin.is_none() && auth == endpoint.authorization();
+    let browser = origin.is_none_or(|o| o == endpoint.url().as_str())
+        && headers
+            .get(header::HOST)
+            .is_some_and(|h| h == format!("127.0.0.1:{}", endpoint.port).as_str())
+        && !request.uri().path().ends_with("/ws")
+        && !request.uri().path().starts_with("/api/v1/service")
+        && request.uri().path() != "/api/v1/studio"
+        && studio.permitted(auth);
+    if !native && !browser {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(request).await
@@ -271,7 +284,9 @@ pub async fn run() -> anyhow::Result<()> {
         version: VERSION,
         instance: endpoint.instance,
     };
+    let studio = crate::studio::Studio::default();
     let app = crate::build_router(state.clone())
+        .merge(studio.protected())
         .route("/api/v1/service", get(move || async move { Json(info) }))
         .route(
             "/api/v1/service/stop",
@@ -280,7 +295,11 @@ pub async fn run() -> anyhow::Result<()> {
                 StatusCode::ACCEPTED
             }),
         )
-        .layer(from_fn_with_state(endpoint.clone(), authorize));
+        .layer(from_fn_with_state(
+            (endpoint.clone(), studio.clone()),
+            authorize,
+        ))
+        .merge(studio.public());
     let temp = root.join(format!("{}.tmp", endpoint.instance));
     fs::write(&temp, serde_json::to_vec(&endpoint)?)?;
     fs::rename(temp, &metadata)?;

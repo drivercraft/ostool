@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { studioEvents } from "./studio";
 import type {
   AdminOverviewResponse,
   AdminServerConfigResponse,
@@ -25,6 +26,17 @@ export interface Runtime {
   last_release_error: string | null;
 }
 export interface Resources {
+  jobs: {
+    id: string;
+    session_id: string;
+    phase: string;
+    kind: string;
+    error: string | null;
+    cleanup_error: string | null;
+    bytes: number;
+    log_truncated: boolean;
+  }[];
+  capabilities: { mode: "local" | "lab"; jobs: boolean; lab_admin: boolean };
   quarantined_boards: {
     original_path: string;
     backup_path: string;
@@ -92,6 +104,7 @@ export class AdminStore {
   private data: Partial<Resources> = {};
   private listeners = new Set<() => void>();
   private source?: EventSource;
+  private stream?: AbortController;
   private epoch = "";
   private revision = 0;
   private connection: Connection = "connecting";
@@ -136,7 +149,20 @@ export class AdminStore {
     this.emit();
   };
   connect = () => {
-    if (this.source) return;
+    if (this.source || this.stream) return;
+    if (sessionStorage.getItem("ostool.studio")) {
+      const stream = (this.stream = new AbortController());
+      void studioEvents(
+        stream.signal,
+        (data) => this.apply(JSON.parse(data)),
+        () => {
+          if (stream.signal.aborted) return;
+          this.connection = "reconnecting";
+          this.emit();
+        },
+      );
+      return;
+    }
     this.source = new EventSource("/api/v1/admin/events");
     const receive = (event: MessageEvent) => {
       try {
@@ -159,6 +185,8 @@ export class AdminStore {
     };
   };
   disconnect = () => {
+    this.stream?.abort();
+    this.stream = undefined;
     this.source?.close();
     this.source = undefined;
   };

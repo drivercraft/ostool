@@ -45,6 +45,8 @@ enum ServiceCommand {
 
 #[derive(Subcommand, Debug)]
 enum SubCommands {
+    /// Open the optional per-user Web Studio.
+    Studio,
     /// Discover ports through the local service.
     Device {
         #[command(subcommand)]
@@ -448,6 +450,13 @@ async fn try_main() -> Result<()> {
                 .json::<serde_json::Value>()
                 .await?;
             println!("{}", serde_json::to_string_pretty(&ports)?);
+        }
+        SubCommands::Studio => {
+            let path = ostool_service::studio::launch().await?;
+            println!(
+                "Open this private file in your browser within 60 seconds: {}",
+                path.display()
+            );
         }
         SubCommands::Axloader { command } => ostool::axloader::execute(command).await?,
         SubCommands::Run { command } => match command {

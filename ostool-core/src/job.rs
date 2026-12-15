@@ -33,6 +33,7 @@ pub struct Snapshot {
 
 #[derive(Debug)]
 struct Record {
+    changes: watch::Sender<()>,
     snapshot: Snapshot,
     cancel: watch::Sender<bool>,
     log: VecDeque<u8>,
@@ -52,6 +53,7 @@ impl Job {
         if matches!(record.snapshot.phase, Phase::Running | Phase::Queued) {
             record.snapshot.phase = Phase::Canceling;
             record.cancel.send_replace(true);
+            record.changes.send_replace(());
         }
     }
     pub fn running(&self) -> bool {
@@ -60,6 +62,7 @@ impl Job {
             return false;
         }
         record.snapshot.phase = Phase::Running;
+        record.changes.send_replace(());
         true
     }
     pub fn output(&self, bytes: &[u8]) {
@@ -75,6 +78,7 @@ impl Job {
         record
             .log
             .extend(&bytes[bytes.len().saturating_sub(LIMIT)..]);
+        record.changes.send_replace(());
     }
     pub fn log(&self) -> Vec<u8> {
         self.0.lock().unwrap().log.iter().copied().collect()
@@ -94,6 +98,7 @@ impl Job {
         record.snapshot.exit_code = code;
         record.snapshot.error = error;
         record.snapshot.cleanup_error = cleanup_error;
+        record.changes.send_replace(());
     }
 }
 impl Record {
@@ -105,9 +110,17 @@ impl Record {
     }
 }
 
-#[derive(Default, Clone)]
-pub struct Jobs(Arc<Mutex<VecDeque<Job>>>);
+#[derive(Clone)]
+pub struct Jobs(Arc<Mutex<VecDeque<Job>>>, watch::Sender<()>);
+impl Default for Jobs {
+    fn default() -> Self {
+        Self(Default::default(), watch::channel(()).0)
+    }
+}
 impl Jobs {
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        self.1.subscribe()
+    }
     pub fn submit(&self, session_id: String, kind: &str) -> anyhow::Result<Job> {
         let mut jobs = self.0.lock().unwrap();
         if jobs.len() >= 128 {
@@ -118,6 +131,7 @@ impl Jobs {
             jobs.remove(index);
         }
         let job = Job(Arc::new(Mutex::new(Record {
+            changes: self.1.clone(),
             snapshot: Snapshot {
                 id: uuid::Uuid::new_v4().to_string(),
                 session_id,
@@ -133,6 +147,7 @@ impl Jobs {
             log: VecDeque::new(),
         })));
         jobs.push_back(job.clone());
+        self.1.send_replace(());
         Ok(job)
     }
     pub fn snapshots(&self) -> Vec<Snapshot> {

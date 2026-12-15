@@ -67,8 +67,15 @@ use crate::{
 
 const DTB_UPLOAD_MAX_MIB: u32 = 10;
 
+fn capabilities(state: &AppState) -> serde_json::Value {
+    serde_json::json!({"mode":if state.local{"local"}else{"lab"},"jobs":true,"host_qemu":state.local,"lab_admin":!state.local})
+}
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route(
+            "/api/v1/capabilities",
+            get(|State(state): State<AppState>| async move { axum::Json(capabilities(&state)) }),
+        )
         .merge(crate::jobs::routes())
         .route("/api/v1/console/ws", get(crate::serial::attachment::open))
         .merge(super::ota::routes())
@@ -2622,6 +2629,8 @@ pub(crate) async fn admin_topic(
 ) -> Result<serde_json::Value, ApiError> {
     let extractor = State(state.clone());
     let value = match topic {
+        "jobs" => serde_json::to_value(state.jobs.snapshots()),
+        "capabilities" => Ok(capabilities(state)),
         "quarantined_boards" => serde_json::to_value(state.board_store.quarantined().await?),
         "boards" => serde_json::to_value(list_boards(extractor).await?.0),
         "sessions" => serde_json::to_value(list_admin_sessions(extractor).await?.0.sessions),
