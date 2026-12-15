@@ -426,6 +426,7 @@ function Editor({ board }: { board?: BoardConfig }) {
                 )
               }
               options={[
+                { value: "manual", label: "手动上电" },
                 { value: "custom", label: "Custom 命令" },
                 { value: "zhongsheng_relay", label: "中盛继电器" },
                 { value: "qemu", label: "QEMU 虚拟设备" },
@@ -433,6 +434,7 @@ function Editor({ board }: { board?: BoardConfig }) {
             />
             {form.power_management_kind === "custom" && (
               <>
+                {text("resource_id", "电源资源 ID（共享同一通道时填写相同值）")}
                 {text("power_on_cmd", "上电命令")}
                 {text("power_off_cmd", "下电命令")}
               </>
@@ -472,18 +474,20 @@ function Editor({ board }: { board?: BoardConfig }) {
                 ]}
               />
             )}
-            <div className="actions">
-              <Button type="button" onClick={() => void sendPower("on")}>
-                上电
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => void sendPower("off")}
-              >
-                下电
-              </Button>
-            </div>
+            {form.power_management_kind !== "manual" && (
+              <div className="actions">
+                <Button type="button" onClick={() => void sendPower("on")}>
+                  上电
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => void sendPower("off")}
+                >
+                  下电
+                </Button>
+              </div>
+            )}
           </Section>
         </fieldset>
         <div className="power-feedback" aria-live="polite">

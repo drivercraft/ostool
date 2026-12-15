@@ -24,6 +24,7 @@ name = "cargo-osrun"
 path = "src/bin/cargo-osrun.rs"
 
 [dependencies]
+ostool-service = {workspace = true, features = ["client", "server"]}
 anyhow = { workspace = true, features = ["backtrace"] }
 async-trait = "0.1"
 byte-unit = "5.1"
@@ -36,7 +37,6 @@ fitimage = { version = "0.1", path = "../fitimage" }
 fdt-edit = "0.2.3"
 futures = "0.3"
 httpboot-protocol = { workspace = true }
-ostool-serial = { workspace = true }
 indicatif = "0.18"
 jkconfig = { version = "0.2", path = "../jkconfig", default-features = false }
 log = { workspace = true }
@@ -54,13 +54,10 @@ reqwest = { version = "0.13", default-features = false, features = [
 schemars = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-serialport = "4.6"
 tempfile = "3"
-tftpd = "0.5"
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = { workspace = true }
-uboot-shell = { version = "0.2", path = "../uboot-shell" }
 url = { workspace = true }
 
 lzma-rs = "0.3"
@@ -69,10 +66,7 @@ sha2 = "0.11"
 tar = "0.4"
 thiserror = { workspace = true }
 chrono = { version = "0.4.44", features = ["serde"] }
-fs4 = "1.1"
-keyring = "4.1"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
-tokio-serial = "5.4"
 
 [dev-dependencies]
 trybuild = "1"

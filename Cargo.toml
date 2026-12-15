@@ -2,6 +2,8 @@
 exclude = ["assets/*", "fit_test"]
 members = [
     "ostool",
+    "ostool-core",
+    "ostool-service",
     "uboot-shell",
     "jkconfig",
     "fitimage",
@@ -12,6 +14,8 @@ members = [
 resolver = "3"
 
 [workspace.dependencies]
+ostool-core = {version = "0.1", path = "./ostool-core", default-features = false}
+ostool-service = {version = "0.1", path = "./ostool-service"}
 crossterm = {version = "0.29", features = ["event-stream"]}
 ratatui = "0.30"
 
@@ -26,7 +30,7 @@ url = {version = "2", features = ["serde"]}
 
 httpboot-protocol = { version = "0.6", path = "./httpboot-protocol" }
 
-ostool-serial = { version = "0.2", path = "./ostool-serial" }
+ostool-serial = { version = "0.2", path = "./ostool-serial", default-features = false }
 
 # Error handling
 thiserror = "2"

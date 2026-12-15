@@ -1,0 +1,59 @@
+[package]
+name = "ostool-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/drivercraft/ostool"
+description = "Hardware resources, board configuration and artifact storage for ostool"
+
+[dependencies]
+sha2={version="0.10",optional=true}
+regex = {version="1", optional=true}
+toml = {workspace = true, optional = true}
+serde_json = {workspace = true, optional = true}
+uuid = {version = "1", features = ["v4"], optional = true}
+chrono = {version = "0.4.44", features = ["serde"]}
+serde.workspace = true
+anyhow.workspace = true
+httpboot-protocol = {workspace = true, optional = true}
+ostool-serial = {workspace = true, features=["native"], optional = true}
+schemars = {workspace = true, optional = true}
+log = {workspace = true, optional = true}
+tokio = {workspace = true, optional = true}
+thiserror = {workspace = true, optional = true}
+serialport = {version = "4.6", optional = true}
+tokio-serial = {version = "5.4", optional = true}
+nusb = {version = "0.2.3", optional = true}
+tokio-modbus = {version = "0.17.0", default-features = false, features = ["rtu"], optional = true}
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.30", features = ["signal", "process"], optional = true }
+
+[features]
+default = ["hardware"]
+jobs = ["dep:tokio", "dep:uuid"]
+hardware = [
+    "jobs",
+    "dep:sha2",
+    "dep:regex",
+    "dep:windows-sys",
+    "dep:httpboot-protocol",
+    "dep:log",
+    "dep:nix",
+    "dep:nusb",
+    "dep:ostool-serial",
+    "dep:schemars",
+    "dep:serde_json",
+    "dep:serialport",
+    "dep:thiserror",
+    "dep:tokio-modbus",
+    "dep:tokio-serial",
+    "dep:toml",
+]
+
+[dev-dependencies]
+tempfile = "3"
+tokio-modbus = {version = "0.17.0", default-features = false, features = ["rtu-server"]}
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = {version="0.61",features=["Win32_Foundation","Win32_Security","Win32_System_JobObjects","Win32_System_Threading"],optional=true}

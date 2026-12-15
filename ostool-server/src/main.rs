@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand};
@@ -86,16 +86,7 @@ async fn main() -> anyhow::Result<()> {
     {
         tftp_manager.reconcile().await?;
     }
-    let gc_state = state.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if let Err(err) = gc_state.cleanup_expired_sessions().await {
-                log::warn!("failed to cleanup expired sessions: {err:#}");
-            }
-        }
-    });
-
+    let gc = tokio::spawn(ostool_service::lifecycle::expire_sessions(state.clone()));
     #[cfg(target_os = "linux")]
     let _admin_monitors =
         ostool_server::admin_monitor::start(&state).context("failed to start admin OS monitors")?;
@@ -135,6 +126,8 @@ async fn main() -> anyhow::Result<()> {
         },
     };
     shutdown_tx.send_replace(true);
+    gc.abort();
+    state.shutdown().await;
     while let Some(completed) = servers.join_next().await {
         let result = completed
             .context("server listener task failed")
@@ -151,7 +144,7 @@ async fn main() -> anyhow::Result<()> {
         task.abort();
         let _ = task.await;
     }
-    state.virtual_boards.shutdown().await;
+
     serve_result
 }
 

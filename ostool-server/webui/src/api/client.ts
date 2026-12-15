@@ -1,3 +1,4 @@
+import { studioHeaders } from "./studio";
 import type {
   AdminBoardUpsertRequest,
   AdminOverviewResponse,
@@ -38,7 +39,7 @@ async function request<T>(
   path: string,
   options: RequestOptions = {},
 ): Promise<T> {
-  const headers = new Headers(options.headers);
+  const headers = studioHeaders(new Headers(options.headers));
   let body = options.body;
 
   if (options.bodyJson !== undefined) {
@@ -64,6 +65,19 @@ async function request<T>(
 }
 
 export const api = {
+  cancelJob(id: string) {
+    return request<void>(`/api/v1/jobs/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  },
+  async jobLog(id: string, signal: AbortSignal) {
+    const r = await fetch(`/api/v1/jobs/${encodeURIComponent(id)}/log`, {
+      signal,
+      headers: studioHeaders(),
+    });
+    if (!r.ok) throw new Error("无法读取日志");
+    return r.text();
+  },
   uploadLoaderImage(file: File, version?: string) {
     return request<LoaderImage>("/api/v1/admin/loader-images", {
       method: "POST",

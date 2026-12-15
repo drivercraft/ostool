@@ -33,13 +33,16 @@ At startup, incompatible board TOML files move into `quarantine/` under the boar
 
 ## 🏗️ Project Architecture
 
-ostool uses Rust workspace architecture, containing the following core modules:
+The CLI handles builds and terminal interaction. The service runs programs, controls devices and releases resources. Local and Lab share runtime code and keep separate sessions and job histories. Boards sharing a power channel must take turns, while independent boards can run concurrently. See the [runtime guide and architecture diagram (Chinese)](docs/runtime.md).
 
 ### Core Components
 
 | Component | Description | Primary Use |
 |-----------|-------------|-------------|
 | **ostool** | Main toolkit | CLI tools for building and running systems |
+| **ostool-core** | Hardware runtime components | Resource scheduling, job history, discovery, power control and artifact storage |
+| **ostool-service** | Shared service and client | Sessions, jobs, files, consoles and deployment policy |
+| **ostool-server** | Lab service | Hardware components, HTTP endpoints and admin UI |
 | **jkconfig** | Configuration editor | TUI configuration editing interface |
 | **fitimage** | FIT image builder | U-Boot compatible boot image generation |
 | **uboot-shell** | U-Boot communication | Serial communication and command execution |
@@ -62,10 +65,24 @@ ostool uses Rust workspace architecture, containing the following core modules:
 cargo install ostool
 
 # Or build from source
-git clone https://github.com/ZR233/ostool.git
+git clone https://github.com/drivercraft/ostool.git
 cd ostool
-cargo install --path .
+cargo install --locked --path ostool
 ```
+
+### Local and Lab services
+
+The first use of local hardware or QEMU starts a per-user service. Build-only commands need no service. The default installation skips the Web UI and requires neither Node, pnpm nor systemd. Existing HTTP(S) endpoints still select the configured lab. Connection failures are reported. To switch to Local, set `server = "local://service/"` in the global configuration below, remove the port override and disable remote OAuth. Local connections always use a private user credential. An explicit `--server local://service/` ignores inherited remote port and OAuth settings without changing saved configuration. Omit `--port` when using Local.
+
+```sh
+ostool service status
+ostool run qemu
+ostool job --server local://service/ list
+ostool job --server local://service/ log JOB_ID
+ostool service stop
+```
+
+Run `ostool device scan`, verify the device identity, then register the board with `ostool board setup board.toml`. Use `ostool board run --board ID --wait-timeout 60s` to wait for that board. Optional `ostool studio` uses the prebuilt admin UI. See [architecture, deployment and migration](docs/runtime.md).
 
 ### Basic Usage
 
@@ -418,7 +435,7 @@ baud_rate = "${env:BAUD_RATE:-115200}"
 
 ```toml
 [board]
-server = "http://localhost:2999"
+server = "local://service/"
 auth_mode = "disabled"
 ```
 
@@ -428,7 +445,7 @@ Use the TUI editor to update it:
 ostool board config
 ```
 
-`server` should be a complete URL including `http://` or `https://`; the optional `port` overrides the URL port. For legacy LAN configurations, a bare IPv4 or IPv6 address is interpreted as `http://`. The base release's persisted `server_ip` / `port` pair is also migrated to `server` / `port` when read; the next configuration save writes only the new format. Bare host names are not supported. Project-local `.board.toml` `server` / `port` fields still apply to `ostool board run`, with precedence lower than CLI flags and higher than the global config.
+A remote `server` should be a complete URL including `http://` or `https://`; the optional `port` overrides the URL port. For legacy LAN configurations, a bare IPv4 or IPv6 address is interpreted as `http://`. The base release's persisted `server_ip` / `port` pair is also migrated to `server` / `port` when read; the next configuration save writes only the new format. Bare host names are not supported. Project-local `.board.toml` `server` / `port` fields still apply to `ostool board run`, with precedence lower than CLI flags and higher than the global config.
 
 `ostool board connect -b <BOARD_TYPE>` allocates any available board of that type; pass `--board-id <BOARD_ID>` as well when you need to connect a specific board.
 
@@ -624,7 +641,7 @@ ostool --workdir /path/to/kernel run qemu
 sudo setcap cap_net_bind_service=+eip $(which ostool)
 ```
 
-When using a system TFTP root on Linux (`/srv/tftp` by default), ostool stages
+With a network interface and no `net.tftp_dir`, the service serves only the current FIT on that interface during transfer. When using an existing Linux TFTP root (e.g. `net.tftp_dir = "/srv/tftp"`), ostool stages
 FIT images under `/srv/tftp/ostool` and removes the staging directory with the
 regular user's permissions after each run. Configure a dedicated group for
 this directory:
@@ -740,7 +757,7 @@ We welcome community contributions! Please follow these steps:
 ### Development Environment Setup
 
 ```bash
-git clone https://github.com/ZR233/ostool.git
+git clone https://github.com/drivercraft/ostool.git
 cd ostool
 cargo build
 cargo test

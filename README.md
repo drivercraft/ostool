@@ -33,13 +33,16 @@ axloader 网络控制（唯一 v7 协议、串口自动绑定、反向 OTA）、
 
 ## 🏗️ 项目架构
 
-ostool 采用 Rust 工作空间架构，包含以下核心模块：
+CLI 负责编译和终端交互，服务负责运行程序、控制设备和回收资源。本机服务和实验室服务使用同一套运行时代码，各自维护会话与任务。两块板共用电源通道时需要排队，使用独立资源的板卡可以并行。详见[中文运行时指南与架构图](docs/runtime.md)。
 
 ### 核心组件
 
 | 组件 | 功能描述 | 主要用途 |
 |------|----------|----------|
 | **ostool** | 主要工具包 | CLI 工具，构建和运行系统 |
+| **ostool-core** | 硬件运行时组件 | 资源调度、任务记录、设备发现、电源控制与产物存储 |
+| **ostool-service** | 共享服务与客户端 | 会话、任务、文件、串口和部署策略 |
+| **ostool-server** | 实验室服务 | 装配硬件组件、HTTP 接口和管理后台 |
 | **jkconfig** | 配置编辑器 | TUI 配置编辑界面 |
 | **fitimage** | FIT 镜像构建 | U-Boot 兼容的启动镜像生成 |
 | **uboot-shell** | U-Boot 通信 | 串口通信和命令执行 |
@@ -62,10 +65,24 @@ ostool 采用 Rust 工作空间架构，包含以下核心模块：
 cargo install ostool
 
 # 或从源码构建
-git clone https://github.com/ZR233/ostool.git
+git clone https://github.com/drivercraft/ostool.git
 cd ostool
-cargo install --path .
+cargo install --locked --path ostool
 ```
+
+### 本机与实验室共用服务
+
+首次使用本机硬件或运行 QEMU 时，CLI 会自动启动当前用户的本机服务。只编译项目无需启动服务。默认安装不构建 Web UI，也不要求 Node、pnpm 或 systemd。已有 HTTP(S) 地址仍指向原实验室，连接失败会报错。需要切换到本机时，在下方全局配置中使用 `local://service/`，删除端口覆盖并关闭远端 OAuth。本机连接始终需要用户私有凭证。临时指定 `--server local://service/` 时，客户端会忽略低优先级配置里的远端端口和 OAuth 设置，不必修改原配置。请勿同时传入 `--port`。
+
+```sh
+ostool service status
+ostool run qemu
+ostool job --server local://service/ list
+ostool job --server local://service/ log JOB_ID
+ostool service stop
+```
+
+`ostool device scan` 列出本机设备。核对身份后用 `ostool board setup board.toml` 登记。用 `ostool board run --board ID --wait-timeout 60s` 等待指定板卡。可选的 `ostool studio` 使用预编译的管理界面。详见[架构、部署与迁移](docs/runtime.md)。
 
 ### 基本使用
 
@@ -393,7 +410,7 @@ baud_rate = "${env:BAUD_RATE:-115200}"
 
 ```toml
 [board]
-server = "http://localhost:2999"
+server = "local://service/"
 auth_mode = "disabled"
 ```
 
@@ -403,7 +420,7 @@ auth_mode = "disabled"
 ostool board config
 ```
 
-`server` 应使用包含 `http://` 或 `https://` 的完整 URL；可选的 `port` 会覆盖 URL 中的端口。为兼容旧的局域网配置，裸 IPv4 或 IPv6 地址会自动补为 `http://`。基线版本写出的 `server_ip` / `port` 也会在读取时迁移为 `server` / `port`，下一次保存配置时只写新格式；无 scheme 的主机名不支持。项目级 `.board.toml` 中的 `server` / `port` 仍可用于 `ostool board run`，其优先级低于命令行参数，高于全局配置。
+远端 `server` 应使用包含 `http://` 或 `https://` 的完整 URL；可选的 `port` 会覆盖 URL 中的端口。为兼容旧的局域网配置，裸 IPv4 或 IPv6 地址会自动补为 `http://`。基线版本写出的 `server_ip` / `port` 也会在读取时迁移为 `server` / `port`，下一次保存配置时只写新格式；无 scheme 的主机名不支持。项目级 `.board.toml` 中的 `server` / `port` 仍可用于 `ostool board run`，其优先级低于命令行参数，高于全局配置。
 
 `ostool board connect -b <BOARD_TYPE>` 会按类型分配任意空闲开发板；需要连接某一块具体开发板时，可以额外传入 `--board-id <BOARD_ID>`。
 
@@ -596,7 +613,7 @@ ostool --workdir /path/to/kernel run qemu
 sudo setcap cap_net_bind_service=+eip $(which ostool)
 ```
 
-在 Linux 上使用系统 TFTP 根目录（默认 `/srv/tftp`）时，ostool 会在
+配置了网络接口但未指定 `net.tftp_dir` 时，服务仅在传输期间通过该接口提供当前 FIT。使用已有 Linux TFTP 根目录（例如 `net.tftp_dir = "/srv/tftp"`）时，ostool 会在
 `/srv/tftp/ostool` 下暂存 FIT 镜像，并在任务结束后使用普通用户权限删除暂存目录。
 请为该目录配置专用用户组：
 
@@ -708,7 +725,7 @@ sudo ostool run uboot
 ### 开发环境设置
 
 ```bash
-git clone https://github.com/ZR233/ostool.git
+git clone https://github.com/drivercraft/ostool.git
 cd ostool
 cargo build
 cargo test

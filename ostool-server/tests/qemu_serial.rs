@@ -129,6 +129,7 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
         tags: vec![],
         serial: None,
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "true".into(),
             power_off_cmd: "true".into(),
         }),
@@ -140,7 +141,6 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
         disabled: false,
     };
     state.boards.write().await.insert(board.id.clone(), board);
-    state.sync_board_runtime_states().await;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let app = build_router(state.clone());

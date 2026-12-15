@@ -24,6 +24,7 @@ export const leaseLabels: Record<string, string> = {
   error: "释放失败",
 };
 export default function Boards() {
+  const lab = useResource("capabilities")?.lab_admin !== false;
   const boards = useList("boards"),
     loaders = useList("loaders"),
     runtimes = useResource("runtimes") ?? {},
@@ -98,12 +99,14 @@ export default function Boards() {
           <TabsTrigger value="boards">
             已配置 <span>{boards.length}</span>
           </TabsTrigger>
-          <TabsTrigger value="discovery">
-            发现设备{" "}
-            <span>
-              {loaders.filter((d) => !d.bound_board_id).length} 未绑定
-            </span>
-          </TabsTrigger>
+          {lab && (
+            <TabsTrigger value="discovery">
+              发现设备{" "}
+              <span>
+                {loaders.filter((d) => !d.bound_board_id).length} 未绑定
+              </span>
+            </TabsTrigger>
+          )}
           {virtual?.enabled && (
             <TabsTrigger value="virtual">
               虚拟设备 <span>{virtual.devices.length}</span>
