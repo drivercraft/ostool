@@ -1,0 +1,22 @@
+//! Hardware runtime components independent of transport and deployment.
+pub mod artifact;
+#[cfg(feature = "hardware")]
+pub mod board_pool;
+#[cfg(feature = "hardware")]
+pub mod board_store;
+#[cfg(feature = "hardware")]
+pub mod config;
+#[cfg(feature = "hardware")]
+pub mod discovery;
+#[cfg(feature = "hardware")]
+pub mod dtb_store;
+#[cfg(feature = "hardware")]
+pub mod loader;
+#[cfg(feature = "hardware")]
+pub mod power;
+#[cfg(feature = "hardware")]
+pub mod process;
+#[cfg(feature = "hardware")]
+pub mod resource;
+#[cfg(feature = "hardware")]
+pub mod session;

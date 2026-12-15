@@ -9,6 +9,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use ostool_core::resource::{ResourceId, power_resources};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,33 +38,15 @@ pub struct PowerResult {
 #[derive(Default)]
 struct Actions {
     records: BTreeMap<String, (PowerRequest, PowerResult)>,
-    busy: BTreeSet<String>,
+    busy: BTreeSet<ResourceId>,
 }
 #[derive(Clone, Default)]
 pub struct AdminPower(Arc<Mutex<Actions>>);
 
-// A stable key plus its resolved device path catches different stable aliases
-// referring to the same relay. Custom commands are identifiable only by config.
-fn keys(config: &PowerManagementConfig) -> BTreeSet<String> {
-    let mut result =
-        BTreeSet::from([serde_json::to_string(config).expect("power config serializes")]);
-    if let PowerManagementConfig::Custom(custom) = config {
-        for command in [&custom.power_on_cmd, &custom.power_off_cmd] {
-            if !command.trim().is_empty() {
-                result.insert(format!("command:{}", command.trim()));
-            }
-        }
-    }
-    if let PowerManagementConfig::ZhongshengRelay(relay) = config
-        && let Ok(serial) = crate::serial::discovery::resolve_serial_key(&relay.key)
-    {
-        result.insert(format!("relay:{}", serial.current_device_path));
-    }
-    result
-}
 impl AdminPower {
     pub fn is_busy(&self, config: &PowerManagementConfig) -> bool {
-        !self.0.lock().unwrap().busy.is_disjoint(&keys(config))
+        let resources = power_resources(config);
+        !self.0.lock().unwrap().busy.is_disjoint(&resources)
     }
     pub fn snapshots(&self) -> Vec<PowerResult> {
         self.0
@@ -142,11 +125,11 @@ pub async fn create(
             }
         }
     }
-    let resource_keys = keys(&request.power_management);
+    let resource_keys = power_resources(&request.power_management);
     let boards = state.boards.read().await;
     let runtimes = state.board_runtimes.read().await;
     for board in boards.values() {
-        if !resource_keys.is_disjoint(&keys(&board.power_management))
+        if !resource_keys.is_disjoint(&power_resources(&board.power_management))
             && runtimes
                 .get(&board.id)
                 .is_some_and(|r| r.lease_state != BoardLeaseState::Idle)

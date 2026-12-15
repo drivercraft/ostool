@@ -2842,6 +2842,11 @@ mod tests {
             let response = post_power(&app, json!({"request_id": action, "action":action, "power_management":board["power_management"]})).await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
         }
+        let different_command = post_power(&app, json!({
+            "request_id":"different", "action":"on",
+            "power_management":{"kind":"custom","power_on_cmd":"echo on","power_off_cmd":"echo off"}
+        })).await;
+        assert_eq!(different_command.status(), StatusCode::CONFLICT);
         assert_eq!(state.get_session(&session.id).await.unwrap().id, session.id);
     }
 

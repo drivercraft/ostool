@@ -1179,3 +1179,8 @@ Board REST 和 Management API 业务处理器产生的错误使用以下格式�
 `GET /api/v1/admin/power-actions/{id}`。快照、重放、错误恢复以及电源请求
 幂等语义见 [管理界面与事件协议](admin-ui.md)。现有 CLI/loader REST 和串口
 WebSocket 契约保持不变。
+
+管理端检查独立电源动作与板卡占用的冲突时，继电器按配置键和当前解析出的串口路径匹配，
+虚拟板按虚拟设备 ID 匹配。旧版 Custom 配置没有物理通道标识，因此独立 Custom 电源动作会与
+其他独立 Custom 动作及非空闲 Custom 板卡冲突，返回 HTTP 409。这项检查不改变两个普通板卡
+会话之间的分配规则。

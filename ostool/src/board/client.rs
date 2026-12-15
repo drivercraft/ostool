@@ -1,13 +1,12 @@
 use std::fmt;
 
 use anyhow::Context as _;
-use chrono::{DateTime, Utc};
 use httpboot_protocol::{
     DEVICE_PROTOCOL_VERSION_HEADER, KernelPublishResponse, LoaderStatusResponse,
     decode_device_operation_error, device_protocol_version_header_value,
 };
 use reqwest::{Method, StatusCode};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
 use crate::{
@@ -50,37 +49,7 @@ pub struct BoardLease {
     pub date_end: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct CreateSessionRequest {
-    pub board_type: String,
-    pub required_tags: Vec<String>,
-    pub client_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct CreateSessionRequestWithBoardId {
-    pub board_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub board_id: Option<String>,
-    pub required_tags: Vec<String>,
-    pub client_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SessionCreatedResponse {
-    pub session_id: String,
-    pub board_id: String,
-    pub lease_expires_at: DateTime<Utc>,
-    pub serial_available: bool,
-    pub boot_mode: String,
-    pub ws_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct HeartbeatResponse {
-    pub session_id: String,
-    pub lease_expires_at: DateTime<Utc>,
-}
+pub use ostool_service::api::*;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -170,46 +139,6 @@ pub struct SerialRuntimeStatus {
     pub boot_epoch: Option<String>,
     pub binding_id: Option<String>,
     pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SharedSessionFileResponse {
-    pub filename: String,
-    pub relative_path: String,
-    pub tftp_url: Option<Url>,
-    pub http_url: Option<Url>,
-    pub size: u64,
-    pub uploaded_at: DateTime<Utc>,
-}
-
-#[deprecated(note = "use SharedSessionFileResponse")]
-pub type FileResponse = SharedSessionFileResponse;
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct HttpBootFileResponse {
-    pub filename: String,
-    pub relative_path: String,
-    pub http_url: Url,
-    pub size: u64,
-    pub uploaded_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct TftpSessionResponse {
-    pub available: bool,
-    pub provider: String,
-    pub server_ip: Option<String>,
-    pub netmask: Option<String>,
-    pub writable: bool,
-    pub files: Vec<SharedSessionFileResponse>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SessionDtbResponse {
-    pub dtb_name: Option<String>,
-    pub relative_path: Option<String>,
-    pub session_file_path: Option<String>,
-    pub tftp_url: Option<Url>,
 }
 
 #[derive(Debug, Clone)]

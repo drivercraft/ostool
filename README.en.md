@@ -40,6 +40,9 @@ ostool uses Rust workspace architecture, containing the following core modules:
 | Component | Description | Primary Use |
 |-----------|-------------|-------------|
 | **ostool** | Main toolkit | CLI tools for building and running systems |
+| **ostool-core** | Hardware runtime components | Board configuration, discovery, power control and artifact storage |
+| **ostool-service** | Shared service contracts | Session and file API types, deployment policy |
+| **ostool-server** | Lab service | Hardware components, HTTP endpoints and admin UI |
 | **jkconfig** | Configuration editor | TUI configuration editing interface |
 | **fitimage** | FIT image builder | U-Boot compatible boot image generation |
 | **uboot-shell** | U-Boot communication | Serial communication and command execution |

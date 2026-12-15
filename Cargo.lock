@@ -2784,6 +2784,7 @@ dependencies = [
  "network-interface",
  "object",
  "ostool-serial",
+ "ostool-service",
  "ratatui",
  "regex",
  "reqwest",
@@ -2805,6 +2806,30 @@ dependencies = [
  "trybuild",
  "uboot-shell",
  "url",
+]
+
+[[package]]
+name = "ostool-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "httpboot-protocol",
+ "log",
+ "nix 0.30.1",
+ "nusb",
+ "ostool-serial",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serialport",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-modbus",
+ "tokio-serial",
+ "toml",
+ "uuid",
 ]
 
 [[package]]
@@ -2844,8 +2869,9 @@ dependencies = [
  "network-interface",
  "nix 0.30.1",
  "notify",
- "nusb",
+ "ostool-core",
  "ostool-serial",
+ "ostool-service",
  "reqwest",
  "rust-embed",
  "schemars",
@@ -2866,6 +2892,17 @@ dependencies = [
  "url",
  "uuid",
  "zbus",
+]
+
+[[package]]
+name = "ostool-service"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ostool-core",
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

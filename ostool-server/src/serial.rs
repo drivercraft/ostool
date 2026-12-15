@@ -1,4 +1,4 @@
-pub mod discovery;
+pub use ostool_core::discovery;
 pub mod network;
 mod transport;
 pub mod ws;

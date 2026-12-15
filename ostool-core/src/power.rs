@@ -11,8 +11,8 @@ use tokio_serial::{DataBits, Parity, SerialPortBuilderExt, StopBits};
 
 use crate::{
     config::{BoardConfig, CustomPowerManagement, PowerManagementConfig, SerialPortKeyKind},
+    discovery::resolve_serial_key,
     process::run_shell_command,
-    serial::discovery::resolve_serial_key,
 };
 
 const ZHONGSHENG_RELAY_BAUD_RATE: u32 = 38_400;
@@ -145,7 +145,7 @@ where
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::{future, time::Duration};
 

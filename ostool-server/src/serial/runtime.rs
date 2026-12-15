@@ -7,7 +7,7 @@ use crate::{
 use anyhow::Context;
 use httpboot_protocol::{LoaderDeviceStatus, SerialBinding, SerialBindingMode, SerialParameters};
 use ostool_serial::{BindRequest, SerialLease};
-use serde::{Deserialize, Serialize};
+
 use std::{
     future::{Future, pending},
     pin::Pin,
@@ -22,28 +22,7 @@ use tokio::{
 
 const SERIAL_BIND_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SerialRuntimeStatus {
-    pub phase: SerialRuntimePhase,
-    pub port: Option<String>,
-    pub parameters: Option<SerialParameters>,
-    pub boot_epoch: Option<String>,
-    pub binding_id: Option<String>,
-    pub error: Option<String>,
-    pub warning: Option<String>,
-}
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SerialRuntimePhase {
-    #[default]
-    WaitingDevice,
-    Verifying,
-    Discovering,
-    Bound,
-    Recovering,
-    Failed,
-    Closed,
-}
+pub use ostool_core::session::{SerialRuntimePhase, SerialRuntimeStatus};
 enum Command {
     Bind(
         Box<LoaderDeviceStatus>,

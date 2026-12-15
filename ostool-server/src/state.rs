@@ -7,8 +7,8 @@ use std::{
 };
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::Utc;
+use ostool_service::policy::{PowerPolicy, SessionPolicy};
 use tokio::sync::{Mutex, RwLock, mpsc};
 
 use crate::{
@@ -37,49 +37,9 @@ const RELEASE_RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(5);
 const RELEASE_RECOVERY_RETRY_DELAY: Duration = Duration::from_millis(100);
 const ZHONGSHENG_RELEASE_SETTLE_DELAY: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BoardLeaseState {
-    Idle,
-    Using,
-    Releasing,
-    Error,
-}
-
-#[derive(Debug, Clone)]
-pub struct BoardRuntimeState {
-    pub lease_state: BoardLeaseState,
-    pub active_session_id: Option<String>,
-    pub last_release_error: Option<String>,
-    pub updated_at: DateTime<Utc>,
-}
-
-impl Default for BoardRuntimeState {
-    fn default() -> Self {
-        Self {
-            lease_state: BoardLeaseState::Idle,
-            active_session_id: None,
-            last_release_error: None,
-            updated_at: Utc::now(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct BoardRuntimeStatusSnapshot {
-    pub lease_state: BoardLeaseState,
-    pub active_session_id: Option<String>,
-    pub last_release_error: Option<String>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-pub struct BoardPowerStatusSnapshot {
-    pub available: bool,
-    pub powered: Option<bool>,
-    pub last_action: Option<PowerAction>,
-    pub updated_at: Option<DateTime<Utc>>,
-}
+pub use ostool_core::resource::{
+    BoardLeaseState, BoardPowerStatusSnapshot, BoardRuntimeState, BoardRuntimeStatusSnapshot,
+};
 
 #[derive(Debug, Clone)]
 struct ReleaseJob {
@@ -98,6 +58,7 @@ fn release_settle_delay(board: &BoardConfig) -> Option<Duration> {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) policy: SessionPolicy,
     pub serial_manager: ostool_serial::SerialManager,
     pub admin_events: crate::admin_events::AdminEvents,
     pub admin_power: crate::admin_power::AdminPower,
@@ -121,6 +82,19 @@ pub async fn build_app_state(
     config: ServerConfig,
     tftp_manager: Arc<dyn TftpManager>,
 ) -> anyhow::Result<AppState> {
+    build_with_policy(config_path, config, tftp_manager, SessionPolicy::LAB).await
+}
+
+async fn build_with_policy(
+    config_path: PathBuf,
+    config: ServerConfig,
+    tftp_manager: Arc<dyn TftpManager>,
+    policy: SessionPolicy,
+) -> anyhow::Result<AppState> {
+    anyhow::ensure!(
+        policy.heartbeat_ttl > chrono::Duration::zero(),
+        "heartbeat TTL must be positive"
+    );
     let board_store = Arc::new(FileBoardStore::new(config.board_dir.clone()));
     board_store.ensure_dir().await?;
     let dtb_store = Arc::new(DtbStore::new(config.dtb_dir.clone()));
@@ -155,6 +129,7 @@ pub async fn build_app_state(
             virtual_boards: virtual_boards.clone(),
         }));
     let state = AppState {
+        policy,
         serial_manager,
         admin_events: admin_events.clone(),
         admin_power: crate::admin_power::AdminPower::default(),
@@ -163,7 +138,7 @@ pub async fn build_app_state(
         boards: Arc::new(RwLock::new(boards)),
         board_runtimes: Arc::new(RwLock::new(board_runtimes)),
         sessions: Arc::new(RwLock::new(BTreeMap::new())),
-        loader_registry: LoaderRegistry::with_events(admin_events),
+        loader_registry: LoaderRegistry::on_change(move || admin_events.invalidate(&["loaders"])),
         ota,
         virtual_boards,
         board_inventory_gate: Arc::new(Mutex::new(())),
@@ -395,13 +370,7 @@ impl AppState {
     }
 
     pub async fn board_runtime_status(&self, board_id: &str) -> Option<BoardRuntimeStatusSnapshot> {
-        let runtime = self.board_runtimes.read().await.get(board_id).cloned()?;
-        Some(BoardRuntimeStatusSnapshot {
-            lease_state: runtime.lease_state,
-            active_session_id: runtime.active_session_id,
-            last_release_error: runtime.last_release_error,
-            updated_at: runtime.updated_at,
-        })
+        self.board_runtimes.read().await.get(board_id).cloned()
     }
 
     pub async fn refresh_serial_exclusions(&self) -> anyhow::Result<()> {
@@ -500,6 +469,9 @@ impl AppState {
     }
 
     pub async fn power_off_all_boards_on_startup(&self) -> Vec<(String, String)> {
+        if self.policy.startup == PowerPolicy::Preserve {
+            return Vec::new();
+        }
         let boards = self
             .boards
             .read()
@@ -679,7 +651,7 @@ impl AppState {
         );
 
         let mut session_tasks_stopped = false;
-        let mut board_powered_off = false;
+        let mut power_complete = self.policy.release == PowerPolicy::Preserve;
         let mut release_settled = false;
         let mut tftp_cleaned = false;
 
@@ -696,7 +668,7 @@ impl AppState {
                 }
             }
 
-            if !board_powered_off {
+            if !power_complete {
                 match retry_release_step(RELEASE_RETRY_ATTEMPTS, RELEASE_RETRY_DELAY, || {
                     let state = self.clone();
                     let board = board.clone();
@@ -710,13 +682,15 @@ impl AppState {
                 })
                 .await
                 {
-                    Ok(()) => board_powered_off = true,
+                    Ok(()) => power_complete = true,
                     Err(err) => errors.push(format!("power-off failed: {err}")),
                 }
             }
 
-            if !release_settled && session_tasks_stopped && board_powered_off {
-                if let Some(delay) = release_settle_delay(&board) {
+            if !release_settled && session_tasks_stopped && power_complete {
+                if self.policy.release == PowerPolicy::PowerOff
+                    && let Some(delay) = release_settle_delay(&board)
+                {
                     tokio::time::sleep(delay).await;
                 }
                 release_settled = true;
@@ -745,7 +719,7 @@ impl AppState {
 
             if errors.is_empty()
                 && session_tasks_stopped
-                && board_powered_off
+                && power_complete
                 && release_settled
                 && tftp_cleaned
             {
@@ -1058,6 +1032,10 @@ mod tests {
     }
 
     async fn test_state(root: &Path) -> super::AppState {
+        test_state_with_policy(root, super::SessionPolicy::LAB).await
+    }
+
+    async fn test_state_with_policy(root: &Path, policy: super::SessionPolicy) -> super::AppState {
         let config_path = root.join(".ostool-server.toml");
         let config = ServerConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -1070,7 +1048,45 @@ mod tests {
             ..ServerConfig::default()
         };
         let manager: Arc<dyn TftpManager> = build_tftp_manager(&config.tftp);
-        build_app_state(config_path, config, manager).await.unwrap()
+        super::build_with_policy(config_path, config, manager, policy)
+            .await
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_policy_preserves_power_through_startup_and_release() {
+        let temp = tempdir().unwrap();
+        let ttl = chrono::Duration::minutes(3);
+        let state = test_state_with_policy(temp.path(), super::SessionPolicy::local(ttl)).await;
+        let marker = temp.path().join("powered-off");
+        let mut board = sample_board("local");
+        board.power_management = PowerManagementConfig::Custom(CustomPowerManagement {
+            power_on_cmd: String::new(),
+            power_off_cmd: format!("touch '{}'", marker.display()),
+        });
+        state.boards.write().await.insert(board.id.clone(), board);
+        state.sync_board_runtime_states().await;
+        assert!(state.power_off_all_boards_on_startup().await.is_empty());
+        let session = state.create_session("demo", &[], None).await.unwrap();
+        assert_eq!(session.expires_at - session.created_at, ttl);
+        let renewed = state
+            .session_state(&session.id)
+            .await
+            .unwrap()
+            .heartbeat()
+            .await;
+        assert_eq!(renewed.expires_at - renewed.last_heartbeat_at, ttl);
+        state.remove_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(
+            state
+                .board_runtime_status("local")
+                .await
+                .unwrap()
+                .lease_state,
+            BoardLeaseState::Idle
+        );
+        assert!(!marker.exists());
     }
 
     #[tokio::test]

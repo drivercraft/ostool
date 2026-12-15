@@ -24,6 +24,7 @@ name = "cargo-osrun"
 path = "src/bin/cargo-osrun.rs"
 
 [dependencies]
+ostool-service.workspace = true
 anyhow = { workspace = true, features = ["backtrace"] }
 async-trait = "0.1"
 byte-unit = "5.1"

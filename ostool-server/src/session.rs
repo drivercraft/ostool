@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, RwLock, mpsc, watch};
 
 use crate::{config::BoardConfig, state::AppState};
 
-pub const SESSION_TTL: Duration = Duration::seconds(10);
+pub const SESSION_TTL: Duration = ostool_service::policy::SessionPolicy::LAB.heartbeat_ttl;
 
 const SESSION_STATE_ACTIVE: u8 = 0;
 const SESSION_STATE_RELEASING: u8 = 1;
@@ -42,15 +42,7 @@ impl SessionLifecycleState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionStopReason {
-    ApiDelete,
-    SerialClosed,
-    BootFailed,
-    Expired,
-    Dropped,
-}
-
+pub use ostool_core::session::SessionStopReason;
 #[derive(Debug)]
 enum SessionCommand {
     Stop(SessionStopReason),
@@ -78,6 +70,10 @@ impl Session {
     }
 
     pub fn new_with_id(id: String, board_id: String, client_name: Option<String>) -> Self {
+        Self::with_ttl(id, board_id, client_name, SESSION_TTL)
+    }
+
+    fn with_ttl(id: String, board_id: String, client_name: Option<String>, ttl: Duration) -> Self {
         let now = Utc::now();
         Self {
             id,
@@ -85,7 +81,7 @@ impl Session {
             client_name,
             created_at: now,
             last_heartbeat_at: now,
-            expires_at: now + SESSION_TTL,
+            expires_at: now + ttl,
             serial_connected: false,
             serial_runtime: Default::default(),
             state: SessionLifecycleState::Active,
@@ -93,9 +89,13 @@ impl Session {
     }
 
     pub fn touch(&mut self) {
+        self.renew(SESSION_TTL);
+    }
+
+    fn renew(&mut self, ttl: Duration) {
         let now = Utc::now();
         self.last_heartbeat_at = now;
-        self.expires_at = now + SESSION_TTL;
+        self.expires_at = now + ttl;
     }
 }
 
@@ -104,6 +104,7 @@ pub struct SessionState {
     pub serial_runtime: Arc<crate::serial::runtime::SessionSerialRuntime>,
     boot_generation: watch::Sender<u64>,
     info: RwLock<Session>,
+    heartbeat_ttl: Duration,
     board: BoardConfig,
     shutdown_tx: watch::Sender<bool>,
     lifecycle_state: AtomicU8,
@@ -129,25 +130,17 @@ pub(crate) struct HandoffObservation {
     boot_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionBootCommand {
-    pub boot_id: String,
-    pub kernel_path: String,
-    pub kernel_size: u64,
-    pub kernel_sha256: String,
-    pub initramfs: Option<httpboot_protocol::BootFile>,
-    pub cmdline: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoaderStatusUpdateError {
-    NoBootCommand,
-    StaleBoot,
-}
+pub use ostool_core::session::{LoaderStatusUpdateError, SessionBootCommand};
 
 impl SessionState {
     pub fn new(board: BoardConfig, client_name: Option<String>) -> Arc<Self> {
-        Self::new_inner(uuid::Uuid::new_v4().to_string(), board, client_name, None)
+        Self::new_inner(
+            uuid::Uuid::new_v4().to_string(),
+            board,
+            client_name,
+            SESSION_TTL,
+            None,
+        )
     }
 
     pub fn new_with_actor(
@@ -157,7 +150,13 @@ impl SessionState {
         app_state: AppState,
     ) -> Arc<Self> {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
-        let session = Self::new_inner(session_id, board, client_name, Some(command_tx));
+        let session = Self::new_inner(
+            session_id,
+            board,
+            client_name,
+            app_state.policy.heartbeat_ttl,
+            Some(command_tx),
+        );
         tokio::spawn(run_session_actor(app_state, session.clone(), command_rx));
         session
     }
@@ -166,16 +165,19 @@ impl SessionState {
         session_id: String,
         board: BoardConfig,
         client_name: Option<String>,
+        ttl: Duration,
         command_tx: Option<mpsc::UnboundedSender<SessionCommand>>,
     ) -> Arc<Self> {
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         Arc::new(Self {
             serial_runtime: Arc::default(),
             boot_generation: watch::channel(0).0,
-            info: RwLock::new(Session::new_with_id(
+            heartbeat_ttl: ttl,
+            info: RwLock::new(Session::with_ttl(
                 session_id,
                 board.id.clone(),
                 client_name,
+                ttl,
             )),
             board,
             shutdown_tx,
@@ -216,7 +218,7 @@ impl SessionState {
 
     pub async fn heartbeat(&self) -> Session {
         let mut info = self.info.write().await;
-        info.touch();
+        info.renew(self.heartbeat_ttl);
         info.serial_connected = self.serial_connected.load(Ordering::Acquire);
         info.state = self.lifecycle_state();
         info.serial_runtime = self.serial_runtime.snapshot();
