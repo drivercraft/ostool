@@ -106,6 +106,8 @@ pub struct SessionState {
     boot_generation: watch::Sender<u64>,
     info: RwLock<Session>,
     heartbeat_ttl: Duration,
+    deadline: std::sync::Mutex<tokio::time::Instant>,
+    retained: AtomicBool,
     board: BoardConfig,
     shutdown_tx: watch::Sender<bool>,
     lifecycle_state: AtomicU8,
@@ -175,6 +177,10 @@ impl SessionState {
             serial_runtime: Arc::default(),
             boot_generation: watch::channel(0).0,
             heartbeat_ttl: ttl,
+            deadline: std::sync::Mutex::new(
+                tokio::time::Instant::now() + ttl.to_std().expect("positive TTL"),
+            ),
+            retained: AtomicBool::new(false),
             info: RwLock::new(Session::with_ttl(
                 session_id,
                 board.id.clone(),
@@ -240,13 +246,38 @@ impl SessionState {
 
     pub async fn heartbeat(&self) -> Session {
         let mut info = self.info.write().await;
-        info.renew(self.heartbeat_ttl);
+        let ttl = if self.is_retained() {
+            Duration::hours(1)
+        } else {
+            self.heartbeat_ttl
+        };
+        info.renew(ttl);
+        *self.deadline.lock().unwrap() =
+            tokio::time::Instant::now() + ttl.to_std().expect("positive TTL");
         info.serial_connected = self.serial_connected.load(Ordering::Acquire);
         info.state = self.lifecycle_state();
         info.serial_runtime = self.serial_runtime.snapshot();
         info.clone()
     }
 
+    pub(crate) fn is_retained(&self) -> bool {
+        self.retained.load(Ordering::Acquire)
+    }
+    pub(crate) async fn retain(&self) -> Session {
+        self.retained.store(true, Ordering::Release);
+        self.heartbeat().await
+    }
+    pub(crate) fn expire_if_due(&self) -> bool {
+        let deadline = self.deadline.lock().unwrap();
+        if self.is_stop_requested()
+            || self.is_releasing()
+            || tokio::time::Instant::now() < *deadline
+        {
+            return false;
+        }
+        self.request_stop(SessionStopReason::Expired);
+        true
+    }
     pub fn begin_release(&self) -> bool {
         self.lifecycle_state
             .compare_exchange(

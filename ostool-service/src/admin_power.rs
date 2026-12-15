@@ -101,6 +101,9 @@ pub async fn create(
         }
     }
     match &request.power_management {
+        PowerManagementConfig::Manual => {
+            return Err(ApiError::bad_request("manual power requires an operator"));
+        }
         PowerManagementConfig::Custom(config) => {
             let command = match request.action {
                 Action::On => &config.power_on_cmd,

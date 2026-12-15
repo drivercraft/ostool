@@ -8,8 +8,7 @@ use axum::extract::ws::{Message, WebSocket};
 use httpboot_protocol::{
     DEVICE_PROTOCOL_VERSION, DEVICE_PROTOCOL_VERSION_HEADER, DeviceBootImage, DeviceBootJob,
     DeviceBootStatus, DeviceOperationError, LoaderDeviceStatus, SerialBinding, SerialBindingMode,
-    SerialParameters, decode_device_operation_error, device_protocol_version_header_value,
-    validate_device_protocol_version,
+    SerialParameters, device_protocol_version_header_value, validate_device_protocol_version,
 };
 use ostool_core::{
     job::{Job, Phase},
@@ -26,7 +25,9 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-use crate::http_io::{MAX_ERROR_BODY_BYTES, read_limited_body};
+use crate::axloader_client::{
+    AxloaderClient, decode_device_failure, get_device_status, read_bounded_body,
+};
 
 const CLI_BIND_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -53,9 +54,7 @@ pub async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Opt
             device.trim_end_matches('/').to_string()
         }
     };
-    let client = Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()?;
+    let client = AxloaderClient::http()?;
     let mut observed = fetch_status(&client, &device).await?;
     ensure_v7(&observed)?;
     let session = uuid::Uuid::new_v4().to_string();
@@ -255,17 +254,17 @@ async fn execute(
             files.push(("initramfs", bytes));
         }
         for (kind, bytes) in files {
-            let response = client
-                .put(format!("{base}/{}/{kind}", job.boot_id))
-                .header(
-                    DEVICE_PROTOCOL_VERSION_HEADER,
-                    device_protocol_version_header_value(),
-                )
-                .header("X-Boot-Epoch", &observed.boot_epoch)
-                .header("X-Image-Sha256", image(bytes).sha256)
-                .body(bytes.to_vec())
-                .send()
-                .await?;
+            let response = AxloaderClient::upload(
+                client,
+                &base,
+                &observed.boot_epoch,
+                &job.boot_id,
+                kind,
+                &image(bytes).sha256,
+                bytes.to_vec(),
+            )
+            .send()
+            .await?;
             ensure_device_success(response)
                 .await
                 .with_context(|| format!("failed to upload {kind}"))?;
@@ -336,13 +335,7 @@ async fn execute(
 }
 
 async fn fetch_status(client: &Client, device: &str) -> anyhow::Result<LoaderDeviceStatus> {
-    let response = client
-        .get(format!("{device}/api/v1/status"))
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await?;
-    let response = ensure_device_success(response).await?;
-    Ok(response.json().await?)
+    get_device_status(client, device, Duration::from_secs(5)).await
 }
 
 fn ensure_v7(status: &LoaderDeviceStatus) -> anyhow::Result<()> {
@@ -366,21 +359,17 @@ async fn create_boot_job(
     epoch: &str,
     job: &DeviceBootJob,
 ) -> anyhow::Result<()> {
-    let response = client
-        .post(base)
-        .header(
-            DEVICE_PROTOCOL_VERSION_HEADER,
-            device_protocol_version_header_value(),
-        )
-        .header("X-Boot-Epoch", epoch)
-        .json(job)
+    let response = AxloaderClient::create(client, base, epoch, job)
         .send()
         .await
         .map_err(|error| anyhow!("boot job create result unconfirmed: {error}"))?;
     let response = ensure_device_success(response).await?;
-    let status: DeviceBootStatus = response
-        .json()
-        .await
+    let body = read_bounded_body(response).await?;
+    anyhow::ensure!(
+        !body.truncated,
+        "invalid_device_response: truncated boot job status"
+    );
+    let status: DeviceBootStatus = serde_json::from_slice(&body.bytes)
         .context("invalid_device_response: failed to decode boot job status")?;
     validate_created_status(&status, &job.boot_id)
 }
@@ -775,14 +764,8 @@ async fn grant(
     epoch: &str,
     binding: &SerialBinding,
 ) -> anyhow::Result<()> {
-    let response = client
-        .post(format!("{device}/api/v1/serial/continue"))
-        .header(
-            DEVICE_PROTOCOL_VERSION_HEADER,
-            device_protocol_version_header_value(),
-        )
-        .header("X-Boot-Epoch", epoch)
-        .json(binding)
+    let response = AxloaderClient(client, device)
+        .grant(epoch, binding)
         .send()
         .await?;
     ensure_device_success(response).await?;
@@ -847,14 +830,8 @@ async fn perform_start(
     boot_id: &str,
     binding_id: &str,
 ) -> StartAttempt {
-    let response = client
-        .post(format!("{device}/api/v1/boot/jobs/{boot_id}/start"))
-        .header(
-            DEVICE_PROTOCOL_VERSION_HEADER,
-            device_protocol_version_header_value(),
-        )
-        .header("X-Boot-Epoch", epoch)
-        .header("X-Serial-Binding", binding_id)
+    let response = AxloaderClient(client, device)
+        .start(epoch, boot_id, binding_id)
         .send()
         .await;
     let response = match response {
@@ -862,7 +839,10 @@ async fn perform_start(
         Err(error) => return StartAttempt::Uncertain(error.to_string()),
     };
     if response.status().is_success() {
-        return match response.bytes().await {
+        return match read_bounded_body(response).await {
+            Ok(body) if body.truncated => {
+                StartAttempt::Uncertain("truncated start response".into())
+            }
             Ok(_) => StartAttempt::Accepted,
             Err(error) => StartAttempt::Uncertain(error.to_string()),
         };
@@ -936,24 +916,7 @@ async fn ensure_device_success(response: Response) -> anyhow::Result<Response> {
 }
 
 async fn device_response_error(response: Response) -> anyhow::Error {
-    let status = response.status();
-    let body = match read_limited_body(response, MAX_ERROR_BODY_BYTES).await {
-        Ok(body) => body,
-        Err(error) => {
-            return anyhow!("invalid_device_response (HTTP {status}): {error}");
-        }
-    };
-    match decode_device_operation_error(&body) {
-        Ok(error) => anyhow!(
-            "device request failed (HTTP {status}, {}): {}",
-            error.code,
-            error.message
-        ),
-        Err(_) => anyhow!(
-            "invalid_device_response (HTTP {status}): {}",
-            String::from_utf8_lossy(&body).trim()
-        ),
-    }
+    anyhow!(decode_device_failure(response).await.to_string())
 }
 
 fn device_operation_failure(error: &DeviceOperationError) -> anyhow::Error {

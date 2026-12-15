@@ -6,7 +6,7 @@ import type {
   SerialPortKeyKind,
   UbootNetworkMode,
 } from "@/types/api";
-type PowerManagementKind = "custom" | "zhongsheng_relay" | "qemu";
+type PowerManagementKind = "manual" | "custom" | "zhongsheng_relay" | "qemu";
 type BootKind = "uboot" | "pxe" | "httpboot";
 
 export interface BoardEditorFormState {
@@ -123,6 +123,8 @@ export function boardToFormState(board: BoardConfig): BoardEditorFormState {
     next.power_management_kind = "zhongsheng_relay";
     next.relay_serial_key_kind = board.power_management.key.kind;
     next.relay_serial_key_value = board.power_management.key.value;
+  } else if (board.power_management.kind === "manual") {
+    next.power_management_kind = "manual";
   } else {
     next.power_management_kind = "qemu";
     next.virtual_device_id = board.power_management.virtual_device_id;
@@ -204,10 +206,13 @@ function buildBootConfig(form: BoardEditorFormState): BootConfig {
 export function buildPowerManagementConfig(
   form: BoardEditorFormState,
 ): PowerManagementConfig {
+  if (form.power_management_kind === "manual") return { kind: "manual" };
   if (form.power_management_kind === "custom") {
     return {
       kind: "custom",
-      ...(form.resource_id.trim() ? { resource_id: form.resource_id.trim() } : {}),
+      ...(form.resource_id.trim()
+        ? { resource_id: form.resource_id.trim() }
+        : {}),
       power_on_cmd: form.power_on_cmd.trim(),
       power_off_cmd: form.power_off_cmd.trim(),
     };

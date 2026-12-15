@@ -25,6 +25,7 @@ pub(super) async fn run<R, W, S, I, E, F, H>(
     ws_sender: &mut S,
     ws_receiver: &mut I,
     ready: watch::Receiver<bool>,
+    job: Option<&ostool_core::job::Job>,
     heartbeat: F,
 ) -> anyhow::Result<()>
 where
@@ -53,6 +54,9 @@ where
             };
             if size == 0 {
                 break Ok(());
+            }
+            if let Some(job) = job {
+                job.output(&buffer[..size]);
             }
             if output_tx.try_send(buffer[..size].to_vec()).is_err() {
                 return Err(anyhow::anyhow!(
@@ -236,6 +240,7 @@ mod tests {
                 &mut sink,
                 &mut stream::pending::<Result<Message, io::Error>>(),
                 ready,
+                None,
                 || async {},
             )
             .await
@@ -309,6 +314,7 @@ mod tests {
                 &mut sink,
                 &mut stream::pending::<Result<Message, io::Error>>(),
                 ready,
+                None,
                 || async {},
             )
             .await
@@ -363,7 +369,16 @@ mod tests {
         let mut input = Box::pin(stream::poll_fn(move |cx| command_rx.poll_recv(cx)));
         let (_ready, ready) = watch::channel(initially_ready);
         let task = tokio::spawn(async move {
-            run(&mut rx, &mut tx, &mut sink, &mut input, ready, || async {}).await
+            run(
+                &mut rx,
+                &mut tx,
+                &mut sink,
+                &mut input,
+                ready,
+                None,
+                || async {},
+            )
+            .await
         });
         commands
             .send(Ok::<_, io::Error>(Message::Binary(vec![0x41; 128].into())))
@@ -417,6 +432,7 @@ mod tests {
                 &mut sink,
                 &mut stream::pending::<Result<Message, io::Error>>(),
                 ready,
+                None,
                 || async {},
             )
             .await
@@ -454,6 +470,7 @@ mod tests {
                 &mut sink,
                 &mut stream::pending::<Result<Message, io::Error>>(),
                 ready,
+                None,
                 || async {},
             )
             .await
@@ -489,9 +506,17 @@ mod tests {
         let mut input = stream::iter([Ok::<_, io::Error>(Message::Binary(
             vec![0; MAX_COMMAND_SIZE + 1].into(),
         ))]);
-        let err = run(&mut rx, &mut tx, &mut sink, &mut input, ready, || async {})
-            .await
-            .unwrap_err();
+        let err = run(
+            &mut rx,
+            &mut tx,
+            &mut sink,
+            &mut input,
+            ready,
+            None,
+            || async {},
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("serial command too large"));
         drop(rx.unsplit(tx));
         let mut bytes = Vec::new();
@@ -516,7 +541,7 @@ mod tests {
         let (_ready, ready) = watch::channel(true);
         let mut incoming = stream::pending::<Result<Message, io::Error>>();
         tokio::select! {
-            _ = run(&mut rx, &mut tx, &mut sink, &mut incoming, ready, || async {}) => panic!("transport ended early"),
+            _ = run(&mut rx, &mut tx, &mut sink, &mut incoming, ready, None, || async {}) => panic!("transport ended early"),
             _ = blocked.notified() => {}
         }
         let mut server = rx.unsplit(tx);

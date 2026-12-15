@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::config::BoardConfig;
 
@@ -20,52 +20,12 @@ pub enum BoardAllocationWithIdStatus {
     NoAvailableBoard,
 }
 
-pub fn allocate_board(
+pub fn candidates(
     boards: &BTreeMap<String, BoardConfig>,
-    leased_boards: &BTreeSet<String>,
-    board_type: &str,
-    required_tags: &[String],
-) -> Result<BoardConfig, BoardAllocationStatus> {
-    allocate_board_impl(boards, leased_boards, board_type, None, required_tags).map_err(|status| {
-        match status {
-            BoardAllocationWithIdStatus::BoardTypeNotFound => {
-                BoardAllocationStatus::BoardTypeNotFound
-            }
-            BoardAllocationWithIdStatus::NoAvailableBoard => {
-                BoardAllocationStatus::NoAvailableBoard
-            }
-            BoardAllocationWithIdStatus::BoardNotFound
-            | BoardAllocationWithIdStatus::BoardTypeMismatch { .. } => {
-                unreachable!("board ID errors are impossible without a requested board ID")
-            }
-        }
-    })
-}
-
-pub fn allocate_board_with_board_id(
-    boards: &BTreeMap<String, BoardConfig>,
-    leased_boards: &BTreeSet<String>,
-    board_type: &str,
-    board_id: &str,
-    required_tags: &[String],
-) -> Result<BoardConfig, BoardAllocationWithIdStatus> {
-    let board_id = board_id.trim();
-    allocate_board_impl(
-        boards,
-        leased_boards,
-        board_type,
-        Some(board_id),
-        required_tags,
-    )
-}
-
-fn allocate_board_impl(
-    boards: &BTreeMap<String, BoardConfig>,
-    leased_boards: &BTreeSet<String>,
     board_type: &str,
     board_id: Option<&str>,
     required_tags: &[String],
-) -> Result<BoardConfig, BoardAllocationWithIdStatus> {
+) -> Result<Vec<BoardConfig>, BoardAllocationWithIdStatus> {
     if let Some(board_id) = board_id {
         let board = boards
             .get(board_id)
@@ -77,13 +37,10 @@ fn allocate_board_impl(
                 actual_board_type: board.board_type.clone(),
             });
         }
-        if board.disabled
-            || leased_boards.contains(&board.id)
-            || !required_tags.iter().all(|tag| board.tags.contains(tag))
-        {
+        if board.disabled || !required_tags.iter().all(|tag| board.tags.contains(tag)) {
             return Err(BoardAllocationWithIdStatus::NoAvailableBoard);
         }
-        return Ok(board.clone());
+        return Ok(vec![board.clone()]);
     }
 
     let matching_boards = boards
@@ -104,19 +61,15 @@ fn allocate_board_impl(
         });
     }
 
-    matching_boards
-        .into_iter()
-        .find(|board| !leased_boards.contains(&board.id))
-        .cloned()
-        .ok_or(BoardAllocationWithIdStatus::NoAvailableBoard)
+    Ok(matching_boards.into_iter().cloned().collect())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use crate::{
-        board_pool::{BoardAllocationWithIdStatus, allocate_board_with_board_id},
+        board_pool::{BoardAllocationWithIdStatus, candidates},
         config::{BoardConfig, BootConfig, CustomPowerManagement, PowerManagementConfig},
     };
 
@@ -145,20 +98,16 @@ mod tests {
             ("demo-02".to_string(), board("demo-02", "demo")),
         ]);
 
-        let allocated =
-            allocate_board_with_board_id(&boards, &BTreeSet::new(), "demo", "demo-02", &[])
-                .unwrap();
+        let allocated = candidates(&boards, "demo", Some("demo-02"), &[]).unwrap();
 
-        assert_eq!(allocated.id, "demo-02");
+        assert_eq!(allocated[0].id, "demo-02");
     }
 
     #[test]
-    fn allocate_board_rejects_busy_requested_board_id() {
+    fn rejects_unmatched_tags() {
         let boards = BTreeMap::from([("demo-01".to_string(), board("demo-01", "demo"))]);
-        let leased_boards = BTreeSet::from(["demo-01".to_string()]);
 
-        let err = allocate_board_with_board_id(&boards, &leased_boards, "demo", "demo-01", &[])
-            .unwrap_err();
+        let err = candidates(&boards, "demo", Some("demo-01"), &["other".into()]).unwrap_err();
 
         assert_eq!(err, BoardAllocationWithIdStatus::NoAvailableBoard);
     }
@@ -167,8 +116,7 @@ mod tests {
     fn allocate_board_rejects_mismatched_requested_board_type() {
         let boards = BTreeMap::from([("demo-01".to_string(), board("demo-01", "other"))]);
 
-        let err = allocate_board_with_board_id(&boards, &BTreeSet::new(), "demo", "demo-01", &[])
-            .unwrap_err();
+        let err = candidates(&boards, "demo", Some("demo-01"), &[]).unwrap_err();
 
         assert_eq!(
             err,

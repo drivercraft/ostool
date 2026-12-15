@@ -17,7 +17,15 @@ pub fn locator_for_key(key: &SerialPortKey) -> anyhow::Result<PortLocator> {
         return Ok(virtual_locator(&key.value));
     }
     let resolved = super::discovery::resolve_serial_key(key)?;
+    #[cfg(unix)]
     let canonical = std::fs::canonicalize(&resolved.current_device_path)?;
+    #[cfg(windows)]
+    let canonical = std::path::PathBuf::from(
+        resolved
+            .current_device_path
+            .trim_start_matches(r"\\.\")
+            .to_ascii_uppercase(),
+    );
     let mut aliases = vec![key.value.clone(), resolved.current_device_path];
     aliases.extend(resolved.usb_path);
     aliases.extend(resolved.usb_id);
@@ -81,7 +89,7 @@ pub struct BoardPowerStatusSnapshot {
 /// Conflict keys for the existing administrative power operations. A configured
 /// selector survives disconnects. A locator also matches other selectors for
 /// the same open device, but is only meaningful in the current enumeration.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum ResourceId {
     Board(String),
     Boot(String),
@@ -99,6 +107,7 @@ pub enum ResourceId {
 pub fn power_resources(power: &PowerManagementConfig) -> std::collections::BTreeSet<ResourceId> {
     use std::collections::BTreeSet;
     match power {
+        PowerManagementConfig::Manual => BTreeSet::new(),
         PowerManagementConfig::Custom(config) => BTreeSet::from([config
             .resource_id
             .as_deref()

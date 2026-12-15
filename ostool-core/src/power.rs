@@ -57,6 +57,7 @@ pub async fn execute_power_action(
     action: PowerAction,
 ) -> Result<String, PowerActionError> {
     match power_management {
+        PowerManagementConfig::Manual => Err(PowerActionError::NotConfigured),
         PowerManagementConfig::Custom(CustomPowerManagement {
             power_on_cmd,
             power_off_cmd,

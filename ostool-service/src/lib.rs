@@ -66,6 +66,8 @@ pub use ostool_core::{output_matcher, shell_check};
 pub mod auth;
 #[cfg(feature = "server")]
 pub mod axloader;
+#[cfg(feature = "server")]
+mod axloader_client;
 #[cfg(feature = "client")]
 pub mod client;
 #[cfg(feature = "client")]

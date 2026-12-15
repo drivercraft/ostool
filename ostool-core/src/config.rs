@@ -101,6 +101,7 @@ pub enum SerialPortKeyKind {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PowerManagementConfig {
+    Manual,
     Custom(CustomPowerManagement),
     ZhongshengRelay(ZhongshengRelayPowerManagement),
     Qemu { virtual_device_id: String },

@@ -93,12 +93,38 @@ pub async fn run_serial_ws(
     session: std::sync::Arc<SessionState>,
 ) {
     let session_id = session.snapshot().await.id;
-    let result = run_serial_ws_inner(socket, &state, session.clone()).await;
+    use ostool_core::job::Phase;
+    let result = match state.jobs.submit(session_id.clone(), "console") {
+        Ok(job) => {
+            let result = if job.running() {
+                run_serial_ws_inner(socket, &state, session.clone(), &job).await
+            } else {
+                Ok(())
+            };
+            let phase = if result.is_err() {
+                Phase::Failed
+            } else if *job.subscribe_cancel().borrow() {
+                Phase::Canceled
+            } else {
+                Phase::Succeeded
+            };
+            job.finish(
+                phase,
+                None,
+                result.as_ref().err().map(|e| format!("{e:#}")),
+                None,
+            );
+            result
+        }
+        Err(e) => Err(e),
+    };
     // Opening the serial device can fail before the transport starts. Every
     // terminal path must stop the lease, even if its client keeps heartbeating.
-    let _ = state
-        .request_session_stop(&session_id, crate::session::SessionStopReason::SerialClosed)
-        .await;
+    if result.is_err() || !session.is_retained() {
+        state
+            .request_session_stop(&session_id, crate::session::SessionStopReason::SerialClosed)
+            .await;
+    }
     session.clear_serial_connected();
     if let Err(err) = result {
         log::warn!(
@@ -112,6 +138,7 @@ async fn run_serial_ws_inner(
     mut socket: WebSocket,
     state: &AppState,
     session: std::sync::Arc<SessionState>,
+    job: &ostool_core::job::Job,
 ) -> anyhow::Result<()> {
     let session_id = session.snapshot().await.id;
     let board = session.board().clone();
@@ -161,12 +188,17 @@ async fn run_serial_ws_inner(
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let (mut serial_rx, mut serial_tx) = tokio::io::split(port);
-    let mut power_on_task = Some(spawn_power_action_task(
-        state.clone(),
-        board.clone(),
-        PowerAction::On,
-    ));
-    let power_linked = true;
+    let mut canceled = job.subscribe_cancel();
+    let power_linked =
+        !state.local && !matches!(board.power_management, crate::PowerManagementConfig::Manual);
+    let mut power_on_task = power_linked.then(|| {
+        spawn_power_action_task(
+            state.clone(),
+            board.clone(),
+            PowerAction::On,
+            session.clone(),
+        )
+    });
     let mut shutdown_rx = session.subscribe_shutdown();
 
     let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
@@ -177,12 +209,17 @@ async fn run_serial_ws_inner(
             &mut ws_sender,
             &mut ws_receiver,
             ready_rx,
+            Some(job),
             || async {
                 let _ = session.heartbeat().await;
             },
         );
         let power_on = async {
-            let result = power_on_task.as_mut().expect("power-on task exists").await;
+            let Some(task) = power_on_task.as_mut() else {
+                ready_tx.send_replace(true);
+                return std::future::pending::<anyhow::Result<()>>().await;
+            };
+            let result = task.await;
             power_on_task = None;
             result
                 .context("automatic power-on task join failed")?
@@ -192,6 +229,7 @@ async fn run_serial_ws_inner(
         };
         tokio::select! {
             result = transport => result,
+            _=canceled.wait_for(|v|*v)=>Ok(()),
             result = power_on => result,
             _ = shutdown_rx.wait_for(|shutdown| *shutdown) => Ok(()),
         }
@@ -271,8 +309,19 @@ fn spawn_power_action_task(
     state: AppState,
     board: BoardConfig,
     action: PowerAction,
+    session: std::sync::Arc<SessionState>,
 ) -> JoinHandle<Result<String, PowerActionError>> {
-    tokio::spawn(async move { state.execute_board_power_action(&board, action).await })
+    tokio::spawn(async move {
+        let mut stop = session.subscribe_shutdown();
+        let _guard = tokio::select! {
+            guard=session.boot_operation.lock()=>guard,
+            _=stop.wait_for(|v|*v)=>return Ok("session stopped".into()),
+        };
+        if session.is_stop_requested() {
+            return Ok("session stopped".into());
+        }
+        state.execute_board_power_action(&board, action).await
+    })
 }
 
 async fn cleanup_power_link(

@@ -92,4 +92,5 @@ jobs:
     - if: runner.os == 'Linux'
       run: python3 tests/local_service.py target/debug/ostool
     - if: runner.os == 'Windows'
-      run: python3 tests/local_service.py target/debug/ostool.exe
+      timeout-minutes: 4
+      run: python3 -u tests/local_service.py target/debug/ostool.exe

@@ -104,7 +104,10 @@ export interface QemuPowerManagement {
 }
 
 export type PowerManagementConfig =
-  CustomPowerManagement | ZhongshengRelayPowerManagement | QemuPowerManagement;
+  | { kind: "manual" }
+  | CustomPowerManagement
+  | ZhongshengRelayPowerManagement
+  | QemuPowerManagement;
 
 export type UbootNetworkMode = "dhcp" | "static_ip";
 

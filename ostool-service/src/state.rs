@@ -1,22 +1,13 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    future::Future,
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, future::Future, path::PathBuf, sync::Arc, time::Duration};
 
 use crate::policy::{PowerPolicy, SessionPolicy};
 use anyhow::Context;
-use chrono::Utc;
+
 use ostool_core::{resource::board_resources, scheduler::ResourceScheduler};
 use tokio::sync::{Mutex, RwLock, mpsc};
 
 use crate::{
-    board_pool::{
-        BoardAllocationStatus, BoardAllocationWithIdStatus, allocate_board,
-        allocate_board_with_board_id,
-    },
+    board_pool::{BoardAllocationStatus, BoardAllocationWithIdStatus, candidates},
     board_store::fs::FileBoardStore,
     config::{BoardConfig, PowerManagementConfig, ServerConfig},
     dtb_store::DtbStore,
@@ -141,7 +132,12 @@ pub(crate) async fn build_with_policy(
         config_path: Arc::new(config_path),
         config: Arc::new(RwLock::new(config)),
         boards: Arc::new(RwLock::new(boards)),
-        scheduler: ResourceScheduler::default(),
+        // Unit fixtures represent independent hosts with synthetic device identities.
+        scheduler: if cfg!(test) {
+            ResourceScheduler::default()
+        } else {
+            ResourceScheduler::machine()?
+        },
         sessions: Arc::new(RwLock::new(BTreeMap::new())),
         loader_registry: LoaderRegistry::on_change(move || admin_events.invalidate(&["loaders"])),
         ota,
@@ -164,7 +160,6 @@ pub(crate) async fn build_with_policy(
 
     tokio::spawn(run_release_coordinator(state.clone(), release_rx));
 
-    state.admin_events.start(state.clone());
     state.loader_registry.start_deadlines();
     Ok(state)
 }
@@ -257,31 +252,7 @@ impl AppState {
         use BoardAllocationWithIdStatus as Error;
         let choices = {
             let boards = self.boards.read().await;
-            if let Some(id) = board_id {
-                vec![allocate_board_with_board_id(
-                    &boards,
-                    &BTreeSet::new(),
-                    board_type,
-                    id,
-                    required_tags,
-                )?]
-            } else {
-                allocate_board(&boards, &BTreeSet::new(), board_type, required_tags).map_err(
-                    |e| match e {
-                        BoardAllocationStatus::BoardTypeNotFound => Error::BoardTypeNotFound,
-                        BoardAllocationStatus::NoAvailableBoard => Error::NoAvailableBoard,
-                    },
-                )?;
-                boards
-                    .values()
-                    .filter(|b| {
-                        !b.disabled
-                            && b.board_type == board_type
-                            && required_tags.iter().all(|t| b.tags.contains(t))
-                    })
-                    .cloned()
-                    .collect()
-            }
+            candidates(&boards, board_type, board_id.map(str::trim), required_tags)?
         };
         let (choices, sets) = tokio::task::spawn_blocking(move || {
             let sets = choices.iter().map(board_resources).collect();
@@ -357,7 +328,6 @@ impl AppState {
     }
 
     pub async fn cleanup_expired_sessions(&self) -> anyhow::Result<Vec<String>> {
-        let now = Utc::now();
         let sessions = self
             .sessions
             .read()
@@ -372,8 +342,7 @@ impl AppState {
             if snapshot.state == crate::session::SessionLifecycleState::Releasing {
                 continue;
             }
-            if snapshot.expires_at <= now {
-                session.request_stop(SessionStopReason::Expired);
+            if session.expire_if_due() {
                 expired_ids.push(snapshot.id);
             }
         }
@@ -527,10 +496,27 @@ impl AppState {
         let mut failures = Vec::new();
 
         for board in boards {
-            if let Err(err) = self
-                .execute_board_power_action(&board, PowerAction::Off)
-                .await
-            {
+            if matches!(board.power_management, PowerManagementConfig::Manual) {
+                continue;
+            }
+            let outcome = async {
+                let (_, mut lease) = self
+                    .scheduler
+                    .acquire(
+                        format!("startup:{}", board.id),
+                        vec![board_resources(&board)],
+                        None,
+                    )
+                    .await?;
+                lease.activate();
+                let result = self
+                    .execute_board_power_action(&board, PowerAction::Off)
+                    .await;
+                lease.cleaned();
+                result.map_err(anyhow::Error::from)
+            }
+            .await;
+            if let Err(err) = outcome {
                 failures.push((board.id.clone(), err.to_string()));
                 if let Some(stored) = self.boards.write().await.get_mut(&board.id) {
                     stored.disabled = true;
@@ -610,7 +596,8 @@ impl AppState {
         // race the last write, even when the initiating HTTP request is gone.
         let _operation = session.boot_operation.lock().await;
         let mut session_tasks_stopped = false;
-        let mut power_complete = self.policy.release == PowerPolicy::Preserve;
+        let mut power_complete = self.policy.release == PowerPolicy::Preserve
+            || matches!(board.power_management, PowerManagementConfig::Manual);
         let mut release_settled = false;
         let mut tftp_cleaned = false;
 

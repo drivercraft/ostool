@@ -11,6 +11,8 @@ pub type Resources = BTreeSet<ResourceId>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AcquireError {
+    #[error("machine resource lock unavailable")]
+    Unavailable,
     #[error("resources busy")]
     Busy,
     #[error("resource wait timed out")]
@@ -23,6 +25,7 @@ pub enum AcquireError {
 
 #[derive(Debug)]
 struct Held {
+    locks: Vec<std::fs::File>,
     resources: Resources,
     runtime: BoardRuntimeState,
 }
@@ -49,6 +52,7 @@ impl State {
 
 #[derive(Debug, Clone)]
 pub struct ResourceScheduler {
+    lock_root: Option<std::path::PathBuf>,
     state: Arc<Mutex<State>>,
     changes: watch::Sender<()>,
 }
@@ -56,6 +60,7 @@ pub struct ResourceScheduler {
 impl Default for ResourceScheduler {
     fn default() -> Self {
         Self {
+            lock_root: None,
             state: Default::default(),
             changes: watch::channel(()).0,
         }
@@ -83,7 +88,57 @@ impl Drop for Waiter {
     }
 }
 
+/// Never unlink lock files. A new inode would split ownership across processes.
+fn lock_resources(
+    root: &std::path::Path,
+    keys: &Resources,
+) -> Result<Vec<std::fs::File>, AcquireError> {
+    use sha2::{Digest, Sha256};
+    let mut locks = Vec::new();
+    for key in keys {
+        // Inventory IDs and generated instance IDs are private to their service.
+        if matches!(key, ResourceId::Board(_) | ResourceId::Qemu(_)) {
+            continue;
+        }
+        let hash = Sha256::digest(serde_json::to_vec(key).expect("serializable resource key"));
+        let path = root.join(format!("ostool-resource-{hash:x}.lock"));
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true).read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        let file = options.open(&path).map_err(|_| AcquireError::Unavailable)?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(AcquireError::Unavailable);
+        }
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => AcquireError::Busy,
+            _ => AcquireError::Unavailable,
+        })?;
+        locks.push(file);
+    }
+    Ok(locks)
+}
+
 impl ResourceScheduler {
+    pub fn machine() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let root = std::path::PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let root = std::path::PathBuf::from(
+            std::env::var_os("ProgramData")
+                .ok_or_else(|| std::io::Error::other("ProgramData is missing"))?,
+        )
+        .join("ostool/locks");
+        std::fs::create_dir_all(&root)?;
+        Ok(Self {
+            lock_root: Some(root),
+            ..Default::default()
+        })
+    }
+
     pub fn busy(&self, keys: &Resources) -> bool {
         self.state.lock().unwrap().blocked(u64::MAX, keys)
     }
@@ -138,6 +193,33 @@ impl ResourceScheduler {
         choices: Vec<Resources>,
         until: Option<Instant>,
     ) -> Result<(usize, ResourceLease), AcquireError> {
+        let (index, lease) = self.reserve(owner, choices, until).await?;
+        if let Some(root) = self.lock_root.clone() {
+            let keys = lease.resources();
+            let locks = tokio::task::spawn_blocking(move || lock_resources(&root, &keys))
+                .await
+                .map_err(|_| AcquireError::Unavailable)??;
+            let mut state = self.state.lock().unwrap();
+            if state.stopped {
+                return Err(AcquireError::Stopped);
+            }
+            if until.is_some_and(|d| Instant::now() >= d) {
+                return Err(AcquireError::Timeout);
+            }
+            state
+                .held
+                .get_mut(&lease.id)
+                .expect("reservation lives through lock acquisition")
+                .locks = locks;
+        }
+        Ok((index, lease))
+    }
+    async fn reserve(
+        &self,
+        owner: String,
+        choices: Vec<Resources>,
+        until: Option<Instant>,
+    ) -> Result<(usize, ResourceLease), AcquireError> {
         if choices.is_empty() || choices.iter().any(Resources::is_empty) {
             return Err(AcquireError::Empty);
         }
@@ -173,6 +255,7 @@ impl ResourceScheduler {
                     state.held.insert(
                         waiter.id,
                         Held {
+                            locks: Vec::new(),
                             resources: choices[index].clone(),
                             runtime: BoardRuntimeState {
                                 active_session_id: Some(owner),
@@ -250,7 +333,8 @@ impl Drop for ResourceLease {
         if self.active {
             self.quarantine("owner dropped without confirmed cleanup".into());
         } else {
-            self.scheduler.state.lock().unwrap().held.remove(&self.id);
+            let held = self.scheduler.state.lock().unwrap().held.remove(&self.id);
+            drop(held);
             self.scheduler.changes.send_replace(());
         }
     }
@@ -260,6 +344,34 @@ impl Drop for ResourceLease {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[tokio::test]
+    async fn services_cannot_lease_the_same_channel_and_failed_sets_roll_back() {
+        let root = tempfile::tempdir().unwrap();
+        let service = || ResourceScheduler {
+            lock_root: Some(root.path().to_owned()),
+            ..Default::default()
+        };
+        let (a, b) = (service(), service());
+        let power = |id: &str| ResourceId::Power(id.into());
+        let (_, held) = a
+            .acquire("a".into(), vec![[power("z")].into()], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            b.acquire("b".into(), vec![[power("a"), power("z")].into()], None)
+                .await
+                .unwrap_err(),
+            AcquireError::Busy
+        );
+        let (_, other) = a
+            .acquire("c".into(), vec![[power("a")].into()], None)
+            .await
+            .unwrap();
+        drop((held, other));
+        b.acquire("b".into(), vec![[power("a"), power("z")].into()], None)
+            .await
+            .unwrap();
+    }
     fn keys(ids: &[&str]) -> Resources {
         ids.iter()
             .map(|id| ResourceId::Board(id.to_string()))

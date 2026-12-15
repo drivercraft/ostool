@@ -55,6 +55,7 @@ struct Projection {
 }
 #[derive(Clone, Debug)]
 pub struct AdminEvents {
+    started: Arc<std::sync::Once>,
     projection: Arc<Mutex<Projection>>,
     dirty: Arc<Mutex<BTreeSet<&'static str>>>,
     wake: Arc<Notify>,
@@ -63,6 +64,7 @@ pub struct AdminEvents {
 impl Default for AdminEvents {
     fn default() -> Self {
         Self {
+            started: Default::default(),
             projection: Arc::new(Mutex::new(Projection {
                 epoch: uuid::Uuid::new_v4().to_string(),
                 revision: 0,
@@ -153,7 +155,22 @@ impl AdminEvents {
     }
     pub(crate) fn start(&self, state: AppState) {
         let events = self.clone();
-        events.invalidate(TOPICS);
+        if state.local {
+            events.invalidate(&[
+                "boards",
+                "quarantined_boards",
+                "runtimes",
+                "sessions",
+                "dtbs",
+                "serial",
+                "serial_manager",
+                "jobs",
+                "capabilities",
+                "power_actions",
+            ]);
+        } else {
+            events.invalidate(TOPICS);
+        }
         let updates = events.clone();
         let mut jobs = state.jobs.subscribe();
         tokio::spawn(async move {
@@ -167,7 +184,21 @@ impl AdminEvents {
             loop {
                 events.wake.notified().await;
                 let mut topics = std::mem::take(&mut *events.dirty.lock().unwrap());
-                let overview = topics.remove("overview");
+                let overview = topics.remove("overview") && !state.local;
+                if state.local {
+                    topics.retain(|name| {
+                        !matches!(
+                            *name,
+                            "loaders"
+                                | "virtual"
+                                | "ota"
+                                | "network"
+                                | "server"
+                                | "tftp"
+                                | "tftp_status"
+                        )
+                    });
+                }
                 let mut values = BTreeMap::new();
                 for topic in topics {
                     let value = match crate::api::router::admin_topic(&state, topic).await {
@@ -206,6 +237,7 @@ pub async fn subscribe(
     headers: HeaderMap,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let events = state.admin_events.clone();
+    events.started.call_once(|| events.start(state.clone()));
     let mut changed = events.changed.subscribe();
     // Subscribe before checking readiness; publication and its cursor share a lock.
     while !events.projection.lock().unwrap().initialized {

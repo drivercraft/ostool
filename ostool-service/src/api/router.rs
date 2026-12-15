@@ -180,6 +180,7 @@ pub fn build_router(state: AppState) -> Router {
             get(get_serial_status),
         )
         .route("/api/v1/sessions/{session_id}/serial/ws", get(serial_ws))
+        .route("/api/v1/sessions/{session_id}/retain", post(retain_session))
         .route(
             "/api/v1/sessions/{session_id}/board/power-on",
             post(power_on_board),
@@ -869,6 +870,7 @@ fn normalize_power_management_config(
     power_management: &mut PowerManagementConfig,
 ) -> Result<(), ApiError> {
     match power_management {
+        PowerManagementConfig::Manual => {}
         PowerManagementConfig::Custom(custom) => {
             normalize_optional_string(&mut custom.resource_id);
             normalize_required_string(&mut custom.power_on_cmd, "power_management.power_on_cmd")?;
@@ -1522,6 +1524,19 @@ fn with_resolved_serial_config(mut board: BoardConfig) -> BoardConfig {
     board
 }
 
+async fn retain_session(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Result<axum::Json<crate::session::Session>, ApiError> {
+    if !state.local {
+        return Err(ApiError::bad_request(
+            "retained sessions require local mode",
+        ));
+    }
+    let session = active_session_state_or_404(&state, &id).await?;
+    Ok(axum::Json(session.retain().await))
+}
+
 async fn serial_ws(
     Path(session_id): Path<String>,
     State(state): State<AppState>,
@@ -1543,7 +1558,10 @@ async fn serial_ws(
         return Err(ApiError::conflict("serial websocket already connected"));
     }
 
-    Ok(ws.on_upgrade(move |socket| run_serial_ws(socket, state, session)))
+    let failed = session.clone();
+    Ok(ws
+        .on_failed_upgrade(move |_| failed.clear_serial_connected())
+        .on_upgrade(move |socket| run_serial_ws(socket, state, session)))
 }
 
 async fn power_on_board(

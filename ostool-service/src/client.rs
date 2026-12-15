@@ -51,6 +51,7 @@ pub struct BoardLease {
 }
 
 pub use crate::contract::*;
+pub use ostool_core::job::{Phase as JobPhase, Snapshot as JobSnapshot};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -223,6 +224,45 @@ impl BoardServerClient {
         })
     }
 
+    async fn job_request(
+        &self,
+        method: Method,
+        path: &[&str],
+    ) -> Result<reqwest::Response, BoardServerClientError> {
+        self.request(method, self.endpoint_segments(path))
+            .await?
+            .send()
+            .await
+            .map_err(Self::request_error)
+    }
+    pub async fn jobs(&self) -> Result<Vec<JobSnapshot>, BoardServerClientError> {
+        self.decode_json(
+            self.job_request(Method::GET, &["api", "v1", "jobs"])
+                .await?,
+        )
+        .await
+    }
+    pub async fn job(&self, id: &str) -> Result<JobSnapshot, BoardServerClientError> {
+        self.decode_json(
+            self.job_request(Method::GET, &["api", "v1", "jobs", id])
+                .await?,
+        )
+        .await
+    }
+    pub async fn cancel_job(&self, id: &str) -> Result<JobSnapshot, BoardServerClientError> {
+        self.decode_json(
+            self.job_request(Method::DELETE, &["api", "v1", "jobs", id])
+                .await?,
+        )
+        .await
+    }
+    pub async fn job_log(&self, id: &str) -> Result<Vec<u8>, BoardServerClientError> {
+        self.decode_bytes(
+            self.job_request(Method::GET, &["api", "v1", "jobs", id, "log"])
+                .await?,
+        )
+        .await
+    }
     pub async fn list_board_types(&self) -> Result<Vec<BoardTypeSummary>, BoardServerClientError> {
         let response = self
             .request(Method::GET, self.endpoint("/api/v1/board-types"))
@@ -297,6 +337,20 @@ impl BoardServerClient {
             });
         }
         Ok(session)
+    }
+
+    /// Keep a local session across console disconnects for one hour per heartbeat.
+    pub async fn retain_session(&self, session_id: &str) -> Result<(), BoardServerClientError> {
+        let response = self
+            .request(
+                Method::POST,
+                self.endpoint_segments(&["api", "v1", "sessions", session_id, "retain"]),
+            )
+            .await?
+            .send()
+            .await
+            .map_err(Self::request_error)?;
+        self.decode_empty(response).await
     }
 
     pub async fn heartbeat(

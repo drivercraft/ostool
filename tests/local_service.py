@@ -15,7 +15,19 @@ binary = Path(sys.argv[1]).resolve()
 
 
 def cli(*args, **kwargs):
-    return subprocess.run([binary, *args], capture_output=True, timeout=45, **kwargs)
+    print("running", *args, flush=True)
+    # A background service can outlive its launching CLI. A file capture
+    # finishes with the CLI even when another handle is inherited on Windows.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        result = subprocess.run([binary, *args], stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=err, timeout=45)
+        out.seek(0)
+        err.seek(0)
+        result.stdout = out.read()
+        result.stderr = err.read()
+        if kwargs.get("check") and result.returncode:
+            raise RuntimeError((args, result.returncode, result.stdout, result.stderr))
+        return result
 
 
 def request(path, method="GET", auth=True, origin=False):

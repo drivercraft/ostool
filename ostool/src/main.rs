@@ -36,6 +36,14 @@ enum DeviceCommand {
 }
 
 #[derive(Subcommand, Debug)]
+enum JobCommand {
+    List,
+    Status { id: String },
+    Log { id: String },
+    Cancel { id: String },
+}
+
+#[derive(Subcommand, Debug)]
 enum ServiceCommand {
     Start,
     Status,
@@ -45,6 +53,13 @@ enum ServiceCommand {
 
 #[derive(Subcommand, Debug)]
 enum SubCommands {
+    /// Inspect or cancel a job. Status and list use JSON, log writes raw bytes.
+    Job {
+        #[command(flatten)]
+        server: BoardServerArgs,
+        #[command(subcommand)]
+        command: JobCommand,
+    },
     /// Open the optional per-user Web Studio.
     Studio,
     /// Discover ports through the local service.
@@ -450,6 +465,29 @@ async fn try_main() -> Result<()> {
                 .json::<serde_json::Value>()
                 .await?;
             println!("{}", serde_json::to_string_pretty(&ports)?);
+        }
+        SubCommands::Job { server, command } => {
+            use ostool_service::{
+                client::BoardServerClient, global_config::LoadedBoardGlobalConfig,
+            };
+            use std::io::Write;
+            let config = LoadedBoardGlobalConfig::load_or_create()?;
+            let client = BoardServerClient::connect(
+                config.resolve_endpoint(server.server.as_deref(), server.port)?,
+            )
+            .await?;
+            match command {
+                JobCommand::List => println!("{}", serde_json::to_string(&client.jobs().await?)?),
+                JobCommand::Status { id } => {
+                    println!("{}", serde_json::to_string(&client.job(&id).await?)?)
+                }
+                JobCommand::Cancel { id } => {
+                    println!("{}", serde_json::to_string(&client.cancel_job(&id).await?)?)
+                }
+                JobCommand::Log { id } => {
+                    std::io::stdout().write_all(&client.job_log(&id).await?)?
+                }
+            }
         }
         SubCommands::Studio => {
             let path = ostool_service::studio::launch().await?;

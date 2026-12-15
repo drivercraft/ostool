@@ -67,7 +67,11 @@ struct SessionCreatedResponse {
     ws_url: Option<String>,
 }
 
-fn sample_board_with_power_on(serial_port: String, power_on_cmd: String) -> BoardConfig {
+fn sample_board_with_power_on(
+    serial_port: String,
+    power_on_cmd: String,
+    resource_id: String,
+) -> BoardConfig {
     BoardConfig {
         id: TEST_BOARD_ID.into(),
         board_type: TEST_BOARD_TYPE.into(),
@@ -82,7 +86,7 @@ fn sample_board_with_power_on(serial_port: String, power_on_cmd: String) -> Boar
             resolved_usb_path: None,
         }),
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
-            resource_id: None,
+            resource_id: Some(resource_id),
             power_on_cmd,
             power_off_cmd: "true".into(),
         }),
@@ -137,7 +141,7 @@ fn spawn_test_server_with_power_on(
     std::fs::write(&config_path, toml::to_string_pretty(&config)?)
         .with_context(|| format!("failed to write {}", config_path.display()))?;
 
-    let board = sample_board_with_power_on(serial_port, power_on_cmd);
+    let board = sample_board_with_power_on(serial_port, power_on_cmd, root.display().to_string());
     let board_path = board_dir.join(format!("{}.toml", board.id));
     std::fs::write(&board_path, toml::to_string_pretty(&board)?)
         .with_context(|| format!("failed to write {}", board_path.display()))?;
