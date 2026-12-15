@@ -72,7 +72,7 @@ cargo install --locked --path ostool
 
 ### 本机与实验室共用服务
 
-首次使用本机硬件或运行 QEMU 时，CLI 会自动启动当前用户的本机服务。只编译项目无需启动服务。默认安装不构建 Web UI，也不要求 Node、pnpm 或 systemd。已有 HTTP(S) 地址仍指向原实验室，连接失败会报错。需要切换到本机时，在下方全局配置中使用 `local://service/`，删除端口覆盖并关闭远端 OAuth。本机连接始终需要用户私有凭证。
+首次使用本机硬件或运行 QEMU 时，CLI 会自动启动当前用户的本机服务。只编译项目无需启动服务。默认安装不构建 Web UI，也不要求 Node、pnpm 或 systemd。已有 HTTP(S) 地址仍指向原实验室，连接失败会报错。需要切换到本机时，在下方全局配置中使用 `local://service/`，删除端口覆盖并关闭远端 OAuth。本机连接始终需要用户私有凭证。临时指定 `--server local://service/` 时，客户端会忽略低优先级配置里的远端端口和 OAuth 设置，不必修改原配置。请勿同时传入 `--port`。
 
 ```sh
 ostool service status

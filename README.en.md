@@ -72,7 +72,7 @@ cargo install --locked --path ostool
 
 ### Local and Lab services
 
-The first use of local hardware or QEMU starts a per-user service. Build-only commands need no service. The default installation skips the Web UI and requires neither Node, pnpm nor systemd. Existing HTTP(S) endpoints still select the configured lab. Connection failures are reported. To switch to Local, set `server = "local://service/"` in the global configuration below, remove the port override and disable remote OAuth. Local connections always use a private user credential.
+The first use of local hardware or QEMU starts a per-user service. Build-only commands need no service. The default installation skips the Web UI and requires neither Node, pnpm nor systemd. Existing HTTP(S) endpoints still select the configured lab. Connection failures are reported. To switch to Local, set `server = "local://service/"` in the global configuration below, remove the port override and disable remote OAuth. Local connections always use a private user credential. An explicit `--server local://service/` ignores inherited remote port and OAuth settings without changing saved configuration. Omit `--port` when using Local.
 
 ```sh
 ostool service status

@@ -253,6 +253,11 @@ impl BoardGlobalConfig {
         cli_server: Option<&str>,
         cli_port: Option<u16>,
     ) -> anyhow::Result<BoardEndpoint> {
+        // A Local endpoint discovers both its port and its user credential.
+        // Still reject a conflicting port supplied on the same command line.
+        if cli_server.map(str::trim) == Some(DEFAULT_BOARD_SERVER) {
+            return BoardEndpoint::new(DEFAULT_BOARD_SERVER, cli_port, AuthMode::Disabled);
+        }
         let server = cli_server.unwrap_or(&self.server);
         let port = cli_port.or(self.port);
         BoardEndpoint::new(server, port, self.auth_mode)
@@ -286,6 +291,31 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{AuthMode, BoardGlobalConfig, LoadedBoardGlobalConfig};
+
+    #[test]
+    fn local_override_drops_inherited_remote_port_and_oauth() {
+        for auth_mode in [AuthMode::Disabled, AuthMode::Required] {
+            let global = BoardGlobalConfig {
+                server: "https://lab.example.org/".into(),
+                port: Some(2999),
+                auth_mode,
+            };
+            let local = global
+                .resolve_endpoint(Some("local://service/"), None)
+                .unwrap();
+            assert_eq!(local.base_url.as_str(), "local://service/");
+            assert_eq!(local.auth_mode, AuthMode::Disabled);
+            assert!(
+                global
+                    .resolve_endpoint(Some("local://service/"), Some(2999))
+                    .is_err()
+            );
+            assert_eq!(
+                global.resolve_endpoint(None, None).unwrap().base_url.port(),
+                Some(2999)
+            );
+        }
+    }
 
     #[test]
     fn load_or_create_creates_url_based_default_config_when_missing() {

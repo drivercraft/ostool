@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    board::global_config::{AuthMode, BoardEndpoint, BoardGlobalConfig},
+    board::global_config::{AuthMode, BoardEndpoint, BoardGlobalConfig, DEFAULT_BOARD_SERVER},
     project::variables::{self, VariableScope},
     run::shell_check::{ShellCheckStep, normalize_shell_check_steps},
 };
@@ -150,12 +150,20 @@ impl BoardRunConfig {
         cli_port: Option<u16>,
         global_config: &BoardGlobalConfig,
     ) -> anyhow::Result<BoardEndpoint> {
-        let auth_mode = self.auth_mode.unwrap_or(global_config.auth_mode);
-        let server = cli_server
-            .or(self.server.as_deref())
-            .unwrap_or(&global_config.server);
-        let port = cli_port.or(self.port).or(global_config.port);
-        BoardEndpoint::new(server, port, auth_mode)
+        // Project-local settings take precedence as a group. Remote port and
+        // OAuth defaults have no meaning for a discovered Local endpoint.
+        let server = self.server.as_deref().unwrap_or(&global_config.server);
+        let defaults = if server.trim() == DEFAULT_BOARD_SERVER {
+            &BoardGlobalConfig::default()
+        } else {
+            global_config
+        };
+        BoardGlobalConfig {
+            server: server.into(),
+            port: self.port.or(defaults.port),
+            auth_mode: self.auth_mode.unwrap_or(defaults.auth_mode),
+        }
+        .resolve_endpoint(cli_server, cli_port)
     }
 
     pub(crate) fn apply_overrides(
@@ -174,6 +182,10 @@ impl BoardRunConfig {
             let server = server.trim().to_string();
             if server.is_empty() {
                 anyhow::bail!("board server override must not be empty");
+            }
+            if server == DEFAULT_BOARD_SERVER {
+                self.port = None;
+                self.auth_mode = Some(AuthMode::Disabled);
             }
             self.server = Some(server);
         }
@@ -310,6 +322,40 @@ mod tests {
             false,
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn local_override_drops_remote_defaults_for_board_run() {
+        let global = BoardGlobalConfig {
+            server: "https://lab.example.org/".into(),
+            port: Some(2999),
+            auth_mode: super::AuthMode::Required,
+        };
+        let mut config = BoardRunConfig {
+            board_type: "sg2002".into(),
+            server: Some("local://service/".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            config
+                .resolve_endpoint(None, None, &global)
+                .unwrap()
+                .base_url
+                .as_str(),
+            "local://service/"
+        );
+        config.port = Some(1234);
+        assert!(config.resolve_endpoint(None, None, &global).is_err());
+        config.server = Some(global.server.clone());
+        config.auth_mode = Some(global.auth_mode);
+        assert_eq!(
+            config
+                .resolve_endpoint(Some("local://service/"), None, &global)
+                .unwrap()
+                .base_url
+                .as_str(),
+            "local://service/"
+        );
     }
 
     #[test]
@@ -495,6 +541,24 @@ port = 9000
         assert_eq!(config.board_type, "rk3568");
         assert_eq!(config.server.as_deref(), Some("http://127.0.0.1"));
         assert_eq!(config.port, Some(7000));
+
+        config.auth_mode = Some(super::AuthMode::Required);
+        config
+            .apply_overrides(
+                &invocation.variable_scope().unwrap(),
+                None,
+                Some("local://service/"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            config
+                .resolve_endpoint(None, None, &BoardGlobalConfig::default())
+                .unwrap()
+                .base_url
+                .as_str(),
+            "local://service/"
+        );
     }
 
     #[tokio::test]

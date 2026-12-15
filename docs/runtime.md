@@ -119,7 +119,7 @@ server = "local://service/"
 auth_mode = "disabled"
 ```
 
-从实验室切回本机时删除原有 `port` 覆盖。`disabled` 只关闭远端 OAuth，本机凭证始终必需。首次保存已有配置时会保留 `config.toml.bak`。对 `board run`，命令行参数优先于项目 `.board.toml`，项目设置优先于全局配置。
+从实验室切回本机时删除原有 `port` 覆盖。如果只想临时使用本机，传入 `--server local://service/` 即可，项目和全局配置中的远端端口与 OAuth 设置不会随之继承。项目文件显式选择本机时也不继承全局远端设置。同一层配置不能同时指定本机地址和端口。`disabled` 只关闭远端 OAuth，本机凭证始终必需。首次保存已有配置时会保留 `config.toml.bak`。对 `board run`，命令行参数优先于项目 `.board.toml`，项目设置优先于全局配置。
 
 使用实验室时，将 `server` 改为实际地址。经 OAuth 网关访问时使用 `https://lab.example.org/` 这类地址并设置 `auth_mode = "required"`。仅在隔离、受信的局域网里使用关闭 OAuth 的 HTTP 服务。限制管理接口的网络访问范围，升级服务器和网关以转发[新增接口](api.md)，包括 U-Boot WebSocket。详见[服务器部署说明](../ostool-server/README.md)。
 
