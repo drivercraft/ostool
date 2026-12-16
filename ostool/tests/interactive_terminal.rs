@@ -285,6 +285,24 @@ fn board_connect_rejects_non_tty_before_network_or_config_access() {
 }
 
 #[test]
+fn service_status_fits_a_one_mib_main_stack() {
+    // Match the stack budget that exposed the Windows debug CLI regression.
+    // Use an empty service directory so the check cannot affect a running instance.
+    let temp = tempfile::tempdir().unwrap();
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            r#"ulimit -c 0 && ulimit -s 1024 && exec "$0" service status"#,
+        ])
+        .arg(env!("CARGO_BIN_EXE_ostool"))
+        .env("OSTOOL_SERVICE_DIR", temp.path().join("service"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("local service is stopped"));
+}
+
+#[test]
 fn cli_releases_acquired_session_on_signal() {
     use std::io::{BufRead, BufReader};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

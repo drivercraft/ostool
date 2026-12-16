@@ -423,12 +423,103 @@ pub struct UbootArgs {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match try_main().await {
+    // The CLI dispatcher owns several large async state machines. Keep it
+    // off the main thread's limited stack, especially on Windows debug builds.
+    match Box::pin(try_main()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             report_error(&err);
             ExitCode::FAILURE
         }
+    }
+}
+
+async fn connect_board(args: BoardConnectArgs) -> Result<()> {
+    let mut signals = cli_signals::Signals::new()?;
+    board::terminal::require_interactive_terminal()?;
+    let global_config = board::load_board_global_config_with_notice()?;
+    let endpoint =
+        global_config.resolve_endpoint(args.server.server.as_deref(), args.server.port)?;
+    let (client, session) = signals
+        .run(async {
+            match args.board_id.as_deref() {
+                Some(board_id) => {
+                    board::acquire_board_session_endpoint_with_board_id(
+                        endpoint,
+                        &args.board_type,
+                        board_id,
+                    )
+                    .await
+                }
+                None => board::acquire_board_session_endpoint(endpoint, &args.board_type).await,
+            }
+        })
+        .await?;
+    let result = signals
+        .run(board::connect_board_session(
+            &client,
+            &session,
+            &args.board_type,
+            std::time::Duration::from_millis(args.input_delay_ms),
+        ))
+        .await;
+    finish_board_session(&mut signals, session, result).await
+}
+
+async fn run_board(manifest: Option<PathBuf>, args: BoardRunArgs) -> Result<()> {
+    let mut invocation = init_invocation(manifest)?;
+    let mut loaded_build_config = load_build_config(&invocation, args.config.as_deref()).await?;
+    apply_cargo_selector(
+        &mut invocation,
+        &mut loaded_build_config.config,
+        loaded_build_config.path.as_path(),
+        &args.cargo_selector,
+    )?;
+    let board_config = load_board_config(&mut invocation, args.board_config.as_deref()).await?;
+    build::prepare_with_config(
+        &mut invocation,
+        &loaded_build_config.config,
+        Some(loaded_build_config.path.as_path()),
+        false,
+    )
+    .await?;
+    let request = board::BoardRunRequest::new(
+        board_config,
+        board::RunBoardOptions {
+            board_type: args.board_type,
+            server: args.server.server,
+            port: args.server.port,
+        },
+    )
+    .with_allocation(args.board, args.wait_timeout)
+    .with_configured_session_files(&invocation, args.board_config.as_deref())?;
+    cli_signals::Signals::new()?
+        .run(board::run_prepared_board_with_request(
+            &mut invocation,
+            request,
+        ))
+        .await
+}
+
+async fn finish_board_session(
+    signals: &mut cli_signals::Signals,
+    session: board::session::BoardSession,
+    result: Result<()>,
+) -> Result<()> {
+    // Keep handling signals during cleanup; a second signal can stop
+    // a stalled release. Bound cleanup even if the server is unreachable.
+    let cleanup = signals
+        .run(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), session.release())
+                .await
+                .context("board session cleanup timed out")?
+        })
+        .await;
+    match (result, cleanup) {
+        (Err(run), Err(cleanup)) => {
+            Err(run.context(format!("session cleanup also failed: {cleanup:#}")))
+        }
+        (result, cleanup) => result.and(cleanup),
     }
 }
 
@@ -525,94 +616,8 @@ async fn try_main() -> Result<()> {
                     global_config.resolve_endpoint(server.server.as_deref(), server.port)?;
                 board::list_boards_endpoint(endpoint).await?;
             }
-            BoardSubCommands::Connect(args) => {
-                let mut signals = cli_signals::Signals::new()?;
-                board::terminal::require_interactive_terminal()?;
-                let global_config = board::load_board_global_config_with_notice()?;
-                let endpoint = global_config
-                    .resolve_endpoint(args.server.server.as_deref(), args.server.port)?;
-                let (client, session) = signals
-                    .run(async {
-                        match args.board_id.as_deref() {
-                            Some(board_id) => {
-                                board::acquire_board_session_endpoint_with_board_id(
-                                    endpoint,
-                                    &args.board_type,
-                                    board_id,
-                                )
-                                .await
-                            }
-                            None => {
-                                board::acquire_board_session_endpoint(endpoint, &args.board_type)
-                                    .await
-                            }
-                        }
-                    })
-                    .await?;
-                let result = signals
-                    .run(board::connect_board_session(
-                        &client,
-                        &session,
-                        &args.board_type,
-                        std::time::Duration::from_millis(args.input_delay_ms),
-                    ))
-                    .await;
-                // Keep handling signals during cleanup; a second signal can stop
-                // a stalled release. Bound cleanup even if the server is unreachable.
-                let cleanup = signals
-                    .run(async {
-                        tokio::time::timeout(std::time::Duration::from_secs(5), session.release())
-                            .await
-                            .context("board session cleanup timed out")?
-                    })
-                    .await;
-                if let Err(error) = cleanup {
-                    match result {
-                        Ok(()) => return Err(error),
-                        Err(error_before_cleanup) => {
-                            return Err(error_before_cleanup
-                                .context(format!("session cleanup also failed: {error:#}")));
-                        }
-                    }
-                }
-                result?;
-            }
-            BoardSubCommands::Run(args) => {
-                let mut invocation = init_invocation(manifest.clone())?;
-                let mut loaded_build_config =
-                    load_build_config(&invocation, args.config.as_deref()).await?;
-                apply_cargo_selector(
-                    &mut invocation,
-                    &mut loaded_build_config.config,
-                    loaded_build_config.path.as_path(),
-                    &args.cargo_selector,
-                )?;
-                let board_config =
-                    load_board_config(&mut invocation, args.board_config.as_deref()).await?;
-                build::prepare_with_config(
-                    &mut invocation,
-                    &loaded_build_config.config,
-                    Some(loaded_build_config.path.as_path()),
-                    false,
-                )
-                .await?;
-                let request = board::BoardRunRequest::new(
-                    board_config,
-                    board::RunBoardOptions {
-                        board_type: args.board_type,
-                        server: args.server.server,
-                        port: args.server.port,
-                    },
-                )
-                .with_allocation(args.board, args.wait_timeout)
-                .with_configured_session_files(&invocation, args.board_config.as_deref())?;
-                cli_signals::Signals::new()?
-                    .run(board::run_prepared_board_with_request(
-                        &mut invocation,
-                        request,
-                    ))
-                    .await?;
-            }
+            BoardSubCommands::Connect(args) => Box::pin(connect_board(args)).await?,
+            BoardSubCommands::Run(args) => Box::pin(run_board(manifest, args)).await?,
             BoardSubCommands::Config => {
                 board::config()?;
             }
