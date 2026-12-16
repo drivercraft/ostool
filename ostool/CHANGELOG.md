@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.1](https://github.com/drivercraft/ostool/compare/ostool-v0.33.0...ostool-v0.33.1) - 2026-12-16
+
+### Added
+
+- *(ostool)* expose board schema and local registration commands for Studio ([#236](https://github.com/drivercraft/ostool/pull/236))
+- *(ostool)* add managed interactive QEMU jobs and Studio workspace ([#234](https://github.com/drivercraft/ostool/pull/234))
+
 ## [0.33.0](https://github.com/drivercraft/ostool/compare/ostool-v0.32.1...ostool-v0.33.0) - 2026-12-15
 
 ### Fixed
