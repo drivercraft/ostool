@@ -81,6 +81,22 @@ impl Job {
             .extend(&bytes[bytes.len().saturating_sub(LIMIT)..]);
         record.changes.send_replace(());
     }
+    /// Return the actual start of a bounded read and the bytes at that offset.
+    /// Compute both under one lock so concurrent output cannot shift the window.
+    pub fn read_from(&self, offset: u64) -> (u64, Vec<u8>) {
+        let record = self.0.lock().unwrap();
+        let first = record.snapshot.bytes - record.log.len() as u64;
+        let start = offset.clamp(first, record.snapshot.bytes);
+        (
+            start,
+            record
+                .log
+                .iter()
+                .skip((start - first) as usize)
+                .copied()
+                .collect(),
+        )
+    }
     pub fn log(&self) -> Vec<u8> {
         self.0.lock().unwrap().log.iter().copied().collect()
     }
@@ -214,5 +230,24 @@ mod tests {
         jobs.cancel_all();
         assert!(*job.subscribe_cancel().borrow());
         assert!(jobs.submit("late".into(), "qemu").is_err());
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    #[test]
+    fn slow_observer_can_detect_a_gap_and_resume() {
+        let job = Jobs::default().submit("session".into(), "qemu").unwrap();
+        job.output(&vec![0; 256 * 1024]);
+        job.output(b"abc");
+        let (start, bytes) = job.read_from(0);
+        assert_eq!(start, 3);
+        assert_eq!(bytes.len(), 256 * 1024);
+        job.output(b"xyz");
+        assert_eq!(
+            job.read_from(start + bytes.len() as u64),
+            (262147, b"xyz".to_vec())
+        );
     }
 }

@@ -38,9 +38,137 @@ enum DeviceCommand {
 #[derive(Subcommand, Debug)]
 enum JobCommand {
     List,
-    Status { id: String },
-    Log { id: String },
-    Cancel { id: String },
+    Status {
+        id: String,
+    },
+    Log {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    /// Observe the local interactive job without acquiring input.
+    Attach {
+        id: String,
+        #[arg(long, required = true)]
+        observe: bool,
+    },
+    Wait {
+        id: String,
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        #[arg(long,default_value="attention",value_parser=["attention","exit"])]
+        until: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Frame {
+        id: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    Inspect {
+        id: String,
+    },
+    /// Send one typed input action on stdin. Claims expire after five seconds.
+    Input {
+        id: String,
+    },
+}
+
+async fn interactive_job(command: JobCommand) -> Result<()> {
+    use std::io::Write;
+    let endpoint = ostool_service::lifecycle::connect(false).await?;
+    let client = endpoint.client()?;
+    let id = match &command {
+        JobCommand::Attach { id, .. }
+        | JobCommand::Wait { id, .. }
+        | JobCommand::Inspect { id }
+        | JobCommand::Frame { id, .. }
+        | JobCommand::Input { id } => id,
+        _ => anyhow::bail!("expected interactive job"),
+    };
+    anyhow::ensure!(
+        !id.is_empty() && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'),
+        "invalid job ID"
+    );
+    let url = format!("{}/api/v1/service/interactive/{id}", endpoint.url());
+    let mut offset = 0;
+    loop {
+        let info = client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        let active = matches!(
+            info["job"]["phase"].as_str(),
+            Some("running" | "queued" | "canceling")
+        );
+        match &command {
+            JobCommand::Frame { output, .. } => {
+                let bytes = client
+                    .get(format!("{url}/frame"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .bytes()
+                    .await?;
+                std::fs::write(output, bytes)?;
+                break;
+            }
+            JobCommand::Input { .. } => {
+                let action: serde_json::Value = serde_json::from_reader(std::io::stdin())?;
+                let reply = client
+                    .post(format!("{url}/input"))
+                    .json(&action)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .text()
+                    .await?;
+                println!("{reply}");
+                break;
+            }
+            JobCommand::Attach { .. } => {
+                let bytes = info["job"]["bytes"].as_u64().context("byte count")?;
+                if bytes > offset {
+                    let response = client
+                        .get(format!("{url}/uart/{offset}"))
+                        .send()
+                        .await?
+                        .error_for_status()?;
+                    let start: u64 = response
+                        .headers()
+                        .get("x-uart-offset")
+                        .context("missing UART offset")?
+                        .to_str()?
+                        .parse()?;
+                    if start > offset {
+                        eprintln!("UART gap: {} bytes", start - offset);
+                    }
+                    let log = response.bytes().await?;
+                    std::io::stdout().write_all(&log)?;
+                    offset = start + log.len() as u64;
+                }
+                if !active {
+                    break;
+                }
+            }
+            JobCommand::Wait { after, until, .. }
+                if active
+                    && (until == "exit"
+                        || info["ready"] != true
+                        || info["sequence"].as_u64().unwrap_or(0) <= *after) => {}
+            _ => {
+                println!("{info}");
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    Ok(())
 }
 
 #[derive(Subcommand, Debug)]
@@ -61,7 +189,20 @@ enum SubCommands {
         command: JobCommand,
     },
     /// Open the optional per-user Web Studio.
-    Studio,
+    Studio {
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+        /// Explicit client-side address for SSH forwarding.
+        #[arg(long, requires = "listen")]
+        browser: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        doctor: bool,
+        /// Submit a versioned prepared application from a native build tool.
+        #[arg(long, conflicts_with_all=["doctor","listen","workspace"])]
+        submit: Option<PathBuf>,
+    },
     /// Discover ports through the local service.
     Device {
         #[command(subcommand)]
@@ -471,12 +612,31 @@ async fn try_main() -> Result<()> {
                 client::BoardServerClient, global_config::LoadedBoardGlobalConfig,
             };
             use std::io::Write;
+            if matches!(
+                command,
+                JobCommand::Attach { .. }
+                    | JobCommand::Wait { .. }
+                    | JobCommand::Inspect { .. }
+                    | JobCommand::Frame { .. }
+                    | JobCommand::Input { .. }
+            ) {
+                anyhow::ensure!(
+                    server.server.as_deref() == Some("local://service/") && server.port.is_none(),
+                    "interactive commands require --server local://service/"
+                );
+                return interactive_job(command).await;
+            }
             let config = LoadedBoardGlobalConfig::load_or_create()?;
             let client = BoardServerClient::connect(
                 config.resolve_endpoint(server.server.as_deref(), server.port)?,
             )
             .await?;
             match command {
+                JobCommand::Attach { .. }
+                | JobCommand::Wait { .. }
+                | JobCommand::Inspect { .. }
+                | JobCommand::Frame { .. }
+                | JobCommand::Input { .. } => unreachable!(),
                 JobCommand::List => println!("{}", serde_json::to_string(&client.jobs().await?)?),
                 JobCommand::Status { id } => {
                     println!("{}", serde_json::to_string(&client.job(&id).await?)?)
@@ -489,7 +649,66 @@ async fn try_main() -> Result<()> {
                 }
             }
         }
-        SubCommands::Studio => {
+        SubCommands::Studio {
+            listen,
+            browser,
+            workspace,
+            doctor,
+            submit,
+        } => {
+            if let Some(path) = submit {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Prepared {
+                    version: u8,
+                    elf: PathBuf,
+                    config: QemuConfig,
+                    project: serde_json::Value,
+                }
+                let input: Prepared = serde_json::from_slice(&std::fs::read(&path)?)?;
+                anyhow::ensure!(input.version == 1, "unsupported Studio input");
+                let mut inv = init_invocation(manifest)?;
+                inv.prepare_elf_artifact(input.elf, input.config.to_bin)
+                    .await?;
+                let handle =
+                    ostool::run::qemu::submit_interactive(&mut inv, &input.config, input.project)
+                        .await?;
+                std::fs::write(
+                    path.with_extension("receipt.json"),
+                    serde_json::to_vec(&handle)?,
+                )?;
+                println!("{handle}");
+                return Ok(());
+            }
+            if doctor || listen.is_some() {
+                let local = ostool_service::lifecycle::connect(true).await?;
+                let client = local.client()?;
+                let base = format!("{}/api/v1/service", local.url());
+                if doctor {
+                    let value = client
+                        .get(format!("{base}/interactive"))
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json::<serde_json::Value>()
+                        .await?;
+                    println!("{value}");
+                } else {
+                    let info = client
+                        .post(format!("{base}/workbench"))
+                        .json(&serde_json::json!({"listen":listen,"browser":browser,"workspace":workspace}))
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json::<serde_json::Value>()
+                        .await?;
+                    eprintln!(
+                        "Studio {}   One-time code (120s): {}",
+                        info["url"], info["ticket"]
+                    );
+                }
+                return Ok(());
+            }
             let path = ostool_service::studio::launch().await?;
             println!(
                 "Open this private file in your browser within 60 seconds: {}",

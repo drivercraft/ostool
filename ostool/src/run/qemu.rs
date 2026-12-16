@@ -343,6 +343,44 @@ pub async fn run_qemu(
     run_qemu_with_debug(invocation, config, options, invocation.options().debug()).await
 }
 
+/// Submit an explicit interactive profile after the service has pinned its assets.
+pub async fn submit_interactive(
+    invocation: &mut Invocation,
+    config: &QemuConfig,
+    project: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    let local = ostool_service::lifecycle::connect(true).await?;
+    let config = prepare_qemu_runtime_config(&invocation.variable_scope()?, config)?;
+    if config.requires_bin_artifact() {
+        invocation.ensure_runtime_bin()?;
+    }
+    let input = QemuRunInput::new(
+        invocation.process_context()?,
+        invocation.runtime_artifacts().clone(),
+        invocation.runtime_arch(),
+        false,
+    );
+    let spec = QemuRunner {
+        input,
+        config,
+        dtbdump: false,
+    }
+    .prepare()
+    .await?;
+    let response = local
+        .client()?
+        .post(format!("{}/api/v1/service/interactive", local.url()))
+        .json(&serde_json::json!({"version":1,"spec":spec,"project":project}))
+        .send()
+        .await?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "interactive submission failed: {}",
+        response.text().await?
+    );
+    Ok(response.json().await?)
+}
+
 pub(crate) async fn run_qemu_with_debug(
     invocation: &mut Invocation,
     config: &QemuConfig,
@@ -448,7 +486,7 @@ struct QemuRunner {
 }
 
 impl QemuRunner {
-    async fn run(&mut self) -> anyhow::Result<()> {
+    async fn prepare(&mut self) -> anyhow::Result<ostool_service::QemuSpec> {
         let detected_arch = self.input.arch.ok_or_else(|| {
             anyhow!("Please specify `arch` in QEMU config or provide a valid ELF file.")
         })?;
@@ -523,6 +561,10 @@ impl QemuRunner {
             fail_regex: self.config.fail_regex.clone(),
             shell_check_steps: self.config.shell_check_steps.clone(),
         };
+        Ok(spec)
+    }
+    async fn run(&mut self) -> anyhow::Result<()> {
+        let spec = self.prepare().await?;
         let started_at = Instant::now();
         let (inbound_tx, inbound_rx) = mpsc::channel(256);
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();

@@ -338,7 +338,7 @@ async fn pump(
     Ok(Completion::Exited)
 }
 
-fn start_qemu(
+pub(crate) fn start_qemu(
     job: &Job,
     spawn: impl FnOnce() -> anyhow::Result<ManagedQemu>,
 ) -> anyhow::Result<ManagedQemu> {
