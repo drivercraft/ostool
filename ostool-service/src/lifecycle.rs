@@ -297,6 +297,16 @@ pub async fn run() -> anyhow::Result<()> {
     };
     let studio = crate::studio::Studio::default();
     let app = crate::build_router(state.clone())
+        .merge({
+            #[cfg(target_os = "linux")]
+            {
+                crate::interactive::routes(state.clone(), endpoint.instance)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                axum::Router::new()
+            }
+        })
         .merge(studio.protected())
         .route("/api/v1/service", get(move || async move { Json(info) }))
         .route(
