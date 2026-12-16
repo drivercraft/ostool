@@ -72,10 +72,30 @@ export function rentalConflicts(
       occupiedEnd(r.ends_at) > start,
   );
 }
-export function localDateTime(value: Date) {
+// Keep ISO instants in the draft. Only datetime-local inputs use wall time.
+export function localDateTime(instant: string) {
+  if (!instant) return "";
+  const value = new Date(instant);
   return new Date(value.getTime() - value.getTimezoneOffset() * 60000)
     .toISOString()
     .slice(0, 23);
+}
+
+export function editRentalTime(local: string, previous: string): string {
+  const parsed = new Date(local);
+  if (!Number.isFinite(parsed.getTime())) return "";
+  // A local edit normally picks the earlier occurrence of a repeated hour.
+  // Retain the selected offset when it still represents the requested time.
+  if (previous) {
+    const offset = new Date(previous).getTimezoneOffset();
+    const difference = offset - parsed.getTimezoneOffset();
+    if (difference) {
+      const candidate = new Date(parsed.getTime() + difference * 60000);
+      if (candidate.getTimezoneOffset() === offset)
+        return candidate.toISOString();
+    }
+  }
+  return parsed.toISOString();
 }
 
 /** Actual half-hour intervals, including 23/25-hour daylight-saving days. */

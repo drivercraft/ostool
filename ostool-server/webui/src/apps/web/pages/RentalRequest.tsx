@@ -44,10 +44,11 @@ import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { queryKey } from "@/components/server-list";
 import type { PublicDevice } from "@/types/api";
 import { RentalCalendar } from "@/components/rental-calendar";
-import { localDateTime, rentalConflicts } from "@/utils/rental-calendar";
-
-const localDate = (offset: number) =>
-  localDateTime(new Date(Date.now() + offset));
+import {
+  editRentalTime,
+  localDateTime,
+  rentalConflicts,
+} from "@/utils/rental-calendar";
 
 /** A single application page shared by device cards and the member workspace. */
 export default function RentalRequest() {
@@ -155,8 +156,12 @@ function RentalRequestForm({
   const navigate = useNavigate(),
     formId = useId(),
     task = useAction();
-  const [start, setStart] = useState(() => localDate(3600000)),
-    [end, setEnd] = useState(() => localDate(7200000)),
+  const [start, setStart] = useState(() =>
+      new Date(Date.now() + 3600000).toISOString(),
+    ),
+    [end, setEnd] = useState(() =>
+      new Date(Date.now() + 7200000).toISOString(),
+    ),
     [notes, setNotes] = useState("");
   const [range, setRange] = useState<{ from?: string; to?: string }>({});
   const onRangeChange = useCallback(
@@ -190,15 +195,10 @@ function RentalRequestForm({
     queryKey(query) === identity &&
     !error;
   const bookings = availability.filter((item) => item.board_id === board);
-  const conflicts = rentalConflicts(
-    bookings,
-    Date.parse(start),
-    Date.parse(end),
-  );
-  const valid =
-    Number.isFinite(Date.parse(start)) &&
-    Number.isFinite(Date.parse(end)) &&
-    Date.parse(start) < Date.parse(end);
+  const startMs = Date.parse(start),
+    endMs = Date.parse(end);
+  const conflicts = rentalConflicts(bookings, startMs, endMs);
+  const valid = startMs < endMs;
   const automaticRole =
     user.is_admin || user.permissions?.includes("board.instant");
   const policy = user.allocation_policy;
@@ -207,14 +207,10 @@ function RentalRequestForm({
   const [confirmation, setConfirmation] = useState<string | null>(null);
   const warning =
     accountBoard?.auto_approval_available && policy
-      ? durationWarning(Date.parse(start), Date.parse(end), policy)
+      ? durationWarning(startMs, endMs, policy)
       : null;
   async function submit(confirmedWarning?: string) {
-    const timeError = requestTimeError(
-      Date.parse(start),
-      Date.parse(end),
-      Date.now(),
-    );
+    const timeError = requestTimeError(startMs, endMs, Date.now());
     if (timeError) {
       toast.error(timeError);
       return;
@@ -229,8 +225,8 @@ function RentalRequestForm({
       if (!ready) throw new Error("请等待日历同步完成");
       const result = await api.applyRental({
         board_id: board,
-        starts_at: new Date(start).toISOString(),
-        ends_at: new Date(end).toISOString(),
+        starts_at: start,
+        ends_at: end,
         notes,
       });
       toast.success(
@@ -399,16 +395,16 @@ function RentalRequestForm({
               type="datetime-local"
               step="0.001"
               required
-              value={start}
-              onValue={setStart}
+              value={localDateTime(start)}
+              onValue={(value) => setStart(editRentalTime(value, start))}
             />
             <TextField
               label="结束时间"
               type="datetime-local"
               step="0.001"
               required
-              value={end}
-              onValue={setEnd}
+              value={localDateTime(end)}
+              onValue={(value) => setEnd(editRentalTime(value, end))}
             />
             <TextField
               label="申请说明"
@@ -457,8 +453,8 @@ function RentalRequestForm({
             startsAt={start}
             endsAt={end}
             onSelect={(from, to) => {
-              setStart(localDateTime(from));
-              setEnd(localDateTime(to));
+              setStart(from.toISOString());
+              setEnd(to.toISOString());
             }}
           />
         )}

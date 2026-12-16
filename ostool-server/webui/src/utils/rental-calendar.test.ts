@@ -3,6 +3,8 @@ import {
   busyWindows,
   calendarDaySlots,
   calendarSelection,
+  editRentalTime,
+  localDateTime,
   freeWindows,
   rentalConflicts,
   type RentalWindow,
@@ -101,4 +103,24 @@ it("blocks anonymous occupied intervals without requiring rental identifiers", (
     { start: 0, end: 20 },
     { start: 40, end: 60 },
   ]);
+});
+
+it("keeps the selected instant through display, editing and conflict checks on a repeated hour", () => {
+  const first = Date.parse("2026-11-01T01:30:00-04:00");
+  const second = Date.parse("2026-11-01T01:30:00-05:00");
+  const bookings = [row("first", first, first + 1800000)];
+  for (const time of [first, second]) {
+    const selected = new Date(time).toISOString();
+    const displayed = localDateTime(selected);
+    const edited = editRentalTime(displayed, selected);
+    expect(edited).toBe(selected);
+    const start = Date.parse(edited);
+    expect(rentalConflicts(bookings, start, start + 1800000)).toHaveLength(
+      time === first ? 1 : 0,
+    );
+    const later = new Date(time + 60000).toISOString();
+    expect(editRentalTime(localDateTime(later), selected)).toBe(later);
+    expect(editRentalTime("", selected)).toBe("");
+  }
+  expect(localDateTime("")).toBe("");
 });

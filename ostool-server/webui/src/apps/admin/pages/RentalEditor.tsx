@@ -20,7 +20,11 @@ import { RentalCalendar } from "@/components/rental-calendar";
 import { api } from "@/api/client";
 import { admin, useErrors, useResource } from "@/api/events";
 import { queryKey } from "@/components/server-list";
-import { localDateTime, rentalConflicts } from "@/utils/rental-calendar";
+import {
+  editRentalTime,
+  localDateTime,
+  rentalConflicts,
+} from "@/utils/rental-calendar";
 import type {
   AdminBoardSummary,
   RentalEditorData,
@@ -94,8 +98,8 @@ function RentalForm({
       query.get("user") ??
       users.find((u) => !u.disabled)?.id ??
       "",
-    starts_at: localDateTime(new Date(initial?.starts_at ?? Date.now())),
-    ends_at: localDateTime(new Date(initial?.ends_at ?? Date.now() + 3600000)),
+    starts_at: initial?.starts_at ?? new Date().toISOString(),
+    ends_at: initial?.ends_at ?? new Date(Date.now() + 3600000).toISOString(),
     notes: initial?.notes ?? "",
   }));
   const original = useRef(JSON.stringify(initial));
@@ -168,31 +172,15 @@ function RentalForm({
               event.preventDefault();
               void task
                 .run(async () => {
-                  const start = new Date(draft.starts_at),
-                    end = new Date(draft.ends_at);
                   if (
-                    !Number.isFinite(start.getTime()) ||
-                    !Number.isFinite(end.getTime()) ||
-                    start >= end
+                    !(Date.parse(draft.starts_at) < Date.parse(draft.ends_at))
                   )
                     throw new Error("开始时间必须早于结束时间");
-                  if (
-                    rentalConflicts(
-                      bookings,
-                      start.getTime(),
-                      end.getTime(),
-                      initial?.id,
-                    ).length
-                  )
+                  if (conflicts.length)
                     throw new Error("该时段已被租用，请调整时间");
                   if (!ready || error) throw new Error("请等待日历同步完成");
-                  const payload = {
-                    ...draft,
-                    starts_at: start.toISOString(),
-                    ends_at: end.toISOString(),
-                  };
-                  if (initial) await api.updateRental(initial.id, payload);
-                  else await api.createRental(payload);
+                  if (initial) await api.updateRental(initial.id, draft);
+                  else await api.createRental(draft);
                 }, "租赁已保存")
                 .then((ok) => {
                   if (ok) navigate("/rentals");
@@ -228,16 +216,20 @@ function RentalForm({
               type="datetime-local"
               step="0.001"
               required
-              value={draft.starts_at}
-              onValue={(starts_at) => patch({ starts_at })}
+              value={localDateTime(draft.starts_at)}
+              onValue={(value) =>
+                patch({ starts_at: editRentalTime(value, draft.starts_at) })
+              }
             />
             <TextField
               label="结束时间"
               type="datetime-local"
               step="0.001"
               required
-              value={draft.ends_at}
-              onValue={(ends_at) => patch({ ends_at })}
+              value={localDateTime(draft.ends_at)}
+              onValue={(value) =>
+                patch({ ends_at: editRentalTime(value, draft.ends_at) })
+              }
             />
             {(context.more_users || userSearch) && (
               <TextField
@@ -312,8 +304,8 @@ function RentalForm({
         excludeId={initial?.id}
         onSelect={(start, end) =>
           patch({
-            starts_at: localDateTime(start),
-            ends_at: localDateTime(end),
+            starts_at: start.toISOString(),
+            ends_at: end.toISOString(),
           })
         }
       />
