@@ -483,6 +483,25 @@ pub async fn run_prepared_board_with_request(
     invocation: &mut Invocation,
     request: BoardRunRequest,
 ) -> anyhow::Result<()> {
+    let run = acquire_board_run(invocation, request).await?;
+    let result = run.execute(invocation).await;
+    finalize_session(run.into_session(), result).await
+}
+
+/// Keeps the board lease alive when a caller cancels the upload or boot future.
+#[must_use = "release the board when execution ends"]
+pub struct BoardRunSession {
+    session: BoardSession,
+    board_config: BoardRunConfig,
+    session_files: Vec<shared_files::SessionFileUpload>,
+}
+
+/// Allocate a session separately when the caller needs to handle cancellation.
+/// For automatic cleanup on normal completion, use [`run_prepared_board_with_request`].
+pub async fn acquire_board_run(
+    invocation: &Invocation,
+    request: BoardRunRequest,
+) -> anyhow::Result<BoardRunSession> {
     let scope = invocation.variable_scope()?;
     let board_id = request.board_id.clone();
     let wait = request.wait;
@@ -507,25 +526,48 @@ pub async fn run_prepared_board_with_request(
         .unwrap_or(&default_global_config);
     let endpoint = board_config.resolve_endpoint(None, None, global_config)?;
     let client = BoardServerClient::connect(endpoint).await?;
-    let session = BoardSession::acquire_waiting(
-        client.clone(),
-        &board_config.board_type,
-        board_id.as_deref(),
-        wait,
-    )
-    .await?;
+    let session =
+        BoardSession::acquire_waiting(client, &board_config.board_type, board_id.as_deref(), wait)
+            .await?;
     print_allocated_board_session(&session, &board_config.board_type);
 
-    let setup_result = async {
-        if !board_session_setup_required(&board_config, !session_files.is_empty()) {
-            return Ok(());
+    Ok(BoardRunSession {
+        session,
+        board_config,
+        session_files,
+    })
+}
+
+impl BoardRunSession {
+    /// Caller must release this session after execution or cancellation.
+    pub fn into_session(self) -> BoardSession {
+        self.session
+    }
+
+    /// Upload the configured files and boot the leased board.
+    pub async fn execute(&self, invocation: &mut Invocation) -> anyhow::Result<()> {
+        let mut config = self.board_config.clone();
+        if board_session_setup_required(&config, !self.session_files.is_empty()) {
+            self.setup(&mut config).await?;
         }
+        run_allocated_board(
+            invocation,
+            &config,
+            self.session.client.clone(),
+            &self.session,
+        )
+        .await
+    }
+
+    async fn setup(&self, board_config: &mut BoardRunConfig) -> anyhow::Result<()> {
+        let session = &self.session;
+        let client = &session.client;
         let server_side = client
             .get_boot_profile(&session.info().session_id)
             .await?
             .server_side_operations;
         let mut uploaded_files = BTreeMap::new();
-        for upload in session_files {
+        for upload in &self.session_files {
             let relative_path = upload.relative_path().to_string();
             let bytes = upload.read().await?;
             let shared_file = session.upload_shared_file(&relative_path, bytes).await?;
@@ -562,17 +604,9 @@ pub async fn run_prepared_board_with_request(
             Ok(())
         } else {
             let context = session.context().await?;
-            expand_board_session_variables(&mut board_config, &context, &uploaded_files)
+            expand_board_session_variables(board_config, &context, &uploaded_files)
         }
     }
-    .await;
-
-    let run_result = match setup_result {
-        Err(error) => Err(error),
-        Ok(()) => run_allocated_board(invocation, &board_config, client, &session).await,
-    };
-
-    finalize_session(session, run_result).await
 }
 
 fn board_session_setup_required(board_config: &BoardRunConfig, has_session_files: bool) -> bool {

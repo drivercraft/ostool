@@ -493,12 +493,12 @@ async fn run_board(manifest: Option<PathBuf>, args: BoardRunArgs) -> Result<()> 
     )
     .with_allocation(args.board, args.wait_timeout)
     .with_configured_session_files(&invocation, args.board_config.as_deref())?;
-    cli_signals::Signals::new()?
-        .run(board::run_prepared_board_with_request(
-            &mut invocation,
-            request,
-        ))
-        .await
+    let mut signals = cli_signals::Signals::new()?;
+    let run = signals
+        .run(board::acquire_board_run(&invocation, request))
+        .await?;
+    let result = signals.run(Box::pin(run.execute(&mut invocation))).await;
+    finish_board_session(&mut signals, run.into_session(), result).await
 }
 
 async fn finish_board_session(

@@ -50,7 +50,9 @@ pub mod build;
 /// ostool-server board client and remote terminal integration.
 /// Interactive connections require a TTY; use [`board::connect_board_endpoint_with_input_delay`]
 /// to pace keyboard input over serial links. [`board::connect_board_session`] leaves
-/// cancellation and session release to its caller. Terminal APIs do not install signal handlers.
+/// cancellation and session release to its caller. For cancellable board runs, use
+/// [`board::acquire_board_run`] and release the session after the run future ends or is dropped.
+/// Terminal APIs do not install signal handlers.
 pub mod board;
 
 /// Invocation inputs and resolved project layout.

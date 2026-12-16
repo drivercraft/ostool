@@ -304,12 +304,24 @@ fn service_status_fits_a_one_mib_main_stack() {
 
 #[test]
 fn cli_releases_acquired_session_on_signal() {
+    assert_release_during_stalled_heartbeat("connect", Signal::TERM);
+}
+
+#[test]
+fn board_run_releases_session_on_sigint_during_setup() {
+    assert_release_during_stalled_heartbeat("run", Signal::INT);
+}
+
+fn assert_release_during_stalled_heartbeat(command: &'static str, signal: Signal) {
     use std::io::{BufRead, BufReader};
+    let (ready, acquired) = std::sync::mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut stalled = Vec::new();
+        let expected = if command == "run" { 2 } else { 1 };
         loop {
             let (mut socket, _) = match listener.accept() {
                 Ok(connection) => connection,
@@ -343,8 +355,14 @@ fn cli_releases_acquired_session_on_signal() {
             let released = request.starts_with("DELETE /api/v1/sessions/fixture ");
             let body = if released {
                 String::new()
-            } else if request.contains("/heartbeat ") {
-                serde_json::json!({"session_id":"fixture","lease_expires_at":"2099-01-01T00:00:00Z"}).to_string()
+            } else if request.contains("/heartbeat ") || request.contains("/boot-profile ") {
+                // Keep these responses pending until we see a separate DELETE.
+                // For board run, wait until both setup and heartbeat have started.
+                stalled.push(socket);
+                if stalled.len() == expected {
+                    ready.send(()).unwrap();
+                }
+                continue;
             } else {
                 assert!(request.starts_with("POST /api/v1/sessions "));
                 serde_json::json!({"session_id":"fixture","board_id":"fixture-1","lease_expires_at":"2099-01-01T00:00:00Z","serial_available":false,"boot_mode":"uboot","ws_url":null}).to_string()
@@ -366,8 +384,6 @@ fn cli_releases_acquired_session_on_signal() {
         )
         .unwrap(),
     );
-    fcntl_setfl(&master, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
-    let mut master = File::from(master);
     let temp = tempfile::tempdir().unwrap();
     struct ChildGuard(Child);
     impl Drop for ChildGuard {
@@ -376,47 +392,51 @@ fn cli_releases_acquired_session_on_signal() {
             let _ = self.0.wait();
         }
     }
-    let mut child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_ostool"))
-            .args([
-                "board",
-                "connect",
-                "-b",
-                "fixture",
-                "--server",
-                &format!("http://{address}"),
-            ])
-            .env("HOME", temp.path())
-            .stdin(slave.try_clone().unwrap())
-            .stdout(slave)
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let child = &mut child.0;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut output = Vec::new();
-    loop {
-        let mut bytes = [0; 4096];
-        match master.read(&mut bytes) {
-            Ok(n) => output.extend_from_slice(&bytes[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
-            Err(e) => panic!("{e}"),
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_ostool"));
+    cli.current_dir(temp.path())
+        .args([
+            "board",
+            command,
+            "-b",
+            "fixture",
+            "--server",
+            &format!("http://{address}"),
+        ])
+        .env("HOME", temp.path())
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave);
+    if command == "run" {
+        // Isolate board settings without hiding the toolchain from cargo metadata.
+        let home = std::env::home_dir().unwrap();
+        for (key, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+            if std::env::var_os(key).is_none() {
+                cli.env(key, home.join(dir));
+            }
         }
-        if String::from_utf8_lossy(&output).contains("keeping session alive") {
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!(
-                "CLI did not acquire fixture session: {}",
-                String::from_utf8_lossy(&output)
-            );
-        }
-        thread::sleep(Duration::from_millis(5));
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(temp.path().join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='0.0.0'\nedition='2024'\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join(".build.toml"),
+            "[system.Custom]\nbuild_cmd='cp /bin/true guest.elf'\nelf_path='guest.elf'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join(".board.toml"),
+            "board_type='fixture'\nauth_mode='disabled'\nsession_files=['guest.elf']\n",
+        )
+        .unwrap();
     }
-    kill_process(Pid::from_raw(child.id() as i32).unwrap(), Signal::TERM).unwrap();
+    let mut child = ChildGuard(cli.spawn().unwrap());
+    let child = &mut child.0;
+    acquired
+        .recv_timeout(Duration::from_secs(12))
+        .expect("session did not reach heartbeat");
+    kill_process(Pid::from_raw(child.id() as i32).unwrap(), signal).unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
