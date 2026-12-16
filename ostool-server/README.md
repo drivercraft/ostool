@@ -108,6 +108,9 @@ its values, and keep real credentials private. Examples are not loaded automatic
 runtime configuration through the API and need no separate environment file.
 Editable inventory, users, rentals and business settings remain in PostgreSQL.
 
+Public deployments reject `OSTOOL_ADMIN_PASSWORD` values starting with
+`REPLACE_WITH_`. Changing the bootstrap password does not reset existing accounts.
+
 Use the unified deployment script from a repository checkout:
 
 ```bash
@@ -144,6 +147,15 @@ The native backend runs as `ostool`, with `/etc/ostool-server/.env` and
 `/var/lib/ostool-server`. Native power commands must be executable by `ostool`;
 serial access uses `dialout` where available. Additional writable hardware paths
 need an explicit service override.
+
+For system TFTP, the installer adds `ostool-server.service.d/10-tftp.conf` to
+allow writes under `/srv/tftp` when the directory exists. Create the root before
+starting the service, grant `ostool` write access there, and allow the TFTP user
+to traverse it. For a different root, add a separate systemd drop-in with
+`ReadWritePaths=/your/tftp/root` under `[Service]`, reload systemd and restart
+`ostool-server`. An enabled `tftpd-hpa` provider publishes verified session
+files with mode `0644`. Built-in and disabled providers keep database cache
+files at `0600`.
 
 Docker serial deployments can add the least-privilege override:
 
@@ -1084,7 +1096,8 @@ boards can connect through their configured MAC without a fixed endpoint.
 Neither configuration validates live connectivity; check discovery and a boot
 operation before offering the board to users. Disable public boards before removing
 a fixed endpoint, and configure the new ID before re-enabling a renamed board when
-UDP discovery is disabled.
+UDP discovery is disabled. Renaming preserves the public document and removes
+the device connection because its credentials are bound to the original ID.
 
 ### Website rental applications and device provisioning
 

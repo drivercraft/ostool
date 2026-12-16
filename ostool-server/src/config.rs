@@ -130,6 +130,9 @@ impl ServerConfig {
             !self.security.dev_registration_codes || self.listen_addr.ip().is_loopback(),
             "development registration codes require a loopback API listener"
         );
+        if self.edition.is_public() {
+            self.auth.bootstrap_credentials()?;
+        }
         self.tftp.validate_for_edition(self.edition)?;
         if let Some(addr) = self.http_boot.listen_addr {
             anyhow::ensure!(
@@ -322,6 +325,15 @@ impl std::fmt::Debug for AuthConfig {
 }
 
 impl AuthConfig {
+    pub(crate) fn bootstrap_credentials(&self) -> anyhow::Result<Option<(&str, &str)>> {
+        let password = self.bootstrap_admin_password.as_deref();
+        anyhow::ensure!(
+            password.is_none_or(|value| !value.trim_start().starts_with("REPLACE_WITH_")),
+            "OSTOOL_ADMIN_PASSWORD must not be a deployment placeholder"
+        );
+        Ok(self.bootstrap_admin_email.as_deref().zip(password))
+    }
+
     /// Canonical user origin; device LAN transports use separate settings.
     pub fn public_url(&self) -> anyhow::Result<url::Url> {
         let url = url::Url::parse(

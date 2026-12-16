@@ -18,14 +18,6 @@ export type AuthSurface = "admin" | "website";
 let applicationSurface: AuthSurface | undefined;
 export function configureAuthSurface(surface: AuthSurface) {
   applicationSurface = surface;
-  // Browser credentials are exclusively HttpOnly cookies.
-  for (const key of [
-    "ostool.access_token",
-    "ostool.refresh_token",
-    "ostool.admin.access_token",
-    "ostool.admin.refresh_token",
-  ])
-    localStorage.removeItem(key);
 }
 export const authSurface = (): AuthSurface =>
   applicationSurface ??
@@ -37,14 +29,32 @@ export const authEvent = (surface: AuthSurface = authSurface()) =>
   surface === "admin" ? "ostool:admin-auth" : "ostool:auth";
 export const sessionSignalKey = (surface: AuthSurface = authSurface()) =>
   `ostool.${surface}.session-state`;
+
+// Remember login in this tab even if storage becomes unavailable later.
+// Repeated 401s while loading the profile must not trigger a refresh loop.
+const signaled = new Set<AuthSurface>();
 export function notifyAuthChanged() {
-  localStorage.setItem(sessionSignalKey(), crypto.randomUUID());
-  window.dispatchEvent(new Event(authEvent()));
+  const surface = authSurface();
+  signaled.add(surface);
+  try {
+    localStorage.setItem(sessionSignalKey(surface), crypto.randomUUID());
+  } catch {
+    // Cross-tab notification is best effort.
+  }
+  window.dispatchEvent(new Event(authEvent(surface)));
 }
 export function clearBrowserSession() {
-  const present = localStorage.getItem(sessionSignalKey()) !== null;
-  localStorage.removeItem(sessionSignalKey());
-  if (present) window.dispatchEvent(new Event(authEvent()));
+  const surface = authSurface();
+  const key = sessionSignalKey(surface);
+  let present = signaled.delete(surface);
+  try {
+    const stored = localStorage.getItem(key) !== null;
+    localStorage.removeItem(key);
+    present ||= stored;
+  } catch {
+    // A failed cross-tab signal must not interrupt logout.
+  }
+  if (present) window.dispatchEvent(new Event(authEvent(surface)));
 }
 export function loginUrl(surface: AuthSurface = authSurface()) {
   if (surface === "website") return "/login";

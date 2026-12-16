@@ -7,6 +7,7 @@ import {
 } from "./auth-session";
 
 afterEach(() => {
+  vi.restoreAllMocks();
   localStorage.clear();
   vi.unstubAllGlobals();
   window.history.replaceState({}, "", "/");
@@ -40,6 +41,32 @@ describe("independent browser sessions", () => {
       ),
     ).toBe(false);
   });
+  it.each(["website", "admin"] as const)(
+    "keeps %s login and logout events when storage is full",
+    (surface) => {
+      window.history.replaceState(
+        {},
+        "",
+        surface === "admin" ? "/qcl/login" : "/login",
+      );
+      const changed = vi.fn();
+      const event = surface === "admin" ? "ostool:admin-auth" : "ostool:auth";
+      window.addEventListener(event, changed);
+      try {
+        vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+          throw new DOMException("quota", "QuotaExceededError");
+        });
+        notifyAuthChanged();
+        expect(changed).toHaveBeenCalledTimes(1);
+        expect(localStorage.getItem(sessionSignalKey(surface))).toBeNull();
+        clearBrowserSession();
+        clearBrowserSession();
+        expect(changed).toHaveBeenCalledTimes(2);
+      } finally {
+        window.removeEventListener(event, changed);
+      }
+    },
+  );
   it("backend redirects stay within backend routes", () => {
     for (const value of [
       null,

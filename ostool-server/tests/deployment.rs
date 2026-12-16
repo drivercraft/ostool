@@ -39,7 +39,10 @@ fn native_render_selects_proxy_by_edition_and_does_not_expose_backend_secrets() 
             fs::read(output.join(".env")).unwrap(),
             fs::read(file).unwrap()
         );
-        assert!(output.join("ostool-server.service").exists());
+        let unit = fs::read_to_string(output.join("ostool-server.service")).unwrap();
+        assert!(unit.lines().any(|line| line == "ProtectSystem=strict"));
+        let tftp = fs::read_to_string(output.join("ostool-server-tftp.conf")).unwrap();
+        assert!(tftp.lines().any(|line| line == "ReadWritePaths=-/srv/tftp"));
         assert_eq!(
             output.join("ostool-server.caddy").exists(),
             edition == "public"
@@ -68,6 +71,36 @@ fn native_render_selects_proxy_by_edition_and_does_not_expose_backend_secrets() 
         }
     }
 }
+#[test]
+fn public_plan_and_config_check_reject_admin_placeholders_without_printing_them() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(".env");
+    let output = root.path().join("out");
+    for placeholder in [
+        "REPLACE_WITH_ADMIN_PASSWORD",
+        "REPLACE_WITH_a_private_value",
+    ] {
+        fs::write(&file, format!("OSTOOL_EDITION=public\nOSTOOL_PUBLIC_BASE_URL=https://boards.example.com\nOSTOOL_DATABASE_URL=postgres://localhost/example\nOSTOOL_ADMIN_EMAIL=admin@example.com\nOSTOOL_ADMIN_PASSWORD='{placeholder}'\n")).unwrap();
+        for result in [
+            run(&file, &output, "public"),
+            Command::new(env!("CARGO_BIN_EXE_ostool-server"))
+                .current_dir(root.path())
+                .args(["--env-file"])
+                .arg(&file)
+                .arg("--check-config")
+                .output()
+                .unwrap(),
+        ] {
+            assert!(!result.status.success());
+            let diagnostic = String::from_utf8_lossy(&result.stderr);
+            assert!(diagnostic.contains("OSTOOL_ADMIN_PASSWORD"), "{diagnostic}");
+            assert!(!diagnostic.contains(placeholder));
+            assert!(!String::from_utf8_lossy(&result.stdout).contains(placeholder));
+        }
+        assert!(!output.exists());
+    }
+}
+
 #[test]
 fn public_plan_rejects_exposed_native_api_before_any_installation() {
     let root = tempfile::tempdir().unwrap();

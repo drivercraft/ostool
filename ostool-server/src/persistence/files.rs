@@ -13,6 +13,8 @@ pub const CHUNK_SIZE: usize = 256 * 1024;
 #[derive(Clone, Debug)]
 pub struct SessionFileStore {
     database: Database,
+    #[cfg(unix)]
+    cache_mode: u32,
 }
 #[derive(Clone, Debug)]
 pub struct StoredFile {
@@ -41,7 +43,17 @@ impl StoredFile {
 }
 impl SessionFileStore {
     pub fn new(database: Database) -> Self {
-        Self { database }
+        Self {
+            database,
+            #[cfg(unix)]
+            cache_mode: 0o600,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_external_reader(mut self) -> Self {
+        self.cache_mode = 0o644;
+        self
     }
     pub async fn get(&self, sid: &str, path: &str) -> anyhow::Result<Option<StoredFile>> {
         let path = files::normalize_relative_path(path)?;
@@ -247,7 +259,7 @@ impl SessionFileStore {
         {
             use std::os::unix::fs::PermissionsExt;
             temp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                .set_permissions(std::fs::Permissions::from_mode(self.cache_mode))?;
         }
         temp.persist(&reference.disk_path)?;
         tx.commit().await?;

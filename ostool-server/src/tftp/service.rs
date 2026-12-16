@@ -54,6 +54,9 @@ pub trait TftpManager: Send + Sync {
     ) -> anyhow::Result<()>;
     async fn remove_session_dir(&self, session_id: &str) -> anyhow::Result<()>;
     fn root_dir(&self) -> &Path;
+    fn uses_external_tftpd(&self) -> bool {
+        false
+    }
 }
 
 pub fn build_tftp_manager(config: &TftpConfig) -> Arc<dyn TftpManager> {
@@ -220,6 +223,10 @@ impl SystemTftpdHpaManager {
 
 #[async_trait]
 impl TftpManager for SystemTftpdHpaManager {
+    fn uses_external_tftpd(&self) -> bool {
+        self.config.enabled
+    }
+
     async fn start_if_needed(&self) -> anyhow::Result<()> {
         if self.config.root_dir.exists() {
             return Ok(());
@@ -369,6 +376,13 @@ impl DatabaseTftpManager {
         inner: Arc<dyn TftpManager>,
         files: crate::persistence::files::SessionFileStore,
     ) -> Self {
+        // Only the manager's own store publishes files for another Unix user.
+        #[cfg(unix)]
+        let files = if inner.uses_external_tftpd() {
+            files.with_external_reader()
+        } else {
+            files
+        };
         Self { inner, files }
     }
 }
@@ -385,6 +399,9 @@ impl TftpManager for DatabaseTftpManager {
     }
     fn root_dir(&self) -> &Path {
         self.inner.root_dir()
+    }
+    fn uses_external_tftpd(&self) -> bool {
+        self.inner.uses_external_tftpd()
     }
     async fn put_session_file(
         &self,

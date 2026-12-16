@@ -37,6 +37,10 @@ async fn anonymous_missing_pages_return_html_404_without_bypassing_api_authentic
     for (path, status, content_type) in [
         ("/", StatusCode::OK, "text/html"),
         ("/devices", StatusCode::OK, "text/html"),
+        ("/login", StatusCode::OK, "text/html"),
+        ("/account/requests", StatusCode::OK, "text/html"),
+        ("/qcl/login", StatusCode::OK, "text/html"),
+        ("/qcl/rental-requests", StatusCode::OK, "text/html"),
         ("/qcl/", StatusCode::OK, "text/html"),
         ("/qcl/overview", StatusCode::OK, "text/html"),
         ("/admin/overview", StatusCode::NOT_FOUND, "text/html"),
@@ -468,6 +472,36 @@ async fn failed_logins_are_bounded_and_forwarded_ip_cannot_bypass_limits() {
     );
     assert!(!locked.body.to_string().contains("password_hash"));
 }
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and Redis"]
+async fn logout_and_refresh_leave_no_active_session_in_the_revoked_family() -> anyhow::Result<()> {
+    let f = Fixture::new(true).await;
+    let db = &f.state.database;
+    let user = db.find_user("admin@security.test").await?.unwrap();
+    let auth = f.state.config.read().await.auth.clone();
+    let grant = db
+        .issue_grant(user.clone(), "web", "board:operate", &auth)
+        .await?;
+    let other = db.issue_grant(user, "web", "board:operate", &auth).await?;
+    let (refresh, logout) = tokio::join!(
+        db.refresh(&grant.refresh_token, &auth),
+        db.revoke_refresh(&grant.refresh_token),
+    );
+    logout?;
+    if let Some(rotated) = refresh? {
+        assert!(
+            db.authenticate_credential(&rotated.access_token)
+                .await?
+                .is_none()
+        );
+    }
+    let original = db.authenticate_credential(&grant.access_token).await?;
+    let independent = db.authenticate_credential(&other.access_token).await?;
+    assert!(original.is_none());
+    assert!(independent.is_some());
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn refresh_rotation_preserves_absolute_expiry_and_detects_replay() {
@@ -2736,6 +2770,73 @@ impl ApplicationFixture {
 }
 fn tomorrow() -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() + 86400, 0).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and Redis"]
+async fn website_and_admin_cookies_cover_rental_submission_and_review() -> anyhow::Result<()> {
+    let fixture = ApplicationFixture::new(1).await?;
+    let f = &fixture.f;
+    let login = f
+        .request(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            json!({
+                "email": "normal@applications.test",
+                "password": "application-password-123",
+                "verification": f.proof("login").await,
+            }),
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK);
+    let member = test_security::cookie_header(&login.headers);
+    let start = tomorrow();
+    let submitted = f
+        .request(
+            "POST",
+            "/api/v1/account/rental-requests",
+            Some(&member),
+            json!({
+                "board_id":"private-1", "starts_at":start,
+                "ends_at": start + chrono::Duration::hours(1), "notes":"cookie flow",
+            }),
+        )
+        .await;
+    assert_eq!(submitted.status, StatusCode::CREATED, "{}", submitted.body);
+    assert_eq!(submitted.body["status"], "pending");
+    let id = submitted.body["id"].as_str().unwrap();
+    let reviewed = f
+        .request(
+            "POST",
+            &format!("/api/v1/admin/rental-requests/{id}/review"),
+            Some(&fixture.cookie),
+            json!({"decision":"approve"}),
+        )
+        .await;
+    assert_eq!(reviewed.status, StatusCode::NO_CONTENT, "{}", reviewed.body);
+
+    let requests = f
+        .request(
+            "GET",
+            "/api/v1/account/rental-requests",
+            Some(&member),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(requests.status, StatusCode::OK);
+    assert_eq!(requests.body["items"][0]["id"], id);
+    assert_eq!(requests.body["items"][0]["status"], "approved");
+    let rentals = f
+        .request("GET", "/api/v1/account/rentals", Some(&member), Value::Null)
+        .await;
+    assert_eq!(rentals.status, StatusCode::OK);
+    assert_eq!(rentals.body["items"][0]["board_id"], "private-1");
+    assert_eq!(
+        rentals.body["items"][0]["id"],
+        requests.body["items"][0]["rental_id"]
+    );
+    Ok(())
 }
 
 #[tokio::test]

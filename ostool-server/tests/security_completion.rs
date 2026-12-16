@@ -326,7 +326,40 @@ async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scop
         .get_session_file(&sid, "dir/blob.bin")
         .await?
         .unwrap();
-    assert_eq!(tokio::fs::read(cached.disk_path).await?, data);
+    assert_eq!(tokio::fs::read(&cached.disk_path).await?, data);
+    #[cfg(unix)]
+    {
+        use ostool_server::tftp::service::{DatabaseTftpManager, TftpManager};
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&cached.disk_path), 0o600);
+        // Only materialize files under the fixture root. Never start or
+        // reconfigure a host daemon.
+        for (enabled, expected) in [(true, 0o644), (false, 0o600)] {
+            let external = TftpConfig::SystemTftpdHpa(SystemTftpdHpaConfig {
+                enabled,
+                root_dir: f._root.path().join("external"),
+                ..Default::default()
+            });
+            let manager = DatabaseTftpManager::new(
+                build_tftp_manager(&external),
+                f.state.session_files.clone(),
+            );
+            let published = manager
+                .put_session_file(&sid, "boot/image.fit", b"image")
+                .await?;
+            assert_eq!(mode(&published.disk_path), expected);
+            assert_eq!(mode(published.disk_path.parent().unwrap()), 0o755);
+            tokio::fs::remove_file(&published.disk_path).await?;
+            let restored = manager
+                .get_session_file(&sid, "boot/image.fit")
+                .await?
+                .unwrap();
+            assert_eq!(mode(&restored.disk_path), expected);
+            assert_eq!(tokio::fs::read(&restored.disk_path).await?, b"image");
+        }
+    }
     let fresh = device_security::file_url(&f.state, &sid, "dir/blob.bin").await?;
     f.state
         .request_session_stop(&sid, session::SessionStopReason::ApiDelete)

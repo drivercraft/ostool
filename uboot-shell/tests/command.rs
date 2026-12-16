@@ -102,20 +102,15 @@ impl EchoConsole {
             if byte == b'\n' {
                 let line = std::mem::take(&mut self.line);
                 let completed = line.ends_with(b"&& echo cmd-ok; echo cmd-end");
-                // Model both wire versions so the SAME regression tests can
-                // run against the baseline without failing on marker spelling.
-                let acknowledged = completed || line.ends_with(b"&& echo cmd-ok");
                 self.executed.push(line);
-                let reply: &[u8] = if self.failed_result {
-                    b"\r\nfailure\r\ncmd-end\r\n=> "
-                } else if acknowledged && self.timestamped {
-                    b"\r\n[   8.879] device-result\r\n[   8.880] cmd-ok\r\n[   8.881] cmd-end\r\n=> "
-                } else if acknowledged && !self.corrupt_result && completed {
-                    b"\r\ndevice-result\r\ncmd-ok\r\ncmd-end\r\n=> "
-                } else if acknowledged && !self.corrupt_result {
-                    b"\r\ndevice-result\r\ncmd-ok\r\n=> "
-                } else {
+                let reply: &[u8] = if !completed || self.corrupt_result {
                     b"\r\ninvalid command\r\n=> "
+                } else if self.failed_result {
+                    b"\r\nfailure\r\ncmd-end\r\n=> "
+                } else if self.timestamped {
+                    b"\r\n[   8.879] device-result\r\n[   8.880] cmd-ok\r\n[   8.881] cmd-end\r\n=> "
+                } else {
+                    b"\r\ndevice-result\r\ncmd-ok\r\ncmd-end\r\n=> "
                 };
                 self.reply.extend(reply.iter().map(|&byte| (byte, false)));
             } else {
@@ -200,16 +195,38 @@ async fn echo_shell(console: &Arc<Mutex<EchoConsole>>) -> UbootShell {
 }
 
 #[tokio::test]
-async fn timestamped_echo_and_reply_complete_the_command_once() {
-    let console = Arc::new(Mutex::new(EchoConsole {
-        timestamped: true,
-        ..Default::default()
-    }));
+async fn command_echo_distinguishes_timestamps_and_literal_brackets() {
+    for (command, timestamped) in [
+        ("echo safe", true),
+        ("[ 1 = 1 ]", true),
+        ("[ 1 = 1 ]", false),
+    ] {
+        for prefix in [&b""[..], &b"\x1b[0m"[..]] {
+            let console = Arc::new(Mutex::new(EchoConsole {
+                timestamped,
+                echo_prefix: Some(prefix),
+                ..Default::default()
+            }));
+            let mut shell = echo_shell(&console).await;
+            assert_eq!(shell.cmd(command).await.unwrap(), "device-result");
+            let console = console.lock().unwrap();
+            assert_eq!(
+                console.executed,
+                [format!("{command}&& echo cmd-ok; echo cmd-end").into_bytes()]
+            );
+            assert_eq!((console.dropped, console.aborted_lines), (0, 0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn bracket_lookahead_does_not_consume_an_early_line_ending() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
     let mut shell = echo_shell(&console).await;
-    assert_eq!(shell.cmd("echo safe").await.unwrap(), "device-result");
-    let console = console.lock().unwrap();
-    assert_eq!(console.executed.len(), 1);
-    assert_eq!(console.aborted_lines, 0);
+    console.lock().unwrap().echo_prefix = Some(b"[\r");
+    let error = shell.cmd("[ 1 = 1 ]").await.unwrap_err();
+    assert!(error.to_string().contains("execution uncertain"));
+    assert_eq!(console.lock().unwrap().writes, b"[");
 }
 
 #[tokio::test]

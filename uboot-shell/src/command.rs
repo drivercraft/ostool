@@ -221,12 +221,14 @@ impl UbootShell {
             }
             let actual = self.read_echo_byte(offset, expected).await?;
             state = match state {
-                Csi::Ordinary if actual == expected => return Ok(timestamped),
                 Csi::Ordinary if offset == 0 && actual == b'[' && !timestamped => {
-                    self.read_echo_timestamp(expected).await?;
+                    if !self.read_echo_timestamp(expected).await? {
+                        return Ok(false);
+                    }
                     timestamped = true;
                     Csi::Ordinary
                 }
+                Csi::Ordinary if actual == expected => return Ok(timestamped),
                 Csi::Ordinary if actual == 0x1b => Csi::Escape,
                 Csi::Escape if actual == b'[' => Csi::Parameters,
                 Csi::Parameters if (0x30..=0x3f).contains(&actual) => Csi::Parameters,
@@ -264,10 +266,24 @@ impl UbootShell {
         Ok(actual)
     }
 
-    async fn read_echo_timestamp(&mut self, expected: u8) -> std::result::Result<(), SendFailure> {
+    // Only one command byte is in flight. When '[' itself is expected,
+    // silence after it means a literal echo, not the start of a timestamp.
+    async fn read_echo_timestamp(
+        &mut self,
+        expected: u8,
+    ) -> std::result::Result<bool, SendFailure> {
         let mut stamp = Vec::new();
         loop {
-            let actual = self.read_echo_byte(0, expected).await?;
+            let next = self.read_echo_byte(0, expected);
+            let actual = if expected == b'[' && stamp.is_empty() {
+                pin_mut!(next);
+                match select(next, Delay::new(IDLE_TIMEOUT)).await {
+                    Either::Left((byte, _)) => byte?,
+                    Either::Right(_) => return Ok(false),
+                }
+            } else {
+                next.await?
+            };
             if actual == b']' {
                 break;
             }
@@ -281,7 +297,7 @@ impl UbootShell {
         {
             return Err(SendFailure::Echo(echo_mismatch(0, expected, b'[')));
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn command_result(&mut self, timestamped: bool) -> Result<String> {

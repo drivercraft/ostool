@@ -66,7 +66,13 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle() -
         app.clone()
             .oneshot(request.body(Body::from(body.to_string())).unwrap())
     };
-    let mut board = json!({"id":"doc-board","board_type":"arm64","tags":["lab"],"notes":"PRIVATE OPERATIONS","serial":{"key":{"kind":"serial_number","value":"document-console"},"baud_rate":115200},"boot":{"kind":"uboot","use_tftp":false},"power_management":{"kind":"custom","power_on_cmd":"true # PRIVATE POWER","power_off_cmd":"true"}});
+    let mut board = json!({
+        "id": "doc-board", "board_type": "arm64", "tags": ["lab"],
+        "notes": "PRIVATE OPERATIONS", "disabled": true,
+        "boot": {"kind":"httpboot"},
+        "network_identity": {"mac_address": "02:00:00:00:11:27"},
+        "power_management": {"kind":"custom", "power_on_cmd":"true # PRIVATE POWER", "power_off_cmd":"true"}
+    });
     assert_eq!(
         call(
             "POST",
@@ -166,14 +172,41 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle() -
     .await??;
     drop(stream);
     let reconnected = persistence::Database::connect(&config.database).await?;
+    let original = reconnected.device_document("doc-board").await?;
+    assert_eq!(original.document.title, "Public detail");
     assert_eq!(
-        reconnected
-            .device_document("doc-board")
-            .await?
-            .document
-            .title,
-        "Public detail"
+        call(
+            "PUT",
+            "/api/v1/admin/boards/doc-board/device-connection",
+            Some(&admin.access_token),
+            json!({"endpoint":"https://fixture.example.com"})
+        )
+        .await?
+        .status(),
+        StatusCode::OK
     );
+    // An occupied target ID must roll back the connection deletion as well.
+    let mut conflict = state.boards.read().await["doc-board"].clone();
+    conflict.id = "occupied".into();
+    conflict.network_identity.as_mut().unwrap().mac_address = "02:00:00:00:11:28".parse()?;
+    state.board_store.write_board(&conflict).await?;
+    assert!(
+        state
+            .board_store
+            .replace_board("doc-board", &conflict)
+            .await
+            .is_err()
+    );
+    assert!(
+        device_security::projection(&state, "doc-board")
+            .await?
+            .is_some()
+    );
+    assert_eq!(
+        db.device_document("doc-board").await?.revision,
+        original.revision
+    );
+    state.board_store.delete_board("occupied").await?;
     board["id"] = json!("renamed-doc-board");
     assert_eq!(
         call(
@@ -186,13 +219,17 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle() -
         .status(),
         StatusCode::OK
     );
-    assert_eq!(
-        db.device_document("renamed-doc-board")
-            .await?
-            .document
-            .title,
-        "Public detail"
-    );
+    let stored = state.board_store.load_all().await?;
+    assert!(!stored.contains_key("doc-board"));
+    let renamed = &stored["renamed-doc-board"];
+    let identity = renamed.network_identity.as_ref().unwrap();
+    assert_eq!(identity.mac_address.to_string(), "02:00:00:00:11:27");
+    for id in ["doc-board", "renamed-doc-board"] {
+        assert!(device_security::projection(&state, id).await?.is_none());
+    }
+    let document = db.device_document("renamed-doc-board").await?;
+    assert_eq!(document.revision, original.revision + 1);
+    assert_eq!(document.document.title, original.document.title);
     assert_eq!(
         call(
             "GET",

@@ -126,6 +126,10 @@ deploy_prepare() {
     EDITION=$(deploy_setting OSTOOL_EDITION local)
     [[ $EDITION == local || $EDITION == public ]] || { printf '[错误] OSTOOL_EDITION 只能是 local 或 public。\n' >&2; exit 1; }
     if [[ $EDITION == public && $ACTION =~ ^(up|restart|check)$ ]]; then
+        if [[ $(deploy_setting OSTOOL_ADMIN_PASSWORD) =~ ^[[:space:]]*REPLACE_WITH_ ]]; then
+            printf '[错误] 请替换 OSTOOL_ADMIN_PASSWORD 的部署占位值。\n' >&2
+            exit 1
+        fi
         [[ $(deploy_setting OSTOOL_LISTEN_ADDR 127.0.0.1:2999) =~ ^127\.0\.0\.1:[0-9]+$ ]] || { printf '[错误] public API 必须绑定 127.0.0.1，由 Caddy 提供 HTTPS。\n' >&2; exit 1; }
         [[ $(deploy_setting OSTOOL_PUBLIC_BASE_URL) == https://* ]] || { printf '[错误] public 必须配置 HTTPS 主站地址。\n' >&2; exit 1; }
     fi
@@ -187,6 +191,7 @@ deploy_systemd() {
     if [[ -n $OUTPUT_DIR || $ACTION == up || $ACTION == restart ]]; then
         install -m 600 "$ENV_FILE" "$STAGING_DIR/.env"
         install -m 644 "$SERVER_DIR/deploy/ostool-server.service" "$STAGING_DIR/ostool-server.service"
+        install -m 644 "$SERVER_DIR/deploy/ostool-server-tftp.conf" "$STAGING_DIR/ostool-server-tftp.conf"
         install -m 644 "$SERVER_DIR/deploy/tftpd.readonly.rules" "$STAGING_DIR/ostool-server-tftp.rules"
         if [[ $EDITION == public ]]; then
             install -m 644 "$SERVER_DIR/deploy/ostool-server.caddy" "$STAGING_DIR/ostool-server.caddy"
@@ -234,6 +239,7 @@ JS
     done
     "${SUDO[@]}" install -m 600 -o ostool -g ostool "$STAGING_DIR/.env" /etc/ostool-server/.env
     "${SUDO[@]}" install -m 644 "$STAGING_DIR/ostool-server.service" /etc/systemd/system/ostool-server.service
+    "${SUDO[@]}" install -D -m 644 "$STAGING_DIR/ostool-server-tftp.conf" /etc/systemd/system/ostool-server.service.d/10-tftp.conf
     "${SUDO[@]}" install -m 644 "$SERVER_DIR/deploy/tftpd.readonly.rules" /etc/ostool-server-tftp.rules
     if getent group dialout >/dev/null; then "${SUDO[@]}" usermod -aG dialout ostool; fi
     "${SUDO[@]}" systemctl daemon-reload

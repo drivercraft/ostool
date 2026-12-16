@@ -191,18 +191,10 @@ impl Database {
     }
 
     pub async fn bootstrap_admin(&self, auth: &AuthConfig) -> anyhow::Result<()> {
-        let email = auth
-            .bootstrap_admin_email
-            .clone()
-            .or_else(|| std::env::var("OSTOOL_ADMIN_EMAIL").ok());
-        let password = auth
-            .bootstrap_admin_password
-            .clone()
-            .or_else(|| std::env::var("OSTOOL_ADMIN_PASSWORD").ok());
-        let (Some(email), Some(password)) = (email, password) else {
+        let Some((email, password)) = auth.bootstrap_credentials()? else {
             return Ok(());
         };
-        let email = normalize_email(&email)?;
+        let email = normalize_email(email)?;
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE email=$1)")
             .bind(&email)
             .fetch_one(&self.pool)
@@ -211,7 +203,7 @@ impl Database {
             self.create_user(
                 auth.bootstrap_admin_username.as_deref().unwrap_or("admin"),
                 &email,
-                &password,
+                password,
                 Some("Administrator"),
                 true,
             )
@@ -473,7 +465,7 @@ impl Database {
             .try_get::<Option<DateTime<Utc>>, _>("revoked_at")?
             .is_some()
         {
-            sqlx::query("UPDATE oauth_sessions SET revoked_at=now() WHERE family_id=$1 AND revoked_at IS NULL").bind(family).execute(&mut *tx).await?;
+            Self::revoke_family(&mut tx, owner, family).await?;
             tx.commit().await?;
             return Ok(None);
         }
@@ -521,12 +513,37 @@ impl Database {
         }))
     }
 
+    /// The caller holds the owner's row lock, shared with grant issuance and rotation.
+    pub(crate) async fn revoke_family(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user: Uuid,
+        family: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE oauth_sessions SET revoked_at=now() WHERE user_id=$1 AND family_id=$2 AND revoked_at IS NULL")
+            .bind(user)
+            .bind(family)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
     pub async fn revoke_refresh(&self, token: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE oauth_sessions SET revoked_at=now() WHERE family_id IN (SELECT family_id FROM oauth_sessions WHERE refresh_token_hash=$1)")
-            .bind(token_hash(token))
-            .execute(&self.pool)
-            .await
-            .context("failed to revoke OAuth session")?;
+        let mut tx = self.begin().await?;
+        // Issue and refresh take the same owner lock. Run the update as a
+        // separate statement so it sees any rotation committed while waiting.
+        let session: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT s.user_id,s.family_id FROM oauth_sessions s JOIN users u ON u.id=s.user_id
+             WHERE s.refresh_token_hash=$1 FOR UPDATE OF u",
+        )
+        .bind(token_hash(token))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((user, family)) = session {
+            Self::revoke_family(&mut tx, user, family)
+                .await
+                .context("failed to revoke OAuth session")?;
+        }
+        tx.commit().await?;
         Ok(())
     }
     pub async fn refresh_owner(&self, token: &str) -> anyhow::Result<Option<User>> {

@@ -752,11 +752,13 @@ systemd `tftpd-hpa` provider 示例：
   "service_name": "tftpd-hpa",
   "username": "tftp",
   "address": ":69",
-  "options": "-l -s -c",
+  "options": "-l -s --map-file /etc/ostool-server-tftp.rules",
   "manage_config": false,
   "reconcile_on_start": true
 }
 ```
+
+systemd 部署脚本会安装 `ostool-server.service.d/10-tftp.conf`，允许服务写入已存在的 `/srv/tftp`。启用前请创建目录，授予 `ostool` 写权限，并确保 TFTP 用户可以进入该目录。使用自定义根目录时，在单独的 systemd 覆盖文件的 `[Service]` 段中加入 `ReadWritePaths=/实际根目录`，重新加载 systemd 并重启 `ostool-server`。启用外部 `tftpd-hpa` 时，通过校验的会话文件以 `0644` 发布，内置服务及停用状态下的数据库缓存文件保持 `0600`。
 
 更新时服务端创建 `root_dir`、启动新 provider，并对 `system_tftpd_hpa` 立即执行协调；成功后持久化配置并返回 `200 OK`。启动或协调失败时返回 `503 Service Unavailable`，旧 manager 保持生效。
 
