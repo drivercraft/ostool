@@ -197,6 +197,9 @@ enum SubCommands {
         browser: Option<std::net::SocketAddr>,
         #[arg(long)]
         workspace: Option<String>,
+        /// Print the private listener URL and one-use pairing ticket as JSON.
+        #[arg(long, requires = "listen", conflicts_with = "doctor")]
+        json: bool,
         #[arg(long)]
         doctor: bool,
         /// Submit a versioned prepared application from a native build tool.
@@ -653,6 +656,7 @@ async fn try_main() -> Result<()> {
             listen,
             browser,
             workspace,
+            json,
             doctor,
             submit,
         } => {
@@ -702,10 +706,14 @@ async fn try_main() -> Result<()> {
                         .error_for_status()?
                         .json::<serde_json::Value>()
                         .await?;
-                    eprintln!(
-                        "Studio {}   One-time code (120s): {}",
-                        info["url"], info["ticket"]
-                    );
+                    if json {
+                        println!("{info}");
+                    } else {
+                        eprintln!(
+                            "Studio {}   One-time code (120s): {}",
+                            info["url"], info["ticket"]
+                        );
+                    }
                 }
                 return Ok(());
             }
