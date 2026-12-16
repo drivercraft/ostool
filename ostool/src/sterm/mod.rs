@@ -28,7 +28,7 @@ pub(crate) use input::Input;
 #[cfg(not(unix))]
 type Input = EventStream;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::{Instant, sleep_until},
 };
 
@@ -374,7 +374,7 @@ impl AsyncTerminal {
                         Some(Ok(bytes)) => {
                             let (bytes, exit) = self.key_processor.process_bytes(&bytes);
                             if !bytes.is_empty() {
-                                input.send_or_queue(handle, bytes)?;
+                                input.enqueue(bytes)?;
                             }
                             if exit {
                                 eprintln!("\r\nExit by: Ctrl+A+x");
@@ -385,7 +385,7 @@ impl AsyncTerminal {
                         Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
                             match self.key_processor.process_key(key)? {
                                 TerminalAction::SendBytes(bytes) => {
-                                    input.send_or_queue(handle, bytes)?;
+                                    input.enqueue(bytes)?;
                                 }
                                 TerminalAction::ExitRequested => {
                                     eprintln!("\r\nExit by: Ctrl+A+x");
@@ -411,9 +411,7 @@ impl AsyncTerminal {
                         None => break,
                     }
                 }
-                _ = sleep_until(input.next_send), if !input.bytes.is_empty() => {
-                    input.send_next(handle)?;
-                }
+                result = input.advance(handle), if input.pending() => result?,
                 _ = &mut stop_deadline => {
                     handle.stop();
                 }
@@ -439,6 +437,7 @@ struct PacedInput {
     bytes: VecDeque<u8>,
     delay: Duration,
     next_send: Instant,
+    in_flight: Option<(usize, oneshot::Receiver<io::Result<Instant>>)>,
 }
 
 impl PacedInput {
@@ -447,27 +446,57 @@ impl PacedInput {
             bytes: VecDeque::new(),
             delay,
             next_send: Instant::now(),
+            in_flight: None,
         }
     }
 
-    fn send_or_queue(&mut self, handle: &TerminalHandle, bytes: Vec<u8>) -> io::Result<()> {
-        if self.delay.is_zero() {
-            handle.send(bytes)
-        } else if bytes.len() > MAX_PENDING_INPUT - self.bytes.len() {
-            Err(io::Error::other(
+    fn pending(&self) -> bool {
+        self.in_flight.is_some() || !self.bytes.is_empty()
+    }
+
+    fn enqueue(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        let outstanding = self.in_flight.as_ref().map_or(0, |(size, _)| *size);
+        if bytes.len() > MAX_PENDING_INPUT - self.bytes.len() - outstanding {
+            return Err(io::Error::other(
                 "keyboard input buffer exceeds 64 KiB; paste smaller chunks or reduce --input-delay-ms",
-            ))
-        } else {
-            self.bytes.extend(bytes);
-            Ok(())
+            ));
         }
+        self.bytes.extend(bytes);
+        Ok(())
     }
 
-    fn send_next(&mut self, handle: &TerminalHandle) -> io::Result<()> {
-        if let Some(byte) = self.bytes.pop_front() {
-            handle.send(vec![byte])?;
-            // Schedule from the actual send time, avoiding catch-up bursts.
+    // Only this select branch waits for the writer. Keep the receiver in
+    // self so incoming output or another key cannot cancel the acknowledgement.
+    async fn advance(&mut self, handle: &TerminalHandle) -> io::Result<()> {
+        if let Some((_, flushed)) = &mut self.in_flight {
+            let at = flushed
+                .await
+                .map_err(|_| terminal_transport_closed_error())??;
+            self.in_flight = None;
+            self.next_send = at + self.delay;
+            return Ok(());
+        }
+        let bytes: Vec<u8> = if self.delay.is_zero() {
+            std::mem::take(&mut self.bytes).into()
+        } else {
+            sleep_until(self.next_send).await;
+            vec![self.bytes.pop_front().expect("pending keyboard byte")]
+        };
+        // The public raw-byte adapter ends at the caller's channel. All CLI
+        // writers acknowledge the actual flush, including unpaced writes.
+        if matches!(handle.inner.outbound_tx, TerminalOutboundSender::Bytes(_)) {
+            handle.send(bytes)?;
             self.next_send = Instant::now() + self.delay;
+        } else {
+            let size = bytes.len();
+            let (tx, rx) = oneshot::channel();
+            handle.send_with_completion(
+                bytes,
+                Box::new(move |result| {
+                    let _ = tx.send(result.map(|_| Instant::now()));
+                }),
+            )?;
+            self.in_flight = Some((size, rx));
         }
         Ok(())
     }
@@ -1111,51 +1140,61 @@ mod tests {
     use super::{KeyProcessor, TerminalAction, TerminalHandle, encode_key_event, write_output};
 
     #[tokio::test(start_paused = true)]
-    async fn keyboard_pacing_waits_between_bytes_and_does_not_catch_up() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = TerminalHandle::new(super::TerminalOutboundSender::Bytes(tx));
+    async fn keyboard_pacing_waits_for_flush_and_never_catches_up() {
+        let (handle, mut rx) = TerminalHandle::acknowledged_for_test();
         let mut input = super::PacedInput::new(Duration::from_millis(20));
-        input.send_or_queue(&handle, b"abc".to_vec()).unwrap();
+        input.enqueue(b"abc".to_vec()).unwrap();
         let writer = tokio::spawn(async move {
-            while !input.bytes.is_empty() {
-                tokio::time::sleep_until(input.next_send).await;
-                input.send_next(&handle).unwrap();
+            while input.pending() {
+                input.advance(&handle).await.unwrap();
             }
         });
-        assert_eq!(rx.recv().await.unwrap(), b"a");
-        tokio::time::advance(Duration::from_millis(19)).await;
-        assert!(matches!(
-            rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        // A stalled scheduler must not cause a catch-up burst.
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert_eq!(rx.recv().await.unwrap(), b"b");
-        assert!(matches!(
-            rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        tokio::time::advance(Duration::from_millis(19)).await;
-        assert!(matches!(
-            rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert_eq!(rx.recv().await.unwrap(), b"c");
+        for expected in b"abc" {
+            let message = rx.recv().await.unwrap();
+            assert_eq!(message.bytes(), &[*expected]);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(rx.try_recv().is_err(), "queued before writer flush");
+            message.acknowledge_flushed();
+            tokio::time::advance(Duration::from_millis(19)).await;
+            assert!(rx.try_recv().is_err(), "delay started before flush");
+        }
         writer.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn keyboard_buffer_overflow_is_explicit_and_atomic() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = TerminalHandle::new(super::TerminalOutboundSender::Bytes(tx));
-        let mut input = super::PacedInput::new(Duration::from_millis(5));
-        input
-            .send_or_queue(&handle, vec![b'a'; super::MAX_PENDING_INPUT])
-            .unwrap();
-        let error = input.send_or_queue(&handle, b"extra".to_vec()).unwrap_err();
-        assert!(error.to_string().contains("64 KiB"));
-        assert_eq!(input.bytes.len(), super::MAX_PENDING_INPUT);
-        assert!(rx.try_recv().is_err());
+    #[tokio::test(start_paused = true)]
+    async fn keyboard_buffer_counts_unflushed_bytes_in_both_modes() {
+        for delay in [Duration::ZERO, Duration::from_millis(5)] {
+            let (handle, mut rx) = TerminalHandle::acknowledged_for_test();
+            let mut input = super::PacedInput::new(delay);
+            input.enqueue(vec![b'a'; super::MAX_PENDING_INPUT]).unwrap();
+            input.advance(&handle).await.unwrap();
+            let message = rx.recv().await.unwrap();
+            let queued = input.bytes.len();
+            assert_eq!(queued + message.bytes().len(), super::MAX_PENDING_INPUT);
+            assert!(
+                input
+                    .enqueue(vec![b'x'])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("64 KiB")
+            );
+            assert_eq!(input.bytes.len(), queued);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), input.advance(&handle))
+                    .await
+                    .is_err()
+            );
+            assert!(rx.try_recv().is_err());
+            message.acknowledge_flushed();
+            input.advance(&handle).await.unwrap();
+            input.enqueue(vec![b'x']).unwrap();
+            input.advance(&handle).await.unwrap();
+            rx.recv().await.unwrap().acknowledge_failed("writer failed");
+            assert_eq!(
+                input.advance(&handle).await.unwrap_err().to_string(),
+                "writer failed"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::sterm::{AsyncTerminal, TerminalConfig};
+use crate::sterm::{AsyncTerminal, TerminalConfig, TerminalInput};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ServerControlMessage {
@@ -85,7 +85,7 @@ pub async fn run_serial_terminal_with_input_delay(
     let locally_closed = Arc::new(AtomicBool::new(false));
 
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<TerminalInput>();
 
     let read_task = tokio::spawn({
         let locally_closed = locally_closed.clone();
@@ -136,10 +136,15 @@ pub async fn run_serial_terminal_with_input_delay(
     let write_task = tokio::spawn({
         let locally_closed = locally_closed.clone();
         async move {
-            while let Some(bytes) = outbound_rx.recv().await {
-                sink.send(Message::Binary(bytes.into()))
+            while let Some(input) = outbound_rx.recv().await {
+                if let Err(error) = sink
+                    .send(Message::Binary(input.bytes().to_vec().into()))
                     .await
-                    .context("serial websocket write failed")?;
+                {
+                    input.acknowledge_failed(format!("serial websocket write failed: {error}"));
+                    return Err(error).context("serial websocket write failed");
+                }
+                input.acknowledge_flushed();
             }
 
             locally_closed.store(true, Ordering::SeqCst);
@@ -158,7 +163,7 @@ pub async fn run_serial_terminal_with_input_delay(
     })
     .with_input_delay(input_delay);
     let run_result = terminal
-        .run(inbound_rx, outbound_tx, |_handle, _byte| {})
+        .run_with_write_ack(inbound_rx, outbound_tx, |_handle, _chunk| {})
         .await;
 
     let mut write_task = write_task;
