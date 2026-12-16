@@ -885,7 +885,13 @@ services are available in either edition; axloader does not need TLS firmware.
   Managed transfers stream a `#` progress bar over the existing binary terminal
   channel: YMODEM includes sent/total bytes; TFTP forwards only progress marks,
   keeping device-LAN addresses and internal file paths private. Progress ends
-  with `done` only after the transfer succeeds.
+  with `done` only after the transfer succeeds. For each network or serial attempt the
+  server disables U-Boot autostart and clears `filesize` in the current session.
+  It verifies that the new hexadecimal `filesize` matches the nonempty session
+  FIT before reporting completion or issuing `bootm`.
+  DHCP downloads use `dhcp <server>:<filename>` with the server's resolved
+  device-LAN IPv4 address. The client sees only the progress. Project failure
+  patterns apply after terminal handoff.
   TFTP-selected boards fail clearly if the service is unavailable rather than
   silently sending large images over the UART. In public edition, enabled TFTP
   must bind an explicit LAN IP (for example `192.168.10.2:69`), not `0.0.0.0` or

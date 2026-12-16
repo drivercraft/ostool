@@ -2,6 +2,7 @@
 //! FIT after receiving target addresses. No host path crosses the wire.
 use anyhow::{Context, anyhow, ensure};
 use log::info;
+use ostool_core::output_matcher::{FailStreamMatcher, compile_fail_regexes};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
@@ -11,6 +12,9 @@ use tokio_util::compat::{
     TokioAsyncWriteCompatExt,
 };
 use uboot_shell::UbootShell;
+
+mod transfer;
+pub use transfer::{NetworkBoot, boot_fit};
 
 const MAX_CONTROL: usize = 64 * 1024;
 const MAX_FIT: u64 = 512 * 1024 * 1024;
@@ -35,6 +39,7 @@ pub struct Addresses {
     pub kernel_entry: u64,
     pub fit_loadaddr: u64,
     pub fdt_load_addr: Option<u64>,
+    /// Compatibility field for older clients. Indicates configuration only.
     pub net_ok: bool,
 }
 #[derive(Serialize, Deserialize)]
@@ -42,6 +47,48 @@ pub struct Transfer {
     pub builtin_tftp: bool,
     pub bootm_arg: Option<u64>,
     pub bootfile: Option<String>,
+}
+
+// Keep the address fields flat so clients can detect an older UART service
+// before handing it an image that it would boot without verification.
+#[derive(Serialize, Deserialize)]
+pub struct CheckedAddresses {
+    #[serde(flatten)]
+    pub addresses: Addresses,
+    #[serde(default)]
+    pub checked_transfer: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CheckedTransfer {
+    #[serde(flatten)]
+    pub transfer: Transfer,
+    pub fit_size: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+enum TransferReply {
+    Upload,
+    Ready,
+}
+
+/// Let the service request the FIT once, either for a local transfer or
+/// when external TFTP proved unavailable before receiving any data.
+pub async fn transfer_fit(
+    tx: &mut (impl AsyncWrite + Unpin),
+    rx: &mut (impl AsyncRead + Unpin),
+    request: &CheckedTransfer,
+    path: &Path,
+) -> anyhow::Result<()> {
+    send(tx, request).await?;
+    if matches!(receive(rx).await?, TransferReply::Upload) {
+        upload(tx, rx, path).await?;
+        ensure!(
+            matches!(receive(rx).await?, TransferReply::Ready),
+            "duplicate FIT upload request"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,9 +151,10 @@ pub async fn upload(
     tx.flush().await?;
     Ok(())
 }
-async fn download(wire: &mut DuplexStream, path: &Path) -> anyhow::Result<()> {
+async fn download(wire: &mut DuplexStream, path: &Path, expected: u64) -> anyhow::Result<()> {
     let mut remaining = wire.read_u64().await?;
     ensure!((1..=MAX_FIT).contains(&remaining), "invalid FIT length");
+    ensure!(remaining == expected, "uploaded FIT size mismatch");
     let mut file = tokio::fs::File::create_new(path).await?;
     let mut hash = Sha256::new();
     let mut buf = vec![0; CHUNK];
@@ -158,6 +206,8 @@ pub struct NetworkBootRequest {
     pub bootcmd: String,
 }
 
+/// Legacy command builder. Its combined command cannot verify the transfer.
+#[deprecated(note = "use NetworkBoot::download and boot_fit for checked transfers")]
 pub fn build_network_boot_request(
     static_ip: bool,
     net_ok: bool,
@@ -194,6 +244,21 @@ fn bootm_command(bootm_arg: Option<u64>) -> String {
     }
 }
 
+fn check_transfer_output(matcher: &mut FailStreamMatcher, chunk: &str) -> std::io::Result<()> {
+    for byte in chunk.bytes() {
+        if let Some(matched) = matcher.observe_byte(byte) {
+            return Err(std::io::Error::other(matched.into_error()));
+        }
+    }
+    Ok(())
+}
+
+async fn receive_fit(wire: &mut DuplexStream, path: &Path, size: u64) -> anyhow::Result<()> {
+    ensure!((1..=MAX_FIT).contains(&size), "invalid FIT length");
+    send(wire, &TransferReply::Upload).await?;
+    download(wire, path, size).await
+}
+
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     serial: &mut S,
     mut wire: DuplexStream,
@@ -212,7 +277,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
             job.begin_check();
         }
         let setup = async {
-            let mut net_ok = false;
+            let network = NetworkBoot::from_plan(&runtime)?;
             let shell_timeout = runtime
                 .timeout
                 .filter(|v| *v > 0)
@@ -220,42 +285,14 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
                 .unwrap_or(DEFAULT_UBOOT_SHELL_TIMEOUT);
             info!("Waiting for U-Boot shell response (timeout: {shell_timeout:?})...");
             let mut uboot = new_uboot_shell(tx, rx, shell_timeout).await?;
-            uboot.set_env("autoload", "yes").await?;
-
-            if let Some(ref cmds) = runtime.commands {
+            if let Some(ref cmds) = runtime.commands
+                && !cmds.is_empty()
+            {
+                uboot.set_env("autoload", "yes").await?;
                 for cmd in cmds.iter() {
                     info!("Running U-Boot command: {cmd}");
                     uboot.cmd(cmd).await?;
                 }
-            }
-
-            if let Some(ref gatewayip) = runtime.gateway_ip {
-                uboot.set_env("gatewayip", gatewayip).await?;
-            }
-
-            if let Some(ref netmask) = runtime.netmask {
-                uboot.set_env("netmask", netmask).await?;
-            }
-
-            if runtime.static_ip
-                && let Some(ref board_ip) = runtime.board_ip
-            {
-                uboot.set_env("ipaddr", board_ip).await?;
-            }
-
-            if let Some(ref ip) = runtime.server_ip
-                && let Ok(output) = uboot.cmd("net list").await
-            {
-                let device_list = output.strip_prefix("net list").unwrap_or(&output).trim();
-
-                if device_list.is_empty() {
-                    let _ = uboot.cmd("bootdev hunt ethernet").await;
-                }
-
-                info!("Board network ok");
-
-                uboot.set_env("serverip", ip.clone()).await?;
-                net_ok = true;
             }
 
             let mut fdt_load_addr = None;
@@ -303,70 +340,92 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
 
             send(
                 &mut wire,
-                &Addresses {
-                    kernel_entry,
-                    fit_loadaddr,
-                    fdt_load_addr,
-                    net_ok,
+                &CheckedAddresses {
+                    addresses: Addresses {
+                        kernel_entry,
+                        fit_loadaddr,
+                        fdt_load_addr,
+                        net_ok: network.is_some(),
+                    },
+                    checked_transfer: true,
                 },
             )
             .await?;
-            let transfer: Transfer = receive(&mut wire).await?;
-            let mut tftp = None;
-            let bootcmd = if let Some(mut name) = transfer.bootfile {
-                if transfer.builtin_tftp {
-                    ensure!(allow_tftp, "local TFTP was not reserved");
-                    let ip: std::net::Ipv4Addr = runtime
-                        .server_ip
-                        .as_deref()
-                        .context("missing TFTP interface")?
-                        .parse()?;
-                    let listener = tokio::net::UdpSocket::bind((ip, 69))
-                        .await
-                        .context("bind local TFTP UDP 69 or configure net.tftp_dir")?;
-                    let dir = tempfile::tempdir()?;
-                    name = format!("{}.fit", uuid::Uuid::new_v4().simple());
-                    download(&mut wire, &dir.path().join(&name)).await?;
-                    tftp = Some((listener, dir, name.clone()));
-                }
-                let request = build_network_boot_request(
-                    runtime.static_ip,
-                    net_ok,
-                    true,
-                    &name,
-                    transfer.bootm_arg,
-                )
-                .context("network boot unavailable")?;
-                uboot.set_env("bootfile", &request.bootfile).await?;
-                request.bootcmd
-            } else {
+            let CheckedTransfer { transfer, fit_size } = receive(&mut wire).await?;
+            ensure!(fit_size > 0, "empty FIT image");
+            let patterns = compile_fail_regexes(&runtime.fail_regex)?;
+            let mut staged = None;
+            let mut bootfile = transfer.bootfile;
+            let mut listener = None;
+            if transfer.builtin_tftp && bootfile.is_some() {
+                ensure!(allow_tftp, "local TFTP was not reserved");
+                let ip = network.as_ref().context("missing TFTP interface")?.server;
+                let socket = tokio::net::UdpSocket::bind((ip, 69))
+                    .await
+                    .context("bind local TFTP UDP 69 or configure net.tftp_dir")?;
                 let dir = tempfile::tempdir()?;
-                let path = dir.path().join("kernel.fit");
-                download(&mut wire, &path).await?;
-                uboot
-                    .loady(usize::try_from(fit_loadaddr)?, path, |_, _| {})
-                    .await?;
-                bootm_command(transfer.bootm_arg)
+                let name = format!("{}.fit", uuid::Uuid::new_v4().simple());
+                let path = dir.path().join(&name);
+                receive_fit(&mut wire, &path, fit_size).await?;
+                bootfile = Some(name);
+                staged = Some((dir, path));
+                listener = Some(socket);
+            }
+            let downloaded = if let (Some(name), Some(network)) = (bootfile, network) {
+                let mut matcher = FailStreamMatcher::new(patterns.clone());
+                let fetch = network.download(&mut uboot, &name, fit_size, shell_timeout, |chunk| {
+                    check_transfer_output(&mut matcher, chunk)
+                });
+                if let Some(socket) = listener {
+                    let board = network.board_ip.map(str::parse).transpose()?;
+                    let (_, path) = staged.as_ref().context("missing staged FIT")?;
+                    // Serve the RRQ while U-Boot is waiting. Drop the unused listener
+                    // immediately when the board cannot start a download.
+                    let serve = crate::tftp::oneshot::transfer(socket, &name, path, board);
+                    tokio::pin!(fetch, serve);
+                    tokio::select! {
+                        result = &mut serve => { result?; fetch.await? }
+                        result = &mut fetch => {
+                            let ok = result?;
+                            if ok {
+                                tokio::time::timeout(shell_timeout, serve).await.context("TFTP transfer timed out")??;
+                            }
+                            ok
+                        }
+                    }
+                } else {
+                    fetch.await?
+                }
+            } else {
+                false
             };
-            if let Some(args) = runtime.cmdline {
+            if !downloaded {
+                info!("Network transfer unavailable, using loady to upload FIT image...");
+                let (_dir, path) = match staged {
+                    Some(source) => source,
+                    None => {
+                        let dir = tempfile::tempdir()?;
+                        let path = dir.path().join("kernel.fit");
+                        receive_fit(&mut wire, &path, fit_size).await?;
+                        (dir, path)
+                    }
+                };
+                let mut matcher = FailStreamMatcher::new(patterns);
                 uboot
-                    .set_env("bootargs", quote_uboot_bootargs(&args)?)
+                    .loady_checked(
+                        usize::try_from(fit_loadaddr)?,
+                        path,
+                        fit_size,
+                        |_, _| {},
+                        |reply| check_transfer_output(&mut matcher, reply),
+                    )
                     .await?;
             }
-            uboot.cmd_without_reply(&bootcmd).await?;
-            if let Some((listener, dir, name)) = tftp {
-                let board = runtime.board_ip.as_deref().map(str::parse).transpose()?;
-                tokio::time::timeout(
-                    Duration::from_secs(300),
-                    crate::tftp::oneshot::transfer(listener, &name, &dir.path().join(&name), board),
-                )
-                .await
-                .context("TFTP transfer timed out")??;
-            }
+            boot_fit(&mut uboot, transfer.bootm_arg, runtime.cmdline.as_deref()).await?;
             Ok::<_, anyhow::Error>(uboot)
         };
         let mut uboot = tokio::time::timeout(Duration::from_secs(3600), setup).await??;
-        send(&mut wire, &()).await?;
+        send(&mut wire, &TransferReply::Ready).await?;
         let mut reader = uboot.rx.take().context("U-Boot reader missing")?.compat();
         let mut writer = uboot
             .tx
@@ -481,6 +540,64 @@ impl LocalHooks {
 mod transfer_tests {
     use super::*;
 
+    #[test]
+    fn transfer_failure_patterns_span_fragments() {
+        let mut matcher = FailStreamMatcher::new(
+            compile_fail_regexes(&["Could not initialize PHY".to_string()]).unwrap(),
+        );
+        check_transfer_output(&mut matcher, "BOOTP broadcast 1\r\nCould not init").unwrap();
+        let err = check_transfer_output(&mut matcher, "ialize PHY").unwrap_err();
+        assert!(err.to_string().contains("Could not initialize PHY"));
+    }
+
+    #[tokio::test]
+    async fn external_tftp_uploads_only_on_serial_fallback() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.fit");
+        let copy = dir.path().join("received.fit");
+        for fallback in [false, true] {
+            // No source exists on the successful network path.
+            if fallback {
+                tokio::fs::write(&path, b"FIT").await?;
+            }
+            let (host, mut wire) = tokio::io::duplex(256);
+            let (mut rx, mut tx) = tokio::io::split(host);
+            let request = CheckedTransfer {
+                transfer: Transfer {
+                    builtin_tftp: false,
+                    bootm_arg: None,
+                    bootfile: Some("image.fit".into()),
+                },
+                fit_size: 3,
+            };
+            let service = async {
+                let req: CheckedTransfer = receive(&mut wire).await?;
+                assert_eq!(req.fit_size, 3);
+                if fallback {
+                    receive_fit(&mut wire, &copy, req.fit_size).await?;
+                    assert_eq!(tokio::fs::read(&copy).await?, b"FIT");
+                }
+                send(&mut wire, &TransferReply::Ready).await
+            };
+            tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::try_join!(service, transfer_fit(&mut tx, &mut rx, &request, &path))
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_changed_fit_length_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.fit");
+        let (mut host, mut wire) = tokio::io::duplex(128);
+        host.write_u64(2).await.unwrap();
+        let error = download(&mut wire, &path, 3).await.unwrap_err();
+        assert!(error.to_string().contains("size mismatch"));
+        assert!(!path.exists());
+    }
+
     #[tokio::test]
     async fn rejects_corruption_before_starting_ymodem() {
         let dir = tempfile::tempdir().unwrap();
@@ -492,7 +609,7 @@ mod transfer_tests {
             assert_eq!(host.read_u64().await.unwrap(), 0);
             host.write_all(&[0; 32]).await.unwrap();
         };
-        let (_, result) = tokio::join!(client, download(&mut wire, &path));
+        let (_, result) = tokio::join!(client, download(&mut wire, &path, 3));
         assert!(result.unwrap_err().to_string().contains("digest mismatch"));
     }
 
@@ -502,7 +619,7 @@ mod transfer_tests {
         let path = dir.path().join("image.fit");
         let (mut host, mut wire) = tokio::io::duplex(128);
         host.write_u64(MAX_FIT + 1).await.unwrap();
-        assert!(download(&mut wire, &path).await.is_err());
+        assert!(download(&mut wire, &path, MAX_FIT + 1).await.is_err());
         assert!(!path.exists());
     }
 }

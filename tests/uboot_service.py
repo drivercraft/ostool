@@ -124,7 +124,7 @@ kind="uboot"
     try:
         assert run(config.replace(os.ttyname(slave), str(guest / "missing"))) != 0
         assert not (guest / "actions").exists()
-        modes = ["temporary", "failure", "local"]
+        modes = ["temporary", "failure", "fallback", "local"]
         if len(sys.argv) > 2:
             modes.append("lab")
         for index, mode in enumerate(modes, 1):
@@ -153,7 +153,14 @@ kind="uboot"
                 "-net", "none", "-bios", repo / "assets/u-boot.bin"
             ], stdin=master, stdout=master)
             try:
-                if index <= 2:
+                if mode == "fallback":
+                    # A configured external TFTP root with no emulated NIC
+                    # forces the UART service to request the FIT for YMODEM.
+                    tftp = guest / "tftp"
+                    tftp.mkdir()
+                    code = run(config + f'\n[net]\ninterface="lo"\ntftp_dir="{tftp}"\n')
+                    assert not list(tftp.rglob("*.fit"))
+                elif index <= 2:
                     code = run(config if index == 1 else config.replace("PANIC", "CHECK-PASSED"))
                 else:
                     # The declared session file is created by this invocation's build.
@@ -171,7 +178,7 @@ kind="uboot"
                 assert job["phase"] == phase and job["cleanup_error"] is None, job
                 log = request(f"jobs/{job['id']}/log")
                 assert b"CHECK-PASSED" in log and len(log) == job["bytes"]
-                assert (guest / "actions").read_text().splitlines() == ["reset", "off"] * min(index, 2)
+                assert (guest / "actions").read_text().splitlines() == ["reset", "off"] * min(index, 3)
             finally:
                 qemu.terminate()
                 qemu.wait(timeout=10)

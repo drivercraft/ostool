@@ -1,6 +1,6 @@
 [package]
 name = "ostool-service"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/drivercraft/ostool"
@@ -8,7 +8,7 @@ description = "Shared board service API contracts for ostool"
 
 [dependencies]
 png = {version="0.18", optional=true}
-uboot-shell = {version="0.2",path="../uboot-shell",optional=true}
+uboot-shell = { workspace = true, optional = true }
 tokio-util = {version="0.7",features=["compat"],optional=true}
 futures = {version="0.3",optional=true}
 tempfile = {version="3",optional=true}

@@ -649,6 +649,51 @@ ostool --workdir /path/to/kernel run qemu
 
 ### U-Boot Network Boot Setup
 
+In DHCP mode, `dhcp <TFTP server IPv4 address>:<FIT filename>` obtains a lease
+and downloads the image. The service specifies the resolved TFTP address so a
+different boot server in the DHCP reply cannot override it.
+Lease acquisition has a 20-second deadline. Static IP mode uses the configured
+addresses and runs `tftp <FIT filename>` directly. If the network is unavailable,
+ostool checks `net list`. An empty list triggers `bootdev hunt ethernet` and one
+retry after successful discovery. Both attempts share a download timeout of
+300 seconds by default. The UART service accepts a positive `timeout` in seconds
+to override it. For managed boots the server limits transfer time and the
+project timeout starts at terminal handoff.
+
+Each run uses its own FIT file. Serial fallback keeps the same image even if
+another build replaces `image.fit`. The success log shows the retained
+`image.fit` path. Replacing an existing file preserves its Unix permission bits.
+Before each network or serial attempt, ostool sets `autostart=no` and
+`filesize=0` in the current U-Boot session without running `saveenv`. After download, the
+UART service reads `filesize` as hexadecimal. It runs `bootm`
+only when the byte count is positive and matches the current FIT file size.
+Missing or mismatched sizes stop the boot. The U-Boot warning
+`gatewayip needed but not set` alone indicates neither progress nor failure.
+YMODEM allows five seconds each
+for the handshake, individual block acknowledgements and prompt recovery.
+A timeout stops the boot. In CRC mode, a NAK triggers retransmission of the
+current block. The end handshake accepts both the standard single ACK and
+the SE3588 double ACK.
+
+With the U-Boot UART service, a failed PHY initialization, exhausted DHCP
+or ARP retries or a discovery timeout allow serial fallback once the shell prompt is
+confirmed. A later link coming up clears earlier link failures on multi-port
+boards. Server-managed boots use the board's configured transfer method.
+
+`TFTP from server` and `Loading:` only announce a download. A download timeout
+before visible progress allows serial fallback. An interruption after a progress
+mark (`#`) or `Bytes transferred`, missing required network settings or missing
+files stop the boot. The UART service also stops if `fail_regex` matches during
+discovery, download or the final `loady` reply. Managed boots expose only
+transfer progress to the client. Project failure rules apply after handoff.
+Errors and progress received during prompt recovery
+also affect the fallback decision.
+
+The CLI and the UART service must both support FIT size verification. Restart
+older services after active sessions have ended. With external TFTP, the CLI
+sends the image over the UART service connection only on serial fallback.
+The built-in TFTP server reuses its staged image for fallback.
+
 ```bash
 # TFTP requires root privileges to bind port 69
 sudo setcap cap_net_bind_service=+eip $(which ostool)

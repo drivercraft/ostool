@@ -620,6 +620,35 @@ ostool --workdir /path/to/kernel run qemu
 
 ### U-Boot 网络启动设置
 
+DHCP 模式用 `dhcp <TFTP 服务器 IPv4 地址>:<FIT 文件名>` 获取地址并下载镜像。
+服务使用已解析的 TFTP 地址，避免 DHCP 返回的启动服务器覆盖它。获取地址最多等待 20 秒，
+静态 IP 模式直接使用配置的地址执行 `tftp <FIT 文件名>`。下载失败且没有可用网卡时，
+ostool 会检查 `net list`，列表为空时执行 `bootdev hunt ethernet`，发现设备后重试一次。
+两次尝试共用下载超时，默认 300 秒。串口服务可用正数 `timeout` 指定秒数。
+托管启动由服务端限制传输时间，项目的 `timeout` 从终端交接后开始计算。
+
+每次启动都使用独立的 FIT 文件。并发构建覆盖 `image.fit` 时，串口回退仍发送本次启动的镜像。
+生成成功后，日志显示保留的 `image.fit` 路径。覆盖现有文件时保留其 Unix 权限位。
+每次网络或串口传输前，ostool 在当前 U-Boot 会话中设置 `autostart=no` 和 `filesize=0`，
+不执行 `saveenv`。下载完成后，串口服务按十六进制读取 `filesize`，
+只有字节数大于零且与本次 FIT 文件大小一致时才执行 `bootm`。大小缺失或不符会停止启动。
+U-Boot 的 `gatewayip needed but not set` 警告本身不代表已收到数据或下载失败。
+YMODEM 的握手、每次数据块应答和提示符恢复分别限时 5 秒。超时即停止启动。
+CRC 模式下收到 NAK 会重发当前数据块。结束握手兼容标准单 ACK 和 SE3588 的双 ACK。
+
+使用 U-Boot 串口服务时，若网卡初始化失败、DHCP 或 ARP 重试耗尽或网卡探测超时，
+ostool 会在确认回到提示符后切换到串口。多网口板卡上，后一个网口连通后，
+前一个网口的失败记录不再触发回退。服务端托管启动按板卡配置选择传输方式。
+
+`TFTP from server` 和 `Loading:` 只表示准备下载。尚无进度时下载超时可回退串口。
+出现进度标记 `#` 或 `Bytes transferred` 后传输中断、缺少必要的网络配置或文件缺失时，ostool 会停止启动。
+串口服务在网卡探测、下载输出和 `loady` 完成后的回复中检查 `fail_regex`，命中即停止。
+托管启动仅向客户端发送传输进度，项目的失败规则在终端交接后生效。
+恢复提示符期间收到的错误和进度也参与回退判断。
+
+使用串口服务时，CLI 和服务需同时支持 FIT 大小校验。升级后请在已有会话释放后重启旧服务。
+使用外部 TFTP 时，只有回退到串口才会通过串口服务连接传送镜像。内建 TFTP 回退时复用已接收的镜像。
+
 ```bash
 # TFTP 需要 root 权限绑定 69 端口
 sudo setcap cap_net_bind_service=+eip $(which ostool)

@@ -7,6 +7,7 @@ use axum::{
     http::StatusCode,
     routing::post,
 };
+use ostool_service::uboot::{NetworkBoot, boot_fit};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::{
@@ -320,7 +321,9 @@ where
             let (r, w) = tokio::io::split(console);
             let prepare = async {
                 let mut shell = UbootShell::new(w.compat_write(), r.compat()).await?;
-                shell.set_env("autoload", "yes").await?;
+                if !request.commands.is_empty() {
+                    shell.set_env("autoload", "yes").await?;
+                }
                 for command in &request.commands {
                     let command = super::commands::expand(state, session, command).await?;
                     shell.cmd(&command).await?;
@@ -404,61 +407,53 @@ where
                 let BootConfig::Uboot(profile) = &session.board().boot else {
                     unreachable!()
                 };
-                let network = crate::api::router::resolved_board_network(state, session.board())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{}", e.message))?;
-                let status = manager.status().await?;
-                if profile.use_tftp {
-                    anyhow::ensure!(
-                        status.enabled && status.healthy,
-                        "TFTP was selected but the device LAN TFTP service is unavailable"
-                    );
-                    anyhow::ensure!(
-                        network.as_ref().is_some_and(|n| n.server_ip.is_some()),
-                        "TFTP was selected but the device LAN server address is unavailable"
-                    );
-                }
                 shell
                     .set_env("loadaddr", format!("{:#x}", addresses.fit_load_addr))
                     .await?;
                 if profile.use_tftp {
-                    let n = network.as_ref().unwrap();
-                    for (key, value) in [
-                        ("serverip", n.server_ip.as_ref()),
-                        ("netmask", n.netmask.as_ref()),
-                        ("gatewayip", profile.gatewayip.as_ref()),
-                        ("ipaddr", profile.board_ip.as_ref()),
-                    ] {
-                        if let Some(value) = value {
-                            shell.set_env(key, value).await?;
-                        }
-                    }
-                    if shell
-                        .cmd("net list")
-                        .await
-                        .is_ok_and(|s| s.trim().is_empty())
-                    {
-                        let _ = shell.cmd("bootdev hunt ethernet").await;
-                    }
-                    shell.set_env("bootfile", &file.relative_path).await?;
-                    let command = if profile.network_mode == crate::UbootNetworkMode::StaticIp {
-                        "tftp"
-                    } else {
-                        "dhcp"
+                    let status = manager.status().await?;
+                    anyhow::ensure!(
+                        status.enabled && status.healthy,
+                        "TFTP was selected but the device LAN TFTP service is unavailable"
+                    );
+                    let resolved =
+                        crate::api::router::resolved_board_network(state, session.board())
+                            .await
+                            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+                    let server = resolved
+                        .as_ref()
+                        .and_then(|n| n.server_ip.as_deref())
+                        .context(
+                            "TFTP was selected but the device LAN server address is unavailable",
+                        )?;
+                    let network = NetworkBoot {
+                        mode: profile.network_mode.clone(),
+                        server: server.parse().context("invalid TFTP server IPv4 address")?,
+                        board_ip: profile.board_ip.as_deref(),
+                        netmask: resolved.as_ref().and_then(|n| n.netmask.as_deref()),
+                        gateway_ip: profile.gatewayip.as_deref(),
                     };
                     progress_tx.send_replace(Some(TransferProgress {
                         sent: 0,
                         total: None,
                         done: false,
                     }));
-                    shell
-                        .cmd(&format!("{command} {}", file.relative_path))
+                    let downloaded = network
+                        .download(
+                            &mut shell,
+                            &file.relative_path,
+                            file.size,
+                            Duration::from_secs(request.timeout_secs.unwrap_or(300)),
+                            |_| Ok(()),
+                        )
                         .await?;
+                    anyhow::ensure!(downloaded, "U-Boot network unavailable during FIT download");
                 } else {
                     shell
-                        .loady(
+                        .loady_checked(
                             usize::try_from(addresses.fit_load_addr)?,
                             &file.disk_path,
+                            file.size,
                             |sent, total| {
                                 progress_tx.send_replace(Some(TransferProgress {
                                     sent,
@@ -466,6 +461,7 @@ where
                                     done: false,
                                 }));
                             },
+                            |_| Ok(()),
                         )
                         .await?;
                 }
@@ -474,16 +470,11 @@ where
                         progress.done = true;
                     }
                 });
-                if let Some(cmdline) = &boot.cmdline {
-                    shell.set_env("bootargs", format!("'{cmdline}'")).await?;
-                }
                 let address = request
                     .bootm_addr
                     .or_else(|| profile.bootm_addr.as_ref().and_then(|v| parse_address(v)))
                     .unwrap_or(addresses.fit_load_addr);
-                shell
-                    .cmd_without_reply(&format!("bootm {address:#x}"))
-                    .await?;
+                boot_fit(&mut shell, Some(address), boot.cmdline.as_deref()).await?;
                 Ok::<_, anyhow::Error>(())
             };
             tokio::time::timeout(

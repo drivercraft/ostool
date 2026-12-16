@@ -33,7 +33,7 @@ path = "tools/seed-demo.rs"
 
 [dependencies]
 unicode-normalization = "0.1"
-uboot-shell = { version = "0.2.9", path = "../uboot-shell" }
+uboot-shell = { workspace = true }
 tokio-util = { version = "0.7", features = ["compat"] }
 redis = { version = "1.7", default-features = false, features = ["tokio-rustls-comp", "connection-manager", "script", "tls-rustls-webpki-roots"] }
 captcha = { version = "1.0", default-features = false }
