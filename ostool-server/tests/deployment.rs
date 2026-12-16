@@ -72,6 +72,23 @@ fn native_render_selects_proxy_by_edition_and_does_not_expose_backend_secrets() 
     }
 }
 #[test]
+fn virtual_qemu_plan_explains_permissions_without_elevating_the_service() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(".env");
+    let output = root.path().join("out");
+    fs::write(
+        &file,
+        "OSTOOL_EDITION=local\nOSTOOL_VIRTUAL_QEMU_ENABLED=true\n",
+    )
+    .unwrap();
+    let result = run(&file, &output, "local");
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("TAP"));
+    let unit = fs::read_to_string(output.join("ostool-server.service")).unwrap();
+    assert!(!unit.contains("CAP_SYS_ADMIN") && !unit.contains("CAP_NET_ADMIN"));
+}
+
+#[test]
 fn public_plan_and_config_check_reject_admin_placeholders_without_printing_them() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join(".env");

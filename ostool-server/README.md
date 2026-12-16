@@ -157,6 +157,10 @@ to traverse it. For a different root, add a separate systemd drop-in with
 files with mode `0644`. Built-in and disabled providers keep database cache
 files at `0600`.
 
+The default systemd service cannot enter the virtual QEMU network namespace.
+Setting `OSTOOL_VIRTUAL_QEMU_ENABLED=true` alone does not grant this permission.
+For isolated, trusted labs, see the [opt-in systemd configuration and TAP ownership requirements](docs/axloader-network-control.md#3-内建-qemu-虚拟板).
+
 Docker serial deployments can add the least-privilege override:
 
 ```bash

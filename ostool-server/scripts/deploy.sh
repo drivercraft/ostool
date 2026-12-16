@@ -123,6 +123,9 @@ deploy_prepare() {
     else
         command -v node >/dev/null && node -e 'if(!require("node:util").parseEnv)process.exit(1)' || { printf '[错误] 需要支持 util.parseEnv 的 Node.js（20.12+）。\n' >&2; exit 1; }
     fi
+    if [[ $MODE == systemd && $(deploy_setting OSTOOL_VIRTUAL_QEMU_ENABLED false) == true ]]; then
+        printf '[提示] 虚拟 QEMU 需要额外的网络命名空间与 TAP 权限。默认服务不会自动提权，部署前请查看 docs/axloader-network-control.md 第 3 节。\n' >&2
+    fi
     EDITION=$(deploy_setting OSTOOL_EDITION local)
     [[ $EDITION == local || $EDITION == public ]] || { printf '[错误] OSTOOL_EDITION 只能是 local 或 public。\n' >&2; exit 1; }
     if [[ $EDITION == public && $ACTION =~ ^(up|restart|check)$ ]]; then

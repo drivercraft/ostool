@@ -559,23 +559,7 @@ GET /api/v1/admin/loader-devices
 
 返回当前内存探测表，包括永久/当前 MAC、原始 `arch` 字符串、`boot_epoch`、loader 版本、SMBIOS Type 1 摘要、最近出现时间、在线状态、冲突状态和实时解析出的 `bound_board_id`。10 秒未上报视为离线，记录保留 24 小时；绑定关系始终从板卡 TOML 按 MAC 计算，不单独持久化。Web UI 只为 `bound_board_id = null` 的设备提供“创建配置”；编辑页只读显示 axloader 上报架构，包括 `future-isa` 等未枚举名称，离线或未发现时显示未知。`arch` 不参与准入；MAC、`boot_epoch` 和串口身份正确时，离线准备的 Session/内核可等待设备上线后启动。
 
-内建 QEMU 默认关闭。启用时在服务端配置中提供实际 QEMU、OVMF 和 axloader
-产物路径，并声明隔离网络及 TAP 池：
-
-```toml
-[virtual_qemu]
-enabled = true
-qemu_binary = "/usr/bin/qemu-system-x86_64"
-ovmf_code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
-ovmf_vars = "/usr/share/OVMF/OVMF_VARS_4M.fd"
-axloader_efi = "/opt/ostool/BOOTX64.EFI"
-runtime_dir = "/var/lib/ostool-server/qemu"
-network_namespace = "ostool-qemu"
-bridge = "ostool-br0"
-tap_pool = ["ostool-tap0", "ostool-tap1"]
-memory_mib = 512
-cpus = 2
-```
+内建 QEMU 默认关闭。`OSTOOL_VIRTUAL_QEMU_ENABLED=true` 只开启功能。默认 systemd 服务没有进入网络命名空间的权限。仅在隔离的可信实验室中，按[内建 QEMU 虚拟板](axloader-network-control.md#3-内建-qemu-虚拟板)配置 `.env`、TAP 所有权和可选的服务权限。
 
 启用后可管理真实 QEMU 进程：
 
@@ -591,16 +575,7 @@ DELETE /api/v1/admin/virtual-devices/{device_id}
 
 GET 返回 `{ "enabled": false, "devices": [] }` 或当前设备列表。POST 的 MAC 可省略，由服务生成本地管理、单播 MAC；成功返回 `201 Created`。虚拟设备可先绑定板卡配置，再完成网络发现或设备认证；绑定时仍校验虚拟设备 ID 与 MAC，管理接口不会注入探测记录。已被板卡配置引用的设备不能删除。
 
-虚拟环境由服务端子命令幂等管理：
-
-```bash
-ostool-server --env-file ostool-server/.env virtual-lab up
-ostool-server --env-file ostool-server/.env virtual-lab status
-ostool-server --env-file ostool-server/.env virtual-lab down
-```
-
-默认创建独立 network namespace、bridge、veth、dnsmasq 和当前用户拥有的 TAP 池，客户机网段为 `10.77.0.0/24`，服务端地址为 `10.77.0.1`。该操作需要 Linux `CAP_NET_ADMIN`。
-完整绑定约束与逐步验收流程见 [内建 QEMU 虚拟板](axloader-network-control.md#3-内建-qemu-虚拟板)。
+管理员在服务外使用 `virtual-lab up`、`virtual-lab status` 和 `virtual-lab down` 管理隔离网络。默认客户机网段为 `10.77.0.0/24`，服务端地址为 `10.77.0.1`。
 
 ### DTB 管理
 

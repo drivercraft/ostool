@@ -177,31 +177,41 @@ axloader 的设备端 OTA 实现（如 `ota::OtaContext`）和 A/B 启动器负�
 
 ## 3. 内建 QEMU 虚拟板
 
-虚拟板默认关闭，当前固定使用 `x86_64 + OVMF + q35 + TCG`。示例服务端配置：
+虚拟板默认关闭，运行环境为 Linux、x86_64、OVMF、q35 和 TCG。以下 `.env` 示例仅用于专用、隔离且可信的实验室主机。请按实际安装路径修改。
 
-```toml
-[virtual_qemu]
-enabled = true
-qemu_binary = "/usr/bin/qemu-system-x86_64"
-ovmf_code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
-ovmf_vars = "/usr/share/OVMF/OVMF_VARS_4M.fd"
-axloader_efi = "/opt/ostool/BOOTX64.EFI"
-runtime_dir = "/var/lib/ostool-server/qemu"
-network_namespace = "ostool-qemu"
-bridge = "ostool-br0"
-tap_pool = ["ostool-tap0", "ostool-tap1"]
-memory_mib = 512
-cpus = 2
+```dotenv
+OSTOOL_VIRTUAL_QEMU_ENABLED=true
+OSTOOL_QEMU_BINARY=/usr/bin/qemu-system-x86_64
+OSTOOL_OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+OSTOOL_OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
+OSTOOL_AXLOADER_EFI=/opt/ostool/BOOTX64.EFI
+OSTOOL_QEMU_NAMESPACE=ostool-qemu
+OSTOOL_QEMU_BRIDGE=ostool-br0
+OSTOOL_QEMU_TAP_POOL=ostool-tap0,ostool-tap1
+OSTOOL_QEMU_MEMORY_MIB=512
+OSTOOL_QEMU_CPUS=2
 ```
 
-相对路径按配置文件目录解析。`virtual-lab` 需要创建 network namespace、veth、
-bridge、TAP 和 dnsmasq，应以具备 Linux `CAP_NET_ADMIN` 的身份运行：
+**先准备网络。** 管理员在服务外创建网络命名空间、veth、bridge 和 TAP 池，并启动 dnsmasq。`virtual-lab up` 用 `SUDO_USER` 指定 TAP 所有者。启动前请确保服务账号可以写入 `OSTOOL_DATA_DIR` 下的 `qemu/` 运行目录。以下命令由管理员在专用主机上执行，示例使用默认服务账号 `ostool`。
 
 ```bash
-ostool-server --env-file /etc/ostool-server/.env virtual-lab up
+SUDO_USER=ostool ostool-server --env-file /etc/ostool-server/.env virtual-lab up
 ostool-server --env-file /etc/ostool-server/.env virtual-lab status
-ostool-server --env-file /etc/ostool-server/.env virtual-lab down
 ```
+
+确认 `ostool` 可以访问 `/dev/net/tun`，并拥有池中已创建的每个 TAP。已有网络的 `up` 不会变更 TAP 所有者。管理员需要网络管理权限来创建 TAP，QEMU 可直接使用分配给服务账号的持久 TAP，详见 [Linux TUN/TAP 文档](https://docs.kernel.org/networking/tuntap.html)。
+
+**按需配置 systemd。** 默认服务只有 `CAP_NET_BIND_SERVICE`，无法执行 `ip netns exec` 所需的[网络命名空间切换](https://man7.org/linux/man-pages/man2/setns.2.html)。部署脚本不自动授予额外权限。以下配置给整个服务及其子进程增加了权限，包括自定义电源命令。`CAP_SYS_ADMIN` 权限很大，公网服务或不受信任的环境请保持虚拟板关闭。
+
+在上述隔离主机上，管理员可单独创建 `/etc/systemd/system/ostool-server.service.d/30-virtual-qemu.conf`。使用已分配给 `ostool` 的 TAP 时，可采用以下[可选覆盖配置](https://man7.org/linux/man-pages/man5/systemd.exec.5.html)。
+
+```ini
+[Service]
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYS_ADMIN
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SYS_ADMIN
+```
+
+重新加载 systemd 并重启服务后，创建一台虚拟板，确认串口已连接。停用时先结束虚拟板会话并停止服务，再由管理员执行 `ostool-server --env-file /etc/ostool-server/.env virtual-lab down`。删除上述覆盖文件、关闭 `OSTOOL_VIRTUAL_QEMU_ENABLED`，重新加载 systemd 并启动服务。
 
 默认客户机网段为 `10.77.0.0/24`，服务端地址为 `10.77.0.1`，dnsmasq/bridge
 地址为 `10.77.0.254`，DHCP 池为 `10.77.0.100-200`。三个子命令均可重复调用。
