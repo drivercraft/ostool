@@ -2,7 +2,7 @@ use std::{env, fs, path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, bail};
 use chrono::{Duration, Utc};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::global_config::{AuthMode, BoardEndpoint};
 
@@ -47,7 +47,7 @@ impl TokenManager {
             return Ok(Some(token));
         }
 
-        let mut cached = self.cached.lock().await;
+        let mut cached = self.cached.clone().lock_owned().await;
         if cached.is_none() {
             *cached = self.load_record().await?;
         }
@@ -60,8 +60,16 @@ impl TokenManager {
                 token, expires_at, ..
             } => {
                 if expires_at.is_some_and(|expiry| expiry <= Utc::now()) {
-                    self.delete_record().await?;
-                    *cached = None;
+                    let lock = RefreshLock::acquire(&self.endpoint.base_url).await?;
+                    let latest = self.load_record().await?;
+                    if matches!(&latest, Some(CredentialRecord::PersonalAccessToken {
+                        token: current, expires_at: Some(expiry), ..
+                    }) if current == &token && *expiry <= Utc::now())
+                    {
+                        self.update_record(lock, cached, None).await?;
+                    } else {
+                        *cached = latest;
+                    }
                     bail!(
                         "personal access token has expired; create a new token in the web UI and import it with `ostool login --with-token`"
                     );
@@ -76,7 +84,7 @@ impl TokenManager {
             CredentialRecord::OAuthRefresh { .. } => {
                 // Refresh-token rotation makes concurrent refreshes unsafe. Lock,
                 // then reload storage so another process can satisfy this request.
-                let _refresh_lock = RefreshLock::acquire(&self.endpoint.base_url).await?;
+                let lock = RefreshLock::acquire(&self.endpoint.base_url).await?;
                 let latest = self.load_record().await?;
                 let Some(CredentialRecord::OAuthRefresh {
                     refresh_token,
@@ -105,16 +113,14 @@ impl TokenManager {
                             }
                             _ => unreachable!(),
                         };
-                        self.save_record(record.clone()).await?;
-                        *cached = Some(record);
+                        self.update_record(lock, cached, Some(record)).await?;
                         Ok(Some(access_token))
                     }
                     Err(error)
                         if error.to_string().contains("invalid_grant")
                             || error.to_string().contains("invalid_token") =>
                     {
-                        self.delete_record().await?;
-                        *cached = None;
+                        self.update_record(lock, cached, None).await?;
                         Err(error.context("login has expired; run `ostool login` again"))
                     }
                     Err(error) => Err(error),
@@ -128,11 +134,7 @@ impl TokenManager {
             bail!("the configured board server has authentication disabled");
         }
         let record = complete_device_login(&self.auth).await?;
-        let mut cached = self.cached.lock().await;
-        let _refresh_lock = RefreshLock::acquire(&self.endpoint.base_url).await?;
-        self.save_record(record.clone()).await?;
-        *cached = Some(record);
-        Ok(())
+        self.save_login(record).await
     }
 
     pub async fn import_personal_access_token(&self, token: String) -> anyhow::Result<()> {
@@ -148,11 +150,13 @@ impl TokenManager {
             expires_at: None,
             scope: None,
         };
-        let mut cached = self.cached.lock().await;
-        let _refresh_lock = RefreshLock::acquire(&self.endpoint.base_url).await?;
-        self.save_record(record.clone()).await?;
-        *cached = Some(record);
-        Ok(())
+        self.save_login(record).await
+    }
+
+    async fn save_login(&self, record: CredentialRecord) -> anyhow::Result<()> {
+        let cached = self.cached.clone().lock_owned().await;
+        let lock = RefreshLock::acquire(&self.endpoint.base_url).await?;
+        self.update_record(lock, cached, Some(record)).await
     }
 
     pub async fn status(&self) -> anyhow::Result<AuthStatus> {
@@ -190,17 +194,15 @@ impl TokenManager {
     }
 
     pub async fn logout(&self) -> anyhow::Result<()> {
-        let mut cached = self.cached.lock().await;
-        let _refresh_lock = RefreshLock::acquire(&self.endpoint.base_url).await?;
+        let cached = self.cached.clone().lock_owned().await;
+        let lock = RefreshLock::acquire(&self.endpoint.base_url).await?;
         let record = self.load_record().await?;
         if let Some(CredentialRecord::OAuthRefresh { refresh_token, .. }) = record
             && let Err(error) = self.auth.revoke(&refresh_token).await
         {
             eprintln!("warning: failed to revoke OAuth session remotely: {error:#}");
         }
-        self.delete_record().await?;
-        *cached = None;
-        Ok(())
+        self.update_record(lock, cached, None).await
     }
 
     /// Invalidate the current login without changing the original public API.
@@ -217,8 +219,8 @@ impl TokenManager {
         if environment_token().is_some() {
             return Ok(());
         }
-        let mut cached = self.cached.lock().await;
-        let _refresh_lock = RefreshLock::acquire(&self.endpoint.base_url).await?;
+        let mut cached = self.cached.clone().lock_owned().await;
+        let lock = RefreshLock::acquire(&self.endpoint.base_url).await?;
         let latest = self.load_record().await?;
         let current = latest.as_ref().map(|record| match record {
             CredentialRecord::OAuthRefresh { access_token, .. } => access_token.clone(),
@@ -232,9 +234,7 @@ impl TokenManager {
             *cached = latest;
             return Ok(());
         }
-        self.delete_record().await?;
-        *cached = None;
-        Ok(())
+        self.update_record(lock, cached, None).await
     }
 
     // Linux's synchronous Secret Service implementation may create its own Tokio
@@ -245,17 +245,23 @@ impl TokenManager {
             .await
             .context("credential read task failed")?
     }
-    async fn save_record(&self, record: CredentialRecord) -> anyhow::Result<()> {
+
+    async fn update_record(
+        &self,
+        lock: RefreshLock,
+        mut cached: OwnedMutexGuard<Option<CredentialRecord>>,
+        record: Option<CredentialRecord>,
+    ) -> anyhow::Result<()> {
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.save(&record))
-            .await
-            .context("credential write task failed")?
-    }
-    async fn delete_record(&self) -> anyhow::Result<()> {
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.delete())
-            .await
-            .context("credential removal task failed")?
+        lock.mutate(move || {
+            match &record {
+                Some(record) => store.save(record)?,
+                None => store.delete()?,
+            }
+            *cached = record;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -268,6 +274,20 @@ fn environment_token() -> Option<String> {
 struct RefreshLock(fs::File);
 
 impl RefreshLock {
+    // A started blocking operation outlives its cancelled caller. The worker
+    // owns the endpoint lock until storage and the in-process cache agree.
+    async fn mutate(
+        self,
+        operation: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        tokio::task::spawn_blocking(move || {
+            let _lock = self;
+            operation()
+        })
+        .await
+        .context("credential mutation task failed")?
+    }
+
     async fn acquire(base_url: &reqwest::Url) -> anyhow::Result<Self> {
         use sha2::{Digest as _, Sha256};
 
@@ -309,5 +329,52 @@ impl RefreshLock {
 impl Drop for RefreshLock {
     fn drop(&mut self) {
         let _ = fs4::FileExt::unlock(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_a_mutation_does_not_let_a_new_login_overtake_it() -> anyhow::Result<()> {
+        for delete in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("record");
+            fs::write(&path, "initial")?;
+            let lock = tempfile::NamedTempFile::new_in(dir.path())?;
+            let next = lock.reopen()?;
+            let first = lock.reopen()?;
+            fs4::FileExt::lock(&first)?;
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (resume, blocked) = std::sync::mpsc::channel();
+            let old_path = path.clone();
+            let caller = tokio::spawn(RefreshLock(first).mutate(move || {
+                started.send(()).unwrap();
+                blocked.recv_timeout(std::time::Duration::from_secs(5))?;
+                if delete {
+                    fs::remove_file(old_path)?;
+                } else {
+                    fs::write(old_path, "old")?;
+                }
+                Ok(())
+            }));
+            ready.await?;
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+            assert!(matches!(
+                fs4::FileExt::try_lock(&next),
+                Err(fs4::TryLockError::WouldBlock)
+            ));
+            let new_path = path.clone();
+            let login = tokio::task::spawn_blocking(move || {
+                fs4::FileExt::lock(&next)?;
+                fs::write(new_path, "new")
+            });
+            resume.send(())?;
+            login.await??;
+            assert_eq!(fs::read_to_string(path)?, "new");
+        }
+        Ok(())
     }
 }
