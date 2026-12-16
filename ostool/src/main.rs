@@ -445,6 +445,13 @@ async fn try_main() -> Result<()> {
                 )?;
                 let board_config =
                     load_board_config(&mut invocation, args.board_config.as_deref()).await?;
+                build::prepare_with_config(
+                    &mut invocation,
+                    &loaded_build_config.config,
+                    Some(loaded_build_config.path.as_path()),
+                    false,
+                )
+                .await?;
                 let request = board::BoardRunRequest::new(
                     board_config,
                     board::RunBoardOptions {
@@ -455,13 +462,6 @@ async fn try_main() -> Result<()> {
                 )
                 .with_allocation(args.board, args.wait_timeout)
                 .with_configured_session_files(&invocation, args.board_config.as_deref())?;
-                build::prepare_with_config(
-                    &mut invocation,
-                    &loaded_build_config.config,
-                    Some(loaded_build_config.path.as_path()),
-                    false,
-                )
-                .await?;
                 cli_signals::Signals::new()?
                     .run(board::run_prepared_board_with_request(
                         &mut invocation,

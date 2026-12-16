@@ -460,7 +460,8 @@ A remote `server` should be a complete URL including `http://` or `https://`; th
 `ostool board connect -b <BOARD_TYPE>` allocates any available board of that type; pass `--board-id <BOARD_ID>` as well when you need to connect a specific board.
 
 A `.board.toml` file can declare shared files relative to its own directory with
-`session_files`. The caller supplies that directory through
+`session_files`. `ostool board run` collects these files after the build and before
+requesting a board, so the build can generate them. Library callers supply that directory through
 `BoardRunRequest::with_session_files`; after the board session is created,
 ostool uploads each file under its unchanged relative path. In every
 `shell_check_steps` entry, `shell_cmd` can expand `${boardServerIp}`,

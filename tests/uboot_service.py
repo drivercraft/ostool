@@ -73,7 +73,9 @@ value="{os.ttyname(slave)}"
 kind="uboot"
 """
     (guest / "board.toml").write_text(inventory)
-    (guest / ".board.toml").write_text('board_type="virt"\n' + config[config.index("dtb_file"):])
+    (guest / ".board.toml").write_text(
+        'board_type="virt"\nsession_files=["guest.elf"]\n' + config[config.index("dtb_file"):]
+    )
 
     def start_lab():
         global lab_url, lab
@@ -153,6 +155,8 @@ kind="uboot"
                 if index <= 2:
                     code = run(config if index == 1 else config.replace("PANIC", "CHECK-PASSED"))
                 else:
+                    # The declared session file is created by this invocation's build.
+                    (guest / "guest.elf").unlink(missing_ok=True)
                     code = subprocess.run([binary, "board", "run", "--board", "fixture", "--server",
                                            lab_url or "local://service/"], cwd=guest, timeout=60).returncode
                 assert (code == 0) == (phase == "succeeded"), code

@@ -434,7 +434,7 @@ ostool board config
 
 `ostool board connect -b <BOARD_TYPE>` 会按类型分配任意空闲开发板；需要连接某一块具体开发板时，可以额外传入 `--board-id <BOARD_ID>`。
 
-`.board.toml` 可以用 `session_files` 声明相对于配置文件目录的共享文件。调用方通过
+`.board.toml` 可以用 `session_files` 声明相对于配置文件目录的共享文件。`ostool board run` 在构建结束后、申请板卡前收集文件，因此可以声明本次构建生成的文件。库调用方通过
 `BoardRunRequest::with_session_files` 提供该目录，ostool 会在 board session
 建立后按原相对路径上传，并在每个 `shell_check_steps` 的 `shell_cmd` 中展开
 `${boardServerIp}`、`${boardServerHttpBaseUrl}` 和
