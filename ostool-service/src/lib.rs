@@ -74,6 +74,8 @@ pub mod client;
 pub mod global_config;
 #[cfg(any(feature = "server", feature = "client"))]
 pub mod http_io;
+#[cfg(all(feature = "server", target_os = "linux"))]
+mod interactive;
 #[cfg(feature = "server")]
 pub mod studio;
 #[cfg(feature = "server")]
