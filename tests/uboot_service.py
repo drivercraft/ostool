@@ -33,7 +33,8 @@ baud_rate="115200"
 dtb_file="board.dtb"
 kernel_load_addr="0x40080000"
 fit_load_addr="0x48000000"
-fail_regex=["PANIC"]
+# Transfer progress must be displayed without entering the kernel matcher.
+fail_regex=["PANIC", "Uploading image"]
 timeout=15
 [[shell_check_steps]]
 shell_prefix="OSTOOL-GUEST"

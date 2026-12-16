@@ -280,7 +280,8 @@ token=<refresh_token>
 `POST /api/v1/sessions/{id}/uboot/prepare` 接收可选命令数组、加载地址和 1–600 秒的超时，先于串口连接提交。
 连接原有串口 WebSocket 后，`GET .../uboot/prepare` 等待准备完成，仅返回 `kernel_load_addr`、`fit_load_addr`、
 `fdt_load_addr` 等 RAM 地址。客户端生成并上传 FIT 后，以 `POST .../uboot/boot` 提交会话内 `path` 和可选 `cmdline`。
-服务端读取设备配置并执行串口加载；启动后同一 WebSocket 继续用于终端交互。
+`POST .../uboot/boot` 返回 `202` 表示已受理。传输期间客户端只显示 WebSocket 二进制进度。
+服务端提交 `bootm` 后发送 `{"type":"opened"}`。客户端收到该控制消息后才开始交互、匹配内核输出并启动终端超时计时。
 所有新增路径同样检查公网账号、会话归属和有效租赁，取消或断开连接会结束编排并释放设备。
 `POST .../commands` 接收共享文件命令模板数组，只返回对应 UUID 数组。
 串口控制消息 `{"type":"command","id":"UUID"}` 执行当前会话中注册的模板；变量仅在服务端展开。

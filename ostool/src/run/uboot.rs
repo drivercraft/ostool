@@ -524,12 +524,9 @@ async fn run_server_uboot(
                 kernel_load_addr: config.kernel_load_addr_int(),
                 fit_load_addr: config.fit_load_addr_int(),
                 bootm_addr: config.bootm_addr_int(),
-                timeout_secs: Some(
-                    timeout_duration(config.timeout)
-                        .unwrap_or(Duration::from_secs(300))
-                        .as_secs()
-                        .clamp(1, 600),
-                ),
+                // The server bounds preparation and transfer separately from
+                // the project's kernel-interaction timeout.
+                timeout_secs: None,
             },
         )
         .await?;
@@ -539,10 +536,12 @@ async fn run_server_uboot(
             .as_deref()
             .context("server did not return a serial websocket URL")?,
     )?;
-    let (tx, rx, tasks) = crate::board::serial_stream::connect_serial_stream_with_commands(
+    let (events, mut boot) = mpsc::channel(16);
+    let (tx, rx, tasks) = crate::board::serial_stream::connect_stream(
         ws,
         client.websocket_authorization().await?,
         crate::board::serial_stream::registered_command_ids(&config.shell_check_steps),
+        Some(events),
     )
     .await?;
     let result = async {
@@ -572,6 +571,27 @@ async fn run_server_uboot(
         client
             .boot_uboot(sid, "boot/kernel.fit", config.boot.cmdline.as_deref())
             .await?;
+        // HTTP 202 only accepts the request. The WebSocket opens the console
+        // after bootm, so neither input nor shell checks run during transfer.
+        tokio::time::timeout(Duration::from_secs(310), async {
+            use crate::board::serial_stream::BootEvent;
+            let mut output = tokio::io::stdout();
+            loop {
+                match boot
+                    .recv()
+                    .await
+                    .context("serial connection closed before U-Boot handoff")?
+                {
+                    BootEvent::Progress(bytes) => {
+                        output.write_all(&bytes).await?;
+                        output.flush().await?;
+                    }
+                    BootEvent::Opened => return Ok::<_, anyhow::Error>(()),
+                }
+            }
+        })
+        .await
+        .context("waiting for U-Boot handoff timed out")??;
         super::httpboot_board::run_terminal(
             rx.compat(),
             tx.compat_write(),
@@ -585,7 +605,10 @@ async fn run_server_uboot(
     }
     .await;
     let cleanup = tasks.shutdown_with_timeout(Duration::from_secs(2)).await;
-    result.and(cleanup)
+    match (result, cleanup) {
+        (Err(err), Err(cause)) => Err(err.context(format!("serial websocket: {cause:#}"))),
+        (result, cleanup) => result.and(cleanup),
+    }
 }
 
 pub(crate) async fn read_uboot_config_at_path(

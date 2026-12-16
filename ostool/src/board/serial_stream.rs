@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 
 use anyhow::Context as _;
 use futures::{SinkExt, StreamExt};
-use tokio::{io::AsyncReadExt, task::JoinHandle, time::timeout};
+use tokio::{io::AsyncReadExt, sync::mpsc, task::JoinHandle, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest as _,
@@ -40,6 +40,22 @@ pub async fn connect_serial_stream_with_commands(
     authorization: Option<String>,
     command_ids: Vec<String>,
 ) -> anyhow::Result<(BoxedAsyncWrite, BoxedAsyncRead, SerialStreamTasks)> {
+    connect_stream(ws_url, authorization, command_ids, None).await
+}
+
+pub(crate) enum BootEvent {
+    Progress(Vec<u8>),
+    Opened,
+}
+
+/// For managed U-Boot, the server sends progress before it opens the console.
+/// Keep the two streams separate even when kernel output follows immediately.
+pub(crate) async fn connect_stream(
+    ws_url: reqwest::Url,
+    authorization: Option<String>,
+    command_ids: Vec<String>,
+    mut boot: Option<mpsc::Sender<BootEvent>>,
+) -> anyhow::Result<(BoxedAsyncWrite, BoxedAsyncRead, SerialStreamTasks)> {
     anyhow::ensure!(
         command_ids.iter().all(|id| valid_command_id(id)),
         "invalid server command references"
@@ -63,6 +79,16 @@ pub async fn connect_serial_stream_with_commands(
             while let Some(message) = ws_stream.next().await {
                 match message.context("serial websocket read failed")? {
                     Message::Binary(bytes) => {
+                        if let Some(events) = &boot {
+                            if events
+                                .send(BootEvent::Progress(bytes.to_vec()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         if write_bridge_bytes(&mut bridge_tx, &bytes)
                             .await
                             .context("failed to write serial websocket bytes")?
@@ -72,6 +98,12 @@ pub async fn connect_serial_stream_with_commands(
                     }
                     Message::Text(text) => {
                         if let Ok(control) = serde_json::from_str::<ServerControlMessage>(&text) {
+                            if control.kind == "opened"
+                                && let Some(events) = boot.take()
+                                && events.send(BootEvent::Opened).await.is_err()
+                            {
+                                break;
+                            }
                             match classify_server_control_message(
                                 &control,
                                 locally_closed.load(Ordering::SeqCst),
@@ -369,6 +401,51 @@ mod tests {
     };
 
     use super::{SerialStreamTasks, connect_serial_stream, websocket_request, write_bridge_bytes};
+
+    #[tokio::test]
+    async fn managed_transfer_separates_progress_from_the_first_kernel_bytes() {
+        use super::{BootEvent, connect_stream};
+        use futures::{AsyncReadExt, SinkExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = reqwest::Url::parse(&format!("ws://{}/serial", listener.local_addr().unwrap()))
+            .unwrap();
+        let (release, wait) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.send(Message::Binary(b"done\r\n".to_vec().into()))
+                .await
+                .unwrap();
+            wait.await.unwrap();
+            ws.send(Message::Text(r#"{"type":"opened"}"#.into()))
+                .await
+                .unwrap();
+            ws.send(Message::Binary(b"ready".to_vec().into()))
+                .await
+                .unwrap();
+            use futures::StreamExt;
+            let _ = ws.next().await;
+        });
+        let (events, mut boot) = tokio::sync::mpsc::channel(1);
+        let (writer, mut reader, tasks) = connect_stream(url, None, vec![], Some(events))
+            .await
+            .unwrap();
+        assert!(
+            matches!(boot.recv().await, Some(BootEvent::Progress(data)) if data == b"done\r\n")
+        );
+        assert!(boot.try_recv().is_err());
+        release.send(()).unwrap();
+        assert!(matches!(boot.recv().await, Some(BootEvent::Opened)));
+        let mut data = [0; 5];
+        reader.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"ready");
+        drop(writer);
+        server.await.unwrap();
+        let _ = tasks
+            .shutdown_with_timeout(std::time::Duration::from_secs(1))
+            .await;
+    }
 
     #[tokio::test]
     async fn remote_error_ends_runner_input_while_writer_is_alive() {
