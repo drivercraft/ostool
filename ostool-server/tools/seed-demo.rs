@@ -247,6 +247,7 @@ fn simulated_board(index: usize) -> BoardConfig {
     ));
     let endpoint = demo_devices::endpoint(index);
     item.power_management = PowerManagementConfig::Custom(CustomPowerManagement {
+        resource_id: None,
         power_on_cmd: format!(
             "curl --fail --silent --show-error --request POST {endpoint}/demo/power/on"
         ),
@@ -287,6 +288,7 @@ fn board(index: usize) -> BoardConfig {
         allow_instant_use: false,
         reset_command: None,
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "true".into(),
             power_off_cmd: "true".into(),
         }),

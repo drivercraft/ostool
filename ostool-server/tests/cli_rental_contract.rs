@@ -115,6 +115,7 @@ async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
             ..Default::default()
         }),
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "true # private-power-credential".into(),
             power_off_cmd: "true".into(),
         }),
@@ -492,6 +493,47 @@ async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
                 .await?;
         assert_eq!(owner, (member.id, rental.parse()?));
         if scenario == "cancel" {
+            let jobs = request(
+                &client,
+                &base,
+                "GET",
+                "/api/v1/jobs",
+                Some(oauth),
+                Value::Null,
+                StatusCode::OK,
+            )
+            .await;
+            let job = jobs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|j| j["session_id"] == sid)
+                .expect("serial job missing");
+            let id = job["id"].as_str().unwrap();
+            assert_eq!(job["phase"], "running");
+            let other_jobs = request(
+                &client,
+                &base,
+                "GET",
+                "/api/v1/jobs",
+                Some(&other.access_token),
+                Value::Null,
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(other_jobs, json!([]));
+            for (method, suffix) in [("GET", ""), ("GET", "/log"), ("DELETE", "")] {
+                request(
+                    &client,
+                    &base,
+                    method,
+                    &format!("/api/v1/jobs/{id}{suffix}"),
+                    Some(&other.access_token),
+                    Value::Null,
+                    StatusCode::NOT_FOUND,
+                )
+                .await;
+            }
             let detail = request(
                 &client,
                 &base,
@@ -857,6 +899,13 @@ async fn cli_transport_probe() -> Result<()> {
     )
     .await??;
     assert_eq!(payload, b"contract serial payload\n");
+    let job = client
+        .jobs()
+        .await?
+        .into_iter()
+        .find(|j| &j.session_id == sid)
+        .context("serial job")?;
+    assert_eq!(client.job_log(&job.id).await?, payload);
     tokio::fs::write(&checkpoint, sid).await?;
     let mut byte = [0u8; 1];
     let closed = tokio::time::timeout(

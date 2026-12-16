@@ -33,7 +33,47 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+enum DeviceCommand {
+    Scan,
+}
+
+#[derive(Subcommand, Debug)]
+enum JobCommand {
+    List,
+    Status { id: String },
+    Log { id: String },
+    Cancel { id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum ServiceCommand {
+    Start,
+    Status,
+    Stop,
+    Run,
+}
+
+#[derive(Subcommand, Debug)]
 enum SubCommands {
+    /// Inspect or cancel a job. Status and list use JSON, log writes raw bytes.
+    Job {
+        #[command(flatten)]
+        server: BoardServerArgs,
+        #[command(subcommand)]
+        command: JobCommand,
+    },
+    /// Open the optional per-user Web Studio.
+    Studio,
+    /// Discover ports through the local service.
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
+    /// Manage the per-user hardware service.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
     Axloader {
         #[command(subcommand)]
         command: ostool::axloader::AxloaderCommand,
@@ -101,6 +141,10 @@ struct BoardArgs {
 
 #[derive(Subcommand, Debug)]
 enum BoardSubCommands {
+    /// Register a local board from a server board TOML file.
+    Setup {
+        file: PathBuf,
+    },
     Ls(BoardServerArgs),
     Connect(BoardConnectArgs),
     Run(BoardRunArgs),
@@ -148,8 +192,30 @@ impl CargoSelectorArgs {
     }
 }
 
+fn parse_resource_wait(value: &str) -> Result<std::time::Duration, String> {
+    let (number, scale) = if let Some(ms) = value.strip_suffix("ms") {
+        (ms, 1)
+    } else if let Some(minutes) = value.strip_suffix('m') {
+        (minutes, 60000)
+    } else {
+        (value.strip_suffix('s').unwrap_or(value), 1000)
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(scale))
+        .map(std::time::Duration::from_millis)
+        .ok_or_else(|| "expected an integer with ms, s or m".into())
+}
+
 #[derive(Args, Debug)]
 struct BoardRunArgs {
+    /// Allocate this exact board ID within the selected type.
+    #[arg(long, alias = "board-id")]
+    board: Option<String>,
+    /// Time to wait for resources (e.g. 500ms, 60s, 2m). Zero returns Busy immediately.
+    #[arg(long,default_value="60s",value_parser=parse_resource_wait)]
+    wait_timeout: std::time::Duration,
     /// Path to the build configuration file
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -229,6 +295,18 @@ async fn try_main() -> Result<()> {
     let Cli { manifest, command } = Cli::parse();
 
     match command {
+        SubCommands::Service { command } => {
+            use ostool_service::lifecycle;
+            match command {
+                ServiceCommand::Run => lifecycle::run().await?,
+                ServiceCommand::Stop => lifecycle::connect(false).await?.stop().await?,
+                ServiceCommand::Status | ServiceCommand::Start => {
+                    let endpoint =
+                        lifecycle::connect(matches!(command, ServiceCommand::Start)).await?;
+                    println!("ostool service running at {}", endpoint.url());
+                }
+            }
+        }
         SubCommands::Login(args) => {
             let global_config = board::load_board_global_config_with_notice()?;
             let endpoint = resolve_auth_endpoint(
@@ -280,6 +358,23 @@ async fn try_main() -> Result<()> {
             }
         },
         SubCommands::Board(args) => match args.command {
+            BoardSubCommands::Setup { file } => {
+                let board: ostool_service::BoardConfig =
+                    toml::from_str(&std::fs::read_to_string(file)?)?;
+                let local = ostool_service::lifecycle::connect(true).await?;
+                let response = local
+                    .client()?
+                    .post(format!("{}/api/v1/admin/boards", local.url()))
+                    .json(&board)
+                    .send()
+                    .await?;
+                anyhow::ensure!(
+                    response.status().is_success(),
+                    "board setup failed: {}",
+                    response.text().await?
+                );
+                println!("Registered {}", board.id);
+            }
             BoardSubCommands::Ls(server) => {
                 let global_config = board::load_board_global_config_with_notice()?;
                 let endpoint =
@@ -358,6 +453,7 @@ async fn try_main() -> Result<()> {
                         port: args.server.port,
                     },
                 )
+                .with_allocation(args.board, args.wait_timeout)
                 .with_configured_session_files(&invocation, args.board_config.as_deref())?;
                 build::prepare_with_config(
                     &mut invocation,
@@ -395,6 +491,50 @@ async fn try_main() -> Result<()> {
                 Some(loaded_build_config.path.as_path()),
             )
             .await?;
+        }
+        SubCommands::Device {
+            command: DeviceCommand::Scan,
+        } => {
+            let local = ostool_service::lifecycle::connect(true).await?;
+            let ports = local
+                .client()?
+                .get(format!("{}/api/v1/admin/serial-ports", local.url()))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&ports)?);
+        }
+        SubCommands::Job { server, command } => {
+            use ostool_service::{
+                client::BoardServerClient, global_config::LoadedBoardGlobalConfig,
+            };
+            use std::io::Write;
+            let config = LoadedBoardGlobalConfig::load_or_create()?;
+            let client = BoardServerClient::connect(
+                config.resolve_endpoint(server.server.as_deref(), server.port)?,
+            )
+            .await?;
+            match command {
+                JobCommand::List => println!("{}", serde_json::to_string(&client.jobs().await?)?),
+                JobCommand::Status { id } => {
+                    println!("{}", serde_json::to_string(&client.job(&id).await?)?)
+                }
+                JobCommand::Cancel { id } => {
+                    println!("{}", serde_json::to_string(&client.cancel_job(&id).await?)?)
+                }
+                JobCommand::Log { id } => {
+                    std::io::stdout().write_all(&client.job_log(&id).await?)?
+                }
+            }
+        }
+        SubCommands::Studio => {
+            let path = ostool_service::studio::launch().await?;
+            println!(
+                "Open this private file in your browser within 60 seconds: {}",
+                path.display()
+            );
         }
         SubCommands::Axloader { command } => ostool::axloader::execute(command).await?,
         SubCommands::Run { command } => match command {

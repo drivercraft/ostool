@@ -1,18 +1,33 @@
 # `ostool` 后端服务 API
 
-`ostool` 同时支持认证模式和本地局域网模式，两种模式连接不同的后端：
+Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先通过 `GET /api/v1/capabilities` 查询 `mode`、`jobs`、`host_qemu` 和 `lab_admin`。本机默认地址 `local://service/` 由客户端发现，端口动态分配，HTTP 和 WebSocket 都要求当前用户凭证。远端支持受信局域网和 OAuth 网关。下文关于免认证的说明只适用于显式配置的局域网 HTTP 服务。参见[部署与升级](runtime.md)。
 
-- 本地局域网模式使用 `auth_mode = "disabled"`，`ostool` 直接连接 `ostool-server`。`ostool-server` 提供 Board REST API、串口 WebSocket、Management API 和管理后台，不提供登录认证功能。
-- 认证模式使用 `auth_mode = "required"`，`ostool` 连接独立的认证后端。该后端提供 OAuth Device Authorization API，并以相同的 Board REST 和串口 WebSocket 契约提供受认证的开发板服务。
+| 方法和路径 | 用途 |
+| --- | --- |
+| `GET /api/v1/jobs`、`GET /api/v1/jobs/{id}` | 当前实例中的任务快照，最多 128 条，只淘汰已结束任务 |
+| `DELETE /api/v1/jobs/{id}` | 请求取消，等待终态后再判断是否释放成功 |
+| `GET /api/v1/jobs/{id}/log` | 最近 256 KiB 原始输出。`bytes` 是累计字节数，`log_truncated` 表示前缀缺失 |
+| `GET /api/v1/admin/events` | SSE 快照与增量，包含任务状态。重连时按实例和修订号恢复，必要时重新获取快照 |
+| `POST /api/v1/sessions/{id}/retain` | Local 显式保留，最后一次心跳后一小时过期。可重连或 DELETE 主动释放 |
+| `GET /api/v1/sessions/{id}/uboot/ws` | U-Boot 控制与 FIT 传输。普通原始串口仍使用 `serial/ws` |
+| `GET /api/v1/console/uboot/ws` | Local 临时串口，使用端口和波特率，不要求预登记 |
+| `GET /api/v1/jobs/{kind}/ws` | Local 的 `qemu` 或 `axloader` 运行连接。Lab 不接受客户端的宿主机参数 |
+| `GET /api/v1/service`、`POST /api/v1/service/stop` | Local 原生客户端查询实例和版本、停止服务 |
 
-本文同时记录上述两类后端使用的接口契约，并不表示单个后端实现文中的全部接口。`ostool` CLI 只调用 OAuth、Board REST 和串口 WebSocket；`/api/v1/admin/...` 及管理后台属于 `ostool-server`，供本地管理使用。
+公网 Lab 的任务接口需要设备使用权限。普通用户只能查询、读取日志或取消自己会话的任务。系统管理员可以查看所有任务。任务记录和日志保存在内存中，已结束的会话仍可通过 PostgreSQL 租约历史核对任务归属。
 
-服务地址来自全局或项目配置中的 `board.server`（完整 URL，可包含路径前缀），可被命令行 `--server` 覆盖；可选的 `board.port` 或 `--port` 用于覆盖 URL 中的端口。`auth_mode = "disabled"` 时该地址指向局域网 `ostool-server`；`auth_mode = "required"` 时该地址指向认证后端，OAuth 和受认证的 Board API 共用这个 Base URL。为兼容旧的局域网配置，`board.server` 为裸 IPv4 或 IPv6 地址时客户端自动补为 `http://`。基线版本写出的 `board.server_ip` / `board.port` 也会在读取时迁移为 `board.server` / `board.port`，下一次保存配置时只写新格式；无 scheme 的主机名不支持。
+当 Lab 返回的 `boot-profile` 包含 `server_side_operations: true` 时，CLI 使用会话下的 `POST uboot/prepare` 提交准备参数，连接 `serial/ws`，通过 `GET uboot/prepare` 读取地址，上传 FIT 后提交 `POST uboot/boot`。设备网络参数和文件地址由服务器解析。其他客户端也可使用下述 `uboot/ws` 控制流。同一会话只能建立一个控制连接。
+
+任务从 `queued` 进入 `running`，取消期间是 `canceling`。终态为 `succeeded`、`failed`、`timed_out` 或 `canceled`。检查 `error`、`exit_code` 和独立记录的 `cleanup_error`。排队期间取消的 QEMU 任务不会启动子进程。Local 的 QEMU 和 axloader 任务取消并成功清理后，连接仍在的调用方会收到失败事件，任务记录中的终态为 `canceled`。清理失败时请同时检查 `cleanup_error`。任务日志属于当前服务实例，长期证据需在淘汰或退出前保存。
+
+U-Boot WS 的二进制消息组成连续字节流。控制帧为大端 u32 长度和 UTF-8 JSON（上限 64 KiB）。客户端先发 Plan，服务返回 Addresses，客户端制作 FIT 并发 Transfer。串口及内置 TFTP 使用大端 u64 长度、分块数据和 SHA-256，每 32 KiB 或最后一块后服务返回剩余字节数。镜像限制 512 MiB。服务发出启动命令后回复 JSON null。交互模式随后传输原始串口字节，自动测试模式返回 Output 和 Finished，客户端确认 Finished。字段见 [共享类型](../ostool-service/src/uboot.rs)。旧服务器缺少该路径时应升级，客户端不会改为直连硬件。
+
+远端服务地址来自全局或项目配置中的 `board.server`（完整 URL，可包含路径前缀），可被命令行 `--server` 覆盖；可选的 `board.port` 或 `--port` 用于覆盖 URL 中的端口。`auth_mode = "disabled"` 时该地址指向局域网 `ostool-server`；`auth_mode = "required"` 时该地址指向认证后端，OAuth 和受认证的 Board API 共用这个 Base URL。为兼容旧的局域网配置，`board.server` 为裸 IPv4 或 IPv6 地址时客户端自动补为 `http://`。基线版本写出的 `board.server_ip` / `board.port` 也会在读取时迁移为 `board.server` / `board.port`，下一次保存配置时只写新格式；无 scheme 的主机名不支持。
 
 客户端会先把 Base URL 规范化为以 `/` 结尾，再将 HTTP 和 OAuth 接口路径追加到该路径。本文为简洁起见把接口写成 `/api/...` 或 `/oauth/...`；这些是相对于 Base URL 的接口标识，不表示实际请求必须位于域名根目录。例如 Base URL 为 `https://board.example.com/webapp/ostoolmanagephp/` 时，创建会话的实际 URL 是 `https://board.example.com/webapp/ostoolmanagephp/api/v1/sessions`。
 
 - `auth_mode = "required"` 时，`board.server` 必须使用 HTTPS，Board REST 请求和串口 WebSocket 握手携带下文描述的 Bearer Token；OAuth Device Authorization、Token 和撤销请求不携带该 Header；
-- `auth_mode = "disabled"`（默认）时通常使用 HTTP，不会发送认证 Header，适合局域网直连 `ostool-server`。
+- 远端使用 `auth_mode = "disabled"` 时不发送 OAuth 凭证，仅适用于受信局域网。本机的 `local://service/` 始终使用当前用户凭证。
 
 ## 网络吞吐测试 API
 
@@ -793,6 +808,7 @@ Content-Type: application/json
 {
   "board_type": "rk3568",
   "board_id": "rk3568-02",
+  "wait_timeout_ms": 60000,
   "required_tags": [],
   "client_name": "ostool"
 }
@@ -800,7 +816,7 @@ Content-Type: application/json
 
 用于 `ostool board connect` 和 `ostool board run`。`board_type` 必填，`board_id` 可选，`required_tags` 由当前 CLI 固定发送空数组，`client_name` 固定为 `ostool`。未提供 `board_id` 时，服务端在满足类型和标签条件的空闲开发板中自动分配；提供时只分配该 ID 对应的、类型匹配、未禁用且空闲的开发板。CLI 通过 `ostool board connect -b <BOARD_TYPE> --board-id <BOARD_ID>` 使用此能力；`--board-type` 仍是必填参数。
 
-服务端会对 `board_id` 做首尾空白清理，清理后为空的值返回 `400`。不存在的开发板返回 `404`，开发板类型不匹配返回 `400`，指定开发板不可用时返回 `409`。客户端会将 CLI 参数规范化后发送，并在创建成功后校验响应中的 `board_id`；如果服务端返回了另一块开发板，客户端会尽力使用 `DELETE /api/v1/sessions/{session_id}` 释放刚创建的会话，然后报错，不会静默连接错误设备。
+服务端会对 `board_id` 做首尾空白清理，清理后为空的值返回 `400`。不存在的开发板返回 `404`，开发板类型不匹配返回 `400`，指定开发板不可用时按下文的等待策略返回错误。客户端会将 CLI 参数规范化后发送，并在创建成功后校验响应中的 `board_id`；如果服务端返回了另一块开发板，客户端会尽力使用 `DELETE /api/v1/sessions/{session_id}` 释放刚创建的会话，然后报错，不会静默连接错误设备。
 
 成功时返回 `201 Created`：
 
@@ -819,9 +835,9 @@ Content-Type: application/json
 
 `boot_mode` 可为 `uboot`、`pxe` 或 `httpboot`。
 
-当前 `ostool-server` 的固定会话 TTL 为 10 秒，每次心跳会把到期时间更新为服务端当前时间之后 10 秒；`ostool` 在成功创建会话后每秒发送一次心跳。独立认证后端可以采用不同 TTL，但必须返回真实的 `lease_expires_at` 并在心跳时续租。
+实验室服务的默认心跳有效期为 10 秒，本机普通会话为 30 秒，本机显式保留的会话为一小时。每次心跳都会续期。`ostool` 在成功创建会话后每秒发送一次心跳。独立认证后端可以采用不同 TTL，但必须返回真实的 `lease_expires_at` 并在心跳时续租。
 
-指定类型不存在时返回 `404`；类型存在但没有符合条件的空闲开发板时返回 `409`。未指定 `board_id` 时，只有结构化错误中的 `code` 恰好为 `conflict`，且 `message` 与服务端生成的 `no available board for type …` 完全匹配，客户端才会每秒重试。指定 `board_id` 且该板卡忙时，服务端返回与 `board <BOARD_ID> is not available` 对应的结构化错误，客户端同样每秒重试；其他错误直接返回给调用者。
+指定类型不存在时返回 `404`。可选字段 `wait_timeout_ms` 指定服务端等待资源的毫秒数。省略或填 `0` 时不排队，资源冲突立即返回 `409 conflict`。正值表示允许等待，超过期限返回 `408 wait_timeout`。`ostool board run` 默认等待 60 秒，可用 `--wait-timeout 0s` 改为立即返回。此时间只限制资源申请，不限制内核启动或测试时长。
 
 `board_id` 是向后兼容的可选 JSON 字段。旧客户端不发送该字段，仍按类型自动分配。新客户端连接会忽略未知 JSON 字段但仍按类型分配的旧服务端时，会通过成功响应中的 `board_id` 检测到服务端未执行指定分配，尽力释放该会话并报错；因此不会因为旧服务端静默忽略字段而连接到另一块真实设备。若旧服务端拒绝未知字段，则直接返回其错误。
 
@@ -896,7 +912,7 @@ DELETE /api/v1/sessions/{session_id}
 ```
 
 删除成功时服务端返回 `202 Accepted` 且没有响应体；这只表示服务端已经接受异步释放请求。
-服务端会等待会话任务退出、关闭开发板电源并清理会话文件，全部完成后才删除会话并把开发板
+服务端会等待会话任务退出、按部署策略处理电源并清理会话文件，全部完成后才删除会话并把开发板
 恢复为 `idle`。若释放步骤因串口或继电器短暂不可用而失败，会话会保持 `releasing`，
 开发板 runtime 保留对应的 `active_session_id` 和 `last_release_error`，服务端每 5 秒重试
 尚未完成的步骤；重试成功前该开发板不会重新分配。删除不存在的会话时返回 `404`，客户端也
@@ -1157,7 +1173,7 @@ Authorization: Bearer <access_token>  # 仅 required 模式
 
 握手时会话不存在返回 `404 Not Found`；非 axloader 板卡没有串口、会话正在释放或已有串口 WebSocket 连接时返回 `409 Conflict`。每个会话同时只允许一个串口连接。
 
-WebSocket 连接成功后发送 `opened` 控制消息并自动执行开发板上电。U-Boot 先打开手动串口；axloader 先建立接收通道，网络就绪后自动发现并移交串口租约，再以绑定令牌确认和启动。等待时继续处理 Ping、Close 和心跳。服务端将串口输出作为二进制帧发送，客户端也可直接通过二进制帧写入原始串口字节。
+WebSocket 连接成功后发送 `opened` 控制消息。实验室服务对配置了受管电源的板卡执行自动上电。本机连接串口时不会自动上电。U-Boot 先打开手动串口；axloader 先建立接收通道，网络就绪后自动发现并移交串口租约，再以绑定令牌确认和启动。等待时继续处理 Ping、Close 和心跳。服务端将串口输出作为二进制帧发送，客户端也可直接通过二进制帧写入原始串口字节。
 
 服务端文本控制消息如下：
 
@@ -1189,7 +1205,7 @@ WebSocket 连接成功后发送 `opened` 控制消息并自动执行开发板上
 {"type":"close"}
 ```
 
-收到客户端 `close`、WebSocket Close 帧、会话释放信号或串口连接结束后，服务端关闭串口并请求释放会话；会话释放流程负责关闭开发板电源。若串口状态已为 `Failed`，关闭和后续状态更新会保留该状态及最初的错误原因，服务端在关闭 WebSocket 前通过 `error.message` 发送该原因。客户端发送 Ping 时服务端回复相同 payload 的 Pong。无法解析的文本消息、缺少 `tx.data` 或不支持的 `encoding` 会终止串口处理。
+收到客户端 `close`、WebSocket Close 帧、会话释放信号或串口连接结束后，服务端关闭串口。普通会话随之请求释放，本机显式保留的会话正常断开后仍可重连。释放时本机默认保持电源状态，实验室服务关闭受管电源。若串口状态已为 `Failed`，关闭和后续状态更新会保留该状态及最初的错误原因，服务端在关闭 WebSocket 前通过 `error.message` 发送该原因。客户端发送 Ping 时服务端回复相同 payload 的 Pong。无法解析的文本消息、缺少 `tx.data` 或不支持的 `encoding` 会终止串口处理。
 
 收到标准 WebSocket Close 帧后，服务端发出底层已排队的关闭确认，保留对端的关闭码和原因，不再追加文本消息。服务端主动正常结束时先发送 `closed` 文本事件，再使用关闭码 `1000`；串口打开或运行失败时先发送 `error`、`closed`，再使用关闭码 `1011`。关闭握手最多等待 1 秒，超时或对端直接断开后仍继续清理串口和释放会话。
 
@@ -1216,3 +1232,7 @@ Board REST 和 Management API 业务处理器产生的错误使用以下格式�
 `GET /api/v1/admin/power-actions/{id}`。快照、重放、错误恢复以及电源请求
 幂等语义见 [管理界面与事件协议](admin-ui.md)。现有 CLI/loader REST 和串口
 WebSocket 契约保持不变。
+
+管理端检查独立电源动作与板卡占用的冲突时，继电器按配置键和当前解析出的串口路径匹配，
+虚拟板按虚拟设备 ID 匹配。Custom 电源按 `resource_id` 区分通道，未指定标识时共用同一通道。
+这些资源也参与板卡会话的分配。独立电源动作遇到冲突时返回 HTTP 409。

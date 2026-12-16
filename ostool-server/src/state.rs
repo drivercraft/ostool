@@ -12,10 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, mpsc};
 
 use crate::{
-    board_pool::{
-        BoardAllocationStatus, BoardAllocationWithIdStatus, allocate_board,
-        allocate_board_with_board_id,
-    },
+    board_pool::{BoardAllocationStatus, BoardAllocationWithIdStatus, candidates},
     config::{BoardConfig, BootConfig, PowerManagementConfig, ServerConfig},
     loader::LoaderRegistry,
     ota::OtaStore,
@@ -132,6 +129,8 @@ pub struct AppState {
     pub serial_manager: ostool_serial::SerialManager,
     pub admin_events: crate::admin_events::AdminEvents,
     pub admin_power: crate::admin_power::AdminPower,
+    pub(crate) scheduler: ostool_core::scheduler::ResourceScheduler,
+    pub(crate) jobs: ostool_core::job::Jobs,
     pub config_path: Arc<PathBuf>,
     pub config: Arc<RwLock<ServerConfig>>,
     pub boards: Arc<RwLock<BTreeMap<String, BoardConfig>>>,
@@ -251,6 +250,12 @@ pub async fn build_app_state(
         serial_manager,
         admin_events: admin_events.clone(),
         admin_power,
+        scheduler: if cfg!(test) {
+            Default::default()
+        } else {
+            ostool_core::scheduler::ResourceScheduler::machine()?
+        },
+        jobs: Default::default(),
         config_path: Arc::new(config_path),
         config: Arc::new(RwLock::new(config)),
         boards: Arc::new(RwLock::new(boards)),
@@ -365,7 +370,7 @@ impl AppState {
         .await
     }
 
-    async fn create_session_inner(
+    pub(crate) async fn create_session_inner(
         &self,
         board_type: &str,
         board_id: Option<&str>,
@@ -413,31 +418,36 @@ impl AppState {
                     unavailable_board_ids.insert(board.id.clone());
                 }
             }
-            let board = match board_id {
-                Some(board_id) => allocate_board_with_board_id(
-                    &boards,
-                    &unavailable_board_ids,
-                    board_type,
-                    board_id,
-                    required_tags,
-                )?,
-                None => allocate_board(&boards, &unavailable_board_ids, board_type, required_tags)
-                    .map_err(|status| match status {
-                        BoardAllocationStatus::DatabaseUnavailable => {
-                            BoardAllocationWithIdStatus::DatabaseUnavailable
-                        }
-                        BoardAllocationStatus::BoardTypeNotFound => {
-                            BoardAllocationWithIdStatus::BoardTypeNotFound
-                        }
-                        BoardAllocationStatus::NoAvailableBoard => {
-                            BoardAllocationWithIdStatus::NoAvailableBoard
-                        }
-                    })?,
-            };
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let mut choices =
+                candidates(&boards, board_type, board_id.map(str::trim), required_tags)?;
+            choices.retain(|board| !unavailable_board_ids.contains(&board.id));
             drop(runtimes);
             drop(boards);
-
-            let session_id = uuid::Uuid::new_v4().to_string();
+            if choices.is_empty() {
+                return Err(BoardAllocationWithIdStatus::NoAvailableBoard);
+            }
+            // The inventory gate keeps the bindings stable until the lease is recorded.
+            let (mut choices, sets) = tokio::task::spawn_blocking(move || {
+                let sets = choices
+                    .iter()
+                    .map(ostool_core::resource::board_resources)
+                    .collect();
+                (choices, sets)
+            })
+            .await
+            .map_err(|_| BoardAllocationWithIdStatus::NoAvailableBoard)?;
+            let (index, mut lease) = self
+                .scheduler
+                .acquire(session_id.clone(), sets, None)
+                .await
+                .map_err(|error| {
+                    if !matches!(error, ostool_core::scheduler::AcquireError::Busy) {
+                        log::error!("failed to reserve hardware: {error}");
+                    }
+                    BoardAllocationWithIdStatus::NoAvailableBoard
+                })?;
+            let board = choices.swap_remove(index);
             if !self.claim_board_for_session(&board.id, &session_id).await {
                 continue;
             }
@@ -456,6 +466,8 @@ impl AppState {
             }
             let session =
                 SessionState::new_with_actor(session_id, board, client_name.clone(), self.clone());
+            lease.activate();
+            *session.lease.lock().unwrap() = Some(lease);
             let info = session.snapshot().await;
             self.sessions.write().await.insert(info.id.clone(), session);
             self.admin_events
@@ -805,8 +817,21 @@ impl AppState {
                 continue;
             }
             let result = async {
-                self.recover_board_power(&board).await?;
-                self.restore_board(&board).await?;
+                let resources = ostool_core::resource::board_resources(&board);
+                let (_, mut lease) = self
+                    .scheduler
+                    .acquire(board.id.clone(), vec![resources], None)
+                    .await?;
+                lease.activate();
+                let outcome = async {
+                    if !matches!(board.power_management, PowerManagementConfig::Manual) {
+                        self.recover_board_power(&board).await?;
+                    }
+                    self.restore_board(&board).await
+                }
+                .await;
+                lease.cleaned();
+                outcome?;
                 Ok::<_, anyhow::Error>(())
             }
             .await;
@@ -949,7 +974,11 @@ impl AppState {
         runtime.last_release_error = None;
         runtime.updated_at = Utc::now();
         self.admin_events.invalidate(&["runtimes"]);
-        sessions.remove(session_id);
+        if let Some(session) = sessions.remove(session_id)
+            && let Some(lease) = session.lease.lock().unwrap().take()
+        {
+            lease.cleaned();
+        }
         Ok(())
     }
 
@@ -1114,7 +1143,7 @@ impl AppState {
         );
 
         let mut session_tasks_stopped = false;
-        let mut board_powered_off = false;
+        let mut board_powered_off = matches!(board.power_management, PowerManagementConfig::Manual);
         let mut board_restored = board.reset_command.is_none();
         let mut release_settled = false;
         let mut tftp_cleaned = false;
@@ -1409,6 +1438,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),
@@ -1973,6 +2003,7 @@ mod tests {
         let log = temp.path().join("power-off.log");
         let mut board = sample_board("force-board");
         board.power_management = PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "true".into(),
             power_off_cmd: format!("printf off >> '{}'; exit 1", log.display()),
         });
@@ -2108,6 +2139,7 @@ mod tests {
         let marker = temp.path().join("blocked-power.log");
         let mut board = sample_board("blocked-force-board");
         board.power_management = PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "true".into(),
             power_off_cmd: format!("printf started > '{}'; sleep 60", marker.display()),
         });
@@ -2172,6 +2204,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "printf on >/dev/null".into(),
                 power_off_cmd: format!("printf off >> {}", power_log.display()),
             }),
@@ -2261,6 +2294,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "printf on >/dev/null".into(),
                 power_off_cmd: "printf off >/dev/null".into(),
             }),
@@ -2335,6 +2369,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "printf on >/dev/null".into(),
                 power_off_cmd: format!("printf 'off\\n' >> {}", power_log.display()),
             }),

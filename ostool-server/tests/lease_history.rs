@@ -116,6 +116,7 @@ fn board() -> BoardConfig {
         network_identity: None,
         boot: BootConfig::Pxe(PxeProfile::default()),
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: Some(uuid::Uuid::new_v4().to_string()),
             power_on_cmd: "true".into(),
             power_off_cmd: "true".into(),
         }),

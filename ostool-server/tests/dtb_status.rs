@@ -114,6 +114,7 @@ fn board() -> BoardConfig {
             ..Default::default()
         }),
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "true".into(),
             power_off_cmd: "true".into(),
         }),

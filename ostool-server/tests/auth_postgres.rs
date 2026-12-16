@@ -153,6 +153,7 @@ async fn registration_roles_revocation_and_inventory_restart() {
         serial: None,
         power_management: ostool_server::PowerManagementConfig::Custom(
             ostool_server::CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "true".into(),
                 power_off_cmd: "true".into(),
             },

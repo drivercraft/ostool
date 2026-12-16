@@ -79,6 +79,7 @@ async fn editions_share_board_rest_and_serial_contracts() -> anyhow::Result<()> 
                 ..Default::default()
             }),
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: Some(root.path().display().to_string()),
                 power_on_cmd: "true".into(),
                 power_off_cmd: "true".into(),
             }),

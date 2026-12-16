@@ -27,6 +27,7 @@ pub const TOPICS: &[&str] = &[
     "board_revision",
     "runtimes",
     "sessions",
+    "jobs",
     "session_history",
     "loaders",
     "ota",
@@ -157,7 +158,7 @@ impl AdminEvents {
                 }
                 _ => {}
             }
-            if !matches!(*topic, "dashboard" | "audit") {
+            if !matches!(*topic, "dashboard" | "audit" | "jobs") {
                 dirty.insert("dashboard");
             }
             if *topic == "ota" {
@@ -217,6 +218,14 @@ impl AdminEvents {
     }
     pub(crate) fn start(&self, state: AppState) {
         let events = self.clone();
+        let mut jobs = state.jobs.subscribe();
+        let updates = self.clone();
+        tokio::spawn(async move {
+            while jobs.changed().await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                updates.invalidate(&["jobs"]);
+            }
+        });
         events.invalidate(TOPICS);
         tokio::spawn(async move {
             loop {

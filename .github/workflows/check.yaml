@@ -55,7 +55,7 @@ jobs:
       with:
         toolchain: ${{ matrix.rust-toolchain }}
         components: clippy, rustfmt, llvm-tools
-        targets: ${{ matrix.targets }}
+        targets: ${{ matrix.targets }},aarch64-unknown-none
     - uses: Swatinem/rust-cache@v2.9.1
     - name: Install cargo-binutils for comparison tests
       run: cargo install cargo-binutils
@@ -63,7 +63,7 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt install qemu-system-aarch64 -y
-        sudo apt install u-boot-tools -y
+        sudo apt install u-boot-tools device-tree-compiler -y
     - name: Install lib libudev-dev
       run: sudo apt install libudev-dev -y
     - name: Check rust version
@@ -77,6 +77,8 @@ jobs:
     - name: Unit test
       if: ${{ matrix.targets == 'x86_64-unknown-linux-gnu' }}
       run: cargo test --target ${{ matrix.targets }} -- --nocapture
+    - name: Compare temporary UART, registered Local and Lab sessions on QEMU
+      run: python3 tests/uboot_service.py target/${{ matrix.targets }}/debug/ostool target/${{ matrix.targets }}/debug/ostool-server
     - name: Web UI unit tests
       run: |
         pnpm --dir ostool-server/webui install --frozen-lockfile
@@ -84,5 +86,42 @@ jobs:
         pnpm --dir ostool-server/webui build
     - name: Server PostgreSQL integration and offline migration
       run: cargo test -p ostool-server --target ${{ matrix.targets }} --test cli_rental_contract --test security_postgres --test auth_postgres --test account_postgres --test audit_postgres --test unified_persistence --test board_migration --test lease_history --test dtb_status --test security_completion --test access_boundaries --test local_http --test device_documents -- --ignored
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ostool-studio
+        path: ostool-server/web/dist/
+        if-no-files-found: error
     - name: Publish dry run
       run: cargo publish --workspace --dry-run --locked
+
+  headless:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v6.0.2
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt, llvm-tools
+        targets: aarch64-unknown-none
+    - uses: Swatinem/rust-cache@v2.9.1
+    - if: runner.os == 'Linux'
+      run: sudo apt-get update && sudo apt-get install -y libudev-dev qemu-system-aarch64 device-tree-compiler
+    - if: runner.os == 'Windows'
+      run: |
+        choco install qemu -y --no-progress
+        "C:\Program Files\qemu" >> $env:GITHUB_PATH
+    - run: cargo fmt --all -- --check
+    - run: cargo clippy --locked -p ostool -p ostool-core -p ostool-service --features ostool-service/client
+    - run: cargo build --locked -p ostool --bin ostool
+    - run: cargo test --locked -p ostool-core --lib scheduler
+    - run: cargo test --locked -p ostool-service --features client --lib client::tests
+    - if: runner.os == 'Linux'
+      run: |
+        python3 tests/local_service.py target/debug/ostool
+        python3 tests/uboot_service.py target/debug/ostool
+    - if: runner.os == 'Windows'
+      timeout-minutes: 4
+      run: python3 -u tests/local_service.py target/debug/ostool.exe

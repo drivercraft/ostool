@@ -37,6 +37,7 @@ import {
 const pageTitles: Record<string, string> = {
   "/overview": "运行状态",
   "/jobs": "后台任务",
+  "/runtime-jobs": "运行任务",
   "/operations": "运营状态",
   "/audits": "审计日志",
   "/boards": "设备列表",
@@ -56,6 +57,7 @@ const pageTitles: Record<string, string> = {
 const topicPaths: Record<string, string> = {
   audit: "/audits",
   dashboard: "/overview",
+  jobs: "/runtime-jobs",
   boards: "/boards",
   runtimes: "/boards",
   sessions: "/sessions",

@@ -41,9 +41,10 @@ fn is_document_path(path: &str, public: bool) -> bool {
         ["", prefix, rest @ ..] if *prefix == console => match rest {
             [] => true,
             [
-                "login" | "overview" | "jobs" | "operations" | "audits" | "dashboard" | "boards"
-                | "device-documents" | "dtbs" | "sessions" | "session-history" | "tftp" | "server"
-                | "settings" | "users" | "account" | "rental-requests" | "rentals",
+                "login" | "overview" | "jobs" | "runtime-jobs" | "operations" | "audits"
+                | "dashboard" | "boards" | "device-documents" | "dtbs" | "sessions"
+                | "session-history" | "tftp" | "server" | "settings" | "users" | "account"
+                | "rental-requests" | "rentals",
             ] => true,
             ["boards" | "device-documents" | "rentals", id] if !id.is_empty() => true,
             ["users", "roles"] => true,
@@ -192,6 +193,7 @@ mod tests {
             "/qcl/login/",
             "/qcl/overview",
             "/qcl/sessions",
+            "/qcl/runtime-jobs",
             "/qcl/session-history",
             "/qcl/boards/new",
             "/qcl/boards/demo",
@@ -227,6 +229,7 @@ mod tests {
             "/admin",
             "/admin/",
             "/admin/overview",
+            "/admin/runtime-jobs",
             "/admin/boards/demo",
             "/admin/settings",
         ] {

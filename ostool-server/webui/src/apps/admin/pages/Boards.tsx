@@ -1,3 +1,4 @@
+import { isStudio } from "@/api/studio";
 import { Copy, Terminal, Calendar, FileText } from "lucide-react";
 import { ListActions } from "@/components/list-actions";
 import { queryFilter, useListQuery } from "@/components/list-query";
@@ -39,7 +40,7 @@ export const leaseLabels: Record<string, string> = {
 export default function Boards() {
   const { can, local } = usePermissions();
   const canForceDelete =
-    can("sessions.manage") && (local || can("rentals.manage"));
+    !isStudio && can("sessions.manage") && (local || can("rentals.manage"));
   const navigate = useNavigate();
   const boards = useList("boards"),
     loaders = useList("loaders"),
@@ -316,6 +317,8 @@ export default function Boards() {
                         QEMU
                         <small>{b.power_management.virtual_device_id}</small>
                       </>
+                    ) : b.power_management.kind === "manual" ? (
+                      "手动供电"
                     ) : (
                       "Custom 命令"
                     )}
@@ -339,25 +342,27 @@ export default function Boards() {
                         />
                       }
                       enable={
-                        <EnableAction
-                          enabled={!b.disabled}
-                          name={`开发板 ${b.id}`}
-                          onError={(error) => {
-                            if (
-                              error instanceof ApiRequestError &&
-                              error.code === "serial_port_conflict"
-                            )
-                              navigate(`/boards/${encodeURIComponent(b.id)}`);
-                          }}
-                          permission="devices.manage"
-                          disabled={
-                            !!runtimes[b.id] &&
-                            runtimes[b.id].lease_state !== "idle"
-                          }
-                          action={(enabled) =>
-                            api.setBoardDisabled(b.id, !enabled)
-                          }
-                        />
+                        !isStudio && (
+                          <EnableAction
+                            enabled={!b.disabled}
+                            name={`开发板 ${b.id}`}
+                            onError={(error) => {
+                              if (
+                                error instanceof ApiRequestError &&
+                                error.code === "serial_port_conflict"
+                              )
+                                navigate(`/boards/${encodeURIComponent(b.id)}`);
+                            }}
+                            permission="devices.manage"
+                            disabled={
+                              !!runtimes[b.id] &&
+                              runtimes[b.id].lease_state !== "idle"
+                            }
+                            action={(enabled) =>
+                              api.setBoardDisabled(b.id, !enabled)
+                            }
+                          />
+                        )
                       }
                     >
                       <RowAction
@@ -381,13 +386,15 @@ export default function Boards() {
                         permission="rentals.read"
                         to={`/rentals?board=${encodeURIComponent(b.id)}`}
                       />
-                      <RowAction
-                        key="转到设备文档"
-                        label="转到设备文档"
-                        icon={FileText}
-                        permission="devices.read"
-                        to={`/device-documents/${encodeURIComponent(b.id)}`}
-                      />
+                      {!isStudio && (
+                        <RowAction
+                          key="转到设备文档"
+                          label="转到设备文档"
+                          icon={FileText}
+                          permission="devices.read"
+                          to={`/device-documents/${encodeURIComponent(b.id)}`}
+                        />
+                      )}
                       <ConfirmAction
                         permission="devices.manage"
                         icon={ActionDelete}
@@ -404,7 +411,7 @@ export default function Boards() {
                           runtimes[b.id].lease_state !== "idle"
                         }
                       />
-                      {runtimes[b.id]?.active_session_id && (
+                      {!isStudio && runtimes[b.id]?.active_session_id && (
                         <ForceReleaseAction
                           key="force-release"
                           sessionId={runtimes[b.id].active_session_id!}

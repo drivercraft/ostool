@@ -1,3 +1,4 @@
+import { isStudio } from "@/api/studio";
 import { Copy } from "lucide-react";
 import {
   Dialog,
@@ -64,9 +65,23 @@ import {
 import { BoardOta } from "./BoardOta";
 import { DeviceConnection } from "./DeviceConnection";
 
+function useBoardEditor() {
+  const { boardId } = useParams();
+  const [query] = useSearchParams();
+  const data = useResource("board_editor");
+  const boards = useResource("boards");
+  if (!isStudio || !boards) return data;
+  // Local sends the full inventory. Lab sends only the selected editor projection.
+  const id = boardId ?? query.get("copy") ?? "";
+  return {
+    id,
+    board: (boards as BoardConfig[]).find((b) => b.id === id) ?? null,
+  };
+}
+
 export default function BoardEditor() {
   const { boardId } = useParams();
-  const data = useResource("board_editor");
+  const data = useBoardEditor();
   const error = useErrors().board_editor;
   if (boardId && error) return <MessageToast message={error} />;
   if (boardId && (!data || data.id !== boardId))
@@ -83,11 +98,11 @@ export default function BoardEditor() {
 function Editor({ board }: { board?: BoardConfig }) {
   const { local, can } = usePermissions();
   const canForceDelete =
-    can("sessions.manage") && (local || can("rentals.manage"));
+    !isStudio && can("sessions.manage") && (local || can("rentals.manage"));
   const formId = useId();
   const [query, setQuery] = useSearchParams();
   const boards = useList("boards");
-  const source = useResource("board_editor");
+  const source = useBoardEditor();
   const sourceError = useErrors().board_editor;
   const [copyOpen, setCopyOpen] = useState(false);
   const [selectedCopy, setSelectedCopy] = useState("");
@@ -869,6 +884,7 @@ function Editor({ board }: { board?: BoardConfig }) {
               )
             }
             options={[
+              { value: "manual", label: "手动供电" },
               { value: "custom", label: "Custom 命令" },
               { value: "zhongsheng_relay", label: "中盛继电器" },
               { value: "qemu", label: "QEMU 虚拟设备" },
@@ -950,6 +966,14 @@ function Editor({ board }: { board?: BoardConfig }) {
               )}
             </>
           )}
+          {form.power_management_kind === "custom" && (
+            <TextField
+              label="电源资源标识"
+              value={form.resource_id}
+              onValue={(value) => set("resource_id", value)}
+              hint="共用电源通道的开发板应使用相同标识。未填写时按同一通道处理。"
+            />
+          )}
           <FormGrid columns={2}>
             <div
               className="board-inline-field"
@@ -967,7 +991,7 @@ function Editor({ board }: { board?: BoardConfig }) {
                 permission="devices.power"
                 type="button"
                 variant="outline"
-                disabled={powerBusy}
+                disabled={powerBusy || form.power_management_kind === "manual"}
                 onClick={() => void sendPower("on")}
               >
                 {activeAction === "on"
@@ -994,7 +1018,7 @@ function Editor({ board }: { board?: BoardConfig }) {
                 permission="devices.power"
                 type="button"
                 variant="outline"
-                disabled={powerBusy}
+                disabled={powerBusy || form.power_management_kind === "manual"}
                 onClick={() => void sendPower("off")}
               >
                 {activeAction === "off"
@@ -1018,23 +1042,27 @@ function Editor({ board }: { board?: BoardConfig }) {
                 : null
           }
         />
-        <Section title="设备恢复">
-          <TextField
-            label="释放后恢复命令"
-            fullWidth
-            value={form.reset_command}
-            onValue={(v) => setForm((f) => ({ ...f, reset_command: v }))}
-            hint="在关闭动作完成后执行的幂等恢复命令；按键模式不确认实际断电。纯 RAM 启动可留空。"
-            placeholder="可选"
-          />
-        </Section>
+        {!isStudio && (
+          <Section title="设备恢复">
+            <TextField
+              label="释放后恢复命令"
+              fullWidth
+              value={form.reset_command}
+              onValue={(v) => setForm((f) => ({ ...f, reset_command: v }))}
+              hint="在关闭动作完成后执行的幂等恢复命令；按键模式不确认实际断电。纯 RAM 启动可留空。"
+              placeholder="可选"
+            />
+          </Section>
+        )}
       </form>
-      {board?.network_identity && board.boot.kind === "httpboot" && (
-        <>
-          <DeviceConnection boardId={board.id} />
-          <BoardOta boardId={board.id} />
-        </>
-      )}
+      {!isStudio &&
+        board?.network_identity &&
+        board.boot.kind === "httpboot" && (
+          <>
+            <DeviceConnection boardId={board.id} />
+            <BoardOta boardId={board.id} />
+          </>
+        )}
     </PagePanel>
   );
 }

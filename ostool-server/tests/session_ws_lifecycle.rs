@@ -77,7 +77,11 @@ struct SessionCreatedResponse {
     ws_url: Option<String>,
 }
 
-fn sample_board_with_power_on(serial_port: String, power_on_cmd: String) -> BoardConfig {
+fn sample_board_with_power_on(
+    serial_port: String,
+    power_on_cmd: String,
+    resource_id: String,
+) -> BoardConfig {
     BoardConfig {
         allow_instant_use: false,
         reset_command: None,
@@ -94,6 +98,7 @@ fn sample_board_with_power_on(serial_port: String, power_on_cmd: String) -> Boar
             resolved_usb_path: None,
         }),
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: Some(resource_id),
             power_on_cmd,
             power_off_cmd: "true".into(),
         }),
@@ -144,7 +149,7 @@ fn spawn_test_server_with_power_on(
         },
         upload_limits: UploadLimitsConfig::default(),
     };
-    let board = sample_board_with_power_on(serial_port, power_on_cmd);
+    let board = sample_board_with_power_on(serial_port, power_on_cmd, root.display().to_string());
     let (addr_tx, addr_rx) = mpsc::channel::<
         std::result::Result<(SocketAddr, Router, ostool_server::AppState), String>,
     >();

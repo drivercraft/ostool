@@ -489,6 +489,7 @@ pub fn topic_required(topic: &str) -> Option<&'static str> {
         "board_editor" => "devices.manage",
         "dtbs" => "dtbs.read",
         "sessions" | "session_history" => "sessions.read",
+        "jobs" => "system.admin",
         "ota" => "ota.read",
         "power_actions" => "devices.power",
         "users" => "users.read",

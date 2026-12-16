@@ -1085,6 +1085,7 @@ async fn public_site_stream_cannot_expose_management_or_identity_data() {
             serial: None,
             power_management: ostool_server::PowerManagementConfig::Custom(
                 ostool_server::CustomPowerManagement {
+                    resource_id: None,
                     power_on_cmd: "private-power-credential".into(),
                     power_off_cmd: "private-power-command".into(),
                 },
@@ -2655,6 +2656,7 @@ impl ApplicationFixture {
                 serial: None,
                 boot: BootConfig::Uboot(Default::default()),
                 power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                    resource_id: None,
                     power_on_cmd: "true".into(),
                     power_off_cmd: "true".into(),
                 }),

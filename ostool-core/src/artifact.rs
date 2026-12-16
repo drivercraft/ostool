@@ -100,7 +100,7 @@ pub fn put_session_file(
     })
 }
 /// Published paths are traversable/readable by a separate unprivileged tftpd-hpa user.
-pub(crate) fn prepare_session_parent(root: &Path, sid: &str, path: &str) -> anyhow::Result<()> {
+pub fn prepare_session_parent(root: &Path, sid: &str, path: &str) -> anyhow::Result<()> {
     let destination = disk_path(root, sid, path)?;
     let parent = destination
         .parent()

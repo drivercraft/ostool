@@ -1,12 +1,16 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import App from "@/apps/admin/App";
+import { lazy, Suspense } from "react";
+import { isStudio } from "@/api/studio";
+const App = lazy(() => (isStudio ? import("./Studio") : import("./App")));
 import "@/styles/global.css";
 import { configureAuthSurface } from "@/auth-session";
 configureAuthSurface("admin");
 
 createRoot(document.getElementById("app")!).render(
   <StrictMode>
-    <App />
+    <Suspense>
+      <App />
+    </Suspense>
   </StrictMode>,
 );

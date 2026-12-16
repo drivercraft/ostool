@@ -50,6 +50,7 @@ const BoardEditor = lazy(() => import("@/apps/admin/pages/BoardEditor"));
 const Overview = lazy(() => import("@/apps/admin/pages/Overview"));
 const Audits = lazy(() => import("@/apps/admin/pages/Audits"));
 const Dtbs = lazy(() => import("@/apps/admin/pages/Dtbs"));
+const Jobs = lazy(() => import("@/apps/admin/pages/Jobs"));
 const Sessions = lazy(() => import("@/apps/admin/pages/Sessions"));
 const LeaseHistory = lazy(() => import("@/apps/admin/pages/LeaseHistory"));
 const Settings = lazy(() => import("@/apps/admin/pages/SystemSettings"));
@@ -66,6 +67,7 @@ const boardNavigation = [
 ] as const;
 const sessionNavigation = [
   ["sessions", "当前会话"],
+  ["runtime-jobs", "运行任务"],
   ["session-history", "会话历史"],
 ] as const;
 const userNavigation = [
@@ -193,7 +195,7 @@ function AdminConsole({
   const visibleBoardNavigation = boardNavigation.filter(
     ([path]) =>
       (publicEdition || path !== "device-documents") &&
-      can(pagePermission("/" + path)),
+      can(pagePermission("/" + path, false, !publicEdition)),
   );
   const [menu, setMenu] = useState(false);
   useEffect(() => {
@@ -269,7 +271,7 @@ function AdminConsole({
               </SidebarGroup>
             )}
             {sessionNavigation.some(([path]) =>
-              can(pagePermission("/" + path)),
+              can(pagePermission("/" + path, false, !publicEdition)),
             ) && (
               <SidebarGroup
                 label="会话管理"
@@ -277,7 +279,9 @@ function AdminConsole({
                 paths={sessionNavigation.map(([path]) => "/" + path)}
               >
                 {sessionNavigation
-                  .filter(([path]) => can(pagePermission("/" + path)))
+                  .filter(([path]) =>
+                    can(pagePermission("/" + path, false, !publicEdition)),
+                  )
                   .map(([path, label]) => (
                     <NavLink
                       key={path}
@@ -316,7 +320,7 @@ function AdminConsole({
                   </SidebarGroup>
                 )}
                 {userNavigation.some(([path]) =>
-                  can(pagePermission("/" + path)),
+                  can(pagePermission("/" + path, false, !publicEdition)),
                 ) && (
                   <SidebarGroup
                     label="用户管理"
@@ -324,7 +328,9 @@ function AdminConsole({
                     paths={["/users"]}
                   >
                     {userNavigation
-                      .filter(([path]) => can(pagePermission("/" + path)))
+                      .filter(([path]) =>
+                        can(pagePermission("/" + path, false, !publicEdition)),
+                      )
                       .map(([path, label]) => (
                         <NavLink
                           end={path === "users"}
@@ -402,6 +408,7 @@ function AdminConsole({
                     />
                     <Route path="/dtbs" element={<Dtbs />} />
                     <Route path="/sessions" element={<Sessions />} />
+                    <Route path="/runtime-jobs" element={<Jobs />} />
                     <Route path="/session-history" element={<LeaseHistory />} />
                     <Route
                       path="/tftp"
@@ -520,19 +527,22 @@ function AdminConsole({
 }
 function ResourceLoading({ children }: { children: ReactNode }) {
   const { pathname, search } = useLocation();
-  const topic = pathname.startsWith("/users/roles")
-    ? "roles"
-    : pathname.startsWith("/boards")
-      ? "boards"
-      : pathname.startsWith("/device-documents")
-        ? "device_documents"
-        : pathname.startsWith("/dtbs")
-          ? "dtbs"
-          : pathname.startsWith("/session-history")
-            ? "session_history"
-            : pathname.startsWith("/sessions")
-              ? "sessions"
-              : "server";
+  const topic =
+    pathname === "/runtime-jobs"
+      ? "jobs"
+      : pathname.startsWith("/users/roles")
+        ? "roles"
+        : pathname.startsWith("/boards")
+          ? "boards"
+          : pathname.startsWith("/device-documents")
+            ? "device_documents"
+            : pathname.startsWith("/dtbs")
+              ? "dtbs"
+              : pathname.startsWith("/session-history")
+                ? "session_history"
+                : pathname.startsWith("/sessions")
+                  ? "sessions"
+                  : "server";
   const { can, local } = usePermissions();
   const data = useResource(topic),
     errors = useErrors();
@@ -544,50 +554,53 @@ function ResourceLoading({ children }: { children: ReactNode }) {
       "runtimes",
       "power_actions",
     ];
-    const topics = ["/overview", "/jobs", "/operations"].some((path) =>
-      pathname.startsWith(path),
-    )
-      ? ["dashboard"]
-      : pathname.startsWith("/boards/")
-        ? [
-            "boards",
-            "serial",
-            "dtbs",
-            "loaders",
-            "virtual",
-            "tftp_status",
-            "sessions",
-            "serial_manager",
-            "ota",
-          ]
-        : pathname.startsWith("/device-documents")
-          ? ["boards", "device_documents", "device_document"]
-          : pathname === "/boards"
-            ? ["boards", "loaders", "virtual"]
-            : pathname.startsWith("/dtbs")
-              ? ["dtbs"]
-              : pathname.startsWith("/session-history")
-                ? ["session_history"]
-                : pathname.startsWith("/sessions")
-                  ? ["sessions", ...(can("devices.read") ? ["boards"] : [])]
-                  : pathname.startsWith("/users")
-                    ? ["roles", "listing"]
-                    : pathname.startsWith("/rentals")
-                      ? ["boards", "listing", "rental_editor"]
-                      : pathname.startsWith("/rental-requests")
-                        ? ["listing"]
-                        : pathname.startsWith("/audits")
-                          ? ["audit"]
-                          : pathname.startsWith("/settings")
-                            ? [
-                                ...(!local
-                                  ? ["legal_history", "mail_deliveries"]
-                                  : []),
-                                "network",
-                                "tftp",
-                                "tftp_status",
-                              ]
-                            : [];
+    const topics =
+      pathname === "/runtime-jobs"
+        ? ["jobs"]
+        : ["/overview", "/jobs", "/operations"].some((path) =>
+              pathname.startsWith(path),
+            )
+          ? ["dashboard"]
+          : pathname.startsWith("/boards/")
+            ? [
+                "boards",
+                "serial",
+                "dtbs",
+                "loaders",
+                "virtual",
+                "tftp_status",
+                "sessions",
+                "serial_manager",
+                "ota",
+              ]
+            : pathname.startsWith("/device-documents")
+              ? ["boards", "device_documents", "device_document"]
+              : pathname === "/boards"
+                ? ["boards", "loaders", "virtual"]
+                : pathname.startsWith("/dtbs")
+                  ? ["dtbs"]
+                  : pathname.startsWith("/session-history")
+                    ? ["session_history"]
+                    : pathname.startsWith("/sessions")
+                      ? ["sessions", ...(can("devices.read") ? ["boards"] : [])]
+                      : pathname.startsWith("/users")
+                        ? ["roles", "listing"]
+                        : pathname.startsWith("/rentals")
+                          ? ["boards", "listing", "rental_editor"]
+                          : pathname.startsWith("/rental-requests")
+                            ? ["listing"]
+                            : pathname.startsWith("/audits")
+                              ? ["audit"]
+                              : pathname.startsWith("/settings")
+                                ? [
+                                    ...(!local
+                                      ? ["legal_history", "mail_deliveries"]
+                                      : []),
+                                    "network",
+                                    "tftp",
+                                    "tftp_status",
+                                  ]
+                                : [];
     const copyId =
       pathname === "/boards/new"
         ? new URLSearchParams(search).get("copy")
@@ -599,14 +612,14 @@ function ResourceLoading({ children }: { children: ReactNode }) {
     );
     admin.setTopics([
       ...common,
-      ...(!local || can(pagePermission(pathname)) ? topics : []),
+      ...(!local || can(pagePermission(pathname, false, local)) ? topics : []),
       ...(!local && pathname.startsWith("/users/roles") ? ["permissions"] : []),
       ...(editing || copyId ? ["board_editor"] : []),
     ]);
   }, [pathname, search, local]);
-  if (local && !can(pagePermission(pathname)))
+  if (local && !can(pagePermission(pathname, false, local)))
     return <Navigate replace to={firstPage(can)} />;
-  if (!can(pagePermission(pathname)))
+  if (!can(pagePermission(pathname, false, local)))
     return (
       <Notice variant="destructive">当前角色没有此页面的访问权限。</Notice>
     );

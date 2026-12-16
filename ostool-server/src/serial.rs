@@ -1,5 +1,5 @@
-pub mod discovery;
-pub mod network;
+pub use ostool_core::discovery;
+pub use ostool_service::serial::network;
 mod transport;
 pub mod ws;
 

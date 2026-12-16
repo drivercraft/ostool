@@ -63,6 +63,7 @@ impl Fixture {
                 serial: None,
                 boot: BootConfig::Uboot(UbootProfile::default()),
                 power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                    resource_id: Some(format!("{}/{id}", root.path().display())),
                     power_on_cmd: "true".into(),
                     power_off_cmd: "true".into(),
                 }),

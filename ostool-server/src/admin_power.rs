@@ -86,6 +86,9 @@ fn keys(config: &PowerManagementConfig) -> BTreeSet<String> {
     let mut result =
         BTreeSet::from([serde_json::to_string(config).expect("power config serializes")]);
     if let PowerManagementConfig::Custom(custom) = config {
+        for resource in ostool_core::resource::power_resources(config) {
+            result.insert(format!("resource:{resource:?}"));
+        }
         for command in [&custom.power_on_cmd, &custom.power_off_cmd] {
             if !command.trim().is_empty() {
                 result.insert(format!("command:{}", command.trim()));
@@ -270,7 +273,17 @@ pub async fn create(
     let mut resolved_path = None;
     let mut relay_serial_number = None;
     match &request.power_management {
+        PowerManagementConfig::Manual => {
+            return Err(ApiError::bad_request("manual power has no remote action"));
+        }
         PowerManagementConfig::Custom(config) => {
+            ostool_service::admin_power::validate_custom_power(
+                config,
+                &state.boards,
+                &state.config.read().await.data_dir,
+            )
+            .await
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
             let command = match request.action {
                 Action::On => &config.power_on_cmd,
                 Action::Off => &config.power_off_cmd,
@@ -330,6 +343,12 @@ pub async fn create(
     }
     drop(runtimes);
     drop(boards);
+    let resources = ostool_core::resource::power_resources(&request.power_management);
+    let (_, mut lease) = state
+        .scheduler
+        .acquire(request.request_id.clone(), vec![resources], None)
+        .await
+        .map_err(|_| ApiError::conflict("power resource unavailable"))?;
     let result = PowerResult {
         id: request.request_id.clone(),
         action: request.action,
@@ -366,7 +385,9 @@ pub async fn create(
             target,
             resource_keys: resource_keys.clone(),
         });
+        lease.activate();
         let (outcome, recovery_hold) = run_with_recovery_hold(&job_state, &request, hold).await;
+        lease.cleaned();
         let recovery_required = recovery_hold.is_some();
         let success = outcome.is_ok();
         {

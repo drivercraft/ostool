@@ -1,3 +1,4 @@
+import { isStudio } from "@/api/studio";
 import { RowAction } from "@/components/row-action";
 import { CircuitBoard, Calendar } from "lucide-react";
 import { ListActions } from "@/components/list-actions";
@@ -10,7 +11,7 @@ import { useEffect, useState } from "react";
 import { formatLeaseRemaining } from "@/utils/time";
 import { useList, useResource } from "@/api/events";
 import { api } from "@/api/client";
-import { useEdition } from "@/edition";
+import { usePermissions } from "@/components/permissions";
 import {
   DataTable,
   Row,
@@ -33,7 +34,7 @@ export default function Sessions() {
   );
 }
 function ActiveSessions() {
-  const publicEdition = useEdition().enabled;
+  const publicEdition = !usePermissions().local;
   const [filters] = useSearchParams();
   const sessions = useList("sessions"),
     boards = useList("boards"),
@@ -165,17 +166,23 @@ function ActiveSessions() {
                       permission="sessions.manage"
                       icon={ActionRelease}
                       label="释放会话"
-                      description={`请求释放 ${s.board_id} 的会话？服务器会停止任务并断电，清理完成后资源才重新可用。`}
+                      description={
+                        isStudio
+                          ? `请求释放 ${s.board_id} 的会话？本机服务将保持当前电源状态。`
+                          : `请求释放 ${s.board_id} 的会话？服务器会停止任务并断电，清理完成后资源才重新可用。`
+                      }
                       action={() => api.deleteSession(s.id)}
                       disabled={
                         sessionPresentation(s, runtimes[s.board_id]).releasing
                       }
                     />,
-                    <ForceReleaseAction
-                      key="force-release"
-                      sessionId={s.id}
-                      boardId={s.board_id}
-                    />,
+                    !isStudio && (
+                      <ForceReleaseAction
+                        key="force-release"
+                        sessionId={s.id}
+                        boardId={s.board_id}
+                      />
+                    ),
                   ]}
                 >
                   <RowAction

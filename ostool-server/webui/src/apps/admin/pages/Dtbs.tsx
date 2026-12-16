@@ -1,3 +1,4 @@
+import { isStudio } from "@/api/studio";
 import { EnableAction } from "@/components/enable-action";
 import { Badge } from "@/components/ui/badge";
 import { CircuitBoard } from "lucide-react";
@@ -180,12 +181,16 @@ export default function Dtbs() {
                     />
                   }
                   enable={
-                    <EnableAction
-                      enabled={!d.disabled}
-                      name={`DTB ${d.name}`}
-                      permission="dtbs.manage"
-                      action={(enabled) => api.setDtbDisabled(d.name, !enabled)}
-                    />
+                    !isStudio && (
+                      <EnableAction
+                        enabled={!d.disabled}
+                        name={`DTB ${d.name}`}
+                        permission="dtbs.manage"
+                        action={(enabled) =>
+                          api.setDtbDisabled(d.name, !enabled)
+                        }
+                      />
+                    )
                   }
                 >
                   <RowAction

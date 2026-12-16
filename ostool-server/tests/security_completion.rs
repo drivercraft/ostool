@@ -100,10 +100,12 @@ impl Fixture {
         ))
     }
     async fn board(&self, id: &str, http: bool, instant: bool) -> Result<()> {
-        let value = json!({"id":id,"allow_instant_use":instant,"board_type":"completion","tags":[],"serial":if http{Value::Null}else{json!({"key":{"kind":"serial_number","value":format!("console-{id}")},"baud_rate":115200})},"notes":null,"disabled":false,
+        // Concurrent and repeated fixtures represent distinct physical resources.
+        let resource_id = format!("{}/{id}", self._root.path().display());
+        let value = json!({"id":id,"allow_instant_use":instant,"board_type":"completion","tags":[],"serial":if http{Value::Null}else{json!({"key":{"kind":"serial_number","value":format!("console-{resource_id}")},"baud_rate":115200})},"notes":null,"disabled":false,
    "boot":if http{json!({"kind":"httpboot"})}else{json!({"kind":"uboot","use_tftp":false})},
    "network_identity":if http{json!({"mac_address":"02:00:00:00:11:09"})}else{Value::Null},
-   "power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}});
+   "power_management":{"kind":"custom","resource_id":resource_id,"power_on_cmd":"true","power_off_cmd":"true"}});
         let (status, body) = self
             .call(
                 "POST",

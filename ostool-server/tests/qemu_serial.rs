@@ -133,6 +133,7 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
         tags: vec![],
         serial: None,
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "true".into(),
             power_off_cmd: "true".into(),
         }),

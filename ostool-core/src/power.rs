@@ -13,8 +13,8 @@ use crate::{
     config::{
         BoardConfig, CustomPowerManagement, PowerManagementConfig, RelayControl, SerialPortKeyKind,
     },
+    discovery::resolve_serial_key,
     process::run_admin_shell_command,
-    serial::discovery::resolve_serial_key,
 };
 
 const ZHONGSHENG_RELAY_BAUD_RATE: u32 = 38_400;
@@ -57,12 +57,12 @@ pub struct RelayButtonExecutionError {
 }
 
 impl RelayButtonExecutionError {
-    pub(crate) fn requires_inspection(&self) -> bool {
+    pub fn requires_inspection(&self) -> bool {
         self.press_attempted || !self.release_confirmed
     }
 }
 
-pub(crate) fn relay_button_failure_message(release_confirmed: bool) -> &'static str {
+pub fn relay_button_failure_message(release_confirmed: bool) -> &'static str {
     if release_confirmed {
         "按键操作失败，触点已释放，请核对设备状态"
     } else {
@@ -77,7 +77,7 @@ pub async fn execute_power_recovery_for_board(
     execute_power_recovery(&board.power_management).await
 }
 
-pub(crate) async fn execute_power_recovery(
+pub async fn execute_power_recovery(
     power_management: &PowerManagementConfig,
 ) -> Result<String, PowerActionError> {
     execute_power_action_inner(power_management, PowerAction::Off, true).await
@@ -103,9 +103,11 @@ async fn execute_power_action_inner(
     recovery: bool,
 ) -> Result<String, PowerActionError> {
     match power_management {
+        PowerManagementConfig::Manual => Err(PowerActionError::NotConfigured),
         PowerManagementConfig::Custom(CustomPowerManagement {
             power_on_cmd,
             power_off_cmd,
+            ..
         }) => {
             let command = match action {
                 PowerAction::On => power_on_cmd,
@@ -162,9 +164,11 @@ async fn run_zhongsheng_relay_action(
     control: &RelayControl,
     recovery: bool,
 ) -> anyhow::Result<()> {
-    let transport = tokio_serial::new(serial_port, ZHONGSHENG_RELAY_BAUD_RATE)
+    let builder = tokio_serial::new(serial_port, ZHONGSHENG_RELAY_BAUD_RATE);
+    #[cfg(unix)]
+    let builder = builder.exclusive(false);
+    let transport = builder
         .data_bits(DataBits::Eight)
-        .exclusive(false)
         .parity(Parity::None)
         .stop_bits(StopBits::One)
         .timeout(ZHONGSHENG_RELAY_TIMEOUT)
@@ -273,7 +277,7 @@ where
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::{future, time::Duration};
 
@@ -324,6 +328,7 @@ mod tests {
     async fn custom_power_management_executes_commands() {
         let board =
             board_with_power_management(PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "printf power-on >/dev/null".into(),
                 power_off_cmd: "printf power-off >/dev/null".into(),
             }));

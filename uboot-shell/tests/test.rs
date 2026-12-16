@@ -6,22 +6,19 @@ use std::{
     process::{Child, Command},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
 };
 
 use futures::io::AsyncWrite;
-use log::{debug, info};
-use ntest::timeout;
+use log::info;
 use tokio::{
-    net::TcpStream,
-    time::{Duration, sleep},
+    net::TcpListener,
+    time::{Duration, timeout},
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use uboot_shell::UbootShell;
-
-static PORT: AtomicU32 = AtomicU32::new(10000);
 
 struct QemuProcess(Child);
 
@@ -78,13 +75,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SubmitFlushFault<T> {
 
 async fn new_uboot_with_flush_fault(armed: Arc<AtomicBool>) -> (QemuProcess, UbootShell) {
     let _ = env_logger::try_init();
-    let port = PORT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
 
     // qemu-system-aarch64 -machine virt -cpu cortex-a57 -nographic -bios assets/u-boot.bin
     let out = QemuProcess(
         Command::new("qemu-system-aarch64")
             .arg("-serial")
-            .arg(format!("tcp::{port},server,nowait"))
+            .arg(format!("tcp:127.0.0.1:{port}"))
             .args([
                 "-machine",
                 "virt",
@@ -102,52 +100,51 @@ async fn new_uboot_with_flush_fault(armed: Arc<AtomicBool>) -> (QemuProcess, Ubo
             .unwrap(),
     );
 
-    loop {
-        sleep(Duration::from_millis(100)).await;
-        match TcpStream::connect(format!("127.0.0.1:{port}")).await {
-            Ok(s) => {
-                s.set_nodelay(true).unwrap();
-                let (rx, tx) = s.into_split();
-                info!("connect ok");
-                return (
-                    out,
-                    UbootShell::new(
-                        SubmitFlushFault {
-                            inner: tx.compat_write(),
-                            armed,
-                            submitted: false,
-                        },
-                        rx.compat(),
-                    )
-                    .await
-                    .unwrap(),
-                );
-            }
-            Err(e) => {
-                debug!("wait for qemu serial port ready: {e}");
-            }
-        }
-    }
+    let (s, _) = listener.accept().await.unwrap();
+    // A socket connection precedes UART initialization. Wait for the first firmware byte.
+    assert_eq!(s.peek(&mut [0u8; 1]).await.unwrap(), 1);
+    s.set_nodelay(true).unwrap();
+    let (rx, tx) = s.into_split();
+    info!("connect ok");
+    return (
+        out,
+        UbootShell::new(
+            SubmitFlushFault {
+                inner: tx.compat_write(),
+                armed,
+                submitted: false,
+            },
+            rx.compat(),
+        )
+        .await
+        .unwrap(),
+    );
 }
 
 #[tokio::test]
-#[timeout(15000)]
 async fn test_shell() {
-    let (_qemu, _uboot) = new_uboot().await;
-    info!("test_shell ok");
+    timeout(Duration::from_secs(15), async {
+        let (_qemu, _uboot) = new_uboot().await;
+        info!("test_shell ok");
+    })
+    .await
+    .expect("QEMU test timeout");
 }
 
 #[tokio::test]
-#[timeout(15000)]
 async fn test_cmd() {
-    let (_qemu, mut uboot) = new_uboot().await;
-    let res = uboot.cmd("help").await.unwrap();
-    println!("{}", res);
+    timeout(Duration::from_secs(15), async {
+        let (_qemu, mut uboot) = new_uboot().await;
+        let res = uboot.cmd("help").await.unwrap();
+        println!("{}", res);
+    })
+    .await
+    .expect("QEMU test timeout");
 }
 
 #[tokio::test]
-#[timeout(15000)]
 async fn test_setenv() {
+    timeout(Duration::from_secs(15),async {
     let (_qemu, mut uboot) = new_uboot().await;
     let cmdline = "earlycon init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c \"cd /root; \
                    export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i\"";
@@ -159,38 +156,45 @@ async fn test_setenv() {
         uboot.cmd("printenv bootargs").await.unwrap(),
         format!("bootargs={cmdline}")
     );
+    }).await.expect("QEMU test timeout");
 }
 
 #[tokio::test]
-#[timeout(15000)]
 async fn test_env() {
-    let (_qemu, mut uboot) = new_uboot().await;
-    uboot.set_env("fdt_addr", "0x40000000").await.unwrap();
-    info!("set fdt_addr ok");
-    assert_eq!(uboot.env_int("fdt_addr").await.unwrap(), 0x40000000);
+    timeout(Duration::from_secs(15), async {
+        let (_qemu, mut uboot) = new_uboot().await;
+        uboot.set_env("fdt_addr", "0x40000000").await.unwrap();
+        info!("set fdt_addr ok");
+        assert_eq!(uboot.env_int("fdt_addr").await.unwrap(), 0x40000000);
+    })
+    .await
+    .expect("QEMU test timeout");
 }
 
 #[tokio::test]
-#[timeout(15000)]
 async fn submitted_flush_failure_executes_side_effect_once() {
-    let armed = Arc::new(AtomicBool::new(false));
-    let (_qemu, mut uboot) = new_uboot_with_flush_fault(armed.clone()).await;
-    uboot.set_env("side_count", "0").await.unwrap();
-    armed.store(true, Ordering::SeqCst);
-    let error = uboot
-        .cmd("setexpr side_count ${side_count} + 1")
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("execution uncertain"), "{error}");
-    assert!(!armed.load(Ordering::SeqCst), "flush fault was not reached");
-    assert!(uboot.cmd("echo forbidden").await.is_err());
+    timeout(Duration::from_secs(15), async {
+        let armed = Arc::new(AtomicBool::new(false));
+        let (_qemu, mut uboot) = new_uboot_with_flush_fault(armed.clone()).await;
+        uboot.set_env("side_count", "0").await.unwrap();
+        armed.store(true, Ordering::SeqCst);
+        let error = uboot
+            .cmd("setexpr side_count ${side_count} + 1")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("execution uncertain"), "{error}");
+        assert!(!armed.load(Ordering::SeqCst), "flush fault was not reached");
+        assert!(uboot.cmd("echo forbidden").await.is_err());
 
-    // Explicitly resolve the old response and establish a new shell session.
-    // Ordinary entry points must not do either on the caller's behalf.
-    uboot.wait_for_reply("=> ").await.unwrap();
-    let mut reconnected = UbootShell::new(uboot.tx.take().unwrap(), uboot.rx.take().unwrap())
-        .await
-        .unwrap();
-    assert_eq!(reconnected.env_int("side_count").await.unwrap(), 1);
-    println!("QEMU post-submission fault: side_count=1");
+        // Explicitly resolve the old response and establish a new shell session.
+        // Ordinary entry points must not do either on the caller's behalf.
+        uboot.wait_for_reply("=> ").await.unwrap();
+        let mut reconnected = UbootShell::new(uboot.tx.take().unwrap(), uboot.rx.take().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reconnected.env_int("side_count").await.unwrap(), 1);
+        println!("QEMU post-submission fault: side_count=1");
+    })
+    .await
+    .expect("QEMU test timeout");
 }

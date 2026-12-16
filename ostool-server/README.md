@@ -35,6 +35,23 @@ SQLx schema history and stays relative to `Cargo.toml`. The service never reads
 old board/DTB/OTA files and has no file backend or old module aliases. Existing
 board inventory can be imported manually with the [offline migration tool](#existing-board-migration).
 
+## Shared runtime and jobs
+
+Both server editions expose the Lab API. The per-user `ostool service` process uses
+a separate Local inventory. The two services share the hardware scheduler, board
+configuration, serial discovery, power control and job records from `ostool-core`.
+Each process keeps its own job history. Use `ostool job --server URL list` or
+open **会话管理 → 运行任务** in the admin console. In the public edition, users
+can access their own session jobs and system administrators can access all jobs.
+See the [runtime guide](../docs/runtime.md) and [API reference](../docs/api.md).
+
+Use `manual` for manually powered boards. Assign the same `resource_id` to
+Custom configurations sharing a power channel. All Custom configurations
+without an identifier contend for one channel. An independent Custom action
+must match a saved board configuration or an entry in `power-presets.json`
+in the data directory. Store the presets as a JSON array of objects with
+`power_on_cmd`, `power_off_cmd` and an optional `resource_id`.
+
 ## Serial transport
 
 Serial port selection uses stable device identities. USB ports are exposed through

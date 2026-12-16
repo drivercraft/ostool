@@ -9,9 +9,8 @@ use reqwest::Url;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
-// Keep the URL-based configuration aligned with ostool-server's established
-// default listen port so a newly generated config works without user edits.
-pub const DEFAULT_BOARD_SERVER: &str = "http://localhost:2999";
+/// Resolved at connection time, so pure configuration and builds never start a service.
+pub const DEFAULT_BOARD_SERVER: &str = "local://service/";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +29,16 @@ pub struct BoardEndpoint {
 impl BoardEndpoint {
     pub fn new(server: &str, port: Option<u16>, auth_mode: AuthMode) -> anyhow::Result<Self> {
         let server = server.trim();
+        if server == DEFAULT_BOARD_SERVER {
+            anyhow::ensure!(
+                port.is_none() && auth_mode == AuthMode::Disabled,
+                "local service manages its port and authentication"
+            );
+            return Ok(Self {
+                base_url: Url::parse(server)?,
+                auth_mode,
+            });
+        }
         // Before `board.server` became a complete URL, LAN configurations used a
         // bare IP address. Keep that specific legacy form working by treating it
         // as HTTP; host names and all new configurations must include a scheme.
@@ -78,7 +87,7 @@ impl BoardEndpoint {
             "https" => url
                 .set_scheme("wss")
                 .map_err(|_| anyhow::anyhow!("failed to build websocket URL"))?,
-            _ => unreachable!("BoardEndpoint validates schemes"),
+            _ => bail!("resolve local service before opening a websocket"),
         }
         Ok(url)
     }
@@ -198,6 +207,21 @@ impl LoadedBoardGlobalConfig {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        if self.path.is_file() {
+            let backup = self.path.with_extension("toml.bak");
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&backup)
+            {
+                Ok(mut copy) => {
+                    std::io::copy(&mut fs::File::open(&self.path)?, &mut copy)?;
+                    copy.sync_all()?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         write_config_file(
             &self.path,
             &BoardGlobalConfigFile {
@@ -229,6 +253,11 @@ impl BoardGlobalConfig {
         cli_server: Option<&str>,
         cli_port: Option<u16>,
     ) -> anyhow::Result<BoardEndpoint> {
+        // A Local endpoint discovers both its port and its user credential.
+        // Still reject a conflicting port supplied on the same command line.
+        if cli_server.map(str::trim) == Some(DEFAULT_BOARD_SERVER) {
+            return BoardEndpoint::new(DEFAULT_BOARD_SERVER, cli_port, AuthMode::Disabled);
+        }
         let server = cli_server.unwrap_or(&self.server);
         let port = cli_port.or(self.port);
         BoardEndpoint::new(server, port, self.auth_mode)
@@ -240,7 +269,9 @@ fn default_server() -> String {
 }
 
 fn default_config_path() -> anyhow::Result<PathBuf> {
-    let home = env::var_os("HOME").context("HOME is not set")?;
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .context("no user home directory")?;
     Ok(PathBuf::from(home).join(".ostool").join("config.toml"))
 }
 
@@ -262,6 +293,31 @@ mod tests {
     use super::{AuthMode, BoardGlobalConfig, LoadedBoardGlobalConfig};
 
     #[test]
+    fn local_override_drops_inherited_remote_port_and_oauth() {
+        for auth_mode in [AuthMode::Disabled, AuthMode::Required] {
+            let global = BoardGlobalConfig {
+                server: "https://lab.example.org/".into(),
+                port: Some(2999),
+                auth_mode,
+            };
+            let local = global
+                .resolve_endpoint(Some("local://service/"), None)
+                .unwrap();
+            assert_eq!(local.base_url.as_str(), "local://service/");
+            assert_eq!(local.auth_mode, AuthMode::Disabled);
+            assert!(
+                global
+                    .resolve_endpoint(Some("local://service/"), Some(2999))
+                    .is_err()
+            );
+            assert_eq!(
+                global.resolve_endpoint(None, None).unwrap().base_url.port(),
+                Some(2999)
+            );
+        }
+    }
+
+    #[test]
     fn load_or_create_creates_url_based_default_config_when_missing() {
         let temp = tempdir().unwrap();
         let path = temp.path().join(".ostool/config.toml");
@@ -269,22 +325,22 @@ mod tests {
         let loaded = LoadedBoardGlobalConfig::load_or_create_at(&path).unwrap();
 
         assert!(loaded.created);
-        assert_eq!(loaded.board.server, "http://localhost:2999");
+        assert_eq!(loaded.board.server, "local://service/");
         assert_eq!(loaded.board.port, None);
         let content = std::fs::read_to_string(&path).unwrap();
-        assert!(content.contains("server = \"http://localhost:2999\""));
+        assert!(content.contains("server = \"local://service/\""));
         assert!(!content.contains("server_ip"));
     }
 
     #[test]
-    fn default_config_resolves_to_the_board_server_default_port() {
+    fn default_config_selects_the_local_service() {
         assert_eq!(
             BoardGlobalConfig::default()
                 .resolve_endpoint(None, None)
                 .unwrap()
                 .base_url
                 .as_str(),
-            "http://localhost:2999/"
+            "local://service/"
         );
     }
 
@@ -365,6 +421,7 @@ mod tests {
             auth_mode: AuthMode::Disabled,
         };
         loaded.save().unwrap();
+        assert!(path.with_extension("toml.bak").is_file());
 
         let reloaded = LoadedBoardGlobalConfig::load_or_create_at(&path).unwrap();
         assert!(!reloaded.created);
@@ -401,6 +458,7 @@ mod tests {
         );
 
         loaded.save().unwrap();
+        assert!(path.with_extension("toml.bak").is_file());
         let content = std::fs::read_to_string(path).unwrap();
         assert!(content.contains("server = \"http://localhost\""));
         assert!(!content.contains("server_ip"));

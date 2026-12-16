@@ -5,11 +5,28 @@ use std::{
 };
 
 use nusb::MaybeFuture;
+use ostool_serial::{NativeBackend, PortLocator, SerialBackend};
+use serde::{Deserialize, Serialize};
+use std::io;
 
-use crate::{
-    api::models::SerialPortSummary,
-    config::{SerialConfig, SerialPortKey, SerialPortKeyKind},
-};
+use crate::config::{SerialConfig, SerialPortKey, SerialPortKeyKind};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SerialPortSummary {
+    pub current_device_path: String,
+    pub port_type: String,
+    pub label: String,
+    pub primary_key_kind: Option<SerialPortKeyKind>,
+    pub primary_key_value: Option<String>,
+    pub usb_path: Option<String>,
+    pub usb_id: Option<String>,
+    pub stable_identity: bool,
+    pub usb_vendor_id: Option<u16>,
+    pub usb_product_id: Option<u16>,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+    pub serial_number: Option<String>,
+}
 
 const SERIAL_BY_PATH_DIR: &str = "/dev/serial/by-path";
 const SERIAL_BY_ID_DIR: &str = "/dev/serial/by-id";
@@ -37,6 +54,36 @@ pub struct SerialPortRecord {
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub serial_number: Option<String>,
+}
+
+/// Enrich physical ports with the aliases used by board and relay selectors.
+pub async fn native_locators() -> io::Result<Vec<PortLocator>> {
+    let mut ports = NativeBackend.ports().await?;
+    let metadata = tokio::task::spawn_blocking(list_serial_ports)
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+    for record in metadata {
+        let canonical = std::fs::canonicalize(&record.current_device_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(record.current_device_path);
+        if let Some(port) = ports.iter_mut().find(|p| p.name == canonical) {
+            if record.serial_number.is_some() {
+                port.serial_number = record.serial_number;
+            }
+            if let Some(alias) = record.usb_path
+                && !port.aliases.contains(&alias)
+            {
+                port.aliases.push(alias);
+            }
+            if let Some(alias) = record.usb_id
+                && !port.aliases.contains(&alias)
+            {
+                port.aliases.push(alias);
+            }
+        }
+    }
+    Ok(ports)
 }
 
 pub fn list_serial_ports() -> anyhow::Result<Vec<SerialPortSummary>> {

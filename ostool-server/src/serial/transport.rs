@@ -28,6 +28,7 @@ pub(super) enum End {
 pub(super) struct Link<'a, F> {
     pub ready: watch::Receiver<bool>,
     pub heartbeat: F,
+    pub job: Option<&'a ostool_core::job::Job>,
     pub commands: Option<(&'a crate::AppState, &'a crate::session::SessionState)>,
 }
 pub(super) async fn run<R, W, S, I, E, F, H>(
@@ -51,6 +52,7 @@ where
         ready,
         heartbeat,
         commands,
+        job,
     } = link;
     let (output_tx, mut output_rx) = mpsc::channel(QUEUE_CHUNKS);
     let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(QUEUE_CHUNKS);
@@ -68,6 +70,9 @@ where
             };
             if size == 0 {
                 break Ok(());
+            }
+            if let Some(job) = job {
+                job.output(&buffer[..size]);
             }
             if output_tx.try_send(buffer[..size].to_vec()).is_err() {
                 return Err(anyhow::anyhow!(
@@ -260,6 +265,7 @@ mod tests {
                     ready,
                     heartbeat: || async {},
                     commands: None,
+                    job: None,
                 },
             )
             .await
@@ -336,6 +342,7 @@ mod tests {
                     ready,
                     heartbeat: || async {},
                     commands: None,
+                    job: None,
                 },
             )
             .await
@@ -399,6 +406,7 @@ mod tests {
                     ready,
                     heartbeat: || async {},
                     commands: None,
+                    job: None,
                 },
             )
             .await
@@ -458,6 +466,7 @@ mod tests {
                     ready,
                     heartbeat: || async {},
                     commands: None,
+                    job: None,
                 },
             )
             .await
@@ -498,6 +507,7 @@ mod tests {
                     ready,
                     heartbeat: || async {},
                     commands: None,
+                    job: None,
                 },
             )
             .await
@@ -542,6 +552,7 @@ mod tests {
                 ready,
                 heartbeat: || async {},
                 commands: None,
+                job: None,
             },
         )
         .await
@@ -570,7 +581,7 @@ mod tests {
         let (_ready, ready) = watch::channel(true);
         let mut incoming = stream::pending::<Result<Message, io::Error>>();
         tokio::select! {
-            _ = run(&mut rx, &mut tx, &mut sink, &mut incoming, Link { ready, heartbeat: || async {}, commands: None }) => panic!("transport ended early"),
+            _ = run(&mut rx, &mut tx, &mut sink, &mut incoming, Link { ready, heartbeat: || async {}, commands: None, job: None }) => panic!("transport ended early"),
             _ = blocked.notified() => {}
         }
         let mut server = rx.unsplit(tx);

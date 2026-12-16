@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod error;
+mod jobs;
 pub mod listing;
 pub mod models;
 pub mod ota;

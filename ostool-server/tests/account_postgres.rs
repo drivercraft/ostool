@@ -147,6 +147,7 @@ async fn member_workspace_isolation_approvals_and_security() {
             serial: None,
             boot: BootConfig::Pxe(PxeProfile::default()),
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "true".into(),
                 power_off_cmd: "true".into(),
             }),

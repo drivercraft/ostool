@@ -38,7 +38,11 @@ export function PermissionsProvider({
   );
 }
 export const usePermissions = () => useContext(Context);
-export function pagePermission(path: string, manage = false): string {
+export function pagePermission(
+  path: string,
+  manage = false,
+  local = false,
+): string {
   if (path === "/" || path === "/dashboard") return "console.access";
   if (path.startsWith("/server") || path.startsWith("/tftp"))
     return manage ? "server.manage" : "server.read";
@@ -49,6 +53,8 @@ export function pagePermission(path: string, manage = false): string {
     return manage ? "devices.manage" : "devices.read";
   if (path.startsWith("/dtbs")) return manage ? "dtbs.manage" : "dtbs.read";
   if (path.startsWith("/session-history")) return "sessions.read";
+  if (path.startsWith("/runtime-jobs"))
+    return local ? "sessions.manage" : "system.admin";
   if (path.startsWith("/sessions"))
     return manage ? "sessions.manage" : "sessions.read";
   if (path.startsWith("/users/roles"))

@@ -5,7 +5,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use reqwest::{Client, StatusCode, redirect::Policy};
 use serde::Deserialize;
 
-use crate::board::global_config::BoardEndpoint;
+use crate::global_config::BoardEndpoint;
 
 use super::credential_store::CredentialRecord;
 

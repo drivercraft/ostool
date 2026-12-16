@@ -36,7 +36,7 @@ use crate::{
             UpdateServerConfigRequest, VirtualDeviceSummary, VirtualDevicesResponse,
         },
     },
-    board_pool::{BoardAllocationStatus, BoardAllocationWithIdStatus},
+    board_pool::BoardAllocationWithIdStatus,
     config::{
         BoardConfig, BootConfig, PowerManagementConfig, ServerConfig, TftpConfig, UbootNetworkMode,
     },
@@ -67,6 +67,7 @@ const DTB_UPLOAD_MAX_MIB: u32 = 10;
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .merge(super::jobs::routes())
         .merge(super::site::routes())
         .merge(super::documents::routes())
         .merge(crate::serial::uboot::routes())
@@ -223,6 +224,7 @@ pub fn build_router(state: AppState) -> Router {
             get(get_serial_status),
         )
         .route("/api/v1/sessions/{session_id}/serial/ws", get(serial_ws))
+        .route("/api/v1/sessions/{session_id}/uboot/ws", get(serial_ws))
         .route(
             "/api/v1/sessions/{session_id}/board/power-on",
             post(power_on_board),
@@ -290,20 +292,10 @@ async fn build_admin_overview(
 ) -> AdminOverviewResponse {
     let boards = state.boards.read().await;
     let runtimes = state.board_runtimes.read().await;
-    let board_types = summarize_board_types(&boards, &runtimes, &state.admin_power);
+    let board_types = summarize_board_types(&boards, &runtimes, state);
     let board_count_total = boards.len();
     let disabled_board_count = boards.values().filter(|board| board.disabled).count();
-    let board_count_available = boards
-        .values()
-        .filter(|board| !board.disabled)
-        .filter(|board| !state.admin_power.is_busy(&board.power_management))
-        .filter(|board| {
-            runtimes
-                .get(&board.id)
-                .map(|runtime| runtime.lease_state == BoardLeaseState::Idle)
-                .unwrap_or(false)
-        })
-        .count();
+    let board_count_available = board_types.iter().map(|kind| kind.available).sum();
     drop(runtimes);
     drop(boards);
 
@@ -1100,7 +1092,9 @@ fn normalize_power_management_config(
     power_management: &mut PowerManagementConfig,
 ) -> Result<(), ApiError> {
     match power_management {
+        PowerManagementConfig::Manual => {}
         PowerManagementConfig::Custom(custom) => {
+            normalize_optional_string(&mut custom.resource_id);
             normalize_required_string(&mut custom.power_on_cmd, "power_management.power_on_cmd")?;
             normalize_required_string(&mut custom.power_off_cmd, "power_management.power_off_cmd")?;
         }
@@ -1575,9 +1569,7 @@ async fn list_board_types(
         .collect();
     let runtimes = state.board_runtimes.read().await;
     Ok(axum::Json(summarize_board_types(
-        &visible,
-        &runtimes,
-        &state.admin_power,
+        &visible, &runtimes, &state,
     )))
 }
 
@@ -1603,118 +1595,90 @@ async fn create_session(
         ));
     }
 
-    let _rental_guard = state.rental_gate.lock().await;
-    let rental_access = match actor.as_ref() {
-        Some(Extension(super::auth::CurrentUser(user))) if !user.is_admin => {
-            Some(super::rentals::active(&state, user.id).await?)
-        }
-        _ => None,
+    let deadline = match request.wait_timeout_ms {
+        None | Some(0) => None,
+        Some(ms) => Some(
+            tokio::time::Instant::now()
+                .checked_add(std::time::Duration::from_millis(ms))
+                .ok_or_else(|| ApiError::bad_request("wait_timeout_ms out of range"))?,
+        ),
     };
-    let allocation = async {
-        let session = if let Some(access) = &rental_access {
-            let allowed = access.keys().cloned().collect::<BTreeSet<_>>();
-            if allowed.is_empty() || board_id.is_some_and(|id| !allowed.contains(id)) {
-                return Err(ApiError::forbidden(
-                    "当前时间没有已通过的租赁，请先申请开发板的可用时段",
-                ));
+    let (_rental_guard, rental_access, session) = loop {
+        let _rental_guard = state.rental_gate.lock().await;
+        let rental_access = match actor.as_ref() {
+            Some(Extension(super::auth::CurrentUser(user))) if !user.is_admin => {
+                Some(super::rentals::active(&state, user.id).await?)
             }
-            state
-                .create_session_for_rental(
-                    &request.board_type,
-                    board_id,
-                    &request.required_tags,
-                    request.client_name.clone(),
-                    &allowed,
-                )
-                .await
-                .map_err(|error| match error {
-                    BoardAllocationWithIdStatus::DatabaseUnavailable => {
-                        ApiError::service_unavailable("租约数据库暂时不可用")
-                    }
-                    BoardAllocationWithIdStatus::NoAvailableBoard => {
-                        // Existing ostool clients classify these exact errors to wait
-                        // for a busy board. Rental authorization must keep that contract.
-                        ApiError::conflict(match board_id {
-                            Some(id) => format!("board `{id}` is not available"),
-                            None => format!("no available board for type `{}`", request.board_type),
-                        })
-                    }
-                    BoardAllocationWithIdStatus::BoardTypeMismatch {
-                        board_id,
-                        board_type,
-                        actual_board_type,
-                    } => ApiError::bad_request(format!(
-                        "board `{board_id}` has type `{actual_board_type}`, not `{board_type}`"
-                    )),
-                    BoardAllocationWithIdStatus::BoardTypeNotFound => ApiError::not_found(format!(
-                        "board type `{}` not found",
-                        request.board_type
-                    )),
-                    BoardAllocationWithIdStatus::BoardNotFound => {
-                        ApiError::not_found(match board_id {
-                            Some(id) => format!("board `{id}` not found"),
-                            None => "board not found".into(),
-                        })
-                    }
-                })?
-        } else {
-            match board_id {
-                Some(board_id) => state
-                    .create_session_with_board_id(
-                        &request.board_type,
-                        board_id,
-                        &request.required_tags,
-                        request.client_name.clone(),
-                    )
-                    .await
-                    .map_err(|err| match err {
-                        BoardAllocationWithIdStatus::DatabaseUnavailable => {
-                            ApiError::service_unavailable("租约数据库暂时不可用")
-                        }
-                        BoardAllocationWithIdStatus::BoardTypeNotFound => ApiError::not_found(
-                            format!("board type `{}` not found", request.board_type),
-                        ),
-                        BoardAllocationWithIdStatus::BoardNotFound => {
-                            ApiError::not_found(format!("board `{board_id}` not found"))
-                        }
-                        BoardAllocationWithIdStatus::BoardTypeMismatch {
-                            board_id,
-                            board_type,
-                            actual_board_type,
-                        } => ApiError::bad_request(format!(
-                            "board `{board_id}` has type `{actual_board_type}`, not `{board_type}`"
-                        )),
-                        BoardAllocationWithIdStatus::NoAvailableBoard => {
-                            ApiError::conflict(format!("board `{board_id}` is not available"))
-                        }
-                    })?,
-                None => state
-                    .create_session(
-                        &request.board_type,
-                        &request.required_tags,
-                        request.client_name.clone(),
-                    )
-                    .await
-                    .map_err(|err| match err {
-                        BoardAllocationStatus::DatabaseUnavailable => {
-                            ApiError::service_unavailable("租约数据库暂时不可用")
-                        }
-                        BoardAllocationStatus::BoardTypeNotFound => ApiError::not_found(format!(
-                            "board type `{}` not found",
-                            request.board_type
-                        )),
-                        BoardAllocationStatus::NoAvailableBoard => ApiError::conflict(format!(
-                            "no available board for type `{}`",
-                            request.board_type
-                        )),
-                    })?,
-            }
+            _ => None,
         };
-
-        Ok::<_, ApiError>(session)
-    }
-    .await;
-    let session = allocation?;
+        let allowed = rental_access
+            .as_ref()
+            .map(|access| access.keys().cloned().collect::<BTreeSet<_>>());
+        if let Some(allowed) = &allowed
+            && (allowed.is_empty() || board_id.is_some_and(|id| !allowed.contains(id)))
+        {
+            return Err(ApiError::forbidden(
+                "当前时间没有已通过的租赁，请先申请开发板的可用时段",
+            ));
+        }
+        let allocation = state
+            .create_session_inner(
+                &request.board_type,
+                board_id,
+                &request.required_tags,
+                request.client_name.clone(),
+                allowed.as_ref(),
+            )
+            .await
+            .map_err(|error| match error {
+                BoardAllocationWithIdStatus::DatabaseUnavailable => {
+                    ApiError::service_unavailable("租约数据库暂时不可用")
+                }
+                BoardAllocationWithIdStatus::NoAvailableBoard => {
+                    // Existing ostool clients classify these exact errors to wait
+                    // for a busy board. Rental authorization must keep that contract.
+                    ApiError::conflict(match board_id {
+                        Some(id) => format!("board `{id}` is not available"),
+                        None => {
+                            format!("no available board for type `{}`", request.board_type)
+                        }
+                    })
+                }
+                BoardAllocationWithIdStatus::BoardTypeMismatch {
+                    board_id,
+                    board_type,
+                    actual_board_type,
+                } => ApiError::bad_request(format!(
+                    "board `{board_id}` has type `{actual_board_type}`, not `{board_type}`"
+                )),
+                BoardAllocationWithIdStatus::BoardTypeNotFound => {
+                    ApiError::not_found(format!("board type `{}` not found", request.board_type))
+                }
+                BoardAllocationWithIdStatus::BoardNotFound => ApiError::not_found(match board_id {
+                    Some(id) => format!("board `{id}` not found"),
+                    None => "board not found".into(),
+                }),
+            });
+        match (allocation, deadline) {
+            (Err(error), Some(end)) if error.status == StatusCode::CONFLICT => {
+                // Release the rental gate and re-check permissions on every attempt.
+                // External hardware locks can be released by another service.
+                drop(_rental_guard);
+                tokio::time::sleep_until(
+                    end.min(tokio::time::Instant::now() + std::time::Duration::from_millis(100)),
+                )
+                .await;
+                if tokio::time::Instant::now() >= end {
+                    return Err(ApiError::new(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "wait_timeout",
+                        "resource wait timed out",
+                    ));
+                }
+            }
+            (result, _) => break (_rental_guard, rental_access, result?),
+        }
+    };
     let rental = rental_access
         .as_ref()
         .and_then(|access| access.get(&session.board_id))
@@ -2033,6 +1997,7 @@ fn with_resolved_serial_config(mut board: BoardConfig) -> BoardConfig {
 }
 
 async fn serial_ws(
+    uri: axum::http::Uri,
     Path(session_id): Path<String>,
     State(state): State<AppState>,
     credential: Option<Extension<crate::security::web::CurrentCredential>>,
@@ -2053,38 +2018,52 @@ async fn serial_ws(
         return Err(ApiError::conflict("session is releasing"));
     }
 
+    let uboot = uri.path().ends_with("/uboot/ws");
+    if uboot && !matches!(board.boot, BootConfig::Uboot(_)) {
+        return Err(ApiError::bad_request("session has no U-Boot backend"));
+    }
+    let operation = session.boot_operation.lock().await;
+    let prepared = session.uboot.request.lock().await;
+    if uboot && prepared.is_some() {
+        return Err(ApiError::conflict("U-Boot preparation already submitted"));
+    }
     if !session.try_set_serial_connected() {
         return Err(ApiError::conflict("serial websocket already connected"));
     }
 
-    Ok(ws.on_upgrade(move |socket| async move {
-        let watcher = credential.map(
-            |Extension(crate::security::web::CurrentCredential(credential))| {
-                let state = state.clone();
-                let id = session_id.clone();
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                        if !state
-                            .database
-                            .credential_active(&credential)
-                            .await
-                            .unwrap_or(false)
-                        {
-                            state
-                                .request_session_stop(&id, SessionStopReason::SerialClosed)
-                                .await;
-                            break;
+    drop(prepared);
+    drop(operation);
+    let failed = session.clone();
+    Ok(ws
+        .on_failed_upgrade(move |_| failed.clear_serial_connected())
+        .on_upgrade(move |socket| async move {
+            let watcher = credential.map(
+                |Extension(crate::security::web::CurrentCredential(credential))| {
+                    let state = state.clone();
+                    let id = session_id.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            if !state
+                                .database
+                                .credential_active(&credential)
+                                .await
+                                .unwrap_or(false)
+                            {
+                                state
+                                    .request_session_stop(&id, SessionStopReason::SerialClosed)
+                                    .await;
+                                break;
+                            }
                         }
-                    }
-                })
-            },
-        );
-        run_serial_ws(socket, state, session).await;
-        if let Some(watcher) = watcher {
-            watcher.abort();
-        }
-    }))
+                    })
+                },
+            );
+            run_serial_ws(socket, state, session, uboot).await;
+            if let Some(watcher) = watcher {
+                watcher.abort();
+            }
+        }))
 }
 
 #[derive(serde::Deserialize)]
@@ -2833,7 +2812,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
 fn summarize_board_types(
     boards: &BTreeMap<String, BoardConfig>,
     runtimes: &BTreeMap<String, crate::state::BoardRuntimeState>,
-    power: &crate::admin_power::AdminPower,
+    state: &AppState,
 ) -> Vec<BoardTypeSummary> {
     let mut aggregate = BTreeMap::<String, (BTreeSet<String>, usize, usize)>::new();
     for board in boards.values().filter(|board| !board.disabled) {
@@ -2848,7 +2827,12 @@ fn summarize_board_types(
             .get(&board.id)
             .map(|runtime| runtime.lease_state == BoardLeaseState::Idle)
             .unwrap_or(false)
-            && !power.is_busy(&board.power_management)
+            && !state.admin_power.is_busy(&board.power_management)
+            && !state
+                .scheduler
+                .busy(&ostool_core::resource::power_resources(
+                    &board.power_management,
+                ))
         {
             entry.2 += 1;
         }
@@ -3208,6 +3192,7 @@ pub(crate) async fn admin_topic(
         )),
         "boards" => serde_json::to_value(list_boards(extractor).await?.0),
         "board_revision" => Ok(serde_json::json!(state.admin_events.revision("boards"))),
+        "jobs" => serde_json::to_value(state.jobs.snapshots()),
         "sessions" => serde_json::to_value(list_admin_sessions(extractor).await?.0.sessions),
         "session_history" => {
             Ok(serde_json::json!({"active":false,"revision":state.admin_events.lease_revision()}))
@@ -3346,6 +3331,21 @@ mod tests {
     #[tokio::test]
     async fn unbound_power_action_requires_neither_board_nor_mac() {
         let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        let path = state
+            .config
+            .read()
+            .await
+            .data_dir
+            .join("power-presets.json");
+        let preset = json!({"power_on_cmd":"true","power_off_cmd":"true"});
+        let untrusted = json!({"request_id":"untrusted","action":"on","power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}});
+        assert_eq!(
+            post_power(&app, untrusted).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        tokio::fs::write(path, json!([preset]).to_string())
+            .await
+            .unwrap();
         let response = app.oneshot(Request::builder()
             .method("POST").uri("/api/v1/admin/power-actions")
             .header("content-type", "application/json")
@@ -3396,6 +3396,7 @@ mod tests {
             streams.push(stream);
         }
         let request = json!({"request_id":"repeat", "action":"on", "power_management":{"kind":"custom","power_on_cmd":format!("printf x >> '{}'", path.display()),"power_off_cmd":"true"}});
+        tokio::fs::write(path.with_file_name("power-presets.json"),json!([{"power_on_cmd":request["power_management"]["power_on_cmd"],"power_off_cmd":"true"}]).to_string()).await.unwrap();
         assert_eq!(
             post_power(&app, request.clone()).await.status(),
             StatusCode::ACCEPTED
@@ -3542,7 +3543,7 @@ mod tests {
         let availability = super::summarize_board_types(
             &*state.boards.read().await,
             &*state.board_runtimes.read().await,
-            &state.admin_power,
+            &state,
         );
         assert_eq!(availability[0].available, 0);
         let mut retry = action.clone();
@@ -3689,7 +3690,19 @@ mod tests {
     #[tokio::test]
     async fn sse_reconnect_replays_and_failed_power_is_observable() {
         use futures_util::StreamExt;
-        let app = test_router().await;
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        tokio::fs::write(
+            state
+                .config
+                .read()
+                .await
+                .data_dir
+                .join("power-presets.json"),
+            json!([{"power_on_cmd":"exit 17","power_off_cmd":"true"}]).to_string(),
+        )
+        .await
+        .unwrap();
+
         let response = app
             .clone()
             .oneshot(
@@ -3781,6 +3794,7 @@ mod tests {
 
     async fn create_session(app: &Router, board_type: &str) -> String {
         let request = CreateSessionRequest {
+            wait_timeout_ms: None,
             board_id: None,
             board_type: board_type.to_string(),
             required_tags: Vec::new(),
@@ -3836,6 +3850,7 @@ mod tests {
                 resolved_usb_path: None,
             }),
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),
@@ -4138,6 +4153,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),
@@ -4728,6 +4744,7 @@ mod tests {
         let app = test_router().await;
         let mut board = sample_board("power-board");
         board.power_management = PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "printf power-on >/dev/null".into(),
             power_off_cmd: "printf power-off >/dev/null".into(),
         });
@@ -4812,6 +4829,7 @@ mod tests {
         board.serial = None;
         board.boot = BootConfig::Pxe(Default::default());
         board.power_management = PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "printf power-on >/dev/null".into(),
             power_off_cmd: "sh -c 'sleep 1'".into(),
         });
@@ -5445,7 +5463,7 @@ mod tests {
                 },
                 "baud_rate": 115200
             },
-            "power_management": { "kind": "custom", "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
+            "power_management": { "kind": "custom", "resource_id": "lab-a", "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
             "boot": { "kind": "uboot", "use_tftp": false },
             "notes": null,
             "disabled": false
@@ -5461,7 +5479,7 @@ mod tests {
                 },
                 "baud_rate": 115200
             },
-            "power_management": { "kind": "custom", "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
+            "power_management": { "kind": "custom", "resource_id": "lab-b", "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
             "boot": { "kind": "uboot", "use_tftp": false },
             "notes": null,
             "disabled": false
@@ -6157,6 +6175,7 @@ mod tests {
             disabled: false,
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),

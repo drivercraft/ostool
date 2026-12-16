@@ -92,9 +92,43 @@ pub async fn run_serial_ws(
     socket: WebSocket,
     state: AppState,
     session: std::sync::Arc<SessionState>,
+    uboot: bool,
 ) {
     let session_id = session.snapshot().await.id;
-    let result = run_serial_ws_inner(socket, &state, session.clone()).await;
+    use ostool_core::job::Phase;
+    let kind = if uboot || session.uboot.request.lock().await.is_some() {
+        "uboot"
+    } else {
+        "console"
+    };
+    let result = match state.jobs.submit(session_id.clone(), kind) {
+        Ok(job) => {
+            let result = if job.running() {
+                run_serial_ws_inner(socket, &state, session.clone(), &job, uboot).await
+            } else {
+                Ok(())
+            };
+            let canceled = *job.subscribe_cancel().borrow();
+            let phase = if result.is_err() {
+                Phase::Failed
+            } else if canceled {
+                Phase::Canceled
+            } else {
+                Phase::Succeeded
+            };
+            job.finish(
+                phase,
+                None,
+                result
+                    .as_ref()
+                    .err()
+                    .map(|_| "设备连接失败，请联系管理员".into()),
+                None,
+            );
+            result
+        }
+        Err(error) => Err(error),
+    };
     // Opening the serial device can fail before the transport starts. Every
     // terminal path must stop the lease, even if its client keeps heartbeating.
     let _ = state
@@ -113,6 +147,8 @@ async fn run_serial_ws_inner(
     socket: WebSocket,
     state: &AppState,
     session: std::sync::Arc<SessionState>,
+    job: &ostool_core::job::Job,
+    uboot: bool,
 ) -> anyhow::Result<()> {
     let session_id = session.snapshot().await.id;
     let board = session.board().clone();
@@ -164,7 +200,7 @@ async fn run_serial_ws_inner(
     }
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
-    let (mut serial_rx, mut serial_tx) = tokio::io::split(port);
+
     let mut power_on_task = Some(spawn_power_action_task(
         state.clone(),
         session.clone(),
@@ -172,6 +208,7 @@ async fn run_serial_ws_inner(
     ));
     let power_linked = true;
     let mut shutdown_rx = session.subscribe_shutdown();
+    let mut canceled = job.subscribe_cancel();
 
     let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
     let managed_request = session.uboot.request.lock().await.take();
@@ -183,7 +220,30 @@ async fn run_serial_ws_inner(
                     let _ = session.heartbeat().await;
                 },
                 commands: Some((state, session.as_ref())),
+                job: Some(job),
             };
+            if uboot {
+                // The shared service handles the framed FIT transfer. Never expose
+                // the Local-only temporary TFTP listener in a Lab session.
+                let (wire, host) = tokio::io::duplex(64 * 1024);
+                let (mut rx, mut tx) = tokio::io::split(host);
+                let bridge = super::transport::run(
+                    &mut rx,
+                    &mut tx,
+                    &mut ws_sender,
+                    &mut ws_receiver,
+                    super::transport::Link {
+                        commands: None,
+                        job: None,
+                        ..link
+                    },
+                );
+                return tokio::select! {
+                    result = bridge => result,
+                    result = ostool_service::uboot::serve(&mut port,wire,job,false) => result.map(|_| super::transport::End::Finished),
+                };
+            }
+            let (mut serial_rx, mut serial_tx) = tokio::io::split(&mut port);
             if let Some(request) = managed_request {
                 super::uboot::run(
                     &mut serial_rx,
@@ -216,6 +276,7 @@ async fn run_serial_ws_inner(
         };
         tokio::select! {
             biased;
+            _ = canceled.wait_for(|flag| *flag) => Ok(super::transport::End::Finished),
             _ = shutdown_rx.wait_for(|shutdown| *shutdown) => Ok(super::transport::End::Finished),
             result = transport => result,
             result = power_on => result,
@@ -265,7 +326,6 @@ async fn run_serial_ws_inner(
         result.map(|_| ()),
     )
     .await;
-    let mut port = serial_rx.unsplit(serial_tx);
     preserve_result_after_serial_cleanup(&session_id, result, &mut port).await
 }
 
@@ -310,6 +370,12 @@ fn spawn_power_action_task(
     action: PowerAction,
 ) -> JoinHandle<Result<String, PowerActionError>> {
     tokio::spawn(async move {
+        if matches!(
+            session.board().power_management,
+            crate::PowerManagementConfig::Manual
+        ) {
+            return Ok("manual power".into());
+        }
         if action == PowerAction::On && session.board().power_management.is_power_button() {
             state
                 .execute_session_power_action(session, crate::power_session::Request::AutomaticOn)
@@ -874,6 +940,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: String::new(),
                 power_off_cmd: format!("printf 'off\\n' >> {}", output_path.display()),
             }),
@@ -908,6 +975,7 @@ mod tests {
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: String::new(),
                 power_off_cmd: format!("printf 'off\\n' >> {}", output_path.display()),
             }),

@@ -260,6 +260,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
         tags: vec![],
         serial: None,
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+            resource_id: None,
             power_on_cmd: "true".into(),
             power_off_cmd: "true".into(),
         }),

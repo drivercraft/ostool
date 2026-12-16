@@ -14,6 +14,7 @@ pub mod httpboot;
 /// HTTPBoot board runner over an ostool-server serial session.
 pub(crate) mod httpboot_board;
 
+pub(crate) mod attachment;
 /// QEMU emulator runner with UEFI/OVMF support.
 pub mod qemu;
 

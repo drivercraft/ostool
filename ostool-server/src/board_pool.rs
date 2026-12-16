@@ -71,49 +71,35 @@ fn allocate_board_impl(
     board_id: Option<&str>,
     required_tags: &[String],
 ) -> Result<BoardConfig, BoardAllocationWithIdStatus> {
-    if let Some(board_id) = board_id {
-        let board = boards
-            .get(board_id)
-            .ok_or(BoardAllocationWithIdStatus::BoardNotFound)?;
-        if board.board_type != board_type {
-            return Err(BoardAllocationWithIdStatus::BoardTypeMismatch {
-                board_id: board_id.to_string(),
-                board_type: board_type.to_string(),
-                actual_board_type: board.board_type.clone(),
-            });
-        }
-        if board.disabled
-            || leased_boards.contains(&board.id)
-            || !required_tags.iter().all(|tag| board.tags.contains(tag))
-        {
-            return Err(BoardAllocationWithIdStatus::NoAvailableBoard);
-        }
-        return Ok(board.clone());
-    }
-
-    let matching_boards = boards
-        .values()
-        .filter(|board| !board.disabled)
-        .filter(|board| board.board_type == board_type)
-        .filter(|board| required_tags.iter().all(|tag| board.tags.contains(tag)))
-        .collect::<Vec<_>>();
-
-    if matching_boards.is_empty() {
-        let board_type_exists = boards
-            .values()
-            .any(|board| !board.disabled && board.board_type == board_type);
-        return Err(if board_type_exists {
-            BoardAllocationWithIdStatus::NoAvailableBoard
-        } else {
-            BoardAllocationWithIdStatus::BoardTypeNotFound
-        });
-    }
-
-    matching_boards
+    candidates(boards, board_type, board_id, required_tags)?
         .into_iter()
         .find(|board| !leased_boards.contains(&board.id))
-        .cloned()
         .ok_or(BoardAllocationWithIdStatus::NoAvailableBoard)
+}
+
+pub(crate) fn candidates(
+    boards: &BTreeMap<String, BoardConfig>,
+    board_type: &str,
+    board_id: Option<&str>,
+    required_tags: &[String],
+) -> Result<Vec<BoardConfig>, BoardAllocationWithIdStatus> {
+    use ostool_core::board_pool::BoardAllocationWithIdStatus as Status;
+    ostool_core::board_pool::candidates(boards, board_type, board_id, required_tags).map_err(
+        |error| match error {
+            Status::BoardTypeNotFound => BoardAllocationWithIdStatus::BoardTypeNotFound,
+            Status::BoardNotFound => BoardAllocationWithIdStatus::BoardNotFound,
+            Status::NoAvailableBoard => BoardAllocationWithIdStatus::NoAvailableBoard,
+            Status::BoardTypeMismatch {
+                board_id,
+                board_type,
+                actual_board_type,
+            } => BoardAllocationWithIdStatus::BoardTypeMismatch {
+                board_id,
+                board_type,
+                actual_board_type,
+            },
+        },
+    )
 }
 
 #[cfg(test)]
@@ -134,6 +120,7 @@ mod tests {
             tags: Vec::new(),
             serial: None,
             power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
                 power_on_cmd: "echo on".into(),
                 power_off_cmd: "echo off".into(),
             }),

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/drivercraft/ostool/compare/ostool-v0.32.1...ostool-v0.33.0) - 2026-12-15
+
+### Fixed
+
+- *(qemu)* allow riscv32 direct host handoff ([#227](https://github.com/drivercraft/ostool/pull/227))
+
+### Other
+
+- *(ostool)* 统一硬件运行时、资源调度与 Local / Lab 服务（#228） ([#230](https://github.com/drivercraft/ostool/pull/230))
+
 ## [0.32.1](https://github.com/drivercraft/ostool/compare/ostool-v0.32.0...ostool-v0.32.1) - 2026-11-11
 
 ### Other

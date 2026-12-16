@@ -1,4 +1,4 @@
 pub mod config;
-pub mod files;
+pub use ostool_core::artifact as files;
 pub mod service;
 pub mod status;

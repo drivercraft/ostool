@@ -1,3 +1,4 @@
+import { studioHeaders, isStudio } from "./studio";
 import { parseHumanChallenge } from "@/human-verification";
 import {
   authSurface,
@@ -37,7 +38,7 @@ async function readJsonBody<T>(response: Response): Promise<T | undefined> {
   return JSON.parse(text) as T;
 }
 
-let runtimeAuthentication = readAuthBootstrap()?.enabled ?? true;
+let runtimeAuthentication = !isStudio && (readAuthBootstrap()?.enabled ?? true);
 export const isPublicEdition = () => runtimeAuthentication;
 export class ApiRequestError extends Error {
   constructor(
@@ -139,7 +140,7 @@ async function requestResponse(
   path: string,
   options: RequestOptions = {},
 ): Promise<Response> {
-  const headers = new Headers(options.headers);
+  const headers = studioHeaders(new Headers(options.headers));
   let body = options.body;
 
   if (options.bodyJson !== undefined) {
@@ -230,6 +231,18 @@ export type AuthConfig = {
 };
 let authConfigRequest: Promise<AuthConfig> | undefined;
 export const api = {
+  cancelJob(id: string) {
+    return request<void>("/api/v1/jobs/" + encodeURIComponent(id), {
+      method: "DELETE",
+    });
+  },
+  async jobLog(id: string, signal: AbortSignal) {
+    const response = await requestResponse(
+      "/api/v1/jobs/" + encodeURIComponent(id) + "/log",
+      { signal },
+    );
+    return response.text();
+  },
   saveDeviceDocument: (
     id: string,
     revision: number,

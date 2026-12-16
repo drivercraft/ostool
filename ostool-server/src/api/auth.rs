@@ -260,7 +260,9 @@ pub async fn middleware(
             return ApiError::forbidden("当前角色没有此后台操作权限").into_response();
         }
     }
-    if (path.starts_with("/v1/tests")
+    let job_operation = path == "/api/v1/jobs" || path.starts_with("/api/v1/jobs/");
+    if (job_operation
+        || path.starts_with("/v1/tests")
         || path == "/api/v1/board-types"
         || path == "/api/v1/sessions"
         || path.starts_with("/api/v1/sessions/"))
@@ -275,7 +277,9 @@ pub async fn middleware(
         return ApiError::forbidden("当前角色没有租赁申请权限").into_response();
     }
     if credential.client_id == "ostool-cli" && path != "/api/v1/auth/me" {
-        let board_operation = path.starts_with("/v1/tests")
+        let board_operation = job_operation
+            || path == "/api/v1/capabilities"
+            || path.starts_with("/v1/tests")
             || path == "/api/v1/board-types"
             || path == "/api/v1/sessions"
             || path.starts_with("/api/v1/sessions/")
