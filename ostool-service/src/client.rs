@@ -34,12 +34,13 @@ impl fmt::Debug for BoardServerClient {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct BoardTypeSummary {
     pub board_type: String,
     pub tags: Vec<String>,
     pub total: usize,
     pub available: usize,
+    #[serde(skip_serializing)]
     pub leases: Option<Vec<BoardLease>>,
 }
 

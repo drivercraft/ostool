@@ -285,6 +285,17 @@ struct BoardArgs {
 
 #[derive(Subcommand, Debug)]
 enum BoardSubCommands {
+    /// Print the local registration schema as JSON.
+    Schema,
+    /// List board types at the configured endpoint as JSON.
+    Types(BoardServerArgs),
+    /// List local registrations or save a JSON registration read from stdin.
+    Local {
+        #[arg(long, conflicts_with = "update")]
+        create: bool,
+        #[arg(long)]
+        update: Option<String>,
+    },
     /// Register a local board from a server board TOML file.
     Setup {
         file: PathBuf,
@@ -593,6 +604,53 @@ async fn try_main() -> Result<()> {
             }
         },
         SubCommands::Board(args) => match args.command {
+            BoardSubCommands::Schema => {
+                println!(
+                    "{}",
+                    schemars::schema_for!(ostool_service::BoardConfig).to_value()
+                );
+            }
+            BoardSubCommands::Types(server) => {
+                let config = board::load_board_global_config_with_notice()?;
+                let endpoint = config.resolve_endpoint(server.server.as_deref(), server.port)?;
+                println!(
+                    "{}",
+                    serde_json::to_string(&board::fetch_board_types_endpoint(endpoint).await?)?
+                );
+            }
+            BoardSubCommands::Local { create, update } => {
+                let local = ostool_service::lifecycle::connect(true).await?;
+                let client = local.client()?;
+                let url = format!("{}/api/v1/admin/boards", local.url());
+                let request = if create || update.is_some() {
+                    let board: ostool_service::BoardConfig =
+                        serde_json::from_reader(std::io::stdin().lock())?;
+                    board.validate()?;
+                    if let Some(id) = update {
+                        anyhow::ensure!(
+                            id == board.id && !matches!(id.as_str(), "" | "." | ".."),
+                            "invalid board identity"
+                        );
+                        let mut target = url::Url::parse(&url)?;
+                        target
+                            .path_segments_mut()
+                            .map_err(|_| anyhow::anyhow!("invalid local endpoint"))?
+                            .push(&id);
+                        client.put(target).json(&board)
+                    } else {
+                        client.post(url).json(&board)
+                    }
+                } else {
+                    client.get(url)
+                };
+                let reply = request.send().await?;
+                anyhow::ensure!(
+                    reply.status().is_success(),
+                    "local board operation failed: {}",
+                    reply.text().await?
+                );
+                println!("{}", reply.json::<serde_json::Value>().await?);
+            }
             BoardSubCommands::Setup { file } => {
                 let board: ostool_service::BoardConfig =
                     toml::from_str(&std::fs::read_to_string(file)?)?;

@@ -196,3 +196,9 @@ python3 tests/uboot_service.py target/debug/ostool target/debug/ostool-server
 - [服务发现与启动](../ostool-service/src/lifecycle.rs)、[部署策略](../ostool-service/src/policy.rs)、[接口装配](../ostool-service/src/api/router.rs)
 - [资源标识](../ostool-core/src/resource.rs)、[调度与租约](../ostool-core/src/scheduler.rs)、[会话释放](../ostool-service/src/state.rs)
 - [QEMU 运行与取消](../ostool-service/src/jobs.rs)、[任务记录](../ostool-core/src/job.rs)、[U-Boot 事务](../ostool-service/src/uboot.rs)、[axloader 启动](../ostool-service/src/axloader.rs)
+
+## 项目工作台接入
+
+`ostool board schema` 返回实体板的 JSON Schema，`ostool board local` 只查询当前用户的本机服务。登记时用 `ostool board local --create` 从标准输入读取一份 JSON 配置，更新时用 `ostool board local --update ID`，板卡 ID 必须与原记录一致。两种写入都经过现有服务的权限与资源检查。
+
+`ostool board types` 使用已有服务配置列出板型、标签、总数和空闲数。可用 `--server` 显式选择服务。项目工作台不需要读取租约人员信息。
