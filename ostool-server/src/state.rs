@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 
 use crate::{
     board_pool::{BoardAllocationStatus, BoardAllocationWithIdStatus, candidates},
-    config::{BoardConfig, BootConfig, PowerManagementConfig, ServerConfig},
+    config::{BoardConfig, PowerManagementConfig, ServerConfig},
     loader::LoaderRegistry,
     ota::OtaStore,
     persistence::boards::BoardStore,
@@ -391,10 +391,7 @@ impl AppState {
                 unavailable_board_ids
                     .extend(boards.keys().filter(|id| !allowed.contains(*id)).cloned());
             }
-            let disabled_dtbs = if boards
-                .values()
-                .any(|b| matches!(&b.boot, BootConfig::Uboot(p) if p.dtb_name.is_some()))
-            {
+            let disabled_dtbs = if boards.values().any(|b| b.boot.dtb_name().is_some()) {
                 self.dtb_store
                     .list_all()
                     .await
@@ -410,7 +407,10 @@ impl AppState {
                 BTreeSet::new()
             };
             for board in boards.values() {
-                if matches!(&board.boot, BootConfig::Uboot(p) if p.dtb_name.as_ref().is_some_and(|name| disabled_dtbs.contains(name)))
+                if board
+                    .boot
+                    .dtb_name()
+                    .is_some_and(|name| disabled_dtbs.contains(name))
                 {
                     unavailable_board_ids.insert(board.id.clone());
                 }

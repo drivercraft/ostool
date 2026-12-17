@@ -1014,9 +1014,7 @@ fn normalize_board_upsert_request(
             "board id must not contain path separators",
         ));
     }
-    if let BootConfig::Uboot(profile) = &request.boot
-        && let Some(dtb_name) = profile.dtb_name.as_deref()
-    {
+    if let Some(dtb_name) = request.boot.dtb_name() {
         normalize_dtb_name(dtb_name).map_err(|err| ApiError::bad_request(err.to_string()))?;
     }
 
@@ -1111,9 +1109,11 @@ fn normalize_power_management_config(
 }
 
 fn normalize_boot_config(boot: &mut BootConfig) -> Result<(), ApiError> {
+    if let Some(name) = boot.dtb_name_mut() {
+        normalize_optional_string(name);
+    }
     match boot {
         BootConfig::Uboot(profile) => {
-            normalize_optional_string(&mut profile.dtb_name);
             normalize_optional_string(&mut profile.kernel_load_addr);
             normalize_optional_string(&mut profile.fit_load_addr);
             normalize_optional_string(&mut profile.bootm_addr);
@@ -1809,7 +1809,11 @@ async fn get_boot_profile(
         .ok_or_else(|| ApiError::not_found("session board not found"))?;
     let mut boot = board.boot;
     match &mut boot {
-        BootConfig::UefiHttp(profile) => profile.serial_parameters = None,
+        BootConfig::UefiHttp(profile) => {
+            // The server sends the preset. Older session clients reject new fields.
+            profile.dtb_name = None;
+            profile.serial_parameters = None;
+        }
         BootConfig::Uboot(profile) => {
             profile.server_ip = None;
             profile.board_ip = None;
@@ -2383,6 +2387,23 @@ async fn put_http_boot_kernel(
         })
         .await??;
 
+    // Read the configured preset directly from the store. Session file uploads
+    // cannot override the board's tree or change an already published command.
+    let dtb = if let Some(name) = board.boot.dtb_name() {
+        let bytes = upload
+            .within_deadline(state.dtb_store.read(name))
+            .await?
+            .map_err(|_| ApiError::conflict(format!("preset DTB `{name}` is unavailable")))?;
+        if bytes.is_empty() || bytes.len() > httpboot_protocol::MAX_HTTP_BOOT_DTB_BYTES {
+            return Err(ApiError::bad_request(
+                "preset DTB is empty or exceeds the loader limit",
+            ));
+        }
+        Some(bytes.into())
+    } else {
+        None
+    };
+
     let (kernel_file, kernel_size, kernel_sha256) =
         upload.commit(&state, &session_id, &remote_name).await?;
     let config = state.config.read().await.clone();
@@ -2395,6 +2416,7 @@ async fn put_http_boot_kernel(
     let kernel_path = kernel_response.http_url.path().to_string();
     session
         .publish_boot_command(SessionBootCommand {
+            dtb,
             boot_id: response.boot_id.clone(),
             kernel_path,
             kernel_size,
@@ -3036,10 +3058,7 @@ fn dtb_name_header(headers: &HeaderMap, name: &str) -> Result<String, ApiError> 
 }
 
 fn board_preset_dtb_name(board: &BoardConfig) -> Option<&str> {
-    let BootConfig::Uboot(profile) = &board.boot else {
-        return None;
-    };
-    profile.dtb_name.as_deref()
+    board.boot.dtb_name()
 }
 
 fn session_dtb_file_path(dtb_name: &str) -> String {
@@ -3094,13 +3113,11 @@ async fn rewrite_board_dtb_references(
             .values()
             .filter_map(|board| {
                 let mut next = board.clone();
-                let BootConfig::Uboot(profile) = &mut next.boot else {
-                    return None;
-                };
-                if profile.dtb_name.as_deref() != Some(old_name) {
+                let name = next.boot.dtb_name_mut()?;
+                if name.as_deref() != Some(old_name) {
                     return None;
                 }
-                profile.dtb_name = Some(new_name.to_string());
+                *name = Some(new_name.to_owned());
                 Some(next)
             })
             .collect::<Vec<_>>()
@@ -3869,6 +3886,7 @@ mod tests {
         board.board_type = "x86_64-uefi-http".into();
         board.tags = vec!["uefi-http".into()];
         board.boot = BootConfig::UefiHttp(UefiHttpProfile {
+            dtb_name: None,
             serial_parameters: None,
         });
         board.network_identity = Some(crate::config::BoardNetworkIdentity {
@@ -5645,15 +5663,35 @@ mod tests {
         {
             let (app, state) = test_router_and_state_with_config(|_| {}).await;
             let board_id = format!("payload-{with_initramfs}-{with_cmdline}");
-            assert_eq!(
-                create_board(
-                    &app,
-                    serde_json::to_value(sample_httpboot_board(&board_id)).unwrap()
-                )
-                .await,
-                StatusCode::CREATED
-            );
+            let mut board = serde_json::to_value(sample_httpboot_board(&board_id)).unwrap();
+            let with_dtb = with_initramfs && with_cmdline;
+            if with_dtb {
+                assert_eq!(
+                    upload_dtb(&app, "board.dtb", "preset tree").await,
+                    StatusCode::CREATED
+                );
+                board["boot"]["dtb_name"] = "board.dtb".into();
+            }
+            assert_eq!(create_board(&app, board).await, StatusCode::CREATED);
             let session_id = create_session(&app, "x86_64-uefi-http").await;
+            if with_dtb {
+                // Existing session clients reject unknown HTTP Boot fields.
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/v1/sessions/{session_id}/boot-profile"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let profile: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(profile["boot"]["kind"], "httpboot");
+                assert!(profile["boot"].get("dtb_name").is_none(), "{profile}");
+            }
             if with_initramfs {
                 let response = app
                     .clone()
@@ -5695,6 +5733,10 @@ mod tests {
             assert_eq!(response.status(), StatusCode::CREATED);
             let session = state.session_state(&session_id).await.unwrap();
             let command = session.boot_command().await.unwrap();
+            assert_eq!(
+                command.dtb.as_deref(),
+                with_dtb.then_some(b"preset tree".as_slice())
+            );
             assert_eq!(command.initramfs.is_some(), with_initramfs);
             assert_eq!(
                 command.cmdline.as_deref(),

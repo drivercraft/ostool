@@ -890,6 +890,7 @@ bootm_addr = "0x82200000"
                 power_off_cmd: "true".into(),
             }),
             boot: BootConfig::UefiHttp(UefiHttpProfile {
+                dtb_name: None,
                 serial_parameters: None,
             }),
             network_identity: Some(BoardNetworkIdentity {
@@ -988,6 +989,7 @@ bootm_addr = "0x82200000"
                 power_off_cmd: "true".into(),
             }),
             boot: BootConfig::UefiHttp(UefiHttpProfile {
+                dtb_name: None,
                 serial_parameters: Some(parameters),
             }),
             network_identity: Some(BoardNetworkIdentity {
@@ -1022,6 +1024,7 @@ bootm_addr = "0x82200000"
                 power_off_cmd: "true".into(),
             }),
             boot: BootConfig::UefiHttp(UefiHttpProfile {
+                dtb_name: None,
                 serial_parameters: Some(AxloaderSerialParameters {
                     baud_rate: 115_200,
                     data_bits: 8,
@@ -1063,6 +1066,7 @@ bootm_addr = "0x82200000"
                 power_off_cmd: "true".into(),
             }),
             boot: BootConfig::UefiHttp(UefiHttpProfile {
+                dtb_name: None,
                 serial_parameters: None,
             }),
             network_identity: None,
@@ -1116,6 +1120,7 @@ bootm_addr = "0x82200000"
             "QEMU boards must use httpboot"
         );
         board.boot = BootConfig::UefiHttp(UefiHttpProfile {
+            dtb_name: None,
             serial_parameters: None,
         });
         board.validate().unwrap();

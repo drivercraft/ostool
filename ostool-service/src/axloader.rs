@@ -32,17 +32,38 @@ use crate::axloader_client::{
 const CLI_BIND_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Run {
+    pub device: String,
+    pub kernel: PathBuf,
+    pub initramfs: Option<PathBuf>,
+    pub cmdline: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
-    /// Automatically discover/configure the UART and boot a kernel through axloader.
-    Run {
-        device: String,
-        kernel: PathBuf,
-        initramfs: Option<PathBuf>,
-        cmdline: Option<String>,
+    Run(Run),
+    // Older local services ignore unknown Run fields. A distinct variant
+    // makes them reject the request before granting serial or starting a job.
+    RunWithDtb {
+        run: Run,
+        dtb: PathBuf,
     },
     /// Explicitly allow direct network boot without a serial tunnel.
-    Continue { device: String },
+    Continue {
+        device: String,
+    },
 }
+
+impl Request {
+    pub fn run(run: Run, dtb: Option<PathBuf>) -> Self {
+        match dtb {
+            Some(dtb) => Self::RunWithDtb { run, dtb },
+            None => Self::Run(run),
+        }
+    }
+}
+
 const MAX_BOOT_BYTES: u64 = 512 * 1024 * 1024;
 async fn read_artifact(path: PathBuf, limit: u64) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(
@@ -87,10 +108,11 @@ pub async fn run(state: &AppState, socket: &mut WebSocket) -> anyhow::Result<Opt
     };
     let command: Request = serde_json::from_str(&text)?;
     let device = match &command {
-        Request::Run { device, .. } | Request::Continue { device } => {
-            device.trim_end_matches('/').to_string()
-        }
-    };
+        Request::Run(run) | Request::RunWithDtb { run, .. } => &run.device,
+        Request::Continue { device } => device,
+    }
+    .trim_end_matches('/')
+    .to_string();
     let url = url::Url::parse(&device)?;
     anyhow::ensure!(
         matches!(url.scheme(), "http" | "https")
@@ -194,28 +216,38 @@ async fn execute(
         binding_id: format!("{:032x}", binding_nonce()),
         mode: SerialBindingMode::Direct,
     };
-    let Request::Run {
+    let (run, dtb) = match command {
+        Request::Run(run) => (run, None),
+        Request::RunWithDtb { run, dtb } => (run, Some(dtb)),
+        Request::Continue { .. } => {
+            if let Some(current) = &serial.binding
+                && current.mode == SerialBindingMode::Direct
+                && current.serial_id == serial.serial_id
+            {
+                binding = current.clone();
+            }
+            tokio::select! {
+                biased;
+                _=interrupted(socket,cancel)=>{task.cancel();return Ok(())},
+                result=grant(client, device, &observed.boot_epoch, &binding)=>result?,
+            }
+            send(socket,Event::Notice{message:format!("Direct network continue accepted (no serial tunnel)\nX-Boot-Epoch: {}\nX-Serial-Binding: {}",observed.boot_epoch,binding.binding_id)}).await?;
+            return Ok(());
+        }
+    };
+    let Run {
         kernel,
         initramfs,
         cmdline,
         ..
-    } = command
-    else {
-        if let Some(current) = &serial.binding
-            && current.mode == SerialBindingMode::Direct
-            && current.serial_id == serial.serial_id
-        {
-            binding = current.clone();
-        }
-        tokio::select! {
-            biased;
-            _=interrupted(socket,cancel)=>{task.cancel();return Ok(())},
-            result=grant(client, device, &observed.boot_epoch, &binding)=>result?,
-        }
-        send(socket,Event::Notice{message:format!("Direct network continue accepted (no serial tunnel)\nX-Boot-Epoch: {}\nX-Serial-Binding: {}",observed.boot_epoch,binding.binding_id)}).await?;
-        return Ok(());
-    };
+    } = run;
     let kernel = read_artifact(kernel, MAX_BOOT_BYTES).await?;
+    let dtb = match dtb {
+        Some(path) => {
+            Some(read_artifact(path, httpboot_protocol::MAX_HTTP_BOOT_DTB_BYTES as u64).await?)
+        }
+        None => None,
+    };
     let initramfs = match initramfs {
         Some(path) => Some(read_artifact(path, MAX_BOOT_BYTES - kernel.len() as u64).await?),
         None => None,
@@ -316,14 +348,27 @@ async fn execute(
     let job = DeviceBootJob {
         boot_id: format!("cli-{}", binding.binding_id),
         kernel: image(&kernel),
+        dtb: dtb.as_deref().map(image),
         initramfs: initramfs.as_deref().map(image),
         cmdline,
     };
     let base = format!("{device}/api/v1/boot/jobs");
     let (notice, mut notices) = tokio::sync::mpsc::channel(1);
+    let mut cancel_pending = false;
     let boot = async {
-        create_boot_job(client, &base, &observed.boot_epoch, &job).await?;
-        let mut files = vec![("kernel", kernel.as_slice())];
+        create_boot_job(
+            client,
+            &base,
+            &observed.boot_epoch,
+            &job,
+            &mut cancel_pending,
+        )
+        .await?;
+        let mut files = Vec::new();
+        if let Some(bytes) = dtb.as_deref() {
+            files.push(("dtb", bytes));
+        }
+        files.push(("kernel", kernel.as_slice()));
         if let Some(bytes) = initramfs.as_deref() {
             files.push(("initramfs", bytes));
         }
@@ -343,6 +388,9 @@ async fn execute(
                 .await
                 .with_context(|| format!("failed to upload {kind}"))?;
         }
+        // From this point the device may have started the kernel even if
+        // the response never arrives. Never cancel an uncertain handoff.
+        cancel_pending = false;
         match start_job(
             client,
             device,
@@ -394,8 +442,20 @@ async fn execute(
             }
         }
     };
-    let result = tokio::select! {biased; _=cancel.wait_for(|v|*v)=>Ok(()),result=console=>result,result=boot=>result};
+    let result = tokio::select! {
+        biased;
+        _ = cancel.wait_for(|v| *v) => Ok(()),
+        result = console => result,
+        result = boot => result,
+    };
     drop(lease);
+    // Dropping the upload future only closes TCP. Explicit cancellation
+    // releases the device's single job slot and restores the firmware DTB.
+    let cancellation = if cancel_pending {
+        cancel_upload(client, &base, &observed.boot_epoch, &job.boot_id).await
+    } else {
+        Ok(())
+    };
     let release_result = manager.wait_owner_released(&owner).await;
     // Revocation is best effort: after handoff this endpoint no longer exists.
     let _ = client
@@ -412,7 +472,26 @@ async fn execute(
         .send()
         .await;
     *cleanup = release_result.err().map(|e| e.to_string());
+    if let Err(error) = cancellation {
+        let reason = format!(
+            "failed to cancel axloader upload {}: {error:#}",
+            job.boot_id
+        );
+        return match result {
+            Ok(()) => Err(anyhow!(reason)),
+            Err(original) => Err(original.context(reason)),
+        };
+    }
     result
+}
+
+async fn cancel_upload(client: &Client, base: &str, epoch: &str, id: &str) -> anyhow::Result<()> {
+    let response = crate::axloader_client::device_request(client.delete(format!("{base}/{id}")))
+        .header("X-Boot-Epoch", epoch)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
+    crate::axloader_client::require_status_in(response, &[204, 404]).await
 }
 
 async fn fetch_status(client: &Client, device: &str) -> anyhow::Result<LoaderDeviceStatus> {
@@ -439,11 +518,18 @@ async fn create_boot_job(
     base: &str,
     epoch: &str,
     job: &DeviceBootJob,
+    cancel_pending: &mut bool,
 ) -> anyhow::Result<()> {
+    // The loader can commit the job before we receive its response. A DELETE
+    // for our unique ID and epoch is also safe when the POST never arrived.
+    *cancel_pending = true;
     let response = AxloaderClient::create(client, base, epoch, job)
         .send()
         .await
         .map_err(|error| anyhow!("boot job create result unconfirmed: {error}"))?;
+    if response.status().is_client_error() {
+        *cancel_pending = false;
+    }
     let response = ensure_device_success(response).await?;
     let body = read_bounded_body(response).await?;
     anyhow::ensure!(
@@ -452,6 +538,7 @@ async fn create_boot_job(
     );
     let status: DeviceBootStatus = serde_json::from_slice(&body.bytes)
         .context("invalid_device_response: failed to decode boot job status")?;
+    *cancel_pending = status.boot_id == job.boot_id;
     validate_created_status(&status, &job.boot_id)
 }
 
@@ -480,6 +567,38 @@ mod tests {
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         sync::oneshot,
     };
+
+    #[test]
+    fn dtb_request_cannot_be_mistaken_for_a_plain_run_by_an_old_service() {
+        // The original service ignores additional fields inside Run.
+        #[derive(serde::Deserialize)]
+        enum Legacy {
+            Run {
+                device: String,
+                kernel: std::path::PathBuf,
+            },
+        }
+        let make_request = |dtb| {
+            super::Request::run(
+                super::Run {
+                    device: "http://board".into(),
+                    kernel: "/kernel".into(),
+                    initramfs: None,
+                    cmdline: None,
+                },
+                dtb,
+            )
+        };
+        let plain = serde_json::to_value(make_request(None)).unwrap();
+        let Legacy::Run { device, kernel } = serde_json::from_value(plain).unwrap();
+        assert_eq!(device, "http://board");
+        assert_eq!(kernel, std::path::Path::new("/kernel"));
+
+        let request = serde_json::to_value(make_request(Some("/board.dtb".into()))).unwrap();
+        assert!(serde_json::from_value::<Legacy>(request.clone()).is_err());
+        let decoded = serde_json::from_value::<super::Request>(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+    }
 
     #[test]
     fn canceled_axloader_never_reports_success_to_the_client() {
@@ -799,6 +918,7 @@ mod tests {
         });
 
         let job = DeviceBootJob {
+            dtb: None,
             boot_id: "boot-1".into(),
             kernel: DeviceBootImage {
                 size: 1,
@@ -808,15 +928,18 @@ mod tests {
             cmdline: None,
         };
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut cancel_pending = false;
         let error = create_boot_job(
             &client,
             &format!("http://{address}/api/v1/boot/jobs"),
             "epoch-1",
             &job,
+            &mut cancel_pending,
         )
         .await
         .unwrap_err()
         .to_string();
+        assert!(cancel_pending);
         assert!(error.contains("invalid_elf"), "{error}");
         assert!(error.contains("bad machine"), "{error}");
         create_boot_job(
@@ -824,18 +947,22 @@ mod tests {
             &format!("http://{address}/api/v1/boot/jobs"),
             "epoch-1",
             &job,
+            &mut cancel_pending,
         )
         .await
         .unwrap();
+        assert!(cancel_pending);
         let error = create_boot_job(
             &client,
             &format!("http://{address}/api/v1/boot/jobs"),
             "epoch-1",
             &job,
+            &mut cancel_pending,
         )
         .await
         .unwrap_err()
         .to_string();
+        assert!(!cancel_pending);
         assert!(error.contains("invalid_device_response"), "{error}");
         done_tx.send(()).unwrap();
         server.await.unwrap();

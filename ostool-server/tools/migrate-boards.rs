@@ -2,7 +2,7 @@
 use anyhow::{Context, bail, ensure};
 use clap::Parser;
 use ostool_server::{
-    BoardConfig, BootConfig, DatabaseConfig, environment,
+    BoardConfig, DatabaseConfig, environment,
     persistence::{Database, dtbs::normalize_dtb_name},
 };
 use serde_json::Value;
@@ -78,9 +78,7 @@ async fn read_input(args: &Args) -> anyhow::Result<Input> {
                 identity.mac_address
             );
         }
-        if let BootConfig::Uboot(profile) = &board.boot
-            && let Some(name) = &profile.dtb_name
-        {
+        if let Some(name) = board.boot.dtb_name() {
             names.insert(normalize_dtb_name(name)?);
         }
         let id = board.id.clone();

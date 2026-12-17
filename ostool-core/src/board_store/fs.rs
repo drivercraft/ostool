@@ -251,6 +251,7 @@ mod tests {
         store.write_board(&valid_board("valid")).await.unwrap();
         let mut missing_mac = valid_board("old-http");
         missing_mac.boot = BootConfig::UefiHttp(crate::config::UefiHttpProfile {
+            dtb_name: None,
             serial_parameters: None,
         });
         store.write_board(&missing_mac).await.unwrap();

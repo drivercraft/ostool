@@ -46,8 +46,8 @@ PUT 上传，各自按清单长度及 SHA-256 检验，每个文件不超过 256
 设备本地 `TargetSpec` 保存实际 machine 和 EFI 符号名；符号表必须保留，设备只在
 `start` 时从目标自身规则解析，不使用 ELF `e_entry` 或 `_start` 代替 EFI ABI 交接。
 `POST /api/v1/boot/jobs/{id}/start` 按设备自身的目标契约校验入口，把 cmdline 安装为 EFI LoadOptions，
-并仅在归档存在时发布 TGOS `BootPayload` 配置表；回复 `ready_to_handoff` 后释放
-TCP4、UDP4 对象和 UART 身份计时器，进入 UEFI 内核交接。
+原生 UEFI 路径通过 `EFI_LOAD_FILE2_PROTOCOL` 提供可选的 initramfs。
+确认 `ready_to_handoff` 响应已被 TCP 对端接收后，装载器停稳网卡、释放网络对象与 UART 身份计时器，再进入内核。
 没有 ESP 写入或 ostool-server 时，同样可以从设备 IP 直连完成启动。
 
 ```mermaid
@@ -57,7 +57,14 @@ sequenceDiagram
     S->>L: HTTP GET /api/v1/status（设备内网，HTTPS/凭据可选）
     S->>L: continue（bound 身份匹配或显式 direct）
     S->>L: POST /api/v1/boot/jobs（v7、X-Boot-Epoch）
-    S->>L: PUT kernel；可选 PUT initramfs
+    opt 清单包含 dtb
+        S->>L: PUT dtb
+        L-->>S: 200 已安装任务设备树
+    end
+    S->>L: PUT kernel
+    opt 清单包含 initramfs
+        S->>L: PUT initramfs
+    end
     S->>L: POST /api/v1/boot/jobs/{id}/start（X-Serial-Binding）
     L-->>S: 202 ready_to_handoff
     L->>L: 释放网络对象并交接内核
@@ -81,14 +88,21 @@ Header 缺失、非法或不等于 7 时，设备必须在 body 解析、串口�
 返回 HTTP `400`，顶层固定为
 `{"code":"unsupported_protocol","message":"axloader protocol 7 is required"}`。
 
-`DeviceBootJob` 只有 `boot_id`、`kernel`、可选 `initramfs` 和可选 `cmdline`；内核及
-initramfs 各自只有 `size` 与 `sha256`。请求启用未知字段拒绝，携带旧 `arch`、
+`DeviceBootJob` 必须包含 `boot_id` 和 `kernel`，可选 `initramfs` 和 `cmdline`。
+支持网络设备树的 RISC-V 原生 UEFI 装载器还接受可选的 `dtb`。每个文件描述符包含 `size` 和 `sha256`。
+服务端在发布内核时读取板卡的 `boot.dtb_name` 并将快照绑定到当前任务。直连时可用 `ostool axloader run --dtb` 指定文件。
+未指定时不发送 `dtb` 字段或上传请求，RISC-V 沿用 EFI 配置表中的固件树。
+显式下发的树校验失败时，当前任务失败。取消任务后恢复固件树。
+请求启用未知字段拒绝，携带旧 `arch`、
 `image_format` 或 `entry_symbol` 的伪 v7 请求返回 `400 invalid_boot_manifest`。
 `BootServer::create()` 只校验非空合法启动 ID、预期长度/摘要、容量和命令行，不接收
 `TargetSpec`，因为此时没有镜像字节。相同 ID 和 manifest 的重试返回当前状态且不重置
 失败；主机必须先解析这个成功响应中的 `DeviceBootStatus`，若匹配 job 已为 `failed`
 则立即重放首个错误，不能因 `kernel_received=false` 再次 PUT。冲突清单返回 `409`。
-设备只保留一个启动事务，可在启动前取消。
+设备只保留一个启动事务。直连客户端从发送创建请求到发送 `start` 前，如果取消、断开终端或上传失败，
+本地服务会用本次 `boot_epoch` 和自己的 `boot_id` 发送 DELETE，释放任务和已安装的网络 DTB。
+创建请求明确被拒绝或响应属于其他任务时跳过删除。
+开始发送 `start` 后，即使响应不确定也不自动删除任务。
 
 | 方法与路径 | 结果 |
 | --- | --- |
@@ -97,17 +111,18 @@ initramfs 各自只有 `size` 与 `sha256`。请求启用未知字段拒绝，�
 | `DELETE /api/v1/serial/bindings/{binding_id}` | 撤销当前匹配绑定，尚在装载器时恢复身份帧 |
 | `POST /api/v1/boot/jobs` | 提交 `DeviceBootJob`；创建返回 `201`，幂等重试返回 `200` |
 | `GET /api/v1/boot/jobs/{id}` | 查询事务阶段及已接收文件 |
+| `PUT /api/v1/boot/jobs/{id}/dtb` | 仅在清单声明时上传，最多 16 MiB，携带定长和 `X-Image-Sha256`，成功后才传内核和归档 |
 | `PUT /api/v1/boot/jobs/{id}/kernel` | 原始内核，必须带定长和 `X-Image-Sha256` |
 | `PUT /api/v1/boot/jobs/{id}/initramfs` | 原始可选归档，采用相同校验规则 |
 | `POST /api/v1/boot/jobs/{id}/start` | 当前 epoch/绑定令牌通过、文件齐备且装载成功返回 `202` 并交接 |
 | `DELETE /api/v1/boot/jobs/{id}` | 未交接时释放事务和文件 |
 
-请求头限制 4 KiB；仅接受 `Content-Length`，连接空闲 30 秒后取消，短读和
-错误摘要按终态保存到 failed job，上传中断按既有非终态规则处理。`ready` 只表示所需文件
+请求头限制 4 KiB。启动清单 JSON 正文上限为 9214 字节，包含文件描述符和转义后的命令行。
+只接受 `Content-Length`，连接空闲 30 秒后取消，短读和
+错误摘要会让任务进入 `failed`。`ready` 只表示所需文件
 已收齐，不表示 ELF 可执行；`failed` 保留 manifest、boot_id、首个 `code/message` 并释放
 kernel/initramfs 大缓冲，两个 received 字段均为 false。GET 和同 manifest 重试必须可查询
-failed 状态，PUT/start 先重放首个错误，不能借补传清除失败。长时间接收过程中等待路径继续驱动 UDP 广播；单个设备
-一次只处理一个 TCP 连接。需要同时上传或查询的客户端应等当前请求完成。
+failed 状态，PUT/start 先重放首个错误，不能借补传清除失败。长时间接收时装载器仍推进 UDP 广播，HTTP 请求串行处理。需要同时上传或查询的客户端应等当前请求完成。
 
 HTTP 错误统一为顶层 `{code,message}`。版本不符为 `400 unsupported_protocol`；manifest
 非法为 `400 invalid_boot_manifest`；容量超限为 `413 image_too_large`；长度和摘要不符为

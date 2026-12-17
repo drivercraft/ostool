@@ -138,6 +138,7 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
             power_off_cmd: "true".into(),
         }),
         boot: BootConfig::UefiHttp(UefiHttpProfile {
+            dtb_name: None,
             serial_parameters: None,
         }),
         network_identity: Some(BoardNetworkIdentity { mac_address: mac }),
@@ -180,6 +181,7 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
     let expect_initramfs = initramfs.is_some();
     session
         .publish_boot_command(SessionBootCommand {
+            dtb: None,
             boot_id: "qemu-auto".into(),
             kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
             kernel_size: kernel.len() as u64,

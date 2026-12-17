@@ -159,15 +159,7 @@ pub(crate) struct HandoffObservation {
     boot_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionBootCommand {
-    pub boot_id: String,
-    pub kernel_path: String,
-    pub kernel_size: u64,
-    pub kernel_sha256: String,
-    pub initramfs: Option<httpboot_protocol::BootFile>,
-    pub cmdline: Option<String>,
-}
+pub use ostool_core::session::SessionBootCommand;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoaderStatusUpdateError {
@@ -554,6 +546,7 @@ mod tests {
     async fn publishing_a_new_boot_atomically_discards_the_old_generation_status() {
         let state = SessionState::new(sample_board(), None);
         let command = |boot_id: &str| SessionBootCommand {
+            dtb: None,
             boot_id: boot_id.into(),
             kernel_path: "/kernel.elf".into(),
             kernel_size: 4096,
@@ -578,6 +571,7 @@ mod tests {
     async fn failed_status_is_not_cleared_by_a_later_update_for_the_same_boot() {
         let state = SessionState::new(sample_board(), None);
         let command = SessionBootCommand {
+            dtb: None,
             boot_id: "boot-1".into(),
             kernel_path: "/kernel.elf".into(),
             kernel_size: 4096,

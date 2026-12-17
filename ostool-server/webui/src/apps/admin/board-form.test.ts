@@ -127,12 +127,13 @@ describe("board configuration contracts", () => {
         power_off_cmd: "true",
       },
       network_identity: { mac_address: "02:00:00:00:00:21" },
-      boot: { kind: "httpboot" as const, serial_parameters: null },
+      boot: { kind: "httpboot" as const, serial_parameters: null, dtb_name: "board.dtb" },
     };
     const form = boardToFormState(current);
     expect(validateForm(form)).toBe("");
     expect(buildRequestPayload(form).boot).toEqual({
       kind: "httpboot",
+      dtb_name: "board.dtb",
       serial_parameters: null,
     });
   });

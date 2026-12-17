@@ -266,6 +266,10 @@ For UEFI HTTP Boot boards, configure `boot.kind = "httpboot"` and
 `public_base_url` are rejected or require manual deployment cleanup. The server
 does not migrate board files.
 
+For a compatible RISC-V EFI loader, set `boot.dtb_name` to a preset from the DTB library. Leave it unset for older loaders. The server reads the enabled preset at kernel submission and binds its bytes to that boot ID. Admin uploads are limited to 10 MiB. A missing, disabled, empty or oversized tree (over the 16 MiB loader limit) prevents submission. Session uploads cannot replace the preset.
+
+The optional v7 manifest field `dtb` carries `size` and `sha256`. The server uploads it with `PUT /api/v1/boot/jobs/{id}/dtb` and waits for acceptance before sending the kernel and optional initramfs. A rejection stops the job. Without a preset, the field and request are both omitted.
+
 Both HTTP Boot upload endpoints require
 `X-Axloader-Protocol-Version: 7` before reading the body or touching session
 files. The kernel is transferred as opaque bytes with length and SHA-256;
