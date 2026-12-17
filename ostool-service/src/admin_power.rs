@@ -72,6 +72,36 @@ pub async fn get(
         .map(|(_, r)| Json(r.clone()))
         .ok_or_else(|| ApiError::not_found("power action not found"))
 }
+/// Allow only registered commands or an administrator-provided preset.
+pub async fn validate_custom_power(
+    config: &ostool_core::config::CustomPowerManagement,
+    boards: &tokio::sync::RwLock<
+        std::collections::BTreeMap<String, ostool_core::config::BoardConfig>,
+    >,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    let configured = boards.read().await.values().any(|board|
+                matches!(&board.power_management, PowerManagementConfig::Custom(saved) if saved == config));
+    if !configured {
+        let path = data_dir.join("power-presets.json");
+        let presets: Vec<ostool_core::config::CustomPowerManagement> =
+            match tokio::fs::read(path).await {
+                Ok(bytes) => serde_json::from_slice(&bytes)
+                    .map_err(|_| anyhow::anyhow!("invalid power-presets.json"))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(_) => {
+                    return Err(anyhow::anyhow!("cannot read power-presets.json"));
+                }
+            };
+        if !presets.contains(config) {
+            return Err(anyhow::anyhow!(
+                "custom power must match a saved board or power-presets.json",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn create(
     State(state): State<AppState>,
     Json(request): Json<PowerRequest>,
@@ -105,30 +135,9 @@ pub async fn create(
             return Err(ApiError::bad_request("manual power requires an operator"));
         }
         PowerManagementConfig::Custom(config) => {
-            let configured = state.boards.read().await.values().any(|board|
-                matches!(&board.power_management, PowerManagementConfig::Custom(saved) if saved == config));
-            if !configured {
-                let path = state
-                    .config
-                    .read()
-                    .await
-                    .data_dir
-                    .join("power-presets.json");
-                let presets: Vec<ostool_core::config::CustomPowerManagement> =
-                    match tokio::fs::read(path).await {
-                        Ok(bytes) => serde_json::from_slice(&bytes)
-                            .map_err(|_| ApiError::bad_request("invalid power-presets.json"))?,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                        Err(_) => {
-                            return Err(ApiError::bad_request("cannot read power-presets.json"));
-                        }
-                    };
-                if !presets.contains(config) {
-                    return Err(ApiError::bad_request(
-                        "custom power must match a saved board or power-presets.json",
-                    ));
-                }
-            }
+            validate_custom_power(config, &state.boards, &state.config.read().await.data_dir)
+                .await
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
             let command = match request.action {
                 Action::On => &config.power_on_cmd,
                 Action::Off => &config.power_off_cmd,

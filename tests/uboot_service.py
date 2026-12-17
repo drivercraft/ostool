@@ -33,7 +33,8 @@ baud_rate="115200"
 dtb_file="board.dtb"
 kernel_load_addr="0x40080000"
 fit_load_addr="0x48000000"
-fail_regex=["PANIC"]
+# Transfer progress must be displayed without entering the kernel matcher.
+fail_regex=["PANIC", "Uploading image"]
 timeout=15
 [[shell_check_steps]]
 shell_prefix="OSTOOL-GUEST"
@@ -73,7 +74,9 @@ value="{os.ttyname(slave)}"
 kind="uboot"
 """
     (guest / "board.toml").write_text(inventory)
-    (guest / ".board.toml").write_text('board_type="virt"\n' + config[config.index("dtb_file"):])
+    (guest / ".board.toml").write_text(
+        'board_type="virt"\nsession_files=["guest.elf"]\n' + config[config.index("dtb_file"):]
+    )
 
     def start_lab():
         global lab_url, lab
@@ -81,33 +84,20 @@ kind="uboot"
             sock.bind(("127.0.0.1", 0))
             addr = "127.0.0.1:" + str(sock.getsockname()[1])
         lab_url = "http://" + addr
-        (guest / "lab.toml").write_text(f"""
-listen_addr="{addr}"
-data_dir="{tmp}/data"
-board_dir="{tmp}/boards"
-dtb_dir="{tmp}/dtbs"
-[network_test]
-enabled=false
-listen_addr="127.0.0.1:0"
-[tftp]
-provider="builtin"
-enabled=false
-root_dir="{tmp}/tftp"
-bind_addr="127.0.0.1:0"
-[network]
-interface="lo"
-[http_boot]
-enabled=true
-root_dir="{tmp}/httpboot"
-public_base_url="{lab_url}"
-[loader_network]
-enabled=false
-bind_addr="127.0.0.1:2998"
-""")
-        (Path(tmp) / "boards").mkdir()
-        (Path(tmp) / "boards/fixture.toml").write_text(inventory)
-        lab = subprocess.Popen([Path(sys.argv[2]).resolve(), "--config", "lab.toml"], cwd=guest)
-        deadline = time.monotonic() + 10
+        # Lab owns its inventory in PostgreSQL. Never use a deployment database.
+        import tomllib
+        import uuid
+        env = {key: value for key, value in os.environ.items() if not key.startswith("OSTOOL_")}
+        env.update(
+            OSTOOL_EDITION="local",
+            OSTOOL_LISTEN_ADDR=addr,
+            OSTOOL_PUBLIC_BASE_URL=lab_url,
+            OSTOOL_DATABASE_URL=os.environ["OSTOOL_TEST_DATABASE_URL"],
+            OSTOOL_DATABASE_SCHEMA="ostool_test_" + uuid.uuid4().hex,
+            OSTOOL_DATA_DIR=str(Path(tmp) / "data"),
+        )
+        lab = subprocess.Popen([Path(sys.argv[2]).resolve()], cwd=guest, env=env)
+        deadline = time.monotonic() + 30  # Allow time for initial database migrations.
         while True:
             try:
                 assert json.loads(request("capabilities"))["mode"] == "lab"
@@ -117,6 +107,16 @@ bind_addr="127.0.0.1:2998"
                     raise
                 time.sleep(0.05)
 
+        request("admin/boards", "POST", tomllib.loads(inventory))
+        created = json.loads(request("sessions", "POST", {"board_type": "virt"}))
+        try:
+            request("sessions", "POST", {"board_type": "virt", "wait_timeout_ms": 100})
+        except urllib.error.HTTPError as error:
+            assert error.code == 408
+        else:
+            raise AssertionError("Lab allocated the same board twice")
+        request("sessions/" + created["session_id"], "DELETE")
+
     def run(text):
         (guest / ".uboot.toml").write_text(text)
         return subprocess.run([binary, "run", "uboot"], cwd=guest, timeout=60).returncode
@@ -124,7 +124,7 @@ bind_addr="127.0.0.1:2998"
     try:
         assert run(config.replace(os.ttyname(slave), str(guest / "missing"))) != 0
         assert not (guest / "actions").exists()
-        modes = ["temporary", "failure", "local"]
+        modes = ["temporary", "failure", "fallback", "local"]
         if len(sys.argv) > 2:
             modes.append("lab")
         for index, mode in enumerate(modes, 1):
@@ -153,9 +153,18 @@ bind_addr="127.0.0.1:2998"
                 "-net", "none", "-bios", repo / "assets/u-boot.bin"
             ], stdin=master, stdout=master)
             try:
-                if index <= 2:
+                if mode == "fallback":
+                    # A configured external TFTP root with no emulated NIC
+                    # forces the UART service to request the FIT for YMODEM.
+                    tftp = guest / "tftp"
+                    tftp.mkdir()
+                    code = run(config + f'\n[net]\ninterface="lo"\ntftp_dir="{tftp}"\n')
+                    assert not list(tftp.rglob("*.fit"))
+                elif index <= 2:
                     code = run(config if index == 1 else config.replace("PANIC", "CHECK-PASSED"))
                 else:
+                    # The declared session file is created by this invocation's build.
+                    (guest / "guest.elf").unlink(missing_ok=True)
                     code = subprocess.run([binary, "board", "run", "--board", "fixture", "--server",
                                            lab_url or "local://service/"], cwd=guest, timeout=60).returncode
                 assert (code == 0) == (phase == "succeeded"), code
@@ -169,7 +178,7 @@ bind_addr="127.0.0.1:2998"
                 assert job["phase"] == phase and job["cleanup_error"] is None, job
                 log = request(f"jobs/{job['id']}/log")
                 assert b"CHECK-PASSED" in log and len(log) == job["bytes"]
-                assert (guest / "actions").read_text().splitlines() == ["reset", "off"] * min(index, 2)
+                assert (guest / "actions").read_text().splitlines() == ["reset", "off"] * min(index, 3)
             finally:
                 qemu.terminate()
                 qemu.wait(timeout=10)

@@ -64,7 +64,7 @@ pub struct AdminEvents {
 impl Default for AdminEvents {
     fn default() -> Self {
         Self {
-            started: Default::default(),
+            started: std::sync::Arc::new(std::sync::Once::new()),
             projection: Arc::new(Mutex::new(Projection {
                 epoch: uuid::Uuid::new_v4().to_string(),
                 revision: 0,

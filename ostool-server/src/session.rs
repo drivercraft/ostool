@@ -1,0 +1,610 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU8, Ordering},
+};
+
+use chrono::{DateTime, Duration, Utc};
+use httpboot_protocol::{LoaderStatusPhase, LoaderStatusResponse};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
+
+use crate::{config::BoardConfig, state::AppState};
+
+pub const SESSION_TTL: Duration = ostool_service::policy::SessionPolicy::LAB.heartbeat_ttl;
+
+const SESSION_STATE_ACTIVE: u8 = 0;
+const SESSION_STATE_RELEASING: u8 = 1;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLifecycleState {
+    Active,
+    Releasing,
+}
+
+fn default_session_state() -> SessionLifecycleState {
+    SessionLifecycleState::Active
+}
+
+impl SessionLifecycleState {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Active => SESSION_STATE_ACTIVE,
+            Self::Releasing => SESSION_STATE_RELEASING,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            SESSION_STATE_RELEASING => Self::Releasing,
+            _ => Self::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStopReason {
+    ApiDelete,
+    AdminRelease,
+    RentalRevoked,
+    AuthorizationUnavailable,
+    ServerShutdown,
+    SerialClosed,
+    BootFailed,
+    Expired,
+    Dropped,
+}
+
+impl SessionStopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiDelete => "client_released",
+            Self::AdminRelease => "admin_released",
+            Self::SerialClosed => "serial_closed",
+            Self::BootFailed => "boot_failed",
+            Self::Expired => "lease_expired",
+            Self::Dropped => "session_dropped",
+            Self::RentalRevoked => "rental_revoked",
+            Self::AuthorizationUnavailable => "authorization_unavailable",
+            Self::ServerShutdown => "server_shutdown",
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SessionCommand {
+    Stop(SessionStopReason),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub board_id: String,
+    pub client_name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_heartbeat_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    #[serde(default)]
+    pub serial_connected: bool,
+    #[serde(default)]
+    pub serial_runtime: crate::serial::runtime::SerialRuntimeStatus,
+    #[serde(default = "default_session_state")]
+    pub state: SessionLifecycleState,
+}
+
+impl Session {
+    pub fn new(board_id: String, client_name: Option<String>) -> Self {
+        Self::new_with_id(uuid::Uuid::new_v4().to_string(), board_id, client_name)
+    }
+
+    pub fn new_with_id(id: String, board_id: String, client_name: Option<String>) -> Self {
+        let now = Utc::now();
+        Self {
+            id,
+            board_id,
+            client_name,
+            created_at: now,
+            last_heartbeat_at: now,
+            expires_at: now + SESSION_TTL,
+            serial_connected: false,
+            serial_runtime: Default::default(),
+            state: SessionLifecycleState::Active,
+        }
+    }
+
+    pub fn touch(&mut self) {
+        let now = Utc::now();
+        self.last_heartbeat_at = now;
+        self.expires_at = now + SESSION_TTL;
+    }
+}
+
+#[derive(Debug)]
+pub struct SessionState {
+    pub(crate) lease: std::sync::Mutex<Option<ostool_core::scheduler::ResourceLease>>,
+    pub(crate) power_actions: Arc<crate::power_session::SessionPower>,
+    pub uboot: crate::serial::uboot::UbootSession,
+    pub shell_commands: RwLock<std::collections::BTreeMap<uuid::Uuid, String>>,
+    pub(crate) upload_gate: Arc<Mutex<()>>,
+    pub(crate) file_gate: Mutex<()>,
+    pub(crate) downloads: Arc<tokio::sync::Semaphore>,
+    pub(crate) rental_deadline: RwLock<Option<chrono::DateTime<chrono::Utc>>>,
+    pub serial_runtime: Arc<crate::serial::runtime::SessionSerialRuntime>,
+    pub(crate) release_gate: Mutex<()>,
+    pub(crate) force_end: watch::Sender<bool>,
+    boot_generation: watch::Sender<u64>,
+    info: RwLock<Session>,
+    board: BoardConfig,
+    shutdown_tx: watch::Sender<bool>,
+    lifecycle_state: AtomicU8,
+    stop_requested: AtomicBool,
+    serial_connected: AtomicBool,
+    // Kernel storage and publication must not overlap another upload or handoff.
+    pub(crate) boot_operation: Mutex<()>,
+    loader: RwLock<SessionLoaderState>,
+    handoff_observation: Mutex<Option<HandoffObservation>>,
+    command_tx: Option<mpsc::UnboundedSender<SessionCommand>>,
+}
+
+#[derive(Debug, Default)]
+struct SessionLoaderState {
+    boot_command: Option<SessionBootCommand>,
+    status: Option<LoaderStatusResponse>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandoffObservation {
+    generation: u64,
+    boot_epoch: String,
+    boot_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionBootCommand {
+    pub boot_id: String,
+    pub kernel_path: String,
+    pub kernel_size: u64,
+    pub kernel_sha256: String,
+    pub initramfs: Option<httpboot_protocol::BootFile>,
+    pub cmdline: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoaderStatusUpdateError {
+    NoBootCommand,
+    StaleBoot,
+}
+
+impl SessionState {
+    pub fn new(board: BoardConfig, client_name: Option<String>) -> Arc<Self> {
+        Self::new_inner(uuid::Uuid::new_v4().to_string(), board, client_name, None)
+    }
+
+    pub fn new_with_actor(
+        session_id: String,
+        board: BoardConfig,
+        client_name: Option<String>,
+        app_state: AppState,
+    ) -> Arc<Self> {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let session = Self::new_inner(session_id, board, client_name, Some(command_tx));
+        tokio::spawn(run_session_actor(app_state, session.clone(), command_rx));
+        session
+    }
+
+    fn new_inner(
+        session_id: String,
+        board: BoardConfig,
+        client_name: Option<String>,
+        command_tx: Option<mpsc::UnboundedSender<SessionCommand>>,
+    ) -> Arc<Self> {
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        Arc::new(Self {
+            power_actions: Arc::default(),
+            lease: Default::default(),
+            uboot: Default::default(),
+            shell_commands: Default::default(),
+            upload_gate: Arc::new(Mutex::new(())),
+            file_gate: Mutex::new(()),
+            downloads: Arc::new(tokio::sync::Semaphore::new(2)),
+            rental_deadline: RwLock::new(None),
+            serial_runtime: Arc::default(),
+            release_gate: Mutex::new(()),
+            force_end: watch::channel(false).0,
+            boot_generation: watch::channel(0).0,
+            info: RwLock::new(Session::new_with_id(
+                session_id,
+                board.id.clone(),
+                client_name,
+            )),
+            board,
+            shutdown_tx,
+            lifecycle_state: AtomicU8::new(SessionLifecycleState::Active.as_u8()),
+            stop_requested: AtomicBool::new(false),
+            serial_connected: AtomicBool::new(false),
+            boot_operation: Mutex::new(()),
+            loader: RwLock::new(SessionLoaderState::default()),
+            handoff_observation: Mutex::new(None),
+            command_tx,
+        })
+    }
+
+    pub fn subscribe_boot_generation(&self) -> watch::Receiver<u64> {
+        self.boot_generation.subscribe()
+    }
+    pub async fn change_power(&self, powered: bool) {
+        self.clear_handoff_observation().await;
+        self.boot_generation
+            .send_modify(|g| *g = g.checked_add(1).expect("boot generation exhausted"));
+        self.serial_runtime.restart(powered).await;
+    }
+    pub fn board(&self) -> &BoardConfig {
+        &self.board
+    }
+
+    pub fn lifecycle_state(&self) -> SessionLifecycleState {
+        SessionLifecycleState::from_u8(self.lifecycle_state.load(Ordering::Acquire))
+    }
+
+    pub async fn snapshot(&self) -> Session {
+        let mut info = self.info.read().await.clone();
+        info.serial_connected = self.serial_connected.load(Ordering::Acquire);
+        info.state = self.lifecycle_state();
+        info.serial_runtime = self.serial_runtime.snapshot();
+        info
+    }
+
+    pub async fn bind_rental_deadline(&self, deadline: chrono::DateTime<chrono::Utc>) {
+        *self.rental_deadline.write().await = Some(deadline);
+        let mut info = self.info.write().await;
+        info.expires_at = info.expires_at.min(deadline);
+    }
+
+    pub async fn heartbeat(&self) -> Session {
+        let mut info = self.info.write().await;
+        info.touch();
+        if let Some(deadline) = *self.rental_deadline.read().await {
+            info.expires_at = info.expires_at.min(deadline);
+        }
+        info.serial_connected = self.serial_connected.load(Ordering::Acquire);
+        info.state = self.lifecycle_state();
+        info.serial_runtime = self.serial_runtime.snapshot();
+        info.clone()
+    }
+
+    pub fn begin_release(&self) -> bool {
+        if let Some(lease) = self.lease.lock().unwrap().as_ref() {
+            lease.releasing();
+        }
+        self.lifecycle_state
+            .compare_exchange(
+                SessionLifecycleState::Active.as_u8(),
+                SessionLifecycleState::Releasing.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub fn is_releasing(&self) -> bool {
+        self.lifecycle_state() == SessionLifecycleState::Releasing
+    }
+
+    pub fn is_stop_requested(&self) -> bool {
+        self.stop_requested.load(Ordering::Acquire)
+    }
+
+    pub fn request_stop(&self, reason: SessionStopReason) {
+        if self.is_releasing() {
+            return;
+        }
+
+        if self
+            .stop_requested
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        if let Some(command_tx) = &self.command_tx {
+            let _ = command_tx.send(SessionCommand::Stop(reason));
+        }
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn signal_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+    }
+
+    pub fn try_set_serial_connected(&self) -> bool {
+        self.serial_connected
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn clear_serial_connected(&self) {
+        self.serial_connected.store(false, Ordering::Release);
+    }
+
+    pub fn set_serial_connected(&self, connected: bool) {
+        self.serial_connected.store(connected, Ordering::Release);
+    }
+
+    pub fn is_serial_connected(&self) -> bool {
+        self.serial_connected.load(Ordering::Acquire)
+    }
+
+    pub async fn publish_boot_command(&self, command: SessionBootCommand) {
+        self.clear_handoff_observation().await;
+        let mut loader = self.loader.write().await;
+        loader.boot_command = Some(command);
+        loader.status = None;
+    }
+
+    pub async fn boot_command(&self) -> Option<SessionBootCommand> {
+        self.loader.read().await.boot_command.clone()
+    }
+
+    pub async fn update_loader_status(
+        &self,
+        boot_epoch: String,
+        boot_id: &str,
+        status: LoaderStatusPhase,
+    ) -> Result<(), LoaderStatusUpdateError> {
+        let session_id = self.info.read().await.id.clone();
+        let mut loader = self.loader.write().await;
+        let Some(command) = loader.boot_command.as_ref() else {
+            return Err(LoaderStatusUpdateError::NoBootCommand);
+        };
+        if command.boot_id != boot_id {
+            return Err(LoaderStatusUpdateError::StaleBoot);
+        }
+        if loader.status.as_ref().is_some_and(|status| {
+            status.boot_id == boot_id
+                && matches!(
+                    status.status.as_ref(),
+                    Some(LoaderStatusPhase::Failed { .. })
+                )
+        }) {
+            return Ok(());
+        }
+        loader.status = Some(LoaderStatusResponse {
+            session_id,
+            boot_id: boot_id.to_string(),
+            boot_epoch: Some(boot_epoch),
+            status: Some(status),
+        });
+        Ok(())
+    }
+
+    pub async fn loader_status(&self) -> Option<LoaderStatusResponse> {
+        let loader = self.loader.read().await;
+        let command = loader.boot_command.clone();
+        let status = loader.status.clone();
+        drop(loader);
+        if status.is_some() {
+            return status;
+        }
+        let command = command?;
+        Some(LoaderStatusResponse {
+            session_id: self.info.read().await.id.clone(),
+            boot_id: command.boot_id,
+            boot_epoch: None,
+            status: None,
+        })
+    }
+
+    pub(crate) async fn handoff_was_submitted(&self, boot_id: &str) -> bool {
+        self.loader
+            .read()
+            .await
+            .status
+            .as_ref()
+            .is_some_and(|status| {
+                status.boot_id == boot_id
+                    && matches!(
+                        status.status.as_ref(),
+                        Some(LoaderStatusPhase::ReadyToHandoff)
+                    )
+            })
+    }
+
+    pub(crate) async fn observed_handoff_for_generation(
+        &self,
+        generation: u64,
+    ) -> Option<(String, String)> {
+        let mut observation = self.handoff_observation.lock().await;
+        if observation
+            .as_ref()
+            .is_some_and(|current| current.generation != generation)
+        {
+            *observation = None;
+        }
+        observation
+            .as_ref()
+            .map(|current| (current.boot_epoch.clone(), current.boot_id.clone()))
+    }
+
+    pub(crate) async fn mark_handoff_unconfirmed(
+        &self,
+        generation: u64,
+        boot_epoch: String,
+        boot_id: String,
+    ) {
+        *self.handoff_observation.lock().await = Some(HandoffObservation {
+            generation,
+            boot_epoch,
+            boot_id,
+        });
+    }
+
+    async fn clear_handoff_observation(&self) {
+        *self.handoff_observation.lock().await = None;
+    }
+}
+
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        if self.lifecycle_state() != SessionLifecycleState::Active {
+            return;
+        }
+
+        if let Some(command_tx) = &self.command_tx {
+            let _ = command_tx.send(SessionCommand::Stop(SessionStopReason::Dropped));
+        }
+    }
+}
+
+async fn run_session_actor(
+    app_state: AppState,
+    session: Arc<SessionState>,
+    mut command_rx: mpsc::UnboundedReceiver<SessionCommand>,
+) {
+    if let Some(SessionCommand::Stop(reason)) = command_rx.recv().await {
+        if !session.begin_release() {
+            return;
+        }
+
+        session.signal_shutdown();
+        let snapshot = session.snapshot().await;
+
+        if let Err(err) = app_state
+            .transition_board_to_releasing(&snapshot.board_id, &snapshot.id)
+            .await
+        {
+            log::warn!(
+                "failed to mark board `{}` releasing for session `{}`: {err}",
+                snapshot.board_id,
+                snapshot.id
+            );
+        }
+
+        if let Err(err) = app_state.enqueue_release(session.clone(), reason) {
+            log::warn!(
+                "failed to enqueue release job for session `{}`: {err}",
+                snapshot.id
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use httpboot_protocol::LoaderStatusPhase;
+
+    use super::{SESSION_TTL, Session, SessionBootCommand, SessionLifecycleState, SessionState};
+    use crate::config::{
+        BoardConfig, BootConfig, CustomPowerManagement, PowerManagementConfig, PxeProfile,
+    };
+
+    fn sample_board() -> BoardConfig {
+        BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
+            id: "demo".into(),
+            board_type: "demo".into(),
+            tags: vec![],
+            serial: None,
+            power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
+                power_on_cmd: "echo on".into(),
+                power_off_cmd: "echo off".into(),
+            }),
+            boot: BootConfig::Pxe(PxeProfile::default()),
+            network_identity: None,
+            notes: None,
+            disabled: false,
+        }
+    }
+
+    #[test]
+    fn session_new_uses_fixed_ttl() {
+        let session = Session::new("demo".into(), Some("client".into()));
+        assert_eq!(session.expires_at - session.created_at, SESSION_TTL);
+        assert!(SESSION_TTL >= chrono::Duration::seconds(10));
+        assert_eq!(session.last_heartbeat_at, session.created_at);
+        assert_eq!(session.state, SessionLifecycleState::Active);
+    }
+
+    #[tokio::test]
+    async fn session_state_heartbeat_updates_expiry() {
+        let state = SessionState::new(sample_board(), Some("client".into()));
+        let first = state.snapshot().await;
+        thread::sleep(std::time::Duration::from_millis(10));
+        let updated = state.heartbeat().await;
+        assert!(updated.last_heartbeat_at > first.last_heartbeat_at);
+        assert!(updated.expires_at > first.expires_at);
+    }
+
+    #[test]
+    fn session_state_release_is_idempotent() {
+        let state = SessionState::new(sample_board(), None);
+        assert!(state.begin_release());
+        assert!(!state.begin_release());
+        assert!(state.is_releasing());
+    }
+
+    #[tokio::test]
+    async fn publishing_a_new_boot_atomically_discards_the_old_generation_status() {
+        let state = SessionState::new(sample_board(), None);
+        let command = |boot_id: &str| SessionBootCommand {
+            boot_id: boot_id.into(),
+            kernel_path: "/kernel.elf".into(),
+            kernel_size: 4096,
+            kernel_sha256: "00".repeat(32),
+            initramfs: None,
+            cmdline: None,
+        };
+        state.publish_boot_command(command("boot-1")).await;
+        state
+            .update_loader_status("epoch-1".into(), "boot-1", LoaderStatusPhase::Verified)
+            .await
+            .unwrap();
+
+        state.publish_boot_command(command("boot-2")).await;
+        let status = state.loader_status().await.unwrap();
+        assert_eq!(status.boot_id, "boot-2");
+        assert_eq!(status.boot_epoch, None);
+        assert_eq!(status.status, None);
+    }
+
+    #[tokio::test]
+    async fn failed_status_is_not_cleared_by_a_later_update_for_the_same_boot() {
+        let state = SessionState::new(sample_board(), None);
+        let command = SessionBootCommand {
+            boot_id: "boot-1".into(),
+            kernel_path: "/kernel.elf".into(),
+            kernel_size: 4096,
+            kernel_sha256: "00".repeat(32),
+            initramfs: None,
+            cmdline: None,
+        };
+        state.publish_boot_command(command).await;
+        state
+            .update_loader_status(
+                "epoch-1".into(),
+                "boot-1",
+                LoaderStatusPhase::Failed {
+                    code: "invalid_elf".into(),
+                    message: "bad entry".into(),
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .update_loader_status("epoch-1".into(), "boot-1", LoaderStatusPhase::Verified)
+            .await
+            .unwrap();
+        assert!(matches!(
+            state.loader_status().await.unwrap().status,
+            Some(LoaderStatusPhase::Failed { code, message })
+                if code == "invalid_elf" && message == "bad entry"
+        ));
+    }
+}

@@ -806,6 +806,8 @@ mod tests {
 
     fn sample_board(board_id: &str) -> BoardConfig {
         BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: board_id.into(),
             board_type: "demo".into(),
             tags: vec![],
@@ -827,6 +829,7 @@ mod tests {
         let mut board = sample_board("relay-board");
         board.power_management =
             PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::UsbPath,
                     value: "/dev/ttyUSB0".into(),
@@ -1191,6 +1194,8 @@ mod tests {
         });
 
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "board-1".into(),
             board_type: "demo".into(),
             tags: vec![],
@@ -1268,6 +1273,8 @@ mod tests {
         });
 
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "board-1".into(),
             board_type: "demo".into(),
             tags: vec![],
@@ -1334,6 +1341,8 @@ mod tests {
         let state = test_state(&root).await;
 
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "board-1".into(),
             board_type: "demo".into(),
             tags: vec![],
@@ -1389,12 +1398,15 @@ mod tests {
         let (relay_port, _relay_handle, server, mut requests, stop_tx) = spawn_relay_test_server();
 
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "board-1".into(),
             board_type: "demo".into(),
             tags: vec![],
             serial: None,
             power_management: PowerManagementConfig::ZhongshengRelay(
                 ZhongshengRelayPowerManagement {
+                    control: Default::default(),
                     key: SerialPortKey {
                         kind: SerialPortKeyKind::UsbPath,
                         value: relay_port,

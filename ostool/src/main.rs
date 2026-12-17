@@ -1,5 +1,7 @@
 //! Main ostool CLI argument parsing and command dispatch.
 
+mod cli_signals;
+
 use std::{io::Read as _, path::PathBuf, process::ExitCode};
 
 use anyhow::{Context as _, Result};
@@ -389,6 +391,9 @@ struct BoardConnectArgs {
     /// Board type to allocate and connect
     #[arg(short = 'b', long)]
     board_type: String,
+    /// Minimum interval in milliseconds between keyboard bytes (0 disables pacing).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=1000))]
+    input_delay_ms: u64,
     /// Specific board ID to allocate and connect
     #[arg(long)]
     board_id: Option<String>,
@@ -429,12 +434,103 @@ pub struct UbootArgs {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match try_main().await {
+    // The CLI dispatcher owns several large async state machines. Keep it
+    // off the main thread's limited stack, especially on Windows debug builds.
+    match Box::pin(try_main()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             report_error(&err);
             ExitCode::FAILURE
         }
+    }
+}
+
+async fn connect_board(args: BoardConnectArgs) -> Result<()> {
+    let mut signals = cli_signals::Signals::new()?;
+    board::terminal::require_interactive_terminal()?;
+    let global_config = board::load_board_global_config_with_notice()?;
+    let endpoint =
+        global_config.resolve_endpoint(args.server.server.as_deref(), args.server.port)?;
+    let (client, session) = signals
+        .run(async {
+            match args.board_id.as_deref() {
+                Some(board_id) => {
+                    board::acquire_board_session_endpoint_with_board_id(
+                        endpoint,
+                        &args.board_type,
+                        board_id,
+                    )
+                    .await
+                }
+                None => board::acquire_board_session_endpoint(endpoint, &args.board_type).await,
+            }
+        })
+        .await?;
+    let result = signals
+        .run(board::connect_board_session(
+            &client,
+            &session,
+            &args.board_type,
+            std::time::Duration::from_millis(args.input_delay_ms),
+        ))
+        .await;
+    finish_board_session(&mut signals, session, result).await
+}
+
+async fn run_board(manifest: Option<PathBuf>, args: BoardRunArgs) -> Result<()> {
+    let mut invocation = init_invocation(manifest)?;
+    let mut loaded_build_config = load_build_config(&invocation, args.config.as_deref()).await?;
+    apply_cargo_selector(
+        &mut invocation,
+        &mut loaded_build_config.config,
+        loaded_build_config.path.as_path(),
+        &args.cargo_selector,
+    )?;
+    let board_config = load_board_config(&mut invocation, args.board_config.as_deref()).await?;
+    build::prepare_with_config(
+        &mut invocation,
+        &loaded_build_config.config,
+        Some(loaded_build_config.path.as_path()),
+        false,
+    )
+    .await?;
+    let request = board::BoardRunRequest::new(
+        board_config,
+        board::RunBoardOptions {
+            board_type: args.board_type,
+            server: args.server.server,
+            port: args.server.port,
+        },
+    )
+    .with_allocation(args.board, args.wait_timeout)
+    .with_configured_session_files(&invocation, args.board_config.as_deref())?;
+    let mut signals = cli_signals::Signals::new()?;
+    let run = signals
+        .run(board::acquire_board_run(&invocation, request))
+        .await?;
+    let result = signals.run(Box::pin(run.execute(&mut invocation))).await;
+    finish_board_session(&mut signals, run.into_session(), result).await
+}
+
+async fn finish_board_session(
+    signals: &mut cli_signals::Signals,
+    session: board::session::BoardSession,
+    result: Result<()>,
+) -> Result<()> {
+    // Keep handling signals during cleanup; a second signal can stop
+    // a stalled release. Bound cleanup even if the server is unreachable.
+    let cleanup = signals
+        .run(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), session.release())
+                .await
+                .context("board session cleanup timed out")?
+        })
+        .await;
+    match (result, cleanup) {
+        (Err(run), Err(cleanup)) => {
+            Err(run.context(format!("session cleanup also failed: {cleanup:#}")))
+        }
+        (result, cleanup) => result.and(cleanup),
     }
 }
 
@@ -578,59 +674,8 @@ async fn try_main() -> Result<()> {
                     global_config.resolve_endpoint(server.server.as_deref(), server.port)?;
                 board::list_boards_endpoint(endpoint).await?;
             }
-            BoardSubCommands::Connect(args) => {
-                let global_config = board::load_board_global_config_with_notice()?;
-                let endpoint = global_config
-                    .resolve_endpoint(args.server.server.as_deref(), args.server.port)?;
-                match args.board_id.as_deref() {
-                    Some(board_id) => {
-                        board::connect_board_endpoint_with_board_id(
-                            endpoint,
-                            &args.board_type,
-                            board_id,
-                        )
-                        .await?
-                    }
-                    None => board::connect_board_endpoint(endpoint, &args.board_type).await?,
-                }
-            }
-            BoardSubCommands::Run(args) => {
-                let mut invocation = init_invocation(manifest.clone())?;
-                let mut loaded_build_config =
-                    load_build_config(&invocation, args.config.as_deref()).await?;
-                apply_cargo_selector(
-                    &mut invocation,
-                    &mut loaded_build_config.config,
-                    loaded_build_config.path.as_path(),
-                    &args.cargo_selector,
-                )?;
-                let board_config =
-                    load_board_config(&mut invocation, args.board_config.as_deref()).await?;
-                build::prepare_with_config(
-                    &mut invocation,
-                    &loaded_build_config.config,
-                    Some(loaded_build_config.path.as_path()),
-                    false,
-                )
-                .await?;
-                let root = args
-                    .board_config
-                    .as_deref()
-                    .and_then(std::path::Path::parent)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(invocation.workspace_dir());
-                let request = board::BoardRunRequest::new(
-                    board_config.clone(),
-                    board::RunBoardOptions {
-                        board_type: args.board_type,
-                        server: args.server.server,
-                        port: args.server.port,
-                    },
-                )
-                .with_allocation(args.board, args.wait_timeout)
-                .with_session_files(root, &board_config.session_files)?;
-                board::run_prepared_board_with_request(&mut invocation, request).await?;
-            }
+            BoardSubCommands::Connect(args) => Box::pin(connect_board(args)).await?,
+            BoardSubCommands::Run(args) => Box::pin(run_board(manifest, args)).await?,
             BoardSubCommands::Config => {
                 board::config()?;
             }
@@ -837,12 +882,13 @@ async fn try_main() -> Result<()> {
                         .await?;
                         let qemu_config =
                             load_qemu_config(&mut invocation, qemu.qemu_config.as_deref()).await?;
-                        ostool::run::qemu::run_qemu(
-                            &mut invocation,
-                            &qemu_config,
-                            RunQemuOptions { dtb_dump },
-                        )
-                        .await?;
+                        cli_signals::Signals::new()?
+                            .run(ostool::run::qemu::run_qemu(
+                                &mut invocation,
+                                &qemu_config,
+                                RunQemuOptions { dtb_dump },
+                            ))
+                            .await?;
                     }
                 }
             }
@@ -897,7 +943,12 @@ async fn try_main() -> Result<()> {
                         let uboot_config =
                             load_uboot_config(&mut invocation, uboot.uboot_config.as_deref())
                                 .await?;
-                        ostool::run::uboot::run_uboot(&mut invocation, &uboot_config).await?;
+                        cli_signals::Signals::new()?
+                            .run(ostool::run::uboot::run_uboot(
+                                &mut invocation,
+                                &uboot_config,
+                            ))
+                            .await?;
                     }
                 }
             }
@@ -1267,6 +1318,7 @@ mod tests {
             }) => {
                 assert_eq!(args.board_type, "rk3568");
                 assert!(args.board_id.is_none());
+                assert_eq!(args.input_delay_ms, 0);
                 assert!(args.server.server.is_none());
                 assert!(args.server.port.is_none());
             }
@@ -1284,6 +1336,8 @@ mod tests {
             "rk3568",
             "--board-id",
             "rk3568-2",
+            "--input-delay-ms",
+            "5",
             "--server",
             "http://10.0.0.2",
             "--port",
@@ -1297,10 +1351,29 @@ mod tests {
             }) => {
                 assert_eq!(args.board_type, "rk3568");
                 assert_eq!(args.board_id.as_deref(), Some("rk3568-2"));
+                assert_eq!(args.input_delay_ms, 5);
                 assert_eq!(args.server.server.as_deref(), Some("http://10.0.0.2"));
                 assert_eq!(args.server.port, Some(9000));
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_board_connect_rejects_invalid_input_delay() {
+        for delay in ["-1", "1001", "invalid"] {
+            assert!(
+                Cli::try_parse_from([
+                    "ostool",
+                    "board",
+                    "connect",
+                    "-b",
+                    "fixture",
+                    "--input-delay-ms",
+                    delay
+                ])
+                .is_err()
+            );
         }
     }
 

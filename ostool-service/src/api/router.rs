@@ -936,6 +936,8 @@ fn allocate_board_id(boards: &BTreeMap<String, BoardConfig>, board_type: &str) -
 impl AdminBoardUpsertRequest {
     fn into_board_config(self, board_id: String) -> BoardConfig {
         BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: board_id,
             board_type: self.board_type,
             tags: self.tags,
@@ -3068,6 +3070,8 @@ mod tests {
 
     fn sample_board(board_id: &str) -> BoardConfig {
         BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: board_id.into(),
             board_type: "rk3568".into(),
             tags: vec!["lab".into(), "usb".into()],
@@ -3230,6 +3234,8 @@ mod tests {
     #[test]
     fn board_config_new_uboot_profile_supports_use_tftp() {
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "demo".into(),
             board_type: "demo".into(),
             tags: vec![],
@@ -3669,7 +3675,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["message"], "executed `printf power-on >/dev/null`");
+        assert_eq!(value["message"], "power-on completed");
     }
 
     #[tokio::test]
@@ -3765,6 +3771,7 @@ mod tests {
         let mut board = sample_board("relay-board");
         board.power_management =
             PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::UsbPath,
                     value: relay_port.clone(),
@@ -3840,6 +3847,7 @@ mod tests {
         board.serial = None;
         board.power_management =
             PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
+                control: Default::default(),
                 key: SerialPortKey {
                     kind: SerialPortKeyKind::UsbPath,
                     value: relay_port,

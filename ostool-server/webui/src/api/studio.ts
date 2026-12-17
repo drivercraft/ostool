@@ -1,7 +1,9 @@
+export const isStudio = !!document.querySelector('meta[name="ostool-studio"]');
+
 // The tab credential comes from a one-use, same-origin form exchange.
 export function studioHeaders(headers = new Headers()) {
   const token = sessionStorage.getItem("ostool.studio");
-  if (token) headers.set("authorization", "Bearer " + token);
+  if (isStudio && token) headers.set("authorization", "Bearer " + token);
   return headers;
 }
 

@@ -226,6 +226,8 @@ mod tests {
 
     fn valid_board(id: &str) -> BoardConfig {
         BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: id.into(),
             board_type: "test".into(),
             tags: vec![],
@@ -376,6 +378,8 @@ mac_address = "02:00:00:00:00:42"
         let dir = tempdir().unwrap();
         let store = FileBoardStore::new(dir.path().to_path_buf());
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "rk3568-01".into(),
             board_type: "rk3568".into(),
             tags: vec!["usb".into()],

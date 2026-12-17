@@ -17,8 +17,10 @@
 
 See [docs/axloader-network-control.md](docs/axloader-network-control.md) for axloader network control (the v7-only protocol, serial auto-binding, and reverse OTA), persistent MAC binding, web administration, built-in QEMU virtual boards, and local validation with a real FAT disk image. The complete API contract is documented in [docs/api.md](docs/api.md).
 
-The management console at `/admin/` uses React + shadcn/ui. In the new-board form, choose a power module and power it on before selecting a discovered MAC or entering one manually; saving completes the binding. All management pages receive SSE updates and preserve displayed data and drafts across reconnects. See [Admin UI and event protocol](docs/admin-ui.md).
+The local edition only serves the console at `/admin/`, with `/` redirecting to `/admin/overview`; the public edition serves its website at `/` and console at `/qcl/`. The management UI uses React + shadcn/ui. In the new-board form, choose a power module and power it on before selecting a discovered MAC or entering one manually; saving completes the binding. All management pages receive SSE updates and preserve displayed data and drafts across reconnects. See [Admin UI and event protocol](docs/admin-ui.md).
 At startup, incompatible board TOML files move into `quarantine/` under the board directory with their original contents and diagnostic metadata; valid boards continue to load.
+
+Zhongsheng relays support default power switching and optional power button mode (50–1000 ms presses, 200 ms by default). Button mode has no physical power feedback; actual power is unknown. The 200 ms setting was validated only on the current SE3588 Linux setup. See [server documentation](ostool-server/README.md#relay-switch-and-power-button-modes) for configuration, operational limits, and rollback precautions.
 
 **ostool** is a Rust toolset designed specifically for operating system development, aiming to provide OS developers with convenient build, configuration, and startup environments. It's particularly suitable for embedded system development, supporting system testing and debugging through Qemu virtual machines and U-Boot bootloader.
 
@@ -71,6 +73,8 @@ cargo install --locked --path ostool
 ```
 
 ### Local and Lab services
+
+`local://service/` keeps its own inventory. Both the local and public editions of `ostool-server` use PostgreSQL and accept HTTP(S) connections. The public edition checks account permissions and rental windows before assigning a board. See [Lab deployment](ostool-server/README.md).
 
 The first use of local hardware or QEMU starts a per-user service. Build-only commands need no service. The default installation skips the Web UI and requires neither Node, pnpm nor systemd. Existing HTTP(S) endpoints still select the configured lab. Connection failures are reported. To switch to Local, set `server = "local://service/"` in the global configuration below, remove the port override and disable remote OAuth. Local connections always use a private user credential. An explicit `--server local://service/` ignores inherited remote port and OAuth settings without changing saved configuration. Omit `--port` when using Local.
 
@@ -177,6 +181,12 @@ ostool board run --package paging-test --bin basic
 > Exit shortcut: In the serial terminal (e.g., `ostool run uboot`), press `Ctrl+A` then `x` to quit; the tool captures this sequence and exits gracefully instead of sending it to the target device.
 
 Unix interactive terminals forward input and output as raw bytes and do not enable mouse capture themselves. Guest applications control mouse modes; cursor reports and bracketed paste sequences are forwarded intact. Ordinary shells retain the host terminal’s mouse selection and paste behavior. When the serial exit prefix is enabled, press `Ctrl+A` twice to send one literal `Ctrl+A`.
+
+`ostool board connect` requires both stdin and stdout to be TTYs; pipes or redirection fail before a board is allocated. Use `ostool board run` for automation.
+
+If serial paste loses characters, try `ostool board connect -b <BOARD_TYPE> --input-delay-ms 5` to leave at least 5 milliseconds between keyboard bytes. The range is 0–1000, with a default of 0 (no pacing). The 64 KiB limit includes queued keyboard input and pending WebSocket writes even with pacing disabled. Exceeding it reports an error and disconnects. Serial output and programmatic commands are unaffected. Pending keyboard input is discarded on exit. This option reduces input bursts; it does not verify echoes or retransmit lost bytes.
+
+Unix interactive terminals restore their previous terminal attributes on normal exit, errors, task cancellation, or panic unwinding. The CLI handles SIGTERM, SIGHUP, and SIGINT and restores the terminal when cancelling a command. Once a session is acquired, `board connect` and `board run` abort the heartbeat and request release on interruption. Cleanup lasts up to 5 seconds. Another signal ends it early. The terminal library installs no signal handlers; library callers own cancellation and cleanup. Keyboard `Ctrl+C` in raw mode is still forwarded to the board; use `Ctrl+A` then `x` to disconnect.
 
 Serial sessions isolate serial and WebSocket I/O with bounded channels. Each binary or decoded `tx` command is limited to 256 KiB; queue overflow fails the session instead of silently dropping bytes. See [server serial transport](ostool-server/README.md#serial-transport).
 
@@ -449,8 +459,11 @@ A remote `server` should be a complete URL including `http://` or `https://`; th
 
 `ostool board connect -b <BOARD_TYPE>` allocates any available board of that type; pass `--board-id <BOARD_ID>` as well when you need to connect a specific board.
 
+For server-managed U-Boot, the CLI shows transfer progress first. Keyboard input and the terminal timeout start when the server signals that the console is ready.
+
 A `.board.toml` file can declare shared files relative to its own directory with
-`session_files`. The caller supplies that directory through
+`session_files`. `ostool board run` collects these files after the build and before
+requesting a board, so the build can generate them. Library callers supply that directory through
 `BoardRunRequest::with_session_files`; after the board session is created,
 ostool uploads each file under its unchanged relative path. In every
 `shell_check_steps` entry, `shell_cmd` can expand `${boardServerIp}`,
@@ -635,6 +648,51 @@ ostool --workdir /path/to/kernel run qemu
 ## 🔧 Advanced Configuration
 
 ### U-Boot Network Boot Setup
+
+In DHCP mode, `dhcp <TFTP server IPv4 address>:<FIT filename>` obtains a lease
+and downloads the image. The service specifies the resolved TFTP address so a
+different boot server in the DHCP reply cannot override it.
+Lease acquisition has a 20-second deadline. Static IP mode uses the configured
+addresses and runs `tftp <FIT filename>` directly. If the network is unavailable,
+ostool checks `net list`. An empty list triggers `bootdev hunt ethernet` and one
+retry after successful discovery. Both attempts share a download timeout of
+300 seconds by default. The UART service accepts a positive `timeout` in seconds
+to override it. For managed boots the server limits transfer time and the
+project timeout starts at terminal handoff.
+
+Each run uses its own FIT file. Serial fallback keeps the same image even if
+another build replaces `image.fit`. The success log shows the retained
+`image.fit` path. Replacing an existing file preserves its Unix permission bits.
+Before each network or serial attempt, ostool sets `autostart=no` and
+`filesize=0` in the current U-Boot session without running `saveenv`. After download, the
+UART service reads `filesize` as hexadecimal. It runs `bootm`
+only when the byte count is positive and matches the current FIT file size.
+Missing or mismatched sizes stop the boot. The U-Boot warning
+`gatewayip needed but not set` alone indicates neither progress nor failure.
+YMODEM allows five seconds each
+for the handshake, individual block acknowledgements and prompt recovery.
+A timeout stops the boot. In CRC mode, a NAK triggers retransmission of the
+current block. The end handshake accepts both the standard single ACK and
+the SE3588 double ACK.
+
+With the U-Boot UART service, a failed PHY initialization, exhausted DHCP
+or ARP retries or a discovery timeout allow serial fallback once the shell prompt is
+confirmed. A later link coming up clears earlier link failures on multi-port
+boards. Server-managed boots use the board's configured transfer method.
+
+`TFTP from server` and `Loading:` only announce a download. A download timeout
+before visible progress allows serial fallback. An interruption after a progress
+mark (`#`) or `Bytes transferred`, missing required network settings or missing
+files stop the boot. The UART service also stops if `fail_regex` matches during
+discovery, download or the final `loady` reply. Managed boots expose only
+transfer progress to the client. Project failure rules apply after handoff.
+Errors and progress received during prompt recovery
+also affect the fallback decision.
+
+The CLI and the UART service must both support FIT size verification. Restart
+older services after active sessions have ended. With external TFTP, the CLI
+sends the image over the UART service connection only on serial fallback.
+The built-in TFTP server reuses its staged image for fallback.
 
 ```bash
 # TFTP requires root privileges to bind port 69

@@ -69,7 +69,12 @@ chrono = { version = "0.4.44", features = ["serde"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 trybuild = "1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# PTY and signal fixtures verify terminal restoration in isolated subprocesses.
+rustix = { version = "1", features = ["pty", "termios", "process"] }

@@ -164,6 +164,7 @@ mod tests {
             std::os::unix::fs::symlink(&device, &link).unwrap();
             power_resources(&PowerManagementConfig::ZhongshengRelay(
                 ZhongshengRelayPowerManagement {
+                    control: Default::default(),
                     key: SerialPortKey {
                         kind,
                         value: link.display().to_string(),

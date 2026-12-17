@@ -1,0 +1,709 @@
+import { BoardName } from "@/apps/web/components/board-name";
+import { MessageToast } from "@/components/message-toast";
+import { SecuritySettings } from "@/components/security-settings";
+import { useEffect, useState, type FormEvent } from "react";
+import { requestStatusLabels } from "@/types/api";
+import { NotFound } from "@/components/not-found";
+import {
+  Link,
+  NavLink,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+} from "react-router-dom";
+import {
+  CalendarClock,
+  ClipboardList,
+  KeyRound,
+  ArrowRight,
+  LayoutDashboard,
+  ShieldCheck,
+  UserRound,
+  Undo2,
+} from "lucide-react";
+import { api, clearBrowserSession, type AuthUser } from "@/api/client";
+import {
+  useAccountConnection,
+  useAccountErrors,
+  useAccountResource,
+  account,
+} from "@/api/events";
+import { useSiteSession } from "@/apps/web/session";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  AccountPasswordField,
+  TextField,
+  SelectField,
+  Notice,
+  DataTable,
+  Row,
+  Cell,
+  ConfirmAction,
+  useAction,
+  Section,
+  ListDataLoadingContext,
+} from "@/components/forms";
+import { useServerList } from "@/components/server-list";
+import { ListLayoutProvider, ListLayoutToggle } from "@/components/list-layout";
+
+const rentalLabels: Record<string, string> = {
+  active: "使用期内",
+  scheduled: "未开始",
+  expired: "已结束",
+  cancelled: "已取消",
+};
+const date = (value: string) =>
+  new Date(value).toLocaleString("zh-CN", { hour12: false });
+const navigation = [
+  {
+    title: "工作空间",
+    items: [
+      ["/account", "工作台总览", LayoutDashboard],
+      ["/account/rentals", "我的租赁", CalendarClock],
+      ["/account/requests", "租赁申请", ClipboardList],
+    ],
+  },
+  {
+    title: "账号设置",
+    items: [
+      ["/account/profile", "基本信息", UserRound],
+      ["/account/security", "账号安全", ShieldCheck],
+      ["/account/password", "修改密码", KeyRound],
+      ["/account/tokens", "访问令牌", KeyRound],
+    ],
+  },
+] as const;
+
+export default function MemberWorkspace() {
+  const { user, checking, error } = useSiteSession();
+  const connection = useAccountConnection(),
+    errors = useAccountErrors();
+  const location = useLocation();
+  if (checking)
+    return (
+      <main className="member-workspace" aria-busy="true">
+        <MemberSidebar />
+        <div className="member-main">
+          <Skeleton className="h-20 w-full" />
+          <div className="startup-metrics">
+            {[0, 1, 2].map((key) => (
+              <Skeleton key={key} className="h-28 w-full" />
+            ))}
+          </div>
+          <Skeleton className="h-72 w-full" />
+        </div>
+      </main>
+    );
+  if (!user)
+    return error ? (
+      <main className="member-loading">
+        <MessageToast message={error} />
+        <Link to="/login">重新登录</Link>
+      </main>
+    ) : (
+      <Navigate
+        replace
+        to={`/login?redirect=${encodeURIComponent(location.pathname + location.search)}`}
+      />
+    );
+  return (
+    <main className="member-workspace">
+      <MemberSidebar user={user} />
+      <div className="member-main">
+        {connection === "reconnecting" && (
+          <MessageToast
+            kind="warning"
+            message="连接暂时中断，输入已保留，恢复后自动同步。"
+          />
+        )}
+        {Object.entries(errors).map(([key, message]) => (
+          <MessageToast key={key} message={message} />
+        ))}
+        <Routes>
+          <Route index element={<Overview user={user} />} />
+          <Route path="profile" element={<Profile user={user} />} />
+          <Route path="security" element={<Security />} />
+          <Route path="password" element={<Password />} />
+          <Route path="rentals" element={<MyRentals />} />
+          <Route path="requests" element={<MyRequests />} />
+          <Route path="tokens" element={<Tokens />} />
+          <Route
+            path="*"
+            element={<NotFound homeTo="/account" homeLabel="返回个人工作台" />}
+          />
+        </Routes>
+      </div>
+    </main>
+  );
+}
+function MemberSidebar({ user }: { user?: AuthUser }) {
+  return (
+    <aside className="member-sidebar">
+      <div className="member-identity">
+        {user ? (
+          <span className="site-avatar">
+            {(user.display_name || user.username).slice(0, 1).toUpperCase()}
+          </span>
+        ) : (
+          <Skeleton className="size-9" />
+        )}
+        <div>
+          <strong>
+            {user?.display_name || user?.username || "个人工作台"}
+          </strong>
+          <small>{user ? user.email : "正在验证登录状态…"}</small>
+        </div>
+      </div>
+      <nav aria-label="个人中心导航">
+        {navigation.map((group) => (
+          <div className="member-nav-group" key={group.title}>
+            <span>{group.title}</span>
+            {group.items.map(([path, label, Icon]) => (
+              <NavLink key={path} to={path} end={path === "/account"}>
+                <Icon size={18} />
+                {label}
+              </NavLink>
+            ))}
+          </div>
+        ))}
+      </nav>
+    </aside>
+  );
+}
+function Heading({
+  title,
+  text,
+  action,
+}: {
+  title: string;
+  text: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="member-heading">
+      <div>
+        <h1>{title}</h1>
+        <p>{text}</p>
+      </div>
+      {action}
+    </div>
+  );
+}
+function RentalActions() {
+  return (
+    <Button asChild>
+      <Link to="/rental-request">申请租赁</Link>
+    </Button>
+  );
+}
+function Overview({ user }: { user: AuthUser }) {
+  const summary = useAccountResource("account_summary");
+  const instant = user.is_admin || user.permissions?.includes("board.instant");
+  return (
+    <>
+      <Heading
+        title={`你好，${user.display_name || user.username || "开发者"}`}
+        text="查看设备使用安排，继续你的开发工作。"
+        action={<RentalActions />}
+      />
+      <div className="member-metrics">
+        {[
+          ["使用中的租赁", summary?.active ?? "—", "/account/rentals"],
+          ["即将开始", summary?.scheduled ?? "—", "/account/rentals"],
+          ["待审核申请", summary?.pending ?? "—", "/account/requests"],
+        ].map(([label, count, path]) => (
+          <Link key={label} to={String(path)}>
+            <span>{label}</span>
+            <strong>{count}</strong>
+            <small>查看详情 →</small>
+          </Link>
+        ))}
+      </div>
+      <div className="member-overview-grid">
+        <section className="member-card member-access-card">
+          <div className="member-card-heading">
+            <h2>连接开发板</h2>
+            <Badge variant={instant ? "success" : "info"}>
+              {instant ? "符合条件自动审批" : "需管理员审批"}
+            </Badge>
+          </div>
+          <p>
+            {instant
+              ? "先选择开发板的可用时段并提交申请，符合设备范围、时长和并发限制时自动通过。"
+              : "租赁审核通过后，在分配的使用时段内登录 ostool 并连接开发板。"}
+          </p>
+          {instant && (
+            <dl className="member-access-limits">
+              <div>
+                <dt>单次最长</dt>
+                <dd>
+                  {user.allocation_policy?.max_duration_minutes ?? 480} 分钟
+                </dd>
+              </div>
+              <div>
+                <dt>同板型预约并发</dt>
+                <dd>
+                  {user.allocation_policy?.max_concurrent_sessions ?? 2} 台
+                </dd>
+              </div>
+            </dl>
+          )}
+          <code className="member-command">ostool login</code>
+          <div className="member-access-actions">
+            <Button asChild variant="outline">
+              <Link to="/docs?page=cli">
+                CLI 使用说明 <ArrowRight />
+              </Link>
+            </Button>
+            <Link className="member-text-link" to="/account/tokens">
+              管理访问令牌
+            </Link>
+          </div>
+        </section>
+        <section className="member-card member-account-summary">
+          <h2>当前账号</h2>
+          <dl className="member-facts">
+            <div>
+              <dt>登录账号</dt>
+              <dd>{user.username || user.email}</dd>
+            </div>
+            <div>
+              <dt>账号类型</dt>
+              <dd>{user.is_admin ? "管理员" : "成员"}</dd>
+            </div>
+            <div>
+              <dt>管理后台</dt>
+              <dd>
+                {(user.can_access_admin ?? user.is_admin) ? "已授权" : "未授权"}
+              </dd>
+            </div>
+          </dl>
+          <div className="member-access-actions">
+            <Button asChild variant="outline">
+              <Link to="/account/profile">编辑资料</Link>
+            </Button>
+            <Link className="member-text-link" to="/account/security">
+              管理账号安全 <ArrowRight size={16} />
+            </Link>
+          </div>
+        </section>
+      </div>
+    </>
+  );
+}
+
+function Profile({ user }: { user: AuthUser }) {
+  const [email, setEmail] = useState(user.email),
+    [name, setName] = useState(user.display_name ?? ""),
+    [password, setPassword] = useState("");
+  const task = useAction();
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (
+      await task.run(
+        () =>
+          api.updateProfile({
+            email,
+            display_name: name,
+            current_password: password || undefined,
+          }),
+        "个人资料已保存",
+      )
+    )
+      setPassword("");
+  }
+  return (
+    <>
+      <Heading title="基本信息" text="管理对外显示的名称和登录邮箱。" />
+      <form className="member-card member-form" onSubmit={save}>
+        <Section title="个人资料" columns={2}>
+          <TextField label="用户名" value={user.username} readOnly hint="" />
+          <TextField
+            label="显示名称"
+            value={name}
+            onValue={setName}
+            maxLength={120}
+          />
+          <TextField
+            label="邮箱"
+            type="email"
+            required
+            value={email}
+            onValue={setEmail}
+            autoComplete="email"
+          />
+          {email !== user.email && (
+            <AccountPasswordField
+              label="当前密码（修改邮箱时必填）"
+              required
+              maxLength={1024}
+              value={password}
+              onValue={setPassword}
+              autoComplete="current-password"
+            />
+          )}
+        </Section>
+        <div className="member-form-actions">
+          <Button disabled={task.pending}>保存资料</Button>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              setEmail(user.email);
+              setName(user.display_name ?? "");
+              setPassword("");
+            }}
+          >
+            取消修改
+          </Button>
+        </div>
+      </form>
+    </>
+  );
+}
+function Security() {
+  return (
+    <>
+      <Heading title="账号安全" text="管理身份验证、邮箱验证和已登录的设备。" />
+      <SecuritySettings />
+    </>
+  );
+}
+function Password() {
+  const [current, setCurrent] = useState(""),
+    [password, setPassword] = useState(""),
+    [confirmation, setConfirmation] = useState("");
+  const task = useAction();
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    await task.run(async () => {
+      if (password !== confirmation) throw new Error("两次输入的密码不一致");
+      await api.changePassword(current, password);
+      clearBrowserSession();
+      window.location.assign("/login?password_changed=1");
+    }, false);
+  }
+  return (
+    <>
+      <Heading
+        title="修改密码"
+        text="设置独立且不重复使用的密码，保护账号与设备访问。"
+      />
+      <form className="member-card member-form" onSubmit={save}>
+        <Section title="登录密码" columns={2}>
+          <AccountPasswordField
+            label="当前密码"
+            required
+            maxLength={1024}
+            value={current}
+            onValue={setCurrent}
+            autoComplete="current-password"
+            placeholder="输入当前登录密码"
+          />
+          <AccountPasswordField
+            label="新密码"
+            required
+            minLength={8}
+            maxLength={1024}
+            value={password}
+            onValue={setPassword}
+            autoComplete="new-password"
+            placeholder="至少 8 个字符，不能包含空白字符"
+          />
+          <AccountPasswordField
+            label="确认新密码"
+            required
+            minLength={8}
+            maxLength={1024}
+            value={confirmation}
+            onValue={setConfirmation}
+            autoComplete="new-password"
+            placeholder="再次输入新密码"
+          />
+        </Section>
+        <p className="muted">
+          密码至少 8 个字符。修改后所有登录与个人访问令牌失效，需要重新登录。
+        </p>
+        <div className="member-form-actions">
+          <Button disabled={task.pending}>更新密码</Button>
+        </div>
+      </form>
+    </>
+  );
+}
+function MyRentals() {
+  return (
+    <>
+      <Heading
+        title="我的租赁"
+        text="查看分配给你的开发板及使用时段。"
+        action={<RentalActions />}
+      />
+      <RentalHistory />
+    </>
+  );
+}
+function MyRequests() {
+  return (
+    <>
+      <Heading
+        title="租赁申请"
+        text="查看你的设备租赁申请及审核结果。"
+        action={<RentalActions />}
+      />
+      <ApplicationHistory />
+    </>
+  );
+}
+function RentalHistory() {
+  const [search, setSearch] = useState(""),
+    [status, setStatus] = useState("");
+  const page = useServerList("rentals", { q: search, status }, "account");
+  return (
+    <>
+      <MemberList storageKey="my-rentals">
+        <div className="member-list-tools">
+          <TextField
+            label="搜索我的租赁"
+            placeholder="开发板或备注"
+            value={search}
+            onValue={setSearch}
+          />
+          <SelectField
+            label="租赁状态"
+            value={status}
+            onValue={setStatus}
+            options={[
+              { value: "", label: "全部状态" },
+              ...Object.entries(rentalLabels).map(([value, label]) => ({
+                value,
+                label,
+              })),
+            ]}
+          />
+          <ListLayoutToggle />
+        </div>
+        {page.error && <MessageToast message={page.error} />}
+        <ListDataLoadingContext.Provider value={page.loading}>
+          <DataTable
+            rowOffset={page.rowOffset}
+            headers={["开发板", "使用时间", "状态", "备注", "操作"]}
+            empty={!page.rows.length}
+          >
+            {page.rows.map((r) => (
+              <Row key={r.id}>
+                <Cell>
+                  <strong>
+                    <BoardName id={r.board_id} />
+                  </strong>
+                </Cell>
+                <Cell>
+                  {date(r.starts_at)}
+                  <br />
+                  {date(r.ends_at)}
+                </Cell>
+                <Cell>
+                  <Badge
+                    variant={
+                      r.status === "active"
+                        ? "success"
+                        : r.status === "scheduled"
+                          ? "info"
+                          : "secondary"
+                    }
+                  >
+                    {rentalLabels[r.status]}
+                  </Badge>
+                </Cell>
+                <Cell>{r.notes || "—"}</Cell>
+                <Cell>
+                  {(r.status === "active" || r.status === "scheduled") && (
+                    <ConfirmAction
+                      label={r.status === "active" ? "提前结束" : "取消租赁"}
+                      description="将释放此预约时段及并发额度，并停止该租赁下的设备会话。"
+                      triggerVariant="ghost"
+                      action={() => api.releaseRental(r.id)}
+                    />
+                  )}
+                </Cell>
+              </Row>
+            ))}
+          </DataTable>
+        </ListDataLoadingContext.Provider>
+        <div className="member-list-footer">{page.footer}</div>
+      </MemberList>
+    </>
+  );
+}
+function ApplicationHistory() {
+  const [status, setStatus] = useState("");
+  const page = useServerList("rental_requests", { status }, "account");
+  return (
+    <>
+      <MemberList storageKey="my-requests">
+        <div className="member-list-tools">
+          <SelectField
+            label="申请状态"
+            value={status}
+            onValue={setStatus}
+            options={[
+              { value: "", label: "全部状态" },
+              ...Object.entries(requestStatusLabels).map(([value, label]) => ({
+                value,
+                label,
+              })),
+            ]}
+          />
+          <ListLayoutToggle />
+        </div>
+        {page.error && <MessageToast message={page.error} />}
+        <ListDataLoadingContext.Provider value={page.loading}>
+          <DataTable
+            rowOffset={page.rowOffset}
+            headers={["开发板 / 说明", "申请时段", "状态 / 审核意见", "操作"]}
+            empty={!page.rows.length}
+          >
+            {page.rows.map((r) => (
+              <Row key={r.id}>
+                <Cell>
+                  <strong>
+                    <BoardName id={r.board_id} />
+                  </strong>
+                  <small className="block">{r.notes || "—"}</small>
+                </Cell>
+                <Cell>
+                  {date(r.starts_at)}
+                  <br />
+                  {date(r.ends_at)}
+                </Cell>
+                <Cell>
+                  <Badge
+                    variant={
+                      r.status === "approved" || r.status === "auto_approved"
+                        ? "success"
+                        : r.status === "pending"
+                          ? "warning"
+                          : r.status === "rejected"
+                            ? "destructive"
+                            : "secondary"
+                    }
+                  >
+                    {requestStatusLabels[r.status]}
+                  </Badge>
+                  <small className="block">{r.decision_note || "—"}</small>
+                </Cell>
+                <Cell>
+                  {r.status === "pending" && (
+                    <ConfirmAction
+                      label="撤回申请"
+                      icon={Undo2}
+                      description="撤回后管理员将无法批准这条申请。"
+                      triggerVariant="ghost"
+                      action={() => api.withdrawRentalRequest(r.id)}
+                    />
+                  )}
+                </Cell>
+              </Row>
+            ))}
+          </DataTable>
+        </ListDataLoadingContext.Provider>
+        <div className="member-list-footer">{page.footer}</div>
+      </MemberList>
+    </>
+  );
+}
+function Tokens() {
+  const tokens = useAccountResource("personal_tokens");
+  const [name, setName] = useState("ostool CLI"),
+    [days, setDays] = useState("90"),
+    [secret, setSecret] = useState("");
+  const task = useAction();
+  async function create(e: FormEvent) {
+    e.preventDefault();
+    setSecret("");
+    await task.run(async () => {
+      const result = await api.createPersonalAccessToken(name, Number(days));
+      setSecret(result.token);
+    }, "个人访问令牌已创建");
+  }
+  return (
+    <>
+      <Heading
+        title="个人访问令牌"
+        text="为 ostool CLI 创建、查看和撤销访问凭据。"
+      />
+      <form className="member-card member-form" onSubmit={create}>
+        <TextField
+          label="令牌名称"
+          value={name}
+          required
+          maxLength={120}
+          onValue={setName}
+        />
+        <TextField
+          label="有效期（天）"
+          type="number"
+          required
+          min={1}
+          max={365}
+          value={days}
+          onValue={setDays}
+        />
+        <Button disabled={task.pending}>创建令牌</Button>
+        {secret && (
+          <div className="token-result" role="status">
+            <strong>令牌仅显示一次，请立即复制：</strong>
+            <code>{secret}</code>
+            <span>用于 ostool login --with-token</span>
+          </div>
+        )}
+      </form>
+      <MemberList storageKey="tokens">
+        <div className="member-list-tools">
+          <h2>已有令牌</h2>
+          <ListLayoutToggle />
+        </div>
+        {!tokens ? (
+          <Skeleton className="h-24 w-full" />
+        ) : (
+          <DataTable
+            headers={["名称", "创建时间", "过期时间", "操作"]}
+            empty={!tokens.length}
+          >
+            {tokens.map((t) => (
+              <Row key={t.id}>
+                <Cell>{t.name}</Cell>
+                <Cell>{date(t.created_at)}</Cell>
+                <Cell>{t.expires_at ? date(t.expires_at) : "不过期"}</Cell>
+                <Cell>
+                  <ConfirmAction
+                    label="撤销令牌"
+                    description="撤销后，使用该令牌的 CLI 将无法继续认证。"
+                    action={() => api.revokePersonalAccessToken(t.id)}
+                  />
+                </Cell>
+              </Row>
+            ))}
+          </DataTable>
+        )}
+      </MemberList>
+    </>
+  );
+}
+
+function MemberList({
+  children,
+  storageKey,
+}: {
+  children: React.ReactNode;
+  storageKey: string;
+}) {
+  return (
+    <ListLayoutProvider storageKey={`member:${storageKey}`}>
+      <section className="member-card member-list">{children}</section>
+    </ListLayoutProvider>
+  );
+}

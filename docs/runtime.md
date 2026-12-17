@@ -48,6 +48,8 @@ flowchart TD
 
 ### 本机与实验室的策略
 
+`ostool service` 启动的 Local 只服务于当前系统用户，使用独立的本机板卡清单。通过 HTTP(S) 访问的 `ostool-server` 都属于 Lab。它的 `local` 和 `public` 两个版本都从环境变量或 `.env` 读取部署配置，并将板卡、DTB 和租约持久化到 PostgreSQL。公网版还需要 Redis。公网用户排队时，服务器在分配前重新核对可用的租用时段。
+
 | 项目 | 本机服务（Local） | 实验室服务（Lab） |
 | --- | --- | --- |
 | 启动 | 首次使用本机硬件时自动启动，也可以手动运行 | 管理员部署并启动 `ostool-server` |
@@ -157,7 +159,7 @@ U-Boot 未配置网络时使用 YMODEM。选择网络接口且未设置 `net.tft
 
 TGOSKits 的 axbuild 可继续使用 `fetch_board_types_endpoint` 和 `acquire_board_session_endpoint`，通过更换服务地址选择本机或实验室。调用 `retain_session` 保留本机会话，结束时用 `delete_session` 主动释放。使用 `jobs`、`job`、`job_log` 和 `cancel_job` 管理任务。建议自动化程序一并记录服务地址、会话 ID、任务 ID、构建版本、设备身份和测试结果。
 
-安装可选的 Studio 时，将 `ostool-studio` 压缩包内容解压到可执行文件旁或用户状态目录下的 `studio` 目录，确认存在 `studio/index.html`。也可按 [CI 声明的版本](../.github/workflows/check.yaml) 构建 `ostool-server/webui`，复制 `ostool-server/web/dist` 下的内容。执行 `ostool studio`，在 60 秒内用浏览器打开打印出的私有文件。页面用一次性票据换取当前标签页的访问权限，最长有效期为 8 小时。实验室服务嵌入同一份界面。详见[管理界面与事件协议](admin-ui.md)。
+安装可选的 Studio 时，将 `ostool-studio` 压缩包内容解压到可执行文件旁或用户状态目录下的 `studio` 目录，确认存在 `studio/index.html`、`studio/admin/index.html` 和 `studio/assets/`。也可按 [CI 声明的版本](../.github/workflows/check.yaml) 构建 `ostool-server/webui`，复制 `ostool-server/web/dist` 下的内容。执行 `ostool studio`，在 60 秒内用浏览器打开打印出的私有文件。页面用一次性票据换取当前标签页的访问权限，最长有效期为 8 小时。实验室服务嵌入同一份界面。详见[管理界面与事件协议](admin-ui.md)。
 
 ## 异常退出后如何恢复
 
@@ -180,7 +182,7 @@ cargo build --locked -p ostool --bin ostool
 python3 tests/local_service.py target/debug/ostool
 ```
 
-[本机服务测试](../tests/local_service.py) 检查并发首启、任务成功、失败、超时、取消、再次运行和崩溃恢复。Linux 安装 `dtc` 并准备好实验室服务的前端构建环境后，还可以比较临时串口、已登记的本机板卡和实验室板卡。
+[本机服务测试](../tests/local_service.py) 检查并发首启、任务成功、失败、超时、取消、再次运行和崩溃恢复。Linux 安装 `dtc` 并准备好实验室服务的前端构建环境后，还可以比较临时串口、已登记的本机板卡和实验室板卡。传入 `ostool-server` 时，先把 `OSTOOL_TEST_DATABASE_URL` 指向独立的测试 PostgreSQL 数据库。脚本会创建独立的测试 schema 并通过管理接口登记伪终端。
 
 ```sh
 cargo build --locked -p ostool-server --bin ostool-server

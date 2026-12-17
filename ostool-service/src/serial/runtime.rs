@@ -760,6 +760,8 @@ mod tests {
         ] {
             let session = SessionState::new(
                 BoardConfig {
+                    allow_instant_use: false,
+                    reset_command: None,
                     id: "runtime-board".into(),
                     board_type: "uefi".into(),
                     tags: vec![],

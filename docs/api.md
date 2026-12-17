@@ -14,6 +14,10 @@ Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先
 | `GET /api/v1/jobs/{kind}/ws` | Local 的 `qemu` 或 `axloader` 运行连接。Lab 不接受客户端的宿主机参数 |
 | `GET /api/v1/service`、`POST /api/v1/service/stop` | Local 原生客户端查询实例和版本、停止服务 |
 
+公网 Lab 的任务接口需要设备使用权限。普通用户只能查询、读取日志或取消自己会话的任务。系统管理员可以查看所有任务。任务记录和日志保存在内存中，已结束的会话仍可通过 PostgreSQL 租约历史核对任务归属。
+
+当 Lab 返回的 `boot-profile` 包含 `server_side_operations: true` 时，CLI 使用会话下的 `POST uboot/prepare` 提交准备参数，连接 `serial/ws`，通过 `GET uboot/prepare` 读取地址，上传 FIT 后提交 `POST uboot/boot`。设备网络参数和文件地址由服务器解析。其他客户端也可使用下述 `uboot/ws` 控制流。同一会话只能建立一个控制连接。
+
 任务从 `queued` 进入 `running`，取消期间是 `canceling`。终态为 `succeeded`、`failed`、`timed_out` 或 `canceled`。检查 `error`、`exit_code` 和独立记录的 `cleanup_error`。排队期间取消的 QEMU 任务不会启动子进程。Local 的 QEMU 和 axloader 任务取消并成功清理后，连接仍在的调用方会收到失败事件，任务记录中的终态为 `canceled`。清理失败时请同时检查 `cleanup_error`。任务日志属于当前服务实例，长期证据需在淘汰或退出前保存。
 
 U-Boot WS 的二进制消息组成连续字节流。控制帧为大端 u32 长度和 UTF-8 JSON（上限 64 KiB）。客户端先发 Plan，服务返回 Addresses，客户端制作 FIT 并发 Transfer。串口及内置 TFTP 使用大端 u64 长度、分块数据和 SHA-256，每 32 KiB 或最后一块后服务返回剩余字节数。镜像限制 512 MiB。服务发出启动命令后回复 JSON null。交互模式随后传输原始串口字节，自动测试模式返回 Output 和 Finished，客户端确认 Finished。字段见 [共享类型](../ostool-service/src/uboot.rs)。旧服务器缺少该路径时应升级，客户端不会改为直连硬件。
@@ -381,7 +385,8 @@ Content-Type: application/json
   ```json
   {
     "kind": "zhongsheng_relay",
-    "key": {"kind": "usb_path", "value": "pci-0000:00:14.0-usb-0:2.2"}
+    "key": {"kind": "usb_path", "value": "pci-0000:00:14.0-usb-0:2.2"},
+    "control": {"mode": "switch"}
   }
   ```
 
@@ -391,6 +396,30 @@ Content-Type: application/json
 - 部署升级前必须人工修正旧 `boot_arch`、`uefi_http` 和已删除的 `loader_network.public_base_url`。服务端按当前格式解析错误，不增加迁移分支，也不删除无关历史文件。
 - `httpboot` 板卡必须提供 `network_identity: {"mac_address":"02:00:00:00:00:01"}`。MAC 会规范化为小写六字节冒号格式并在全部板卡配置中保持唯一；重复绑定返回 `409` 和错误码 `mac_already_bound`。`board_type` 始终由管理员填写，不根据 SMBIOS 或架构推断。
 - U-Boot `network_mode` 可为 `dhcp` 或 `static_ip`。未启用 TFTP 或使用 DHCP 时服务端清除静态网络字段；使用 `static_ip` 时 `board_ip` 必填，所有已提供的网络字段必须是 IPv4 地址。`dtb_name` 必须符合单层 DTB 文件名格式，但创建或更新开发板时不会检查对应文件是否已经上传。
+
+#### 中盛继电器按键模式
+
+中盛继电器可选择 `control.mode: "switch"`（缺省，原有电源通断行为）或 `"power_button"`（模拟短按）。按键模式示例：
+
+```json
+{
+  "kind": "zhongsheng_relay",
+  "key": { "kind": "serial_number", "value": "relay-serial" },
+  "control": {
+    "mode": "power_button",
+    "power_on_press_ms": 200,
+    "power_off_press_ms": 200
+  }
+}
+```
+
+两个按压时长各自默认 200 ms，只接受 50–1000 ms 的整数；`switch` 只发送 `{"mode":"switch"}`，不得包含按键时长，未知字段也会被拒绝。旧配置省略 `control` 仍按 `switch` 读取，管理摘要和 SSE 的 `power_management` 同样投影 `control`。
+
+按键动作没有真实电源反馈，实际电源状态始终按 `unknown` 理解；成功仅表示“按键动作完成”，不表示已开机或已断电。未知状态下的开机短按也可能关机。200 ms 只在当前 SE3588 Linux 环境验证：接入 Type-C 时关机可能自动再开，纯电池测试在 40 秒观察内保持关机。板上 Linux 需配置 `HandlePowerKey=poweroff` 并退出 `evtest --grab`；U-Boot 或自研 OS 未处理电源键时，不承诺正常关机。
+
+服务器启动时对按键模式仅释放继电器，不执行按压；失败或取消会尝试释放，不重按。按键动作非幂等，使用同一 `request_id` 去重只在服务器当前进程内有效，重启后不可据此安全重放。CLI 现有开关机调用内部为每次动作生成一次 UUID，没有新增重启命令。
+
+升级可读取不含 `control` 的旧 JSON；旧服务器回滚时不识别 `control`。旧版启动时会遍历全部板卡执行 Off，`disabled` 不能隔离按键板。回滚前必须先隔离继电器物理连接，或准备不含按键板的独立配置；不要删除生产记录。
 
 创建成功返回 `201 Created` 和规范化后的 `BoardConfig`；更新成功返回 `200 OK`。删除请求没有请求体，成功返回 `204 No Content`：
 
@@ -998,7 +1027,17 @@ POST /api/v1/sessions/{session_id}/board/power-on
 POST /api/v1/sessions/{session_id}/board/power-off
 ```
 
-这两个 `BoardServerClient` 方法没有请求体，成功返回 `200 OK`：
+这两个端点接受可选 JSON 请求体：
+
+```json
+{ "request_id": "client-generated-unique-id" }
+```
+
+`request_id` 长度为 1–128 字节。按键模式必须提供（缺少返回 `400`）；同一 ID 和相同动作重放不再按键，同一 ID 改变动作返回 `409`。去重仅限服务器当前进程，进程重启后不能自动重发未知动作。`switch` 模式保留无请求体调用；CLI 现有调用在内部为一次动作生成一次 UUID。没有新增重启端点或命令。
+
+按键失败时，如果释放未确认，返回 `500 power_button_release_unconfirmed`；如果已确认释放但动作失败，返回 `500 power_button_failed`。这两种响应都提示核对板卡状态，底层串口错误仅写入服务器日志。
+
+成功返回 `200 OK`：
 
 ```json
 {
@@ -1007,7 +1046,7 @@ POST /api/v1/sessions/{session_id}/board/power-off
 }
 ```
 
-`message` 由具体电源管理实现返回。
+`message` 由具体电源管理实现返回；按键模式为“按键动作完成”，实际电源仍为 `unknown`，不表示已开机或已断电。
 
 ### 上传会话文件
 
@@ -1168,6 +1207,8 @@ WebSocket 连接成功后发送 `opened` 控制消息。实验室服务对配置
 
 收到客户端 `close`、WebSocket Close 帧、会话释放信号或串口连接结束后，服务端关闭串口。普通会话随之请求释放，本机显式保留的会话正常断开后仍可重连。释放时本机默认保持电源状态，实验室服务关闭受管电源。若串口状态已为 `Failed`，关闭和后续状态更新会保留该状态及最初的错误原因，服务端在关闭 WebSocket 前通过 `error.message` 发送该原因。客户端发送 Ping 时服务端回复相同 payload 的 Pong。无法解析的文本消息、缺少 `tx.data` 或不支持的 `encoding` 会终止串口处理。
 
+收到标准 WebSocket Close 帧后，服务端发出底层已排队的关闭确认，保留对端的关闭码和原因，不再追加文本消息。服务端主动正常结束时先发送 `closed` 文本事件，再使用关闭码 `1000`；串口打开或运行失败时先发送 `error`、`closed`，再使用关闭码 `1011`。关闭握手最多等待 1 秒，超时或对端直接断开后仍继续清理串口和释放会话。
+
 ## REST API 错误响应
 
 Board REST 和 Management API 业务处理器产生的错误使用以下格式：
@@ -1193,6 +1234,5 @@ Board REST 和 Management API 业务处理器产生的错误使用以下格式�
 WebSocket 契约保持不变。
 
 管理端检查独立电源动作与板卡占用的冲突时，继电器按配置键和当前解析出的串口路径匹配，
-虚拟板按虚拟设备 ID 匹配。旧版 Custom 配置没有物理通道标识，因此独立 Custom 电源动作会与
-其他独立 Custom 动作及非空闲 Custom 板卡冲突，返回 HTTP 409。这项检查不改变两个普通板卡
-会话之间的分配规则。
+虚拟板按虚拟设备 ID 匹配。Custom 电源按 `resource_id` 区分通道，未指定标识时共用同一通道。
+这些资源也参与板卡会话的分配。独立电源动作遇到冲突时返回 HTTP 409。
