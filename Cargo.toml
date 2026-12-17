@@ -14,8 +14,8 @@ members = [
 resolver = "3"
 
 [workspace.dependencies]
-ostool-core = {version = "0.1", path = "./ostool-core", default-features = false}
-ostool-service = {version = "0.1", path = "./ostool-service"}
+ostool-core = {version = "0.1.2", path = "./ostool-core", default-features = false}
+ostool-service = {version = "0.1.2", path = "./ostool-service"}
 crossterm = {version = "0.29", features = ["event-stream"]}
 ratatui = "0.30"
 
