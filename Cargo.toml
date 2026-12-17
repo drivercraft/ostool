@@ -32,6 +32,8 @@ httpboot-protocol = { version = "0.6", path = "./httpboot-protocol" }
 
 ostool-serial = { version = "0.2", path = "./ostool-serial", default-features = false }
 
+uboot-shell = { version = "0.2.13", path = "./uboot-shell" }
+
 # Error handling
 thiserror = "2"
 

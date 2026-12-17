@@ -20,7 +20,7 @@ use tokio::{
 };
 
 #[cfg(test)]
-use ostool_service::uboot::{build_network_boot_request, new_uboot_shell, quote_uboot_bootargs};
+use ostool_service::uboot::{new_uboot_shell, quote_uboot_bootargs};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 
 use crate::{
@@ -552,7 +552,7 @@ async fn run_server_uboot(
             .artifacts
             .require_bin("U-Boot runner requires a prepared BIN artifact")?
             .to_path_buf();
-        let generated = fit::generate_fit_image(FitInput {
+        let generated = fit::generate_run_fit(FitInput {
             kernel_path: kernel,
             dtb_path: dtb.fit_source,
             initramfs_path: config.boot.initramfs_path(),
@@ -566,7 +566,7 @@ async fn run_server_uboot(
         })
         .await?;
         client
-            .upload_session_file(sid, "boot/kernel.fit", fs::read(generated.path()).await?)
+            .upload_session_file(sid, "boot/kernel.fit", fs::read(&generated).await?)
             .await?;
         client
             .boot_uboot(sid, "boot/kernel.fit", config.boot.cmdline.as_deref())
@@ -1331,7 +1331,10 @@ where
             .after_console_open(&self.input.process_context)
             .await?;
 
-        use ostool_service::uboot::{Addresses, Plan, Transfer, receive, send};
+        use ostool_service::uboot::{
+            Addresses, CheckedAddresses, CheckedTransfer, Plan, Transfer, receive, send,
+            transfer_fit,
+        };
         let mut serial_rx = rx.compat();
         let mut serial_tx = tx.compat_write();
         let plan = Plan {
@@ -1340,7 +1343,7 @@ where
             timeout: self.config.timeout,
             commands: self.config.uboot_cmd.clone(),
             cmdline: self.config.boot.cmdline.clone(),
-            server_ip: runtime.server_ip.clone(),
+            server_ip: runtime.server_ip.clone().filter(|_| runtime.use_tftp),
             netmask: runtime.netmask.clone(),
             gateway_ip: runtime.gateway_ip.clone(),
             board_ip: runtime.board_ip.clone(),
@@ -1353,12 +1356,20 @@ where
         };
         self.config.boot.validate()?;
         send(&mut serial_tx, &plan).await?;
-        let Addresses {
-            kernel_entry,
-            fit_loadaddr,
-            fdt_load_addr,
-            net_ok,
+        let CheckedAddresses {
+            checked_transfer,
+            addresses:
+                Addresses {
+                    kernel_entry,
+                    fit_loadaddr,
+                    fdt_load_addr,
+                    ..
+                },
         } = receive(&mut serial_rx).await?;
+        anyhow::ensure!(
+            checked_transfer,
+            "U-Boot service does not support checked transfers; update the service"
+        );
         info!("fitimage loadaddr: {fit_loadaddr:#x}");
         info!("kernel entry: {kernel_entry:#x}");
         if let Some(ref dtb_path) = prepared_dtb.fit_source {
@@ -1368,7 +1379,7 @@ where
             .input
             .arch
             .ok_or_else(|| anyhow!("Cannot determine architecture for FIT image generation"))?;
-        let generated_fit = fit::generate_fit_image(FitInput {
+        let generated_fit = fit::generate_run_fit(FitInput {
             kernel_path: kernel.clone(),
             dtb_path: prepared_dtb.fit_source.clone(),
             initramfs_path: self.config.boot.initramfs_path(),
@@ -1379,7 +1390,7 @@ where
             output_path: None,
         })
         .await?;
-        let fit_artifact = BootArtifact::fit_image(generated_fit.path());
+        let fit_artifact = BootArtifact::fit_image(generated_fit.to_path_buf());
 
         let prepared = self
             .backend
@@ -1390,17 +1401,20 @@ where
         let transfer = Transfer {
             builtin_tftp: runtime.builtin_tftp,
             bootm_arg,
-            bootfile: prepared
-                .bootfile()
-                .filter(|_| prepared.network_transfer_ready() && (runtime.static_ip || net_ok))
-                .map(ToOwned::to_owned),
+            bootfile: prepared.bootfile().map(ToOwned::to_owned),
         };
-        send(&mut serial_tx, &transfer).await?;
-        if transfer.bootfile.is_none() || transfer.builtin_tftp {
-            ostool_service::uboot::upload(&mut serial_tx, &mut serial_rx, fit_artifact.path())
-                .await?;
-        }
-        receive::<()>(&mut serial_rx).await?;
+        let request = CheckedTransfer {
+            transfer,
+            fit_size: fs::metadata(fit_artifact.path()).await?.len(),
+        };
+        transfer_fit(
+            &mut serial_tx,
+            &mut serial_rx,
+            &request,
+            fit_artifact.path(),
+        )
+        .await?;
+        drop(generated_fit);
 
         println!("{}", "Interacting with U-Boot shell...".green());
 
@@ -1616,8 +1630,8 @@ mod tests {
 
     use super::{
         LocalBackend, LocalUbootConfig, Net, RemoteBackend, ResolvedRuntime, RunnerBackend,
-        UbootConfig, build_network_boot_request, ensure_config_in_dir, fit_artifact_path,
-        quote_uboot_bootargs, timeout_duration, write_uboot_input,
+        UbootConfig, ensure_config_in_dir, fit_artifact_path, quote_uboot_bootargs,
+        timeout_duration, write_uboot_input,
     };
     use crate::{
         artifact::runtime::{RuntimeArtifactOptions, prepare_runtime_artifacts},
@@ -2017,55 +2031,6 @@ mod tests {
     }
 
     #[test]
-    fn network_boot_request_uses_same_filename_for_bootfile() {
-        let request = build_network_boot_request(
-            true,
-            false,
-            true,
-            "ostool/home/user/workspace/target/image.fit",
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(
-            request.bootfile,
-            "ostool/home/user/workspace/target/image.fit"
-        );
-        assert_eq!(
-            request.bootcmd,
-            "tftp ostool/home/user/workspace/target/image.fit && bootm"
-        );
-    }
-
-    #[test]
-    fn network_boot_request_uses_tftp_for_static_ip_mode() {
-        let request = build_network_boot_request(true, false, true, "image.fit", None).unwrap();
-
-        assert_eq!(request.bootcmd, "tftp image.fit && bootm");
-        assert_eq!(request.bootfile, "image.fit");
-    }
-
-    #[test]
-    fn network_boot_request_requires_ready_transport() {
-        assert!(build_network_boot_request(true, false, false, "image.fit", None).is_none());
-        assert!(build_network_boot_request(false, false, true, "image.fit", None).is_none());
-        assert_eq!(
-            build_network_boot_request(false, true, true, "image.fit", None)
-                .unwrap()
-                .bootcmd,
-            "dhcp image.fit && bootm"
-        );
-    }
-
-    #[test]
-    fn network_boot_request_passes_configured_bootm_addr() {
-        let request =
-            build_network_boot_request(true, false, true, "image.fit", Some(0x82200000)).unwrap();
-
-        assert_eq!(request.bootcmd, "tftp image.fit && bootm 0x82200000");
-    }
-
-    #[test]
     fn fit_artifact_path_rejects_non_fit_artifacts() {
         let artifact = BootArtifact::qemu_dtb_dump("target/qemu.dtb");
         let err = fit_artifact_path(&artifact).unwrap_err();
@@ -2122,7 +2087,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(staged.bootfile(), None);
-        assert!(!staged.network_transfer_ready());
     }
 
     #[tokio::test]
@@ -2143,7 +2107,6 @@ mod tests {
 
         let expected = tftp_dir.join("image.fit").display().to_string();
         assert_eq!(staged.bootfile(), Some(expected.as_str()));
-        assert!(staged.network_transfer_ready());
     }
 
     #[tokio::test]
@@ -2162,7 +2125,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(staged.bootfile(), Some("image.fit"));
-        assert!(staged.network_transfer_ready());
     }
 
     #[cfg(target_os = "linux")]
@@ -2190,7 +2152,6 @@ mod tests {
         let relative_filename = staged.bootfile().unwrap();
         assert!(relative_filename.starts_with("ostool/"));
         assert!(relative_filename.ends_with("/image.fit"));
-        assert!(staged.network_transfer_ready());
         assert_eq!(
             std::fs::read(tftp_root.join(relative_filename)).unwrap(),
             [1_u8, 2, 3, 4]
@@ -2353,7 +2314,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(staged.bootfile(), None);
-        assert!(!staged.network_transfer_ready());
     }
 
     #[test]

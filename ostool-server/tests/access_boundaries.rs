@@ -956,14 +956,21 @@ impl TftpManager for ReadyTftp {
 #[ignore = "requires disposable PostgreSQL and Redis"]
 async fn managed_uboot_keeps_tftp_and_shared_command_addresses_on_the_server() -> anyhow::Result<()>
 {
-    exercise_managed_boot(true, false).await
+    exercise_managed_boot(Some(UbootNetworkMode::StaticIp), false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and Redis"]
+async fn managed_uboot_downloads_fit_with_one_dhcp_command() -> anyhow::Result<()> {
+    exercise_managed_boot(Some(UbootNetworkMode::Dhcp), false).await
 }
 
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and Redis"]
 async fn managed_uboot_uses_server_serial_transfer_without_tftp() -> anyhow::Result<()> {
-    exercise_managed_boot(false, false).await
+    exercise_managed_boot(None, false).await
 }
 
 #[cfg(unix)]
@@ -971,11 +978,16 @@ async fn managed_uboot_uses_server_serial_transfer_without_tftp() -> anyhow::Res
 #[ignore = "requires disposable PostgreSQL and Redis"]
 async fn managed_uboot_disconnect_cancels_preparation_and_releases_the_device() -> anyhow::Result<()>
 {
-    exercise_managed_boot(true, true).await
+    exercise_managed_boot(Some(UbootNetworkMode::StaticIp), true).await
 }
 
 #[cfg(unix)]
-async fn exercise_managed_boot(tftp: bool, disconnect: bool) -> anyhow::Result<()> {
+async fn exercise_managed_boot(
+    network: Option<UbootNetworkMode>,
+    disconnect: bool,
+) -> anyhow::Result<()> {
+    let tftp = network.is_some();
+    let dhcp_mode = network == Some(UbootNetworkMode::Dhcp);
     let _ = env_logger::builder().is_test(true).try_init();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_serial::SerialPort;
@@ -989,6 +1001,7 @@ async fn exercise_managed_boot(tftp: bool, disconnect: bool) -> anyhow::Result<(
     {
         let mut config = f.state.config.write().await;
         config.listen_addr = user_address;
+        config.network.interface = "lo".into();
         config.auth.public_base_url = Some(format!("http://{user_address}"));
     }
     {
@@ -1006,8 +1019,8 @@ async fn exercise_managed_boot(tftp: bool, disconnect: bool) -> anyhow::Result<(
         board.boot = BootConfig::Uboot(UbootProfile {
             use_tftp: tftp,
             server_ip: Some("192.168.44.1".into()),
-            board_ip: Some("192.168.44.2".into()),
-            network_mode: UbootNetworkMode::StaticIp,
+            board_ip: (!dhcp_mode).then(|| "192.168.44.2".into()),
+            network_mode: network.clone().unwrap_or(UbootNetworkMode::StaticIp),
             netmask: Some("255.255.255.0".into()),
             ..Default::default()
         });
@@ -1020,6 +1033,12 @@ async fn exercise_managed_boot(tftp: bool, disconnect: bool) -> anyhow::Result<(
     let transcript = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let recorded = transcript.clone();
     let emulator = tokio::spawn(async move {
+        // The K3 U-Boot prefixes command echoes and status lines with a timestamp.
+        let timestamp = if tftp && !disconnect {
+            "[   8.879] "
+        } else {
+            ""
+        };
         let mut line = Vec::new();
         let mut booted = false;
         loop {
@@ -1037,6 +1056,9 @@ async fn exercise_managed_boot(tftp: bool, disconnect: bool) -> anyhow::Result<(
                 continue;
             }
             if byte != b'\n' {
+                if !booted && line.is_empty() && !timestamp.is_empty() {
+                    master.write_all(timestamp.as_bytes()).await?;
+                }
                 line.push(byte);
                 master.write_all(&[byte]).await?;
                 continue;
@@ -1072,14 +1094,15 @@ async fn exercise_managed_boot(tftp: bool, disconnect: bool) -> anyhow::Result<(
                     master.write_all(&[6]).await?;
                 }
                 anyhow::ensure!(master.read_u8().await? == 4, "missing EOT");
-                master.write_all(&[6]).await?;
+                // Rockchip acknowledges EOT twice before requesting the empty header.
+                master.write_all(b"\x06\x06C").await?;
                 let mut last = [0; 133];
                 master.read_exact(&mut last).await?;
                 anyhow::ensure!(
                     last[0] == 1 && last[1] == 0 && last[3] == 0,
                     "wrong end block"
                 );
-                master.write_all(b"\x06C\n=> ").await?;
+                master.write_all(b"\x06\n=> ").await?;
             } else if booted {
                 if let Some(url) = command.strip_prefix("curl ") {
                     let response = reqwest::Client::builder()
@@ -1108,14 +1131,25 @@ async fn exercise_managed_boot(tftp: bool, disconnect: bool) -> anyhow::Result<(
                     "84000000"
                 } else if command.starts_with("echo $fdt_addr_r") {
                     "88000000"
+                } else if command.starts_with("echo $filesize") {
+                    "b" // "fixture FIT" is 11 bytes
+                } else if command.starts_with("dhcp&&") {
+                    "DHCP client bound to address 192.168.44.3 (200 ms)"
+                } else if command.starts_with("dhcp ") {
+                    "DHCP client bound to address 192.168.44.3\nTFTP from server 127.0.0.1\nLoading: ###"
                 } else if command.starts_with("tftp ") {
                     "TFTP from server 192.168.44.1; our IP address is 192.168.44.2\nLoading: ###"
                 } else {
                     ""
                 };
-                master
-                    .write_all(format!("\n{value}\ncmd-ok\ncmd-end\n=> ").as_bytes())
-                    .await?;
+                let mut reply = String::from("\n");
+                for line in value.lines() {
+                    reply.push_str(timestamp);
+                    reply.push_str(line);
+                    reply.push('\n');
+                }
+                reply.push_str(&format!("{timestamp}cmd-ok\n{timestamp}cmd-end\n=> "));
+                master.write_all(reply.as_bytes()).await?;
             }
         }
         #[allow(unreachable_code)]
@@ -1169,20 +1203,50 @@ async fn exercise_managed_boot(tftp: bool, disconnect: bool) -> anyhow::Result<(
         .await?;
         assert!(!commands.iter().any(|c| c.starts_with("bootm ")));
     } else {
-        if tftp {
+        {
+            let index = |prefix: &str| commands.iter().position(|c| c.starts_with(prefix)).unwrap();
+            if tftp {
+                assert!(
+                    index(&format!(
+                        "setenv bootfile ostool/sessions/{sid}/boot/kernel.fit"
+                    )) < index("echo $filesize")
+                );
+            }
+            let transfer = index(match network {
+                Some(UbootNetworkMode::Dhcp) => "dhcp ",
+                Some(UbootNetworkMode::StaticIp) => "tftp ",
+                None => "loady ",
+            });
+            assert!(index("setenv autostart no && setenv filesize 0") < transfer);
+            assert!(transfer < index("echo $filesize"));
+            assert!(index("echo $filesize") < index("bootm "));
+        }
+        if dhcp_mode {
+            let mut downloads = commands.iter().filter(|c| c.starts_with("dhcp"));
+            assert!(downloads.next().unwrap().starts_with(&format!(
+                "dhcp 127.0.0.1:ostool/sessions/{sid}/boot/kernel.fit"
+            )));
+            assert!(downloads.next().is_none());
             assert!(
-                commands
+                !commands
                     .iter()
-                    .any(|c| c.starts_with("setenv serverip 192.168.44.1"))
+                    .any(|c| c.starts_with("net list") || c.starts_with("setenv autoload no"))
             );
-            assert!(
-                commands
-                    .iter()
-                    .any(|c| c.starts_with(&format!("tftp ostool/sessions/{sid}/boot/kernel.fit")))
-            );
+        } else if tftp {
+            let command_index = |prefix: &str| commands.iter().position(|c| c.starts_with(prefix));
+            assert!(command_index("dhcp").is_none());
+            assert!(command_index("setenv autoload no").is_none());
+            let static_ip = command_index("setenv ipaddr 192.168.44.2").expect("set static IP");
+            let server_ip = command_index("setenv serverip 192.168.44.1").expect("set TFTP server");
+            let transfer = command_index(&format!("tftp ostool/sessions/{sid}/boot/kernel.fit"))
+                .expect("download via TFTP");
+            assert!(static_ip < transfer);
+            assert!(server_ip < transfer);
+            assert!(command_index("net list").is_none());
         } else {
             assert!(commands.iter().any(|c| c.starts_with("loady 0x84000000")));
             assert!(!commands.iter().any(|c| c.starts_with("tftp ")));
+            assert!(!commands.iter().any(|c| c.starts_with("dhcp")));
         }
         assert!(commands.iter().any(|c| c.starts_with("bootm 0x84000000")));
         assert!(

@@ -17,10 +17,11 @@ use futures_timer::Delay;
 use crate::{CTRL_C, INT, UbootShell};
 
 const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_millis(300);
-const RECOVERY_READ_BATCH: usize = 256;
+const READ_BATCH: usize = 256;
 const MAX_ATTEMPTS: usize = 3;
 const TIMESTAMP_MAX_LEN: usize = 24;
 const OK: &str = "cmd-ok";
@@ -34,6 +35,28 @@ pub(super) enum CommandPhase {
     Dirty,
     // Set before any potentially executing write; only a complete result clears it.
     Uncertain,
+}
+
+type LinePredicate = fn(&str) -> bool;
+
+/// A reply can have an initial bounded phase, then only an idle timeout.
+pub(super) struct ReplyTiming {
+    pub idle: Duration,
+    pub initial: Option<(Duration, LinePredicate)>,
+}
+
+impl Default for ReplyTiming {
+    fn default() -> Self {
+        Self {
+            idle: DEFAULT_REPLY_TIMEOUT,
+            initial: None,
+        }
+    }
+}
+
+pub(super) struct CommandReply {
+    pub success: bool,
+    pub output: String,
 }
 
 enum SendFailure {
@@ -102,8 +125,7 @@ impl UbootShell {
         self.tx().flush().await
     }
 
-    /// Runs a single-line command, retrying only recoverable pre-submission echo failures.
-    pub async fn cmd(&mut self, cmd: &str) -> Result<String> {
+    pub(super) async fn submit_command(&mut self, cmd: &str) -> Result<bool> {
         if cmd.bytes().any(|byte| byte.is_ascii_control()) {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -159,7 +181,7 @@ impl UbootShell {
             )
             .await
             .map_err(|err| stage_error("newline submission failed", err))?;
-            return self.command_result(timestamped).await;
+            return Ok(timestamped);
         }
         unreachable!("MAX_ATTEMPTS is nonzero")
     }
@@ -300,50 +322,87 @@ impl UbootShell {
         Ok(true)
     }
 
-    async fn command_result(&mut self, timestamped: bool) -> Result<String> {
+    pub(super) async fn command_result(
+        &mut self,
+        timing: ReplyTiming,
+        timestamped_echo: bool,
+        mut on_partial_line: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<CommandReply> {
         let reply = self
-            .read_prompt_reply()
+            .read_prompt_reply(timing, |line| {
+                if let Some(output) = reply_payload(line) {
+                    // Before cmd-end arrives, only a timestamp on this echo
+                    // justifies discarding a bracketed prefix from live output.
+                    on_partial_line(if timestamped_echo { output } else { line })?;
+                }
+                Ok(())
+            })
             .await
             .map_err(|err| stage_error("command reply failed", err))?;
-        let mut lines: Vec<_> = reply
-            .lines()
-            .map(|line| {
-                let line = line.trim_end_matches('\r');
-                if timestamped {
-                    strip_board_timestamp(line)
-                } else {
-                    line
-                }
-            })
-            .collect();
-        if lines.pop() != Some(END) {
+        let mut lines: Vec<_> = reply.lines().collect();
+        // A timestamp on the completion marker identifies the format of this
+        // reply even when the command echo itself was unprefixed.
+        let end = lines.pop().unwrap_or_default();
+        if strip_board_timestamp(end) != END {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "U-Boot command completion marker missing or corrupt; execution uncertain",
             ));
         }
-        self.command_phase = CommandPhase::Ready;
-        if lines.pop() != Some(OK) {
-            return Err(Error::other(
-                "U-Boot command failed; complete failure result received (not replayed)",
-            ));
+        if end != END {
+            for line in &mut lines {
+                *line = strip_board_timestamp(line);
+            }
         }
-        Ok(lines.join("\n").trim().to_string())
+        self.command_phase = CommandPhase::Ready;
+        let success = lines.last() == Some(&OK);
+        if success {
+            lines.pop();
+        }
+        Ok(CommandReply {
+            success,
+            output: lines.join("\n").trim().to_string(),
+        })
     }
 
-    pub(super) async fn read_prompt_reply(&mut self) -> Result<String> {
+    pub(super) async fn read_prompt_reply(
+        &mut self,
+        timing: ReplyTiming,
+        mut on_partial_line: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<String> {
         let mut reply = Vec::new();
+        let mut line_start = 0;
         let prompt = self.perfix.as_bytes().to_vec();
+        let mut initial = timing
+            .initial
+            .map(|(limit, done)| (Instant::now() + limit, done));
+        let mut batch = 0;
         loop {
-            reply.push(self.read_command_byte(ECHO_TIMEOUT).await?);
-            if reply.ends_with(&prompt) {
-                let start = reply.len() - prompt.len();
-                if start == 0 || reply[start - 1] == b'\n' {
-                    reply.truncate(start);
-                    return String::from_utf8(reply)
-                        .map(|reply| reply.trim().to_string())
-                        .map_err(|err| Error::new(ErrorKind::InvalidData, err));
+            let limit = initial.map_or(timing.idle, |(deadline, _)| {
+                timing
+                    .idle
+                    .min(deadline.saturating_duration_since(Instant::now()))
+            });
+            let byte = self.read_command_byte(limit).await?;
+            reply.push(byte);
+            let line = &reply[line_start..];
+            if !prompt.starts_with(line) {
+                on_partial_line(line)?;
+            }
+            yield_read_batch(&mut batch).await;
+            if byte == b'\n' {
+                if let Some((_, done)) = initial
+                    && done(&String::from_utf8_lossy(line))
+                {
+                    initial = None;
                 }
+                line_start = reply.len();
+            }
+            if reply[line_start..] == *prompt {
+                reply.truncate(line_start);
+                return String::from_utf8(reply)
+                    .map(|reply| reply.trim().to_string())
+                    .map_err(|err| Error::new(ErrorKind::InvalidData, err));
             }
         }
     }
@@ -355,7 +414,15 @@ impl UbootShell {
     }
 
     async fn recover_command_prompt(&mut self) -> Result<()> {
-        self.command_phase = CommandPhase::Dirty;
+        self.recover_command_prompt_with(|_| {}).await
+    }
+
+    pub(super) async fn recover_command_prompt_with(
+        &mut self,
+        mut observe: impl FnMut(&[u8]),
+    ) -> Result<()> {
+        // A cancelled or failed interrupt must preserve the phase on entry.
+        // Only a complete fresh handshake makes the console ready again.
         let deadline = Instant::now() + RECOVERY_TIMEOUT;
         bounded(
             deadline.saturating_duration_since(Instant::now()),
@@ -365,15 +432,15 @@ impl UbootShell {
                 loop {
                     // Never accept a queued old marker/prompt as evidence for
                     // the new interrupt. All rounds share the outer budget.
-                    self.drain_recovery_input(deadline).await?;
+                    self.drain_recovery_input(deadline, &mut observe).await?;
                     self.tx().write_all(&[CTRL_C]).await?;
                     self.tx().flush().await?;
-                    match self.read_interrupt_handshake(deadline).await {
+                    match self.read_interrupt_handshake(deadline, &mut observe).await {
                         Ok(()) => {
                             if repeated_interrupt {
                                 // Repeated interrupts may leave extra responses
                                 // queued behind the handshake.
-                                self.drain_recovery_input(deadline).await?;
+                                self.drain_recovery_input(deadline, &mut observe).await?;
                             }
                             return Ok(());
                         }
@@ -390,7 +457,11 @@ impl UbootShell {
         Ok(())
     }
 
-    async fn drain_recovery_input(&mut self, deadline: Instant) -> Result<()> {
+    async fn drain_recovery_input(
+        &mut self,
+        deadline: Instant,
+        observe: &mut impl FnMut(&[u8]),
+    ) -> Result<()> {
         let mut bytes_read = 0;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -401,7 +472,10 @@ impl UbootShell {
                 ));
             }
             match self.read_command_byte(IDLE_TIMEOUT.min(remaining)).await {
-                Ok(_) => yield_recovery_batch(&mut bytes_read).await,
+                Ok(byte) => {
+                    observe(&[byte]);
+                    yield_read_batch(&mut bytes_read).await;
+                }
                 Err(err) if err.kind() == ErrorKind::TimedOut && remaining >= IDLE_TIMEOUT => {
                     return Ok(());
                 }
@@ -410,31 +484,51 @@ impl UbootShell {
         }
     }
 
-    async fn read_interrupt_handshake(&mut self, deadline: Instant) -> Result<()> {
-        let prefixed = [self.perfix.as_bytes(), INT].concat();
+    async fn read_interrupt_handshake(
+        &mut self,
+        deadline: Instant,
+        observe: &mut impl FnMut(&[u8]),
+    ) -> Result<()> {
+        // Allow a timestamp between the optional known prompt and the marker.
+        let max_line = self.perfix.len() + TIMESTAMP_MAX_LEN + 3 + INT.len() + 1;
         let mut line = Vec::new();
         let mut overlong = false;
         let mut bytes_read = 0;
         loop {
-            let byte = self
+            let byte = match self
                 .read_command_byte(
                     IDLE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
                 )
-                .await?;
-            yield_recovery_batch(&mut bytes_read).await;
-            if byte == b'\n' {
-                if line.last() == Some(&b'\r') {
-                    line.pop();
+                .await
+            {
+                Ok(byte) => byte,
+                Err(err) => {
+                    observe(&line);
+                    return Err(err);
                 }
-                if !overlong && (line == INT || line == prefixed) {
+            };
+            yield_read_batch(&mut bytes_read).await;
+            if byte == b'\n' {
+                let body = line.strip_suffix(b"\r").unwrap_or(&line);
+                if !overlong
+                    && let Some(prefix) = body.strip_suffix(INT)
+                    && let Ok(prefix) = std::str::from_utf8(prefix)
+                    && (prefix.is_empty()
+                        || crate::normalize_interrupt_prompt(prefix) == self.perfix)
+                {
                     break;
                 }
+                observe(&line);
+                observe(b"\n");
                 line.clear();
                 overlong = false;
-            } else if line.len() <= prefixed.len() + 1 {
-                line.push(byte);
             } else {
-                overlong = true;
+                if line.len() == max_line {
+                    observe(&line);
+                    line.clear();
+                    overlong = true;
+                }
+                line.push(byte);
             }
         }
         for expected in self.perfix.clone().bytes() {
@@ -455,9 +549,9 @@ impl UbootShell {
     }
 }
 
-async fn yield_recovery_batch(bytes_read: &mut usize) {
+pub(super) async fn yield_read_batch(bytes_read: &mut usize) {
     *bytes_read += 1;
-    if *bytes_read < RECOVERY_READ_BATCH {
+    if *bytes_read < READ_BATCH {
         return;
     }
     *bytes_read = 0;
@@ -501,7 +595,40 @@ fn is_board_timestamp(stamp: &str) -> bool {
             })
 }
 
-fn strip_board_timestamp(line: &str) -> &str {
+// Buffer only a possible timestamp or status marker. Pass all other output
+// through as it arrives, including progress lines without a trailing newline.
+fn reply_payload(mut line: &[u8]) -> Option<&[u8]> {
+    if let Some(rest) = line.strip_prefix(b"[") {
+        let mut stamp = rest.iter().take(TIMESTAMP_MAX_LEN + 1);
+        match stamp.position(|b| !matches!(b, b' ' | b'0'..=b'9' | b'.')) {
+            None if rest.len() <= TIMESTAMP_MAX_LEN => return None,
+            Some(n)
+                if rest[n] == b']'
+                    && std::str::from_utf8(&rest[..n]).is_ok_and(is_board_timestamp) =>
+            {
+                if rest.len() == n + 1 {
+                    return None;
+                }
+                if rest[n + 1] == b' ' {
+                    line = &rest[n + 2..];
+                }
+            }
+            _ => {}
+        }
+    }
+    if [OK, END].iter().any(|marker| {
+        marker.as_bytes().starts_with(line)
+            || matches!(
+                line.strip_prefix(marker.as_bytes()),
+                Some(b"\r" | b"\n" | b"\r\n")
+            )
+    }) {
+        return None;
+    }
+    Some(line)
+}
+
+pub(super) fn strip_board_timestamp(line: &str) -> &str {
     line.strip_prefix('[')
         .and_then(|line| line.split_once("] "))
         .filter(|(stamp, _)| is_board_timestamp(stamp))
