@@ -772,6 +772,7 @@ mod tests {
                         power_off_cmd: "true".into(),
                     }),
                     boot: BootConfig::UefiHttp(UefiHttpProfile {
+                        dtb_name: None,
                         serial_parameters: None,
                     }),
                     network_identity: Some(BoardNetworkIdentity {
