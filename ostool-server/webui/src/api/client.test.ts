@@ -32,6 +32,32 @@ describe("api client", () => {
     vi.unstubAllGlobals();
   });
 
+  it("submits a power test outside Studio when session storage is blocked", async () => {
+    vi.stubGlobal("sessionStorage", {
+      getItem() {
+        throw new DOMException("blocked", "SecurityError");
+      },
+    });
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(
+        Response.json(
+          { id: "test", action: "off", state: "running" },
+          { status: 202 },
+        ),
+      );
+    vi.stubGlobal("fetch", fetch);
+    const request = {
+      request_id: "test",
+      action: "off",
+      power_management: { kind: "qemu", virtual_device_id: "local" },
+    } as const;
+    await api.powerAction(request);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [path, options] = fetch.mock.calls[0];
+    expect(path).toBe("/api/v1/admin/power-actions");
+    expect(JSON.parse(options.body)).toEqual(request);
+  });
   it("prechecks registration email without submitting account credentials", async () => {
     const fetch = vi
       .fn()
