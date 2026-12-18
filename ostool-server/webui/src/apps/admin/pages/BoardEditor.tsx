@@ -56,6 +56,11 @@ import {
   ConfirmAction,
   useAction,
 } from "@/components/forms";
+import {
+  newPowerRequestId,
+  readPowerActionId,
+  savePowerActionId,
+} from "@/apps/admin/power-action";
 import { MacPicker } from "@/apps/admin/components/mac-picker";
 import { DtbUpload } from "./Dtbs";
 import {
@@ -150,9 +155,7 @@ function Editor({ board }: { board?: BoardConfig }) {
     sessions = useList("sessions"),
     serialManager = useResource("serial_manager");
   const storageKey = `ostool-power:${board?.id ?? "new"}`;
-  const [actionId, setActionId] = useState(
-    () => sessionStorage.getItem(storageKey) ?? "",
-  );
+  const [actionId, setActionId] = useState(() => readPowerActionId(storageKey));
   const [accepted, setAccepted] = useState<PowerResult>();
   const result = actions.find((a) => a.id === actionId) ?? accepted;
   const [requestedAction, setRequestedAction] = useState<"on" | "off">();
@@ -162,7 +165,6 @@ function Editor({ board }: { board?: BoardConfig }) {
     : result?.state === "running"
       ? result.action
       : undefined;
-  const sending = useRef(false);
   const live = JSON.stringify(board ? boardToFormState(board) : null);
   const conflict = !!board && live !== baseline && live !== previousSource;
   useEffect(() => {
@@ -175,14 +177,13 @@ function Editor({ board }: { board?: BoardConfig }) {
     setForm((f) => ({ ...f, [key]: value }));
   }
   async function sendPower(action: "on" | "off") {
-    if (sending.current || powerBusy) return;
-    sending.current = true;
-    const id = crypto.randomUUID();
-    setActionId(id);
-    sessionStorage.setItem(storageKey, id);
-    setAccepted(undefined);
-    setRequestedAction(action);
+    if (powerBusy) return;
     await power.run(async () => {
+      const id = newPowerRequestId();
+      setActionId(id);
+      savePowerActionId(storageKey, id);
+      setAccepted(undefined);
+      setRequestedAction(action);
       const value = await api.powerAction({
         request_id: id,
         action,
@@ -190,11 +191,10 @@ function Editor({ board }: { board?: BoardConfig }) {
       });
       setAccepted(value);
     }, false);
-    sending.current = false;
   }
   useEffect(() => {
     if (result && result.state !== "running")
-      sessionStorage.removeItem(storageKey);
+      savePowerActionId(storageKey, null);
   }, [result, storageKey]);
   function chooseSerial(value: string, relay = false) {
     const colon = value.indexOf(":");
