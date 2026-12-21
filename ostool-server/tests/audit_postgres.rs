@@ -284,6 +284,7 @@ async fn complete_audit_contract_with_real_postgres() {
         .0,
         StatusCode::CREATED
     );
+    let previous_revision = state.audit.revision();
     let (status, logs, _logs_headers) = call(
         &app,
         "GET",
@@ -293,6 +294,7 @@ async fn complete_audit_contract_with_real_postgres() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(state.audit.revision(), previous_revision);
     assert_eq!(logs["items"].as_array().unwrap().len(), 1);
     let item = &logs["items"][0];
     assert_eq!(item["target_id"], "audit-board");
@@ -400,14 +402,12 @@ async fn complete_audit_contract_with_real_postgres() {
         .0,
         StatusCode::BAD_REQUEST
     );
-    // Each subscribed view is independently paginated; no full-history browser download.
+    // The stream announces changes without exposing audit rows.
     let response = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri(
-                    "/api/v1/admin/events?audit_view=1&audit_action=board.create&audit_page_size=1",
-                )
+                .uri("/api/v1/admin/events?topics=audit")
                 .header("authorization", format!("Bearer {admin}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -432,11 +432,8 @@ async fn complete_audit_contract_with_real_postgres() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        envelope["data"]["audit"]["items"].as_array().unwrap().len(),
-        1
-    );
-    assert_eq!(envelope["data"]["audit"]["query"]["action"], "board.create");
+    assert_eq!(envelope["data"], json!({}));
+    assert_eq!(envelope["invalidated"], json!(["audit"]));
     drop(stream);
     // Durable background OTA transitions are committed with their state changes.
     let mut image = vec![0; 512];
@@ -584,18 +581,6 @@ async fn complete_audit_contract_with_real_postgres() {
             .await
             .0,
         StatusCode::OK
-    );
-    assert_eq!(
-        call(
-            &local_app,
-            "POST",
-            "/api/v1/admin/audits/view",
-            None,
-            Value::Null
-        )
-        .await
-        .0,
-        StatusCode::NO_CONTENT
     );
     assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM audit_events WHERE actor_kind='local' AND action='audit.view')").fetch_one(pool).await.unwrap());
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))

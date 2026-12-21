@@ -1,11 +1,10 @@
-//! Bounded database-backed management views shared by HTTP and SSE.
+//! Bounded database-backed management views for REST queries.
 use super::error::ApiError;
 use crate::AppState;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Postgres, QueryBuilder};
-use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -21,33 +20,6 @@ pub struct Filters {
     pub page_size: Option<i64>,
 }
 impl Filters {
-    pub fn from_stream(query: &BTreeMap<String, String>) -> Result<Option<Self>, ApiError> {
-        if !query.contains_key("list_view") {
-            return Ok(None);
-        }
-        let values = query
-            .iter()
-            .filter_map(|(key, value)| key.strip_prefix("list_").map(|key| (key, value.clone())))
-            .collect::<BTreeMap<_, _>>();
-        let values: serde_json::Map<String, Value> = values
-            .into_iter()
-            .map(|(key, value)| {
-                let value = if matches!(key, "page" | "page_size") {
-                    value
-                        .parse::<i64>()
-                        .map(Value::from)
-                        .map_err(|_| ApiError::bad_request("分页参数无效"))?
-                } else {
-                    Value::String(value)
-                };
-                Ok((key.to_string(), value))
-            })
-            .collect::<Result<_, ApiError>>()?;
-        let filters: Self = serde_json::from_value(values.into())
-            .map_err(|_| ApiError::bad_request("列表参数无效"))?;
-        filters.validate()?;
-        Ok(Some(filters))
-    }
     pub fn validate(&self) -> Result<(), ApiError> {
         if !matches!(self.view.as_str(), "users" | "rentals" | "rental_requests")
             || self.page.is_some_and(|p| !(1..=1_000_000).contains(&p))
@@ -74,9 +46,6 @@ impl Filters {
             return Err(ApiError::bad_request("未知列表状态"));
         }
         Ok(())
-    }
-    pub fn affected(&self, data: &BTreeMap<String, Value>) -> bool {
-        data.contains_key(&self.view) || data.contains_key("users")
     }
     fn sql(&self, select: &str) -> QueryBuilder<'_, Postgres> {
         let mut sql = QueryBuilder::new(select.to_owned());
@@ -205,27 +174,6 @@ pub struct EditorFilters {
     pub to: Option<DateTime<Utc>>,
 }
 impl EditorFilters {
-    pub fn from_stream(query: &BTreeMap<String, String>) -> Result<Option<Self>, ApiError> {
-        if !query.contains_key("editor_view") {
-            return Ok(None);
-        }
-        let values = query
-            .iter()
-            .filter_map(|(key, value)| {
-                key.strip_prefix("editor_")
-                    .filter(|key| *key != "view")
-                    .map(|key| (key, value.clone()))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let values: serde_json::Map<String, Value> = values
-            .into_iter()
-            .map(|(key, value)| (key.to_string(), Value::String(value)))
-            .collect();
-        let filters: Self = serde_json::from_value(values.into())
-            .map_err(|_| ApiError::bad_request("日历参数无效"))?;
-        filters.validate()?;
-        Ok(Some(filters))
-    }
     pub fn validate(&self) -> Result<(), ApiError> {
         if self.from.is_some() != self.to.is_some()
             || self.q.len() > 256

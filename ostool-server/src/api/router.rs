@@ -88,6 +88,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(super::ota::routes())
         .merge(crate::device_security::routes())
         .route("/device-files/{id}", get(crate::device_security::download))
+        .route("/api/v1/admin/live", get(crate::admin_events::live))
         .route("/api/v1/admin/events", get(crate::admin_events::subscribe))
         .route(
             "/api/v1/admin/power-actions",
@@ -275,17 +276,6 @@ async fn get_admin_overview(
 ) -> Result<axum::Json<AdminOverviewResponse>, ApiError> {
     let status = get_tftp_status(State(state.clone())).await?.0.status;
     Ok(axum::Json(build_admin_overview(&state, status).await))
-}
-
-pub(crate) async fn projected_overview(
-    state: &AppState,
-    status: serde_json::Value,
-) -> Result<serde_json::Value, ApiError> {
-    let status = serde_json::from_value(status).map_err(|error| {
-        ApiError::service_unavailable(format!("TFTP status unavailable: {error}"))
-    })?;
-    serde_json::to_value(build_admin_overview(state, status).await)
-        .map_err(|error| ApiError::internal(error.to_string()))
 }
 
 async fn build_admin_overview(
@@ -3185,66 +3175,20 @@ pub(crate) async fn admin_topic(
     state: &AppState,
     topic: &str,
 ) -> Result<serde_json::Value, ApiError> {
-    if !state.config.read().await.edition.is_public()
-        && !crate::admin_events::local_topic_enabled(topic)
-    {
-        return Ok(serde_json::Value::Null);
-    }
     let extractor = State(state.clone());
     let value = match topic {
-        "account_settings" => Ok(super::site::account_settings(extractor).await?.0),
-        "site" => serde_json::to_value(super::site::view(state).await?),
-        "device_documents" => Ok(serde_json::json!(
-            state.database.device_document_summaries().await?
-        )),
-        "device_catalog" => Ok(serde_json::json!(super::site::device_catalog(state).await)),
-        "legal_history" => Ok(super::site::history(extractor).await?.0),
-        "mail_deliveries" => Ok(super::site::mail_deliveries(extractor).await?.0),
-        "security_revision" => Ok(serde_json::json!(
-            state
-                .security_revision
-                .load(std::sync::atomic::Ordering::Relaxed)
-        )),
-        "boards" => serde_json::to_value(list_boards(extractor).await?.0),
-        "board_revision" => Ok(serde_json::json!(state.admin_events.revision("boards"))),
         "jobs" => serde_json::to_value(state.jobs.snapshots()),
         "sessions" => serde_json::to_value(list_admin_sessions(extractor).await?.0.sessions),
-        "session_history" => {
-            Ok(serde_json::json!({"active":false,"revision":state.admin_events.lease_revision()}))
-        }
         "loaders" => serde_json::to_value(list_loader_devices(extractor).await?.0),
         "ota" => Ok(
             serde_json::json!({ "jobs": state.ota.jobs().await.into_iter().map(crate::ota::Job::management_view).collect::<Vec<_>>(), "images": state.ota.images().await? }),
         ),
         "virtual" => serde_json::to_value(list_virtual_devices(extractor).await.0),
-        "dtbs" => serde_json::to_value(list_dtbs(extractor).await?.0),
         "serial" => serde_json::to_value(list_serial_ports().await?.0),
         "serial_manager" => serde_json::to_value(*state.serial_manager.subscribe().borrow()),
-        "network" => serde_json::to_value(list_network_interfaces().await?.0),
-        "server" => serde_json::to_value(get_server_config(extractor).await?.0),
-        "tftp" => serde_json::to_value(get_tftp_config(extractor).await?.0.tftp),
         "tftp_status" => serde_json::to_value(get_tftp_status(extractor).await?.0.status),
-        "overview" => serde_json::to_value(get_admin_overview(extractor).await?.0),
         "power_actions" => serde_json::to_value(state.admin_power.snapshots()),
-        "users" | "rentals" | "rental_requests" => {
-            Ok(serde_json::json!({"revision":state.admin_events.revision(topic)}))
-        }
-        "roles" => serde_json::to_value(super::users::list_roles(extractor).await?.0),
-        "permissions" => Ok(serde_json::json!(crate::security::permissions::CATALOG)),
-        "deployment" => Ok(super::users::deployment(extractor).await.0),
         "dashboard" => Ok(crate::dashboard::projection(state).await),
-        "audit" => {
-            let last: Option<uuid::Uuid> = {
-                let db = &state.database;
-                sqlx::query_scalar(
-                    "SELECT id FROM audit_events ORDER BY created_at DESC,id DESC LIMIT 1",
-                )
-                .fetch_optional(db.pool())
-                .await
-                .map_err(|_| ApiError::service_unavailable("审计数据库暂时不可用"))?
-            };
-            Ok(serde_json::json!({"active":false,"revision":state.audit.revision(),"last_id":last}))
-        }
         "runtimes" => {
             let mut values = BTreeMap::new();
             for (id, r) in state.board_runtimes.read().await.iter() {

@@ -218,25 +218,21 @@ async fn stream(
     ));
     Ok(f.app.clone().oneshot(request).await?)
 }
-async fn event(response: axum::response::Response, topic: &str) -> anyhow::Result<Value> {
+async fn snapshot(response: axum::response::Response) -> anyhow::Result<Value> {
     use futures_util::StreamExt;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while let Some(bytes) = stream.next().await {
-            for line in String::from_utf8(bytes?.to_vec())?
-                .lines()
-                .filter_map(|s| s.strip_prefix("data: "))
-            {
-                let data: Value = serde_json::from_str(line)?;
-                if let Some(value) = data["data"].get(topic) {
-                    return Ok::<_, anyhow::Error>(value.clone());
-                }
-            }
-        }
-        anyhow::bail!("stream closed without requested topic")
-    })
-    .await?
+    let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await?
+        .unwrap()?;
+    let event: Value = serde_json::from_str(
+        std::str::from_utf8(&chunk)?
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )?;
+    assert_eq!(event["kind"], "snapshot");
+    Ok(event)
 }
 
 #[tokio::test]
@@ -262,28 +258,86 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
         assert_eq!(board["boot"].as_object().unwrap().len(), 1);
     }
     assert!(!list.body.to_string().contains("PRIVATE_"));
-    let global = event(
-        stream(&f, "/api/v1/admin/events?topics=boards", Some(&cookie)).await?,
-        "boards",
+    let changes = snapshot(
+        stream(
+            &f,
+            "/api/v1/admin/events?topics=boards,runtimes",
+            Some(&cookie),
+        )
+        .await?,
     )
     .await?;
-    assert!(!global.to_string().contains("PRIVATE_"));
+    assert!(!changes.to_string().contains("PRIVATE_"));
+    assert_eq!(changes["invalidated"], json!(["boards"]));
+    assert!(
+        changes["data"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| key == "runtimes")
+    );
+    let live = f
+        .request(
+            "GET",
+            "/api/v1/admin/live?topics=runtimes",
+            Some(&cookie),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(live.status, StatusCode::OK);
+    assert!(live.body["runtimes"].is_object());
+    assert_eq!(live.body.as_object().unwrap().len(), 1);
+    let forbidden = f
+        .request(
+            "GET",
+            "/api/v1/admin/live?topics=boards",
+            Some(&cookie),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(forbidden.status, StatusCode::BAD_REQUEST);
+    let editor = f
+        .request(
+            "GET",
+            "/api/v1/admin/rentals/editor?q=example",
+            Some(&cookie),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(editor.status, StatusCode::OK);
+    assert_eq!(editor.body["query"]["q"], "example");
+    for path in [
+        "/api/v1/auth/security/events?surface=admin&include_site=1",
+        "/api/v1/admin/events?topics=site&include_security=1",
+    ] {
+        let event = snapshot(stream(&f, path, Some(&cookie)).await?).await?;
+        assert_eq!(event["data"], json!({}));
+        let names = event["invalidated"].as_array().unwrap();
+        assert!(names.contains(&json!("security")) && names.contains(&json!("site")));
+    }
+    let sessions = f
+        .request(
+            "GET",
+            "/api/v1/auth/security/sessions",
+            Some(&cookie),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(sessions.status, StatusCode::OK);
+    assert!(
+        sessions.body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["current"] == true)
+    );
     for index in 1..=2 {
         let path = format!(
             "/api/v1/admin/events?topics=board_editor&board_editor_id=private-board-{index}"
         );
-        let selected = event(stream(&f, &path, Some(&cookie)).await?, "board_editor").await?;
-        assert_eq!(selected["id"], format!("private-board-{index}"));
-        assert!(
-            selected
-                .to_string()
-                .contains(&format!("PRIVATE_POWER_{index}"))
-        );
-        assert!(
-            !selected
-                .to_string()
-                .contains(&format!("PRIVATE_POWER_{}", 3 - index))
-        );
+        let selected = snapshot(stream(&f, &path, Some(&cookie)).await?).await?;
+        assert_eq!(selected["invalidated"], json!(["board_editor"]));
+        assert_eq!(selected["data"], json!({}));
         let detail = f
             .request(
                 "GET",
@@ -300,19 +354,27 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
                 .contains(&format!("PRIVATE_POWER_{index}"))
         );
     }
-    let none = stream(
-        &f,
-        "/api/v1/admin/events?topics=board_editor",
-        Some(&cookie),
+    let none = snapshot(
+        stream(
+            &f,
+            "/api/v1/admin/events?topics=board_editor",
+            Some(&cookie),
+        )
+        .await?,
     )
     .await?;
+    assert!(none.get("invalidated").is_none());
+    // Even edits omitted from summaries must invalidate the selected editor.
     use futures_util::StreamExt;
-    let mut bytes = none.into_body().into_data_stream();
-    let first = tokio::time::timeout(std::time::Duration::from_secs(3), bytes.next())
-        .await?
-        .unwrap()?;
-    assert!(!String::from_utf8_lossy(&first).contains("PRIVATE_"));
-    // Editing a board keeps its existing metadata and command while sending only summary updates globally.
+    let mut events = stream(
+        &f,
+        "/api/v1/admin/events?topics=board_editor&board_editor_id=private-board-1",
+        Some(&cookie),
+    )
+    .await?
+    .into_body()
+    .into_data_stream();
+    let _snapshot = events.next().await.unwrap()?;
     let mut detail = f
         .request(
             "GET",
@@ -334,18 +396,27 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
         .status,
         StatusCode::OK
     );
-    let selected = event(
-        stream(
-            &f,
-            "/api/v1/admin/events?topics=board_editor&board_editor_id=private-board-1",
-            Some(&cookie),
-        )
-        .await?,
-        "board_editor",
-    )
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(bytes) = events.next().await {
+            let text = String::from_utf8(bytes.unwrap().to_vec()).unwrap();
+            assert!(!text.contains("PRIVATE_"));
+            if text.contains("board_editor") {
+                return;
+            }
+        }
+        panic!("missing board editor invalidation");
+    })
     .await?;
-    assert_eq!(selected["board"]["notes"], "changed editor notes");
-    assert!(selected.to_string().contains("PRIVATE_POWER_1"));
+    let selected = f
+        .request(
+            "GET",
+            "/api/v1/admin/boards/private-board-1",
+            Some(&cookie),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(selected.body["notes"], "changed editor notes");
+    assert!(selected.body.to_string().contains("PRIVATE_POWER_1"));
     let list = f
         .request("GET", "/api/v1/admin/boards", Some(&cookie), Value::Null)
         .await;
@@ -405,11 +476,11 @@ async fn editor_scope_never_bypasses_management_authentication_or_public_member_
     use futures_util::StreamExt;
     for (path, token) in [
         (
-            "/api/v1/site/events?topics=board_editor&board_editor_id=private-board-1",
+            "/api/v1/site/events?include_security=1&topics=board_editor&board_editor_id=private-board-1",
             None,
         ),
         (
-            "/api/v1/account/events?topics=board_editor&board_editor_id=private-board-1",
+            "/api/v1/account/events?include_site=1&topics=board_editor&board_editor_id=private-board-1",
             Some(&web.access_token),
         ),
     ] {
@@ -430,6 +501,8 @@ async fn editor_scope_never_bypasses_management_authentication_or_public_member_
         assert!(collected.contains("snapshot"));
         assert!(!collected.contains("PRIVATE_"));
         assert!(!collected.contains("board_editor"));
+        assert!(!collected.contains("security_sessions"));
+        assert!(!collected.contains("\"security\""));
     }
     Ok(())
 }
@@ -579,15 +652,9 @@ async fn revoked_editor_stream_does_not_receive_subsequent_device_configuration(
     .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let mut events = response.into_body().into_data_stream();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while let Some(bytes) = events.next().await {
-            if String::from_utf8_lossy(&bytes.unwrap()).contains("PRIVATE_POWER_1") {
-                return;
-            }
-        }
-        panic!("editor did not receive initial authorized configuration");
-    })
-    .await?;
+    let first = events.next().await.unwrap()?;
+    assert!(String::from_utf8_lossy(&first).contains("board_editor"));
+    assert!(!String::from_utf8_lossy(&first).contains("PRIVATE_"));
     sqlx::query("UPDATE oauth_sessions SET revoked_at=now()")
         .execute(f.state.database.pool())
         .await?;

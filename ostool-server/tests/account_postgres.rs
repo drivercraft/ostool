@@ -413,12 +413,11 @@ async fn member_workspace_isolation_approvals_and_security() {
         .0,
         StatusCode::CONFLICT
     );
-    // Personal SSE has the same cursor semantics, with no management/private cross-user data.
     let response = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/v1/account/events?list_view=rentals&list_page=1&list_page_size=20&editor_view=1&editor_board=portal-board&editor_from={}&editor_to={}",(start-chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs,true),(start+chrono::Duration::days(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs,true)))
+                .uri("/api/v1/account/events?include_site=1&include_security=1&list_view=rentals")
                 .header("authorization", format!("Bearer {second}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -432,33 +431,47 @@ async fn member_workspace_isolation_approvals_and_security() {
         .unwrap()
         .unwrap()
         .unwrap();
-    let text = String::from_utf8(chunk.to_vec()).unwrap();
-    let envelope: Value = serde_json::from_str(
-        text.lines()
-            .find_map(|line| {
-                line.strip_prefix("data: ")
-                    .or_else(|| line.strip_prefix("data:"))
-            })
+    let changes: Value = serde_json::from_str(
+        std::str::from_utf8(&chunk)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
             .unwrap(),
     )
     .unwrap();
-    let data = &envelope["data"];
-    assert_eq!(data["profile"]["email"], "second@test.local");
-    assert!(data.get("users").is_none());
-    assert!(data.get("boards").is_none());
-    assert!(data.get("rentals").is_none());
-    assert!(data["listing"]["items"].as_array().unwrap().is_empty());
-    assert_eq!(data["availability"].as_array().unwrap().len(), 1);
-    for window in data["availability"].as_array().unwrap() {
+    assert_eq!(changes["data"], json!({}));
+    let topics = changes["invalidated"].as_array().unwrap();
+    for key in ["site", "profile", "listing", "security", "availability"] {
+        assert!(topics.iter().any(|k| k == key), "{changes}");
+    }
+    drop(stream);
+    let mine = account(&app, second).await;
+    assert_eq!(mine["profile"]["email"], "second@test.local");
+    assert!(mine["my_rentals"].as_array().unwrap().is_empty());
+    assert!(!mine.to_string().contains("first@test.local"));
+    let (status, availability, _) = call(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/account/availability?board=portal-board&from={}&to={}",
+            (start - chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            (start + chrono::Duration::days(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ),
+        Some(second),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(availability["items"].as_array().unwrap().len(), 1);
+    for window in availability["items"].as_array().unwrap() {
         assert!(window.get("id").is_none());
         assert!(window.get("label").is_none());
         assert!(window.get("user_id").is_none());
         assert!(window.get("notes").is_none());
         assert!(window.get("user_email").is_none());
     }
-    assert!(!text.contains("first@test.local"));
-    assert!(!text.contains("power_on_cmd"));
-    drop(stream);
+    assert!(!availability.to_string().contains("first@test.local"));
+    assert!(!availability.to_string().contains("power_on_cmd"));
     assert_eq!(
         call(
             &app,

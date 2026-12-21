@@ -1148,33 +1148,6 @@ async fn public_site_stream_cannot_expose_management_or_identity_data() {
         assert_eq!(row["tags"], json!(["arm64"]));
     }
     assert!(rows.iter().any(|row| row["disabled"] == true));
-    // Wait on one SSE subscription until the device projection is published.
-    let response = f
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/site/events")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let mut changes = response.into_body().into_data_stream();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while let Some(chunk) = changes.next().await {
-            let chunk = chunk.unwrap();
-            let text = String::from_utf8_lossy(&chunk);
-            if text.contains("enabled-device") && text.contains("disabled-device") {
-                return;
-            }
-        }
-        panic!("public device stream ended");
-    })
-    .await
-    .unwrap();
-    drop(changes);
-
     let response = f
         .app
         .clone()
@@ -1188,35 +1161,23 @@ async fn public_site_stream_cannot_expose_management_or_identity_data() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut data = serde_json::Map::new();
-    let mut text = String::new();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while let Some(chunk) = stream.next().await {
-            let chunk = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
-            text.push_str(&chunk);
-            for line in chunk.lines().filter_map(|line| line.strip_prefix("data: ")) {
-                let body: Value = serde_json::from_str(line).unwrap();
-                if let Some(values) = body["data"].as_object() {
-                    data.extend(values.clone());
-                }
-            }
-            if ["site", "device_catalog", "device_documents"]
-                .iter()
-                .all(|key| data.contains_key(*key))
-            {
-                return;
-            }
-        }
-        panic!("public stream ended before publishing all public resources");
-    })
-    .await
+    let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = std::str::from_utf8(&chunk).unwrap();
+    let event: Value = serde_json::from_str(
+        text.lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
     .unwrap();
     assert_eq!(
-        data.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["device_catalog", "device_documents", "site"]
+        event["invalidated"],
+        json!(["device_catalog", "device_documents", "site"])
     );
-    assert_eq!(data["device_documents"], json!({}));
-    assert_eq!(data["device_catalog"], catalog.body);
+    assert_eq!(event["data"], json!({}));
     assert!(!text.contains("private-power"));
     assert!(!text.contains("private-operator"));
     assert!(!text.contains("password_hash"));
@@ -2130,9 +2091,18 @@ async fn management_pages_are_bounded_filtered_and_member_scoped() {
     assert_eq!(context["more_users"], true);
     assert_eq!(context["users"][0]["id"], owner.to_string());
     assert!(context["users"][0].get("password_hash").is_none());
-    let response=f.app.clone().oneshot(Request::builder()
-        .uri("/api/v1/admin/events?surface=admin&topics=listing,users&list_view=users&list_page_size=10")
-        .header("cookie",&cookies).body(Body::empty()).unwrap()).await.unwrap();
+    let response = f
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/events?surface=admin&topics=listing&list_view=users")
+                .header("cookie", &cookies)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
     let frame = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
@@ -2148,17 +2118,8 @@ async fn management_pages_are_bounded_filtered_and_member_scoped() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(event["data"]["listing"]["total"], 151);
-    assert!(
-        event["data"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .all(|key| key == "listing" || key == "users")
-    );
-    if let Some(marker) = event["data"].get("users") {
-        assert!(marker.get("revision").is_some());
-    }
+    assert_eq!(event["data"], json!({}));
+    assert_eq!(event["invalidated"], json!(["listing"]));
     assert!(frame.len() < 30000);
 }
 
@@ -2560,7 +2521,20 @@ async fn capability_roles_gate_admin_login_http_and_scoped_events_and_prevent_es
             .status,
         StatusCode::OK
     );
+    assert_eq!(
+        f.request(
+            "GET",
+            "/api/v1/admin/live?topics=runtimes",
+            Some(&observer),
+            Value::Null
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
     for (method, path) in [
+        ("GET", "/api/v1/admin/live?topics=runtimes,sessions"),
+        ("GET", "/api/v1/admin/rentals/editor"),
         ("GET", "/api/v1/admin/users"),
         ("GET", "/api/v1/admin/account-settings"),
         ("GET", "/api/v1/admin/dashboard"),

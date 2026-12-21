@@ -469,7 +469,7 @@ pages within the current filter; cards retain their record title and show the
 same number separately. Record IDs remain unchanged.
 Board, user and custom-role lists provide quick enable/disable actions in both
 table and card layouts. Updates retain permission checks, activation validation,
-self-account protection and role revision checks, and arrive through SSE.
+self-account protection and role revision checks. SSE notifies other pages of changes.
 Board and user status updates use `PATCH` on their admin item routes with a
 `{"disabled": boolean}` body; role actions reuse the revisioned role `PUT`.
 Current sessions show one primary status; terminal connection is secondary text
@@ -511,8 +511,13 @@ Upgrades replace the previous default branding while preserving custom values.
 The site-information tab contains branding, contact/support, operator/registration
 details and the maintenance notice; these groups share one save action. Terms and
 privacy policies retain their independent tabs and publication histories.
-All updates use SSE, preserving drafts, focus and scroll position. Configuration
-conflicts require explicit resolution. See the
+The UI uses REST for lists, filters, configuration and uploads. Each visible tab
+uses one SSE stream for runtime state and change notifications. Hidden HTTP/1.1
+tabs release the stream immediately. HTTP/2 and HTTP/3 tabs keep it for up to
+15 seconds. On return the page refreshes active queries while keeping drafts,
+focus and scroll position. If streaming is unavailable, REST remains usable,
+but live status can become stale. Interactive serial sessions use WebSocket.
+Configuration conflicts require explicit resolution. See the
 [management interface and event protocol](docs/admin-ui.md).
 
 The dashboard provides runtime health (`/qcl/overview`), background tasks
@@ -862,12 +867,11 @@ serial sockets require an unexpired access grant in the login family or PAT.
 Normal refresh preserves the socket, while revocation or expiry closes it.
 The CLI returns 401 unchanged, without automatically replaying mutations.
 
-Management inventory and global SSE use explicit device summaries without power/reset
-commands or private boot configuration. An authenticated administrator can still read
-full configuration for one selected device through its detail endpoint or the scoped
-`board_editor_id`/`board_editor` event subscription. These details are computed per
-connection, never put into shared replay history, and discarded by the UI when leaving
-the editor. Saves and conflicts continue to synchronize through SSE.
+Management inventory returns device summaries without power/reset commands
+or private boot configuration. The editor reads the selected device through
+its detail endpoint and subscribes to changes using `board_editor_id`.
+SSE carries only a notification for that device. The UI discards details
+when leaving the editor.
 Device registration/binding credentials are excluded from management responses.
 Power results never echo commands on any platform. Server failures expose a generic
 message and `X-Request-ID`; raw diagnostics remain in server logs, while runtime,
@@ -1160,7 +1164,7 @@ Zhongsheng relay configurations retain `kind: "zhongsheng_relay"` and the existi
 }
 ```
 
-Both durations default to 200 ms and must be integers from 50 to 1000 ms. Switch mode accepts only `{"mode":"switch"}`; button duration fields and unknown fields are rejected. The admin board summary and existing SSE stream include `control`. The editor preserves button durations and sends only fields for the selected mode.
+Both durations default to 200 ms and must be integers from 50 to 1000 ms. Switch mode accepts only `{"mode":"switch"}`; button duration fields and unknown fields are rejected. The admin board summary includes `control`. The editor preserves button durations and sends only fields for the selected mode.
 
 The relay has no physical power feedback: actual board power remains `unknown`. Success means the button action completed, not that the board is on or electrically disconnected. A power-on press in an unknown state can shut down a running board. The 200 ms setting was validated only on the current SE3588 Linux setup. With Type-C connected, shutdown may automatically restart the board; on battery alone it remained shut down during a 40-second observation. Configure board Linux with `HandlePowerKey=poweroff` and exit `evtest --grab`. Normal shutdown is not promised for U-Boot or an OS that does not handle the power key.
 

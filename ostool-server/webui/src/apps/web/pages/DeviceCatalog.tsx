@@ -1,9 +1,14 @@
 import { BoardName } from "@/apps/web/components/board-name";
 import { MessageToast } from "@/components/message-toast";
-import { useState, useSyncExternalStore } from "react";
+import { useState } from "react";
 import { CircuitBoard, Search } from "lucide-react";
 import { Link } from "react-router-dom";
-import { site, usePublicDevices, useDeviceDocuments } from "@/api/events";
+import {
+  useAccountConnection,
+  useAccountErrors,
+  usePublicDevices,
+  useDeviceDocuments,
+} from "@/api/events";
 import { useEdition } from "@/edition";
 import { useSiteSession } from "@/apps/web/session";
 import { Button } from "@/components/ui/button";
@@ -16,8 +21,8 @@ import { useListPage } from "@/components/list-pagination";
 export function DeviceCatalog() {
   const devices = usePublicDevices();
   const documents = useDeviceDocuments() ?? {};
-  const errors = useSyncExternalStore(site.subscribe, site.getErrors);
-  const connection = useSyncExternalStore(site.subscribe, site.getConnection);
+  const errors = useAccountErrors();
+  const connection = useAccountConnection();
   const { user } = useSiteSession();
   const publicEdition = useEdition().enabled;
   const [search, setSearch] = useState("");

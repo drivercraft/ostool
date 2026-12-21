@@ -11,13 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { MessageToast } from "@/components/message-toast";
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { api, type AuthUser } from "@/api/client";
 import {
@@ -25,7 +19,6 @@ import {
   useAccountConnection,
   useAccountErrors,
   useAccountResource,
-  site,
   useDeviceDocument,
   usePublicDevices,
 } from "@/api/events";
@@ -98,7 +91,7 @@ export default function RentalRequest() {
 
 function RentalRequestEditor({ user }: { user: AuthUser }) {
   const devices = usePublicDevices();
-  const errors = useSyncExternalStore(site.subscribe, site.getErrors);
+  const errors = useAccountErrors();
   const location = useLocation();
   const [board, setBoard] = useState(
     () => new URLSearchParams(location.search).get("board") || "",
@@ -184,11 +177,9 @@ function RentalRequestForm({
   const query = useAccountResource("availability_query");
   const errors = useAccountErrors();
   const error = errors.profile || errors.availability;
-  const connected = useAccountConnection() === "connected";
   const accountBoards = new Map(catalog?.map((item) => [item.id, item]));
   const accountBoard = boardEnabled ? accountBoards.get(board) : undefined;
   const ready =
-    connected &&
     !!accountBoard &&
     !!range.from &&
     !!query &&
@@ -238,8 +229,8 @@ function RentalRequestForm({
     if (ok) navigate("/account/requests");
   }
   useEffect(() => {
-    site.setDeviceDocument(selectedBoard?.id ?? null);
-    return () => site.setDeviceDocument(null);
+    account.setDeviceDocument(selectedBoard?.id ?? null);
+    return () => account.setDeviceDocument(null);
   }, [selectedBoard?.id]);
   return (
     <div className="rental-request-layout">

@@ -412,6 +412,7 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
         "/api/v1/account",
         "/api/v1/admin/users",
         "/api/v1/admin/rentals",
+        "/api/v1/admin/rentals/editor",
         "/api/v1/admin/rental-requests",
         "/api/v1/admin/roles",
         "/api/v1/admin/permissions",
@@ -425,7 +426,8 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
         "/api/v1/admin/events?list_view=users",
         "/api/v1/admin/events?list_view=rentals",
         "/api/v1/admin/events?list_view=rental_requests",
-        "/api/v1/admin/events?editor_view=1",
+        "/api/v1/admin/events?topics=rental_editor",
+        "/api/v1/admin/events?include_security=1",
         "/api/v1/admin/events?topics=account_settings",
         "/api/v1/admin/events?topics=roles,permissions",
         "/api/v1/admin/events?topics=mail_deliveries",
@@ -477,16 +479,17 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
             .unwrap(),
     )?;
     let data = snapshot["data"].as_object().unwrap();
+    let invalidated = snapshot["invalidated"].as_array().unwrap();
     for topic in [
         "boards",
-        "sessions",
         "session_history",
         "audit",
         "site",
         "server",
         "tftp",
     ] {
-        assert!(data.contains_key(topic), "{topic}");
+        assert!(invalidated.contains(&json!(topic)), "{topic}");
+        assert!(!data.contains_key(topic), "{topic}");
     }
     for topic in [
         "users",
@@ -499,8 +502,12 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
         "mail_deliveries",
         "legal_history",
         "security_revision",
+        "rental_editor",
     ] {
-        assert!(!data.contains_key(topic), "{topic}");
+        assert!(
+            !data.contains_key(topic) && !invalidated.contains(&json!(topic)),
+            "{topic}"
+        );
     }
     drop(stream);
     assert_eq!(call("POST","/api/v1/admin/boards",json!({"id":"local","board_type":"local-test","tags":[],"disabled":false,"serial":{"key":{"kind":"serial_number","value":"local-console"},"baud_rate":115200},"boot":{"kind":"uboot","use_tftp":false},"power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}})).await?.status(),StatusCode::CREATED);

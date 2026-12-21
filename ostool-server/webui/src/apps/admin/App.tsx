@@ -200,9 +200,9 @@ function AdminConsole({
   const [menu, setMenu] = useState(false);
   useEffect(() => {
     if (pending) return;
-    admin.connect();
-    return admin.disconnect;
-  }, [pending]);
+    admin.setScope("admin", user?.id);
+    return () => admin.setScope("site");
+  }, [pending, user?.id]);
   return (
     <BrowserRouter basename={publicEdition ? "/qcl" : "/admin"}>
       <div className="app-shell">
@@ -542,17 +542,16 @@ function ResourceLoading({ children }: { children: ReactNode }) {
                 ? "session_history"
                 : pathname.startsWith("/sessions")
                   ? "sessions"
-                  : "server";
-  const { can, local } = usePermissions();
+                  : "site";
+  const { can, local, user } = usePermissions();
   const data = useResource(topic),
     errors = useErrors();
   useEffect(() => {
     const common = [
       "site",
-      ...(!local ? ["account_settings", "deployment"] : []),
-      "server",
-      "runtimes",
-      "power_actions",
+      ...(!local && can("security.read") ? ["account_settings"] : []),
+      ...(can("devices.read") ? ["runtimes"] : []),
+      ...(can("devices.power") ? ["power_actions"] : []),
     ];
     const topics =
       pathname === "/runtime-jobs"
@@ -574,7 +573,7 @@ function ResourceLoading({ children }: { children: ReactNode }) {
                 "ota",
               ]
             : pathname.startsWith("/device-documents")
-              ? ["boards", "device_documents", "device_document"]
+              ? ["boards", "device_documents"]
               : pathname === "/boards"
                 ? ["boards", "loaders", "virtual"]
                 : pathname.startsWith("/dtbs")
@@ -584,7 +583,7 @@ function ResourceLoading({ children }: { children: ReactNode }) {
                     : pathname.startsWith("/sessions")
                       ? ["sessions", ...(can("devices.read") ? ["boards"] : [])]
                       : pathname.startsWith("/users")
-                        ? ["roles", "listing"]
+                        ? ["roles", "listing", "deployment"]
                         : pathname.startsWith("/rentals")
                           ? ["boards", "listing", "rental_editor"]
                           : pathname.startsWith("/rental-requests")
@@ -596,6 +595,7 @@ function ResourceLoading({ children }: { children: ReactNode }) {
                                     ...(!local
                                       ? ["legal_history", "mail_deliveries"]
                                       : []),
+                                    "server",
                                     "network",
                                     "tftp",
                                     "tftp_status",
@@ -610,13 +610,33 @@ function ResourceLoading({ children }: { children: ReactNode }) {
     admin.setBoardEditor(
       editing ? decodeURIComponent(pathname.slice("/boards/".length)) : copyId,
     );
+    const required: Record<string, string> = {
+      boards: "devices.read",
+      serial: "devices.read",
+      loaders: "devices.read",
+      virtual: "devices.read",
+      serial_manager: "devices.read",
+      network: "devices.read",
+      dtbs: "dtbs.read",
+      ota: "ota.read",
+      tftp: "server.read",
+      tftp_status: "server.read",
+      server: "server.read",
+      sessions: "sessions.read",
+      roles: "roles.read",
+      legal_history: "site.read",
+      mail_deliveries: "security.read",
+      rental_editor: "rentals.manage",
+    };
     admin.setTopics([
       ...common,
-      ...(!local || can(pagePermission(pathname, false, local)) ? topics : []),
+      ...(can(pagePermission(pathname, false, local))
+        ? topics.filter((key) => !required[key] || can(required[key]))
+        : []),
       ...(!local && pathname.startsWith("/users/roles") ? ["permissions"] : []),
-      ...(editing || copyId ? ["board_editor"] : []),
+      ...((editing || copyId) && can("devices.manage") ? ["board_editor"] : []),
     ]);
-  }, [pathname, search, local]);
+  }, [pathname, search, local, user]);
   if (local && !can(pagePermission(pathname, false, local)))
     return <Navigate replace to={firstPage(can)} />;
   if (!can(pagePermission(pathname, false, local)))

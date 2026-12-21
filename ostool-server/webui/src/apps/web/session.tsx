@@ -2,7 +2,6 @@ import {
   createContext,
   useContext,
   useEffect,
-  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -24,15 +23,13 @@ export function SiteSessionProvider({ children }: { children: ReactNode }) {
     error: string;
   }>({ checking: true, error: "" });
   const profile = useAccountResource("profile");
-  const connectedIdentity = useRef<string | null>(null);
   useEffect(() => {
     let generation = 0;
     let active = true;
     const load = async () => {
       const current = ++generation;
       if (!publicEdition) {
-        connectedIdentity.current = null;
-        account.reset();
+        account.setScope("site");
         setSession({ checking: false, error: "" });
         return;
       }
@@ -46,20 +43,15 @@ export function SiteSessionProvider({ children }: { children: ReactNode }) {
       try {
         const user = await api.me();
         if (active && current === generation) {
-          if (account.get("profile")?.id !== user.id) account.reset();
-          const token = user.id;
-          if (connectedIdentity.current !== token) account.disconnect();
-          connectedIdentity.current = token;
+          account.setScope("account", user.id);
           setSession({ user, checking: false, error: "" });
-          account.connect();
         }
       } catch (error) {
         if (active && current === generation) {
           const expired =
             error instanceof Error && "status" in error && error.status === 401;
           if (expired) {
-            connectedIdentity.current = null;
-            account.reset();
+            account.setScope("site");
             setSession({ checking: false, error: "" });
           } else {
             setSession((previous) => ({
@@ -89,7 +81,6 @@ export function SiteSessionProvider({ children }: { children: ReactNode }) {
       ++generation;
       window.removeEventListener("ostool:auth", changed);
       window.removeEventListener("storage", changed);
-      account.disconnect();
     };
   }, [publicEdition]);
   return (

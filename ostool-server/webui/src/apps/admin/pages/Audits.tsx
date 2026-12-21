@@ -112,7 +112,6 @@ export default function Audits() {
   const error = useErrors().audit;
   const previousSearch = useRef<string | undefined>(undefined);
   const data = useResource("audit"),
-    viewed = useRef(false),
     [details, setDetails] = useState<AuditEvent | null>(null),
     [detailOpen, setDetailOpen] = useState(false),
     [cleanup, setCleanup] = useState(false),
@@ -139,10 +138,6 @@ export default function Audits() {
     return () => clearTimeout(timer);
   }, [identity, filterError]);
   useEffect(() => {
-    if (!viewed.current) {
-      viewed.current = true;
-      void api.auditViewed().catch(() => {});
-    }
     return () => admin.setAuditFilters(null);
   }, []);
   const ready = !!data?.active && key(data.query ?? {}) === identity,

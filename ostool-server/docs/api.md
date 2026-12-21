@@ -23,7 +23,7 @@ CLI 凭据的 `board:operate` scope 仅允许 Board REST、会话文件及串口
 
 ### 公开设备目录和租赁授权
 
-`GET /api/v1/site/devices` 在两种版本中均允许匿名访问，返回全部已配置设备（包括禁用设备），每项仅含 `id`、`board_type`、`tags`、`disabled`。网站 `/devices` 始终以卡片展示，通过公开的 `/api/v1/site/events` 订阅 `device_catalog` 更新；该流仅公开 `site` 和 `device_catalog`，不公开管理投影。禁用设备不可申请租赁。
+`GET /api/v1/site/devices` 在两种版本中均允许匿名访问，返回全部已配置设备（包括禁用设备），每项仅含 `id`、`board_type`、`tags`、`disabled`。网站 `/devices` 以卡片展示，访客通过 `/api/v1/site/events` 订阅 `device_catalog` 更新，登录用户通过个人事件流接收相同的公开变更通知。禁用设备不可申请租赁。
 
 公网版普通用户登录后申请租赁，管理员审批后与后台直接新增租赁一样写入 `board_rentals`。申请本身不占用设备。有效时段为 `[starts_at, ends_at)`；尚未开始、已到期或取消的租赁不授予使用权。CLI 的板型发现仅返回当前获分配设备，建立的会话通过 `session_owners.rental_id` 绑定正式租赁；心跳不能超出租赁结束时间。所有会话 API、串口升级、会话文件下载都校验当前身份和租赁归属；其他用户访问返回 404，无凭据返回 401。管理员账号有完整板卡访问权限。
 
@@ -371,10 +371,8 @@ GET /api/v1/admin/boards/{board_id}
 `serial`、`network_identity`、`boot.kind`、`virtual_device_id`，不包含电源/恢复命令、备注和完整启动网络配置。
 单板接口返回一个 `BoardConfig`，仅供已授权管理员维护当前设备。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
 
-后台 SSE 的 `boards` 也只推送摘要。编辑页以
-`GET /api/v1/admin/events?topics=board_editor&board_editor_id={board_id}` 订阅当前设备，
-`board_editor` 数据为 `{id, board}`；设备不存在或被删除时 `board` 为 `null`。
-完整配置按连接生成，不进入全局推送缓存、历史重放或其他编辑页；普通用户及公开站点事件流忽略该选择器。
+`GET /api/v1/admin/events?topics=board_editor&board_editor_id={board_id}` 订阅当前设备的变更通知。
+收到 `board_editor` 时通过单板接口读取配置。完整配置不会进入事件缓存或历史重放。
 创建和更新响应仍提供当前设备配置，以便保留编辑和保存行为。
 
 快捷启用/禁用使用 `PATCH /api/v1/admin/boards/{board_id}`，请求体仅允许
@@ -462,7 +460,7 @@ Content-Type: application/json
 }
 ```
 
-两个按压时长各自默认 200 ms，只接受 50–1000 ms 的整数；`switch` 只发送 `{"mode":"switch"}`，不得包含按键时长，未知字段也会被拒绝。旧配置省略 `control` 仍按 `switch` 读取，管理摘要和 SSE 的 `power_management` 同样投影 `control`。
+两个按压时长各自默认 200 ms，只接受 50–1000 ms 的整数；`switch` 只发送 `{"mode":"switch"}`，不得包含按键时长，未知字段也会被拒绝。旧配置省略 `control` 仍按 `switch` 读取，管理摘要的 `power_management` 同样包含 `control`。
 
 按键动作没有真实电源反馈，实际电源状态始终按 `unknown` 理解；成功仅表示“按键动作完成”，不表示已开机或已断电。未知状态下的开机短按也可能关机。200 ms 只在当前 SE3588 Linux 环境验证：接入 Type-C 时关机可能自动再开，纯电池测试在 40 秒观察内保持关机。板上 Linux 需配置 `HandlePowerKey=poweroff` 并退出 `evtest --grab`；U-Boot 或自研 OS 未处理电源键时，不承诺正常关机。
 
@@ -629,7 +627,7 @@ DELETE /api/v1/admin/dtbs/{dtb_name}
 DTB 默认启用，既有记录迁移后也保持启用。`PATCH /api/v1/admin/dtbs/{dtb_name}` 接收 `{ "disabled": true | false }`，要求 `dtbs.manage`，返回更新后的元数据；不存在返回 `404`。
 禁用后不能在开发板表单中选用，服务端拒绝新绑定或启用仍引用该 DTB 的开发板（`409`），会话分配跳过引用禁用 DTB 的开发板；DTB 下载与缓存加载同样拒绝禁用文件（`409`）。
 已有开发板引用保留，可将板卡禁用或改选其他 DTB。活动会话正在引用该 DTB 时不允许禁用或重命名，须先释放会话（`409`）。
-重命名和替换内容保留禁用状态，重新启用后可继续使用。状态通过 `dtbs` SSE topic 更新，不需要重新获取列表。
+重命名和替换内容保留禁用状态，重新启用后可继续使用。管理界面直接合并操作结果，其他页面收到 `dtbs` 变更通知后刷新列表。
 
 ### 活动会话管理
 
@@ -692,9 +690,8 @@ DELETE /api/v1/admin/sessions/{session_id}
 
 `sessions.manage` 可调用 `DELETE /api/v1/admin/session-history/{session_id}` 显式删除已结束历史，成功返回 `204`，不存在返回 `404`，未结束（包括释放中）返回 `409`。该操作仅删除历史记录，保留开发板、租赁和审计记录，不会释放活动会话。删除后通过 `session_history` SSE topic 更新分页列表。
 
-后台订阅 `GET /api/v1/admin/events?lease_view=1&lease_page=1&lease_page_size=20`，
-其他筛选参数同样加 `lease_` 前缀；`session_history` topic 推送对应分页结果。
-未开启视图时只推送修订标识，避免将全部历史载入内存。公开站点和个人工作台不推送该 topic。
+后台通过 `topics=session_history` 订阅变更，收到通知后按当前筛选条件重新查询。
+公开站点和个人工作台不接收此通知。
 
 ### TFTP 管理
 
@@ -1284,27 +1281,49 @@ Board REST 和 Management API 业务处理器产生的错误使用以下格式�
 幂等语义见 [管理界面与事件协议](admin-ui.md)。现有 CLI/loader REST 和串口
 WebSocket 契约保持不变。
 
-后台 SSE 可携带 `topics=site,server,audit` 选择资源；未选择的资源不会进入响应，游标仍保持连续。
-初始快照可能只含已就绪资源，随后通过 update 补齐，客户端不能把缺少资源当成空列表。
-`users`、`rentals`、`rental_requests` 全局 topic 只包含 `{revision}` 变更通知。
-使用 `list_view=users|rentals|rental_requests` 和 `list_page`、`list_page_size` 查询当前页，
-结果在 `listing` topic 中返回。可选筛选为 `list_q`、`list_status`、`list_role`、`list_board`、
-`list_user`（用户 ID、用户名或邮箱），会按资源类型应用。
-对应 GET `/api/v1/admin/users`、`/api/v1/admin/rentals`、`/api/v1/admin/rental-requests`
-接受不带 `list_` 前缀的参数，统一返回 `{active,query,items,total,page,page_size}`，默认 20 条，最多 100 条。
+### 页面查询与事件通知
+
+管理、个人、站点和账号安全事件流使用统一的 `snapshot` 和 `update` 信封。
+`data` 只携带已获授权的实时资源，普通资源由 REST 返回。服务端拒绝未定义的订阅参数，返回 400。
+可选的 `invalidated` 数组表示需要重新读取的资源，空更新仍会推进游标。
+例如管理端订阅 `GET /api/v1/admin/events?topics=dtbs,runtimes` 后可能收到
+
+```json
+{"epoch":"demo","revision":12,"kind":"update","data":{"runtimes":{}},"invalidated":["dtbs"]}
+```
+
+- `GET /api/v1/admin/live?topics=runtimes,sessions` 按主题返回当前实时快照。支持的主题见[管理界面](admin-ui.md)。
+  指定空主题或非实时资源返回 400。公网版按每个主题校验权限，缺少任一权限返回 403。快照在 5 秒内未就绪返回 503。
+- `GET /api/v1/site/device-documents` 公开返回按设备 ID 索引的文档摘要，包含标题、摘要、图片地址和版本。
+  正文单独通过 `GET /api/v1/site/device-documents/{id}` 读取。
+- `GET /api/v1/admin/rentals/editor` 需要 `rentals.manage`，可传 `id`、`user`、`q`、`board`、`from`、`to`。
+  响应包含 `query`、`users`、`more_users`、`rental` 和 `bookings`。本地版返回 404。
+- 用户、租赁、申请页面保留 `list_view` 选择通知类别，管理端还需订阅 `listing`。
+  审计与会话历史订阅 `audit` 和 `session_history`。分页、搜索和时间范围交给对应 GET，
+  修改筛选条件无需重建 SSE。读取审计列表仍会写入审计记录，该读取本身不会触发下一次列表刷新。
+- 单板编辑通过 `board_editor_id` 指定变更范围，收到 `board_editor` 时重新读取当前单板及其 `device-connection`。
+  `include_site=1` 和 `include_security=1` 合并对应的变更通知，个人资料与安全数据始终通过授权 GET 读取。
+
+### 分页与日历查询
+
+后台 SSE 可携带 `topics=site,server,audit` 选择资源。初始快照可能只含已就绪的实时资源，
+后续通过 `update` 补齐，客户端应保留尚未更新的集合。
+`list_view=users|rentals|rental_requests` 选择列表变更通知，个人工作台仅支持后两种。
+
+GET `/api/v1/admin/users`、`/api/v1/admin/rentals`、`/api/v1/admin/rental-requests`
+按资源支持 `q`、`status`、`role`、`board`、`user`（用户 ID、用户名或邮箱）、`page`、`page_size`，
+统一返回 `{active,query,items,total,page,page_size}`，默认 20 条，最多 100 条。
 查询使用固定排序和同一数据库快照，越界页收敛到最后一页；总数为筛选后的总数。
-`list_status`：用户为 `true|false`（是否禁用），租赁为 `scheduled|active|expired|cancelled`，
+`status` 对用户为 `true|false`（是否禁用），租赁为 `scheduled|active|expired|cancelled`，
 申请为 `pending|approved|rejected|cancelled`；空值表示全部。
 
 个人 GET `/api/v1/account` 返回 `profile`、`catalog`、`account_summary`、`personal_tokens`，
 其中汇总字段为 `active`、`scheduled`、`pending`，不再附带全部租赁或申请。
-GET `/api/v1/account/rentals`、`/api/v1/account/rental-requests` 及个人 SSE 的 `list_view`
+GET `/api/v1/account/rentals`、`/api/v1/account/rental-requests`
 使用相同分页结构，服务端额外固定当前用户 ID，传入其他用户筛选不能扩大数据范围。
 
-后台租赁编辑通过 `editor_view=1`、`editor_id?`、`editor_user?`、`editor_q?`、`editor_board`、
-`editor_from`、`editor_to` 订阅 `rental_editor`：包含当前租赁、最多 50 个用户搜索结果、
-`more_users` 和范围内 `bookings`。当前选择的用户优先保留，查询范围最长 370 天。
-个人 SSE 使用相同设备/时间参数返回匿名 `availability` 和 `availability_query`；
+后台租赁编辑通过 `rental_editor` 接收变更通知。编辑接口最多返回 50 个用户搜索结果，
+当前选择的用户优先保留，查询范围最长 370 天。
 GET `/api/v1/account/availability?board=...&from=...&to=...` 返回 `{query,items}`，
 不包含其他用户姓名、邮箱和备注。每个日历范围最多 10000 条，超出时要求缩小范围。
 审计筛选选项共享缓存 60 秒；日志行及分页总数仍实时查询。
@@ -1364,7 +1383,7 @@ SSE 使用同源 Cookie，可用 `surface=admin` 指定后台，禁止将令牌�
 | 接口 | 行为 |
 | --- | --- |
 | GET /api/v1/auth/security | 验证器启用状态、剩余恢复码数、邮箱状态与功能可用性 |
-| GET /api/v1/auth/security/events | 当前用户安全状态/登录设备 SSE，无管理或他人信息 |
+| GET /api/v1/auth/security/events | 当前用户安全状态变更通知，无管理或他人信息 |
 | POST /api/v1/auth/step-up | `password`、可选 `code`；验证成功授权当前会话敏感操作 180 秒 |
 | POST /api/v1/auth/security/enrollment | 生成临时 challenge_id、secret、qr_image，须确认才生效 |
 | POST /api/v1/auth/security/confirm | `challenge_id`、`code`；绑定验证器，返回八个只展示一次的恢复码 |
@@ -1431,7 +1450,14 @@ Cookie 写请求拒绝不匹配/缺失的 Origin。配置、部署与升级说�
 公网版新增 Redis 连接配置 OSTOOL_REDIS_URL，用于认证入口限流和冷却计数；
 公网用户/会话/验证证明仍以 PostgreSQL 为准；公网版需要 Redis，本地版不需要。
 
-公开站点配置和协议版本通过 GET /api/v1/site/events 推送，仅含 site 主题。
+公开事件流 `GET /api/v1/site/events` 只通知 `site`、`device_catalog`、`device_documents` 的变更。
+
+- `GET /api/v1/account/events` 和 `GET /api/v1/auth/security/events` 可加 `include_site=1`
+  合并上述公开通知。管理流通过 `topics` 订阅 `site`。
+- 公网版的 `GET /api/v1/account/events` 和 `GET /api/v1/admin/events` 可加 `include_security=1`，
+  收到 `security` 通知后查询当前账号安全状态和登录设备。强制绑定双重验证期间使用专用安全流。
+- 两个参数默认关闭。切换订阅范围时新建连接，不携带旧订阅的 `Last-Event-ID`。
+
 管理页保存使用 PUT /api/v1/admin/site-settings，提交 revision 和完整 settings；
 版本冲突返回 409。协议正文与标题发布新版本，旧版本不可改写。
 
@@ -1444,7 +1470,7 @@ Cookie 写请求拒绝不匹配/缺失的 Origin。配置、部署与升级说�
 | 接口 | 行为 |
 | --- | --- |
 | `GET /api/v1/site` | 公开配置与协议版本 |
-| `GET /api/v1/site/events` | 仅公开配置与设备目录的 SSE，不含私人或后台数据 |
+| `GET /api/v1/site/events` | 公开配置、设备目录和设备文档的 SSE，不含私人或后台数据 |
 | `PUT /api/v1/admin/site-settings` | 管理员提交 `revision` 与完整 `settings`，需近期身份复核 |
 | `GET /api/v1/admin/legal-history` | 每类文档最近 100 个协议发布版本 |
 | `GET /api/v1/site/legal/{terms|privacy}/{version}` | 指定历史版本的 JSON |
@@ -1498,7 +1524,7 @@ Brevo 填 SMTP login/SMTP Key；Mailjet 填 API Key/Secret Key；SES 填区域 S
 登录不检查禁用词，部署初始化管理员、离线导入不属于用户改名接口。
 设置保存后立即生效，适用于后续新名称；本地版使用相同的账号策略接口与权限校验。
 
-保存至 `server_records` 的 `account-settings` 记录，后台 SSE 通过 `account_settings` 推送；
+保存至 `server_records` 的 `account-settings` 记录，后台 SSE 通过 `account_settings` 通知变更；
 公开 `site.auth` 只包含注册、邮箱验证和密码恢复可用性。配置内容和部署密钥不进入公开投影，
 管理员响应中的 `secrets` 也仅为是否已配置的布尔值。
 
@@ -1547,7 +1573,7 @@ MFA 主加密密钥、数据库及 Redis 连接不接受此接口修改；SMTP �
 
 管理入口要求独立的 `admin-web` 会话和 `console.access`，再按接口的只读/管理能力授权；
 `system.admin` 保留完整管理员访问。只有设备只读权限不能读取含控制命令的单设备编辑详情。
-SSE 同样逐主题过滤，伪造 `topics/list_view/editor_view/board_editor_id` 不能取得其他权限数据。
+SSE 同样逐主题过滤，伪造 `topics/list_view/board_editor_id` 不能取得其他权限数据。
 授权者不能授予自身未拥有的权限，不能维护更高权限用户或角色；内置权限不可修改，不能修改自己的角色权限。
 角色能力或使用规则改变会原子撤销该角色旧凭据；已审核通过的预约保留原时段，更新名称、说明不撤销凭据。
 
@@ -1591,8 +1617,7 @@ PUT 字段为 `endpoint`（内网 IP 的 HTTP 来源，或 HTTPS 来源）、`to
 - `document` 含 `title`、`summary`、`description`、`image_url`、`highlights: string[]`、
   `specifications: {name,value}[]`。只接受这些公开字段，不序列化 BoardConfig 或内部运维备注。
 - 图片仅允许站内路径或 HTTPS；介绍为纯文本。最多 8 个亮点和 32 个参数，详情最多 16000 字节。
-- `device_documents` SSE topic 只包含文档摘要。站点或后台订阅可加
-  `device_document_id={id}` 获取当前文档的 `device_document: {id,revision,document}`。
-  全部正文不进入共享事件历史；未选中的设备正文不推送。
+- `device_documents` 仅通知文档变更。公开摘要通过 `GET /api/v1/site/device-documents` 查询，
+  选中设备的详情接口返回 `{id,revision,document}`。
 
 管理开发板摘要的 `power_management` 仅包含控制类型：`custom` 不返回命令，`zhongsheng_relay` 返回 `key`、`control` 和 `resolved_device_path`，`qemu` 返回 `virtual_device_id`。通信串口和继电器串口在启用配置之间互斥（包括可解析到同一物理端口的别名），禁用配置不占用端口；创建、修改和启用冲突返回 `409` / `serial_port_conflict` 并标明占用方。

@@ -331,6 +331,7 @@ pub async fn middleware(
     request
         .extensions_mut()
         .insert(crate::security::web::CurrentCredential(credential));
+    request.extensions_mut().insert(access);
     request.extensions_mut().insert(CurrentUser(user.clone()));
     let mut response = next.run(request).await;
     response.extensions_mut().insert(CurrentUser(user));

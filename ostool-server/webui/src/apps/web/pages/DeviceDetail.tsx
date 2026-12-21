@@ -2,7 +2,7 @@ import { BoardName } from "@/apps/web/components/board-name";
 import { useEffect } from "react";
 import { Link, useParams } from "react-router-dom";
 import { ArrowLeft, ArrowRight, Check, CircuitBoard } from "lucide-react";
-import { site, useDeviceDocument, usePublicDevices } from "@/api/events";
+import { account, useDeviceDocument, usePublicDevices } from "@/api/events";
 import { useEdition } from "@/edition";
 import { Button } from "@/components/ui/button";
 import { Notice } from "@/components/forms";
@@ -15,8 +15,8 @@ export default function DeviceDetail() {
   const selected = useDeviceDocument();
   const publicEdition = useEdition().enabled;
   useEffect(() => {
-    site.setDeviceDocument(boardId);
-    return () => site.setDeviceDocument(null);
+    account.setDeviceDocument(boardId);
+    return () => account.setDeviceDocument(null);
   }, [boardId]);
   const board = devices?.find((item) => item.id === boardId);
   if (!devices)

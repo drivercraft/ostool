@@ -1,0 +1,225 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { AdminStore } from "./events";
+import { api } from "./client";
+
+const stores: AdminStore[] = [];
+function setup(scope: "admin" | "account" = "admin") {
+  vi.useFakeTimers();
+  vi.stubGlobal("EventSource", undefined);
+  const store = new AdminStore(scope);
+  stores.push(store);
+  return store;
+}
+afterEach(() => {
+  stores.splice(0).forEach((store) => store.disconnect());
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+it("loads ordinary and live resources with SSE unavailable and refreshes only the affected page after a write", async () => {
+  const store = setup();
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    requests.push(path);
+    if (init.method === "DELETE") return new Response(null, { status: 204 });
+    if (path.endsWith("/dtbs")) return Response.json([{ name: "board.dtb" }]);
+    if (path.includes("/live?")) return Response.json({ runtimes: {} });
+    return Response.json({});
+  });
+  store.setTopics(["dtbs", "runtimes", "listing", "site"]);
+  store.setListingFilters({ view: "rentals", q: "a b", page: 2 });
+  store.connect();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(store.getConnection()).toBe("reconnecting");
+  expect(store.get("dtbs")?.[0].name).toBe("board.dtb");
+  expect(store.get("runtimes")).toEqual({});
+  expect(requests).toContain("/api/v1/admin/rentals?page=2&q=a+b");
+  requests.length = 0;
+  await api.cancelRental("123");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(requests).toEqual([
+    "/api/v1/admin/rentals/123",
+    "/api/v1/admin/rentals?page=2&q=a+b",
+  ]);
+});
+
+it("keeps the stream across page changes, ignores late responses and coalesces notifications", async () => {
+  const store = setup();
+  const streams: string[] = [];
+  vi.stubGlobal(
+    "EventSource",
+    class extends EventTarget {
+      constructor(url: string) {
+        super();
+        streams.push(url);
+      }
+      close() {}
+    },
+  );
+  let resolve!: (r: Response) => void;
+  let old!: AbortSignal;
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    requests.push(path);
+    if (path.includes("page=1")) {
+      old = init.signal!;
+      return new Promise<Response>((done) => {
+        resolve = done;
+      });
+    }
+    return Response.json({ page: 2 });
+  });
+  store.setTopics(["listing", "roles"]);
+  store.setListingFilters({ view: "users", page: 1, q: "private-filter" });
+  store.connect();
+  store.apply({ kind: "snapshot", epoch: "test", revision: 1, data: {} });
+  store.setListingFilters({ view: "users", page: 2, q: "private-filter" });
+  expect(old.aborted).toBe(true);
+  resolve(Response.json({ page: 1 }));
+  await vi.advanceTimersByTimeAsync(10);
+  expect(store.get("listing")?.page).toBe(2);
+  expect(streams).toHaveLength(1);
+  expect(streams[0]).toContain("list_view=users");
+  expect(streams[0]).not.toContain("private-filter");
+  requests.length = 0;
+  for (const revision of [2, 3, 4])
+    store.apply({
+      kind: "update",
+      epoch: "test",
+      revision,
+      data: {},
+      invalidated: ["listing"],
+    });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(requests).toEqual(["/api/v1/admin/users?page=2&q=private-filter"]);
+});
+
+it("does not overwrite newer live data with a delayed bootstrap response", async () => {
+  const store = setup();
+  let resolve!: (r: Response) => void;
+  vi.stubGlobal("fetch", async (path: string) =>
+    path.includes("/live?")
+      ? new Promise<Response>((done) => {
+          resolve = done;
+        })
+      : Response.json({}),
+  );
+  store.setTopics(["runtimes", "sessions"]);
+  store.connect();
+  store.apply({
+    kind: "snapshot",
+    epoch: "test",
+    revision: 1,
+    data: { runtimes: {} },
+  });
+  resolve(Response.json({ runtimes: { old: {} }, sessions: [] }));
+  await vi.advanceTimersByTimeAsync(5);
+  expect(store.get("runtimes")).toEqual({});
+  expect(store.get("sessions")).toEqual([]);
+});
+
+it("scopes availability and rental requests to the member and drops private data on logout", async () => {
+  const store = setup("account");
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (path: string) => {
+    requests.push(path);
+    if (path.includes("availability"))
+      return Response.json({ items: [], query: { board: "a" } });
+    if (path.endsWith("/account"))
+      return Response.json({
+        profile: { id: "me" },
+        personal_tokens: [{ name: "private" }],
+      });
+    return Response.json({});
+  });
+  store.setEditorFilters({ board: "a" });
+  store.setListingFilters({ view: "rental_requests", page: 1 });
+  store.connect();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(requests).toContain("/api/v1/account/rental-requests?page=1");
+  expect(store.get("availability_query")).toEqual({ board: "a" });
+  expect(store.get("personal_tokens")?.[0].name).toBe("private");
+  store.setScope("site");
+  expect(store.get("personal_tokens")).toBeUndefined();
+  expect(store.get("availability")).toBeUndefined();
+});
+
+it("skips the live GET when the stream has provided the requested snapshot", async () => {
+  const store = setup();
+  vi.stubGlobal(
+    "EventSource",
+    class extends EventTarget {
+      close() {}
+    },
+  );
+  const paths: string[] = [];
+  vi.stubGlobal("fetch", async (path: string) => {
+    paths.push(path);
+    return Response.json({});
+  });
+  store.setTopics(["runtimes", "sessions"]);
+  store.connect();
+  store.apply({
+    kind: "snapshot",
+    epoch: "test",
+    revision: 1,
+    data: { runtimes: {}, sessions: [] },
+  });
+  await vi.advanceTimersByTimeAsync(500);
+  expect(paths).toEqual(["/api/v1/site"]);
+  store.setTopics(["runtimes", "power_actions"]);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(paths.at(-1)).toBe(
+    "/api/v1/admin/live?topics=power_actions%2Cruntimes",
+  );
+});
+
+it("reads public document summaries only while the catalog needs them", async () => {
+  const store = setup("account");
+  const paths: string[] = [];
+  vi.stubGlobal("fetch", async (path: string) => {
+    paths.push(path);
+    return Response.json({});
+  });
+  store.watchPublic("device_catalog");
+  store.connect();
+  expect(paths).toContain("/api/v1/site/devices");
+  expect(paths).not.toContain("/api/v1/site/device-documents");
+  const stop = store.watchPublic("device_documents");
+  await vi.advanceTimersByTimeAsync(10);
+  stop();
+  store.apply({
+    kind: "snapshot",
+    epoch: "server",
+    revision: 2,
+    data: {},
+    invalidated: ["device_documents", "profile"],
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(
+    paths.filter((path) => path.endsWith("device-documents")),
+  ).toHaveLength(1);
+  expect(paths.filter((path) => path.endsWith("account"))).toHaveLength(2);
+});
+
+it("revalidates REST queries on a reconnect snapshot without reloading live data", async () => {
+  const store = setup();
+  const paths: string[] = [];
+  vi.stubGlobal("fetch", async (path: string) => {
+    paths.push(path);
+    return Response.json({});
+  });
+  store.setTopics(["sessions", "dtbs"]);
+  store.connect();
+  await vi.advanceTimersByTimeAsync(10);
+  paths.length = 0;
+  store.apply({
+    kind: "snapshot",
+    epoch: "new",
+    revision: 7,
+    data: { sessions: [] },
+    invalidated: ["dtbs"],
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(paths).toEqual(["/api/v1/admin/dtbs"]);
+});

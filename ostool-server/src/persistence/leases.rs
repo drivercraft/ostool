@@ -4,7 +4,6 @@ use crate::{config::BoardConfig, session::Session};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder};
-use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
@@ -49,25 +48,6 @@ pub struct LeaseFilters {
     pub page_size: Option<i64>,
 }
 impl LeaseFilters {
-    pub fn from_stream(query: &BTreeMap<String, String>) -> anyhow::Result<Self> {
-        let mut values = serde_json::Map::new();
-        for (key, value) in query {
-            if let Some(key) = key.strip_prefix("lease_")
-                && key != "view"
-                && !value.is_empty()
-            {
-                let value = if matches!(key, "page" | "page_size") {
-                    serde_json::json!(value.parse::<i64>()?)
-                } else {
-                    serde_json::Value::String(value.clone())
-                };
-                values.insert(key.into(), value);
-            }
-        }
-        let filters: Self = serde_json::from_value(values.into())?;
-        filters.validate()?;
-        Ok(filters)
-    }
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.page.is_none_or(|p| p >= 1), "页码必须大于零");
         anyhow::ensure!(

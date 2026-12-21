@@ -11,6 +11,12 @@ class UploadRequest {
   setRequestHeader = vi.fn();
   getResponseHeader = () => "application/json";
   send = vi.fn();
+  abort = vi.fn(() => {
+    this.onabort?.();
+    this.onloadend?.();
+  });
+  onabort?: () => void;
+  onloadend?: () => void;
   withCredentials = false;
   status = 200;
   statusText = "OK";
@@ -24,6 +30,7 @@ class UploadRequest {
     this.status = status;
     this.responseText = JSON.stringify(body);
     this.onload?.();
+    this.onloadend?.();
   }
 }
 
@@ -380,5 +387,106 @@ describe("api client", () => {
     const rejected = expect(result).rejects.toThrow("无法连接 ostool-server");
     UploadRequest.requests[0].onerror?.();
     await rejected;
+  });
+});
+
+describe("DTB writes", () => {
+  const file = new File(["dtb"], "board.dtb");
+  function setup() {
+    UploadRequest.requests = [];
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const controller = new AbortController();
+    const uploadProgress = vi.fn();
+    return {
+      controller,
+      options: { signal: controller.signal, uploadProgress },
+    };
+  }
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("cancels an upload queued before the first progress event", async () => {
+    const { controller, options } = setup();
+    const pending = api.createDtb(file.name, file, options);
+    const xhr = UploadRequest.requests[0];
+    expect(xhr.open).toHaveBeenCalledWith("POST", "/api/v1/admin/dtbs");
+    expect(xhr.setRequestHeader).toHaveBeenCalledWith("x-dtb-name", file.name);
+    expect(options.uploadProgress).toHaveBeenCalledWith(0, 3);
+    controller.abort();
+    await expect(pending).rejects.toThrow("已取消请求");
+    expect(xhr.abort).toHaveBeenCalledOnce();
+  });
+
+  it("times out even after all bytes are sent and does not resubmit", async () => {
+    vi.useFakeTimers();
+    const { options } = setup();
+    const pending = api.updateDtb("old.dtb", file.name, file, options);
+    const xhr = UploadRequest.requests[0];
+    expect(xhr.open).toHaveBeenCalledWith("PUT", "/api/v1/admin/dtbs/old.dtb");
+    expect(xhr.send).toHaveBeenCalledWith(file);
+    xhr.upload.onprogress?.(
+      new ProgressEvent("progress", {
+        loaded: 3,
+        total: 3,
+        lengthComputable: true,
+      }),
+    );
+    expect(options.uploadProgress).toHaveBeenLastCalledWith(3, 3);
+    vi.advanceTimersByTime(120000);
+    await expect(pending).rejects.toThrow("120 秒");
+    expect(xhr.abort).toHaveBeenCalledOnce();
+    expect(UploadRequest.requests).toHaveLength(1);
+  });
+
+  it("preserves server errors and clears the timer after completion", async () => {
+    vi.useFakeTimers();
+    const { options, controller } = setup();
+    const pending = api.createDtb(file.name, file, options);
+    const xhr = UploadRequest.requests[0];
+    xhr.complete(409, { code: "conflict", message: "文件已存在" });
+    await expect(pending).rejects.toMatchObject({
+      status: 409,
+      message: "文件已存在",
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    controller.abort();
+    expect(xhr.abort).not.toHaveBeenCalled();
+  });
+
+  it("stops waiting for a shared refresh and skips its late retry", async () => {
+    const { options, controller } = setup();
+    let finish!: (response: Response) => void;
+    const refresh = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", refresh);
+    const pending = api.createDtb(file.name, file, options);
+    UploadRequest.requests[0].complete(401, {});
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+    controller.abort();
+    await expect(pending).rejects.toThrow("已取消请求");
+    finish(new Response(null, { status: 200 }));
+    await refreshAuth();
+    expect(UploadRequest.requests).toHaveLength(1);
+  });
+
+  it("bounds a rename without sending an empty upload", async () => {
+    vi.useFakeTimers();
+    const { options } = setup();
+    const fetch = vi.fn(() => new Promise<Response>(() => {}));
+    vi.stubGlobal("fetch", fetch);
+    const pending = api.updateDtb("old.dtb", file.name, null, options);
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/v1/admin/dtbs/old.dtb",
+      expect.objectContaining({ method: "PUT", body: undefined }),
+    );
+    vi.advanceTimersByTime(120000);
+    await expect(pending).rejects.toThrow("120 秒");
+    expect(UploadRequest.requests).toHaveLength(0);
   });
 });

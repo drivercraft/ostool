@@ -101,7 +101,8 @@ describe("management event projection", () => {
     expect(sources).toHaveLength(2);
   });
 
-  it("reauthorizes a permanently closed stream before reconnecting", async () => {
+  it("reauthorizes a permanently closed stream and backs off before reconnecting", async () => {
+    vi.useFakeTimers();
     const sources: EventTarget[] = [];
     class Source extends EventTarget {
       static CLOSED = 2;
@@ -128,6 +129,8 @@ describe("management event projection", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(me).toHaveBeenCalledOnce();
+    expect(sources).toHaveLength(1);
+    vi.advanceTimersByTime(1000);
     expect(sources).toHaveLength(2);
     store.disconnect();
   });
@@ -208,7 +211,9 @@ describe("management event projection", () => {
   });
 });
 
-it("subscribes to bounded lease history filters and preserves projections when changing pages", () => {
+it("queries lease pages without reopening the stream or discarding data", () => {
+  const fetch = vi.fn(() => new Promise<Response>(() => {}));
+  vi.stubGlobal("fetch", fetch);
   const urls: string[] = [];
   const close = vi.fn();
   vi.stubGlobal(
@@ -224,6 +229,7 @@ it("subscribes to bounded lease history filters and preserves projections when c
   );
   vi.spyOn(client, "isPublicEdition").mockReturnValue(false);
   const store = new AdminStore();
+  store.setTopics(["session_history"]);
   store.connect();
   store.apply({
     epoch: "history",
@@ -238,15 +244,14 @@ it("subscribes to bounded lease history filters and preserves projections when c
     page: 2,
     page_size: 10,
   });
-  const query = new URL(urls.at(-1)!, "http://localhost").searchParams;
-  expect(query.get("lease_view")).toBe("1");
-  expect(query.get("lease_board")).toBe("device/one");
-  expect(query.get("lease_q")).toBe("user_%");
-  expect(query.get("lease_page")).toBe("2");
+  expect(fetch).toHaveBeenCalledWith(
+    "/api/v1/admin/session-history?board=device%2Fone&page=2&page_size=10&q=user_%25",
+    expect.anything(),
+  );
   expect(store.get("boards")).toBe(old);
-  expect(close).toHaveBeenCalledTimes(1);
   store.setLeaseFilters(null);
-  expect(urls.at(-1)).toBe("/api/v1/admin/events");
+  expect(close).not.toHaveBeenCalled();
+  expect(urls).toEqual(["/api/v1/admin/events?topics=session_history"]);
   store.disconnect();
 });
 
@@ -278,4 +283,195 @@ it("discards selected editor details when changing boards or leaving the editor"
   expect(store.get("board_editor")?.id).toBe("two");
   store.setBoardEditor(null);
   expect(store.get("board_editor")).toBeUndefined();
+});
+
+describe("one event stream per page", () => {
+  function setup(protocol = "http/1.1", initiallyHidden = false) {
+    vi.useFakeTimers();
+    vi.spyOn(client, "isPublicEdition").mockReturnValue(true);
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    visibility.mockReturnValue(initiallyHidden ? "hidden" : "visible");
+    vi.stubGlobal("performance", {
+      getEntriesByType: () => [{ nextHopProtocol: protocol }],
+    });
+    const sources: Source[] = [];
+    class Source extends EventTarget {
+      static CLOSED = 2;
+      readyState = 2;
+      close = vi.fn();
+      onerror?: () => void;
+      url: URL;
+      constructor(url: string) {
+        super();
+        this.url = new URL(url, location.href);
+        sources.push(this);
+      }
+    }
+    vi.stubGlobal("EventSource", Source);
+    const store = new AdminStore("site");
+    store.connect();
+    return {
+      store,
+      sources,
+      show(visible: boolean) {
+        visibility.mockReturnValue(visible ? "visible" : "hidden");
+        document.dispatchEvent(new Event("visibilitychange"));
+      },
+    };
+  }
+
+  it("releases HTTP/1.1 immediately and resumes once with the latest filters and a new snapshot", () => {
+    const { store, sources, show } = setup();
+    store.setScope("admin", "one");
+    store.apply({
+      epoch: "a",
+      revision: 1,
+      kind: "snapshot",
+      data: { boards: [] },
+    });
+    const boards = store.get("boards");
+    show(false);
+    expect(sources[1].close).toHaveBeenCalledOnce();
+    store.setTopics(["boards", "site"]);
+    store.setBoardEditor("two");
+    expect(sources).toHaveLength(2);
+    show(true);
+    window.dispatchEvent(new Event("pageshow"));
+    expect(sources).toHaveLength(3);
+    expect(sources[2].url.searchParams.get("topics")).toBe("boards,site");
+    expect(sources[2].url.searchParams.get("board_editor_id")).toBe("two");
+    expect(store.get("boards")).toBe(boards);
+    expect(store.getConnection()).toBe("connecting");
+    sources[1].dispatchEvent(new MessageEvent("snapshot", { data: "invalid" }));
+    expect(sources).toHaveLength(3);
+    store.apply({
+      epoch: "b",
+      revision: 10,
+      kind: "snapshot",
+      data: { boards: [] },
+    });
+    expect(store.getConnection()).toBe("connected");
+    store.disconnect();
+  });
+
+  it("does not open background tabs, retry while hidden or resume after unmount", () => {
+    const { store, sources, show } = setup("http/1.1", true);
+    expect(sources).toHaveLength(0);
+    show(true);
+    sources[0].onerror?.();
+    show(false);
+    vi.advanceTimersByTime(60000);
+    expect(sources).toHaveLength(1);
+    store.disconnect();
+    show(true);
+    window.dispatchEvent(new Event("pageshow"));
+    expect(sources).toHaveLength(1);
+  });
+
+  it.each(["h2", "h3"])(
+    "allows quick switches on %s but always closes on pagehide",
+    (protocol) => {
+      const { store, sources, show } = setup(protocol);
+      show(false);
+      vi.advanceTimersByTime(10000);
+      show(true);
+      vi.advanceTimersByTime(10000);
+      expect(sources[0].close).not.toHaveBeenCalled();
+      show(false);
+      vi.advanceTimersByTime(15000);
+      expect(sources[0].close).toHaveBeenCalledOnce();
+      show(true);
+      window.dispatchEvent(new Event("pagehide"));
+      expect(sources[1].close).toHaveBeenCalledOnce();
+      window.dispatchEvent(new Event("pageshow"));
+      expect(sources).toHaveLength(3);
+      store.disconnect();
+    },
+  );
+
+  it("replaces the public stream on login and removes personal data on logout", () => {
+    const { store, sources } = setup();
+    store.setScope("account", "one");
+    store.setSecurity(true);
+    expect(sources[2].url.pathname).toBe("/api/v1/account/events");
+    expect(sources[2].url.searchParams.get("include_site")).toBe("1");
+    expect(sources[2].url.searchParams.get("include_security")).toBe("1");
+    store.apply({
+      epoch: "a",
+      revision: 1,
+      kind: "snapshot",
+      data: { security_sessions: { sessions: [] }, personal_tokens: [] },
+    });
+    store.setScope("account", "one");
+    expect(sources).toHaveLength(3);
+    store.setSecurity(false);
+    expect(store.get("security_sessions")).toBeUndefined();
+    expect(sources[3].url.searchParams.has("include_security")).toBe(false);
+    store.setScope("site");
+    expect(store.get("personal_tokens")).toBeUndefined();
+    expect(sources[4].url.pathname).toBe("/api/v1/site/events");
+    for (const source of sources.slice(0, -1))
+      expect(source.close).toHaveBeenCalledOnce();
+    store.disconnect();
+  });
+});
+
+describe("DTB mutation responses", () => {
+  const file = {
+    name: "a.dtb",
+    disabled: false,
+    size: 3,
+    updated_at: "2026-12-01T00:00:00Z",
+    relative_tftp_path_template: "boot/dtb/a.dtb",
+  };
+  it("updates the current list without waiting for SSE or consuming its revision", async () => {
+    const store = new AdminStore();
+    store.apply({
+      epoch: "e",
+      revision: 1,
+      kind: "snapshot",
+      data: { dtbs: [] },
+    });
+    await store.mutateDtb(file.name, async () => file);
+    expect(store.get("dtbs")).toEqual([file]);
+    const renamed = { ...file, name: "b.dtb" };
+    await store.mutateDtb(file.name, async () => renamed);
+    expect(store.get("dtbs")).toEqual([renamed]);
+    store.apply({
+      epoch: "e",
+      revision: 2,
+      kind: "update",
+      data: { dtbs: [renamed] },
+    });
+    expect(store.get("dtbs")?.[0]).toBe(renamed);
+    await store.mutateDtb(renamed.name, async () => null);
+    expect(store.get("dtbs")).toEqual([]);
+  });
+  it("keeps newer pushes and leaves failures untouched", async () => {
+    const store = new AdminStore();
+    store.apply({
+      epoch: "e",
+      revision: 1,
+      kind: "snapshot",
+      data: { dtbs: [file] },
+    });
+    const pending = store.mutateDtb(file.name, async () => ({
+      ...file,
+      size: 4,
+    }));
+    store.apply({
+      epoch: "e",
+      revision: 2,
+      kind: "update",
+      data: { dtbs: [{ ...file, size: 5 }] },
+    });
+    await pending;
+    expect(store.get("dtbs")?.[0].size).toBe(5);
+    await expect(
+      store.mutateDtb(file.name, async () => {
+        throw new Error("cancelled");
+      }),
+    ).rejects.toThrow("cancelled");
+    expect(store.get("dtbs")?.[0].size).toBe(5);
+  });
 });

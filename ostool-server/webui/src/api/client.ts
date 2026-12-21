@@ -106,16 +106,22 @@ function verifyIdentity() {
 function uploadResponse(
   path: string,
   headers: Headers,
-  file: File,
+  file: Blob,
   progress: (loaded: number, total: number) => void,
+  method: string,
+  signal?: AbortSignal | null,
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", path);
+    xhr.open(method, path);
     xhr.withCredentials = true;
     headers.forEach((value, name) => xhr.setRequestHeader(name, value));
     xhr.upload.onprogress = (event) =>
       progress(event.loaded, event.lengthComputable ? event.total : 0);
+    xhr.upload.onload = () => progress(file.size, file.size);
+    const abort = () => xhr.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    xhr.onloadend = () => signal?.removeEventListener("abort", abort);
     xhr.onload = () =>
       resolve(
         new Response(xhr.responseText || null, {
@@ -136,6 +142,42 @@ function uploadResponse(
   });
 }
 
+type DtbUploadOptions = Pick<RequestOptions, "signal" | "uploadProgress">;
+
+// One deadline covers connection queueing, sending, a possible shared login
+// refresh and reading the reply. Never cancel another request's shared refresh.
+async function writeDtb(path: string, options: RequestOptions) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const cancel = () =>
+    controller.abort(
+      new Error("已取消请求。请核对 DTB 列表，服务器可能已保存更改。"),
+    );
+  const timeout = setTimeout(
+    () =>
+      controller.abort(
+        new Error("DTB 请求超过 120 秒。请先核对 DTB 列表，再决定是否重试。"),
+      ),
+    120_000,
+  );
+  const stopped = new Promise<never>((_, reject) => {
+    signal.onabort = () => reject(signal.reason);
+  });
+  options.signal?.addEventListener("abort", cancel, { once: true });
+  if (options.signal?.aborted) cancel();
+  try {
+    const saved = await Promise.race([
+      stopped,
+      request<DtbFileResponse>(path, { ...options, signal }),
+    ]);
+    if (!saved?.name) throw new Error("未收到 DTB 保存结果，请核对文件列表。");
+    return saved;
+  } finally {
+    clearTimeout(timeout);
+    options.signal?.removeEventListener("abort", cancel);
+  }
+}
+
 async function requestResponse(
   path: string,
   options: RequestOptions = {},
@@ -149,9 +191,17 @@ async function requestResponse(
   }
 
   headers.set("x-ostool-surface", authSurface());
-  const send = () =>
-    options.uploadProgress && body instanceof File
-      ? uploadResponse(path, headers, body, options.uploadProgress)
+  const send = () => {
+    options.signal?.throwIfAborted();
+    return options.uploadProgress && body instanceof Blob
+      ? uploadResponse(
+          path,
+          headers,
+          body,
+          options.uploadProgress,
+          options.method ?? "POST",
+          options.signal,
+        )
       : fetch(path, {
           ...options,
           credentials: "same-origin",
@@ -160,6 +210,7 @@ async function requestResponse(
         }).catch(() => {
           throw new Error(NETWORK_ERROR_MESSAGE);
         });
+  };
   let response = await send();
   const authentication =
     path.startsWith("/api/v1/auth/") &&
@@ -215,7 +266,22 @@ async function request<T>(
   path: string,
   options: RequestOptions = {},
 ): Promise<T> {
-  return (await readJsonBody<T>(await requestResponse(path, options))) as T;
+  const result = (await readJsonBody<T>(
+    await requestResponse(path, options),
+  )) as T;
+  if (options.method && options.method !== "GET" && !options.signal?.aborted) {
+    for (const listener of writes) listener(path);
+  }
+  return result;
+}
+
+const writes = new Set<(path: string) => void>();
+export function observeWrites(listener: (path: string) => void) {
+  writes.add(listener);
+  return () => writes.delete(listener);
+}
+export function readResource<T>(path: string, signal: AbortSignal) {
+  return request<T>("/api/v1/" + path, { signal, cache: "no-store" });
 }
 
 export type AuthConfig = {
@@ -272,9 +338,6 @@ export const api = {
       method: "PUT",
       bodyJson: { revision, settings },
     });
-  },
-  auditViewed() {
-    return request<void>("/api/v1/admin/audits/view", { method: "POST" });
   },
   auditDetail(id: string) {
     return request<import("@/types/api").AuditEvent>(
@@ -661,8 +724,9 @@ export const api = {
       },
     );
   },
-  createDtb(dtbName: string, file: Blob) {
-    return request<DtbFileResponse>("/api/v1/admin/dtbs", {
+  createDtb(dtbName: string, file: Blob, options?: DtbUploadOptions) {
+    return writeDtb("/api/v1/admin/dtbs", {
+      ...options,
       method: "POST",
       headers: {
         "X-Dtb-Name": dtbName,
@@ -670,19 +734,22 @@ export const api = {
       body: file,
     });
   },
-  updateDtb(currentName: string, nextName?: string | null, file?: Blob | null) {
+  updateDtb(
+    currentName: string,
+    nextName?: string | null,
+    file?: Blob | null,
+    options?: DtbUploadOptions,
+  ) {
     const headers = new Headers();
     if (nextName) {
       headers.set("X-Dtb-Name", nextName);
     }
-    return request<DtbFileResponse>(
-      `/api/v1/admin/dtbs/${encodeURIComponent(currentName)}`,
-      {
-        method: "PUT",
-        headers,
-        body: file ?? undefined,
-      },
-    );
+    return writeDtb(`/api/v1/admin/dtbs/${encodeURIComponent(currentName)}`, {
+      ...options,
+      method: "PUT",
+      headers,
+      body: file ?? undefined,
+    });
   },
   setDtbDisabled(name: string, disabled: boolean) {
     return request<DtbFileResponse>(

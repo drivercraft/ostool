@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, type ReactNode } from "react";
-import { site, useSiteResource } from "@/api/events";
+import { pageEvents, useSiteResource } from "@/api/events";
 import { useEdition } from "@/edition";
 import type { SiteView } from "@/types/api";
 const fallback: SiteView = {
@@ -42,8 +42,9 @@ export function SiteSettingsProvider({ children }: { children: ReactNode }) {
   const live = useSiteResource();
   const value = live ?? initial ?? fallback;
   useEffect(() => {
-    site.connect();
-    return site.disconnect;
+    const store = pageEvents();
+    store.connect();
+    return store.disconnect;
   }, []);
   useEffect(() => {
     let meta = document.querySelector<HTMLMetaElement>(

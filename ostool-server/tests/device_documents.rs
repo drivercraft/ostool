@@ -109,6 +109,12 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle() -
             .status(),
         StatusCode::CONFLICT
     );
+    let summaries = call("GET", "/api/v1/site/device-documents", None, Value::Null).await?;
+    assert_eq!(summaries.status(), StatusCode::OK);
+    let summaries: Value = serde_json::from_slice(&to_bytes(summaries.into_body(), 65536).await?)?;
+    assert_eq!(summaries["doc-board"]["title"], "Public detail");
+    assert!(summaries["doc-board"].get("description").is_none());
+    assert!(!summaries.to_string().contains("PRIVATE"));
     let response = call(
         "GET",
         "/api/v1/site/device-documents/doc-board",
@@ -148,28 +154,28 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle() -
         .status(),
         StatusCode::BAD_REQUEST
     );
-    let response = call(
-        "GET",
-        "/api/v1/site/events?device_document_id=doc-board&board_editor_id=doc-board",
-        None,
-        Value::Null,
-    )
-    .await?;
+    assert_eq!(
+        call(
+            "GET",
+            "/api/v1/site/events?device_document_id=doc-board",
+            None,
+            Value::Null
+        )
+        .await?
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let response = call("GET", "/api/v1/site/events", None, Value::Null).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            let text = String::from_utf8_lossy(&chunk);
-            assert!(!text.contains("PRIVATE"));
-            assert!(!text.contains("power_management"));
-            if text.contains("device_document\"") && text.contains("Public detail") {
-                return Ok::<_, anyhow::Error>(());
-            }
-        }
-        anyhow::bail!("missing selected public document")
-    })
-    .await??;
+    let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await?
+        .unwrap()?;
+    let text = std::str::from_utf8(&chunk)?;
+    assert!(text.contains("device_documents"));
+    assert!(!text.contains("Public detail"));
+    assert!(!text.contains("PRIVATE"));
+    assert!(!text.contains("power_management"));
     drop(stream);
     let reconnected = persistence::Database::connect(&config.database).await?;
     let original = reconnected.device_document("doc-board").await?;

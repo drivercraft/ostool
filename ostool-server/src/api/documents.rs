@@ -2,7 +2,7 @@
 use crate::{
     AppState,
     api::error::ApiError,
-    persistence::documents::{DeviceDocument, DocumentView},
+    persistence::documents::{DeviceDocument, DocumentSummary, DocumentView},
 };
 use axum::{
     Json, Router,
@@ -10,11 +10,18 @@ use axum::{
     routing::get,
 };
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/device-documents/{id}", get(view).put(save))
+        .route("/api/v1/site/device-documents", get(summaries))
         .route("/api/v1/site/device-documents/{id}", get(view))
+}
+async fn summaries(
+    State(state): State<AppState>,
+) -> Result<Json<BTreeMap<String, DocumentSummary>>, ApiError> {
+    Ok(Json(state.database.device_document_summaries().await?))
 }
 pub async fn projection(state: &AppState, id: &str) -> Result<DocumentView, ApiError> {
     if !state.boards.read().await.contains_key(id) {

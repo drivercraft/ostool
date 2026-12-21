@@ -1,9 +1,21 @@
 import { isStudio, studioEvents } from "./studio";
 import { loginUrl, authSurface } from "@/auth-session";
-import { api, refreshAuth, isPublicEdition, ApiRequestError } from "./client";
-import { useSyncExternalStore } from "react";
+import {
+  api,
+  observeWrites,
+  refreshAuth,
+  isPublicEdition,
+  ApiRequestError,
+} from "./client";
+import {
+  liveTopics,
+  plan,
+  QueryCache,
+  writeTopics,
+  type Scope,
+} from "./queries";
+import { useEffect, useSyncExternalStore } from "react";
 import type {
-  AdminOverviewResponse,
   AdminServerConfigResponse,
   BoardConfig,
   AdminBoardSummary,
@@ -57,7 +69,6 @@ export interface Resources {
   mail_deliveries: import("@/types/api").MailDelivery[];
   security: import("./client").SecurityStatus;
   security_sessions: { sessions: import("./client").SecuritySession[] };
-  security_revision: number;
   audit: import("@/types/api").AuditPage;
   session_history: import("@/types/api").LeasePage;
   dashboard: import("@/types/api").DashboardInfo;
@@ -67,9 +78,6 @@ export interface Resources {
   availability: import("@/utils/rental-calendar").RentalWindow[];
   account_summary: { active: number; scheduled: number; pending: number };
   personal_tokens: import("@/types/api").PersonalTokenSummary[];
-  rental_requests: { revision: number };
-  rentals: { revision: number };
-  users: { revision: number };
   roles: import("@/types/api").UserRole[];
   permissions: import("@/types/api").PermissionCapability[];
   deployment: import("@/types/api").DeploymentInfo;
@@ -93,7 +101,6 @@ export interface Resources {
   server: AdminServerConfigResponse;
   tftp: TftpConfig;
   tftp_status: TftpStatus;
-  overview: AdminOverviewResponse;
   power_actions: PowerResult[];
 }
 export interface Envelope {
@@ -101,6 +108,7 @@ export interface Envelope {
   revision: number;
   kind: "snapshot" | "update";
   data: Partial<Resources>;
+  invalidated?: string[];
 }
 export type Connection = "connecting" | "connected" | "reconnecting";
 const empty: unknown[] = [];
@@ -137,25 +145,20 @@ function reconcile(previous: unknown, next: unknown): unknown {
   }
   return next;
 }
+
 export class AdminStore {
   private topics: string[] | null = null;
   setTopics = (topics: string[]) => {
     const next = [...new Set(topics)].sort();
     if (JSON.stringify(next) === JSON.stringify(this.topics)) return;
     this.topics = next;
-    if (this.source) {
-      this.disconnect();
-      this.connect();
-    }
+    this.resubscribe();
   };
   private deviceDocumentId: string | null = null;
   setDeviceDocument = (id: string | null) => {
     if (id === this.deviceDocumentId) return;
     this.deviceDocumentId = id;
-    if (this.source) {
-      this.disconnect();
-      this.connect();
-    }
+    this.syncQueries();
   };
   private boardEditorId: string | null = null;
   setBoardEditor = (id: string | null) => {
@@ -164,19 +167,15 @@ export class AdminStore {
     delete this.data.board_editor;
     delete this.errors.board_editor;
     this.emit();
-    if (this.source) {
-      this.disconnect();
-      this.connect();
-    }
+    this.resubscribe();
   };
   private listingFilters: import("@/types/api").ListFilters | null = null;
   setListingFilters = (filters: import("@/types/api").ListFilters | null) => {
     if (JSON.stringify(filters) === JSON.stringify(this.listingFilters)) return;
+    const changed = this.listingFilters?.view !== filters?.view;
     this.listingFilters = filters;
-    if (this.source) {
-      this.disconnect();
-      this.connect();
-    }
+    if (changed) this.resubscribe();
+    else this.syncQueries();
   };
   private editorFilters: import("@/types/api").RentalEditorFilters | null =
     null;
@@ -185,33 +184,50 @@ export class AdminStore {
   ) => {
     if (JSON.stringify(filters) === JSON.stringify(this.editorFilters)) return;
     this.editorFilters = filters;
-    if (this.source) {
-      this.disconnect();
-      this.connect();
-    }
+    this.syncQueries();
   };
   private leaseFilters: import("@/types/api").LeaseFilters | null = null;
   setLeaseFilters = (filters: import("@/types/api").LeaseFilters | null) => {
     if (JSON.stringify(filters) === JSON.stringify(this.leaseFilters)) return;
     this.leaseFilters = filters;
-    if (this.source) {
-      this.disconnect();
-      this.connect();
-    }
+    this.syncQueries();
   };
   private auditFilters: import("@/types/api").AuditFilters | null = null;
   setAuditFilters = (filters: import("@/types/api").AuditFilters | null) => {
     if (JSON.stringify(filters) === JSON.stringify(this.auditFilters)) return;
     this.auditFilters = filters;
-    if (this.source) {
-      this.disconnect();
-      this.connect();
-    }
+    this.syncQueries();
   };
-  constructor(
-    private endpoint = "/api/v1/admin/events",
-    private member = false,
-  ) {}
+  constructor(private scope: Scope = "admin") {}
+  private identity?: string;
+  private includeSecurity = false;
+  setScope = (scope: Scope, identity?: string) => {
+    if (this.scope === scope && this.identity === identity) return;
+    this.close();
+    this.queries.clearPrivate();
+    this.scope = scope;
+    this.identity = identity;
+    // Keep branding stable while dropping all previous private projections.
+    this.data = { site: this.data.site };
+    this.errors = this.errors.site ? { site: this.errors.site } : {};
+    this.epoch = "";
+    this.revision = 0;
+    this.connection = "connecting";
+    this.emit();
+    this.open();
+  };
+  setSecurity = (enabled: boolean) => {
+    if (enabled === this.includeSecurity) return;
+    this.includeSecurity = enabled;
+    if (!enabled) {
+      delete this.data.security;
+      delete this.data.security_sessions;
+      const { security, security_sessions, ...remaining } = this.errors;
+      this.errors = remaining;
+      this.emit();
+    }
+    this.resubscribe();
+  };
   private data: Partial<Resources> = {};
   private listeners = new Set<() => void>();
   private source?: EventSource;
@@ -233,6 +249,87 @@ export class AdminStore {
     this.data[topic];
   getConnection = () => this.connection;
   getErrors = () => this.errors;
+  // Apply confirmed mutations immediately, without advancing the SSE cursor.
+  // Reconciliation keeps the same row reference until a newer event changes it.
+  async mutateDtb<T extends DtbFileResponse | null>(
+    name: string,
+    write: () => Promise<T>,
+  ): Promise<T> {
+    const before = this.data.dtbs;
+    const identity = this.identity;
+    const result = await write();
+    const current = this.data.dtbs ?? [];
+    const affected = new Set([name, result?.name ?? name]);
+    if (this.scope !== "admin" || this.identity !== identity) return result;
+    for (const key of affected) {
+      const matches = (row: DtbFileResponse) => row.name === key;
+      if (before?.find(matches) !== current.find(matches)) return result;
+    }
+    const next = current.filter((row) => !affected.has(row.name));
+    if (result) {
+      next.push(result);
+      next.sort((a, b) => a.name.localeCompare(b.name));
+    }
+    if (before) this.queries.supersede("dtbs");
+    else this.queries.invalidate(["dtbs"]);
+    this.data = { ...this.data, dtbs: next };
+    this.emit();
+    return result;
+  }
+  private readers = { device_catalog: 0, device_documents: 0 };
+  watchPublic = (resource: keyof typeof this.readers) => {
+    this.readers[resource]++;
+    this.syncQueries();
+    return () => {
+      this.readers[resource]--;
+      this.syncQueries();
+    };
+  };
+  private unobserve?: () => void;
+  private queries = new QueryCache((key, data, error) => {
+    this.merge(data);
+    if (error) {
+      if (error.denied) {
+        const fields =
+          key === "live"
+            ? liveTopics
+            : key === "profile"
+              ? ["profile", "catalog", "personal_tokens", "account_summary"]
+              : key === "availability"
+                ? ["availability", "availability_query"]
+                : [key];
+        for (const field of fields) delete this.data[field as keyof Resources];
+      }
+      this.errors = { ...this.errors, [key]: error.message };
+    } else if (key === "live" && this.errors.live) {
+      const { live, ...rest } = this.errors;
+      this.errors = rest;
+    }
+    this.emit();
+  });
+  private syncQueries() {
+    if (!this.active || this.suspended || isStudio) return;
+    this.queries.sync(
+      plan({
+        scope: this.scope,
+        topics: this.topics,
+        boardId: this.boardEditorId,
+        documentId: this.deviceDocumentId,
+        listing: this.listingFilters,
+        editor: this.editorFilters,
+        audit: this.auditFilters,
+        lease: this.leaseFilters,
+        security: this.includeSecurity,
+        catalog: this.readers.device_catalog > 0,
+        summaries: this.readers.device_documents > 0,
+      }),
+    );
+  }
+  private refresh = () => this.queries.invalidate();
+  private onFocus = () => {
+    if (this.connection === "reconnecting") this.refresh();
+    else this.queries.retryFailed();
+  };
   private emit() {
     this.listeners.forEach((fn) => fn());
   }
@@ -247,9 +344,34 @@ export class AdminStore {
     }
     this.epoch = event.epoch;
     this.revision = event.revision;
+    this.queries.pushed(Object.keys(event.data));
+    this.merge(event.data);
+    if (
+      this.errors.live &&
+      this.topics
+        ?.filter((key) => liveTopics.has(key))
+        .every((key) => key in event.data)
+    ) {
+      const { live, ...rest } = this.errors;
+      this.errors = rest;
+    }
+    // A reconnect snapshot describes every active REST resource. Live values
+    // have already been merged and need no duplicate GET.
+    if (
+      event.invalidated?.length &&
+      (event.kind === "update" || this.connection === "reconnecting")
+    )
+      this.queries.invalidate(event.invalidated);
+    if (event.kind === "snapshot") this.queries.retryFailed();
+    this.connection = "connected";
+    this.retryDelay = 1000;
+    this.emit();
+  };
+  private merge(values: Partial<Resources>) {
+    if (!Object.keys(values).length) return;
     const data = { ...this.data } as Record<string, unknown>;
     const errors = { ...this.errors };
-    for (const [topic, value] of Object.entries(event.data)) {
+    for (const [topic, value] of Object.entries(values)) {
       if (value && typeof value === "object" && "error" in value) {
         errors[topic] = String(value.error);
         continue;
@@ -259,12 +381,76 @@ export class AdminStore {
     }
     this.data = data as Partial<Resources>;
     this.errors = reconcile(this.errors, errors) as Record<string, string>;
-    this.connection = "connected";
-    this.retryDelay = 1000;
-    this.emit();
+  }
+  private active = false;
+  private suspended = false;
+  private hideTimer?: ReturnType<typeof setTimeout>;
+  private suspend = () => {
+    clearTimeout(this.hideTimer);
+    this.suspended = true;
+    this.queries.sync([]);
+    this.close();
+  };
+  private visibilityChanged = () => {
+    clearTimeout(this.hideTimer);
+    if (document.visibilityState === "hidden") {
+      // HTTP/1.1 tabs compete with navigations for a small per-origin pool.
+      // Only multiplexed transports can afford a grace period for quick switches.
+      const [navigation] = (performance.getEntriesByType?.("navigation") ??
+        []) as PerformanceNavigationTiming[];
+      if (
+        this.source &&
+        ["h2", "h3"].includes(navigation?.nextHopProtocol ?? "")
+      ) {
+        this.hideTimer = setTimeout(this.suspend, 15000);
+      } else {
+        this.suspend();
+      }
+    } else if (this.suspended) {
+      this.suspended = false;
+      this.connection = "connecting";
+      this.emit();
+      // Revalidate active REST queries and resume live updates.
+      this.open();
+    }
   };
   connect = () => {
-    if (this.source || this.stream) return;
+    if (this.active) return;
+    this.active = true;
+    if (!isStudio) {
+      this.unobserve = observeWrites((path) =>
+        this.queries.invalidate(writeTopics(path)),
+      );
+      window.addEventListener("online", this.refresh);
+      window.addEventListener("focus", this.onFocus);
+      document.addEventListener("visibilitychange", this.visibilityChanged);
+      window.addEventListener("pagehide", this.suspend);
+      window.addEventListener("pageshow", this.visibilityChanged);
+      this.visibilityChanged();
+    }
+    this.open();
+  };
+  disconnect = () => {
+    this.active = false;
+    this.queries.sync([]);
+    this.unobserve?.();
+    window.removeEventListener("online", this.refresh);
+    window.removeEventListener("focus", this.onFocus);
+    this.suspended = false;
+    clearTimeout(this.hideTimer);
+    document.removeEventListener("visibilitychange", this.visibilityChanged);
+    window.removeEventListener("pagehide", this.suspend);
+    window.removeEventListener("pageshow", this.visibilityChanged);
+    this.close();
+  };
+  private resubscribe() {
+    this.syncQueries();
+    if (!this.source) return;
+    this.close();
+    this.open();
+  }
+  private open() {
+    if (!this.active || this.suspended || this.source || this.stream) return;
     if (isStudio) {
       const stream = (this.stream = new AbortController());
       void studioEvents(
@@ -279,40 +465,36 @@ export class AdminStore {
       return;
     }
 
+    this.syncQueries();
+    if (typeof EventSource === "undefined") {
+      this.connection = "reconnecting";
+      this.emit();
+      return;
+    }
     const parameters = new URLSearchParams();
-    if (this.topics) parameters.set("topics", this.topics.join(","));
-    if (isPublicEdition()) parameters.set("surface", authSurface());
-    if (this.auditFilters) {
-      parameters.set("audit_view", "1");
-      for (const [key, value] of Object.entries(this.auditFilters)) {
-        if (value !== undefined && value !== "")
-          parameters.set(`audit_${key}`, String(value));
-      }
-    }
-    if (this.leaseFilters) {
-      parameters.set("lease_view", "1");
-      for (const [key, value] of Object.entries(this.leaseFilters)) {
-        if (value !== undefined && value !== "")
-          parameters.set(`lease_${key}`, String(value));
-      }
-    }
-    if (this.listingFilters) {
-      for (const [key, value] of Object.entries(this.listingFilters))
-        if (value !== undefined && value !== "")
-          parameters.set(`list_${key}`, String(value));
-    }
-    if (this.deviceDocumentId)
-      parameters.set("device_document_id", this.deviceDocumentId);
-    if (this.boardEditorId)
+    const privateView = this.scope === "account" || this.scope === "admin";
+    if (this.scope === "account" || this.scope === "auth/security")
+      parameters.set("include_site", "1");
+    if (privateView && this.includeSecurity)
+      parameters.set("include_security", "1");
+    if (this.scope === "admin" && this.topics)
+      parameters.set("topics", this.topics.join(","));
+    if (isPublicEdition() && this.scope !== "site")
+      parameters.set("surface", authSurface());
+    if (privateView && this.listingFilters)
+      parameters.set("list_view", this.listingFilters.view);
+    if (this.scope === "admin" && this.boardEditorId)
       parameters.set("board_editor_id", this.boardEditorId);
-    if (this.editorFilters) {
-      parameters.set("editor_view", "1");
-      for (const [key, value] of Object.entries(this.editorFilters))
-        if (value !== undefined && value !== "")
-          parameters.set(`editor_${key}`, String(value));
+    try {
+      this.source = new EventSource(
+        `/api/v1/${this.scope}/events${parameters.size ? "?" + parameters : ""}`,
+      );
+    } catch {
+      this.connection = "reconnecting";
+      this.emit();
+      this.retry();
+      return;
     }
-    const suffix = parameters.toString() ? `?${parameters}` : "";
-    this.source = new EventSource(`${this.endpoint}${suffix}`);
     const source = this.source;
     const receive = (event: MessageEvent) => {
       if (this.source !== source) return;
@@ -334,26 +516,26 @@ export class AdminStore {
       // Native EventSource retries transport interruptions, but closes permanently
       // after rejected HTTP responses, including an expired access cookie.
       if (source.readyState === EventSource.CLOSED) {
-        if (isPublicEdition() && this.endpoint !== "/api/v1/site/events") {
+        if (isPublicEdition() && this.scope !== "site") {
           void this.recover(source, false);
         } else {
-          this.disconnect();
+          this.close();
           this.retry();
         }
       }
     };
-  };
+  }
   private retry() {
     const generation = this.generation;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
-      if (generation === this.generation) this.connect();
+      if (generation === this.generation) this.open();
     }, this.retryDelay);
     this.retryDelay = Math.min(this.retryDelay * 2, 30000);
   }
   private async recover(source: EventSource, refresh: boolean) {
     if (this.source !== source) return;
-    this.disconnect();
+    this.close();
     const generation = this.generation;
     this.connection = "reconnecting";
     this.emit();
@@ -361,11 +543,12 @@ export class AdminStore {
       if (refresh) await refreshAuth();
       const user = await api.me();
       if (generation !== this.generation) return;
-      if (!this.member && !(user.can_access_admin ?? user.is_admin)) {
+      if (this.scope === "admin" && !(user.can_access_admin ?? user.is_admin)) {
         window.location.assign("/qcl/login");
         return;
       }
-      this.connect();
+      if (refresh) this.open();
+      else this.retry();
     } catch (error) {
       if (generation !== this.generation) return;
       if (error instanceof ApiRequestError && error.status === 401) {
@@ -376,7 +559,7 @@ export class AdminStore {
       }
     }
   }
-  disconnect = () => {
+  private close() {
     this.stream?.abort();
     this.stream = undefined;
     ++this.generation;
@@ -384,25 +567,18 @@ export class AdminStore {
     this.retryTimer = undefined;
     this.source?.close();
     this.source = undefined;
-  };
-  reset = () => {
-    this.disconnect();
-    this.data = {};
-    this.errors = {};
-    this.epoch = "";
-    this.revision = 0;
-    this.connection = "connecting";
-    this.emit();
-  };
+  }
   restart = () => {
-    this.disconnect();
+    this.close();
+    this.queries.retryFailed();
     this.connection = "reconnecting";
     this.emit();
-    this.connect();
+    this.open();
   };
 }
-export const admin = new AdminStore();
-export const account = new AdminStore("/api/v1/account/events", true);
+export const admin = new AdminStore(isStudio ? "admin" : "site");
+export const account = new AdminStore("site");
+export const pageEvents = () => (authSurface() === "admin" ? admin : account);
 export function useAccountResource<K extends keyof Resources>(topic: K) {
   return useSyncExternalStore(account.subscribe, () => account.get(topic));
 }
@@ -425,31 +601,32 @@ export function useErrors() {
   return useSyncExternalStore(admin.subscribe, admin.getErrors);
 }
 
-export const security = new AdminStore("/api/v1/auth/security/events", true);
 export function useSecurityResource<K extends "security" | "security_sessions">(
   topic: K,
 ) {
-  return useSyncExternalStore(security.subscribe, () => security.get(topic));
+  const store = pageEvents();
+  return useSyncExternalStore(store.subscribe, () => store.get(topic));
 }
-export function useSecurityErrors() {
-  return useSyncExternalStore(security.subscribe, security.getErrors);
+export function useSecurityError() {
+  const store = pageEvents();
+  return useSyncExternalStore(
+    store.subscribe,
+    () => store.getErrors().security ?? store.getErrors().security_sessions,
+  );
 }
 
-export const site = new AdminStore("/api/v1/site/events", true);
 export function useSiteResource() {
-  return useSyncExternalStore(site.subscribe, () => site.get("site"));
+  const store = pageEvents();
+  return useSyncExternalStore(store.subscribe, () => store.get("site"));
 }
 export function usePublicDevices() {
-  return useSyncExternalStore(site.subscribe, () => site.get("device_catalog"));
+  useEffect(() => account.watchPublic("device_catalog"), []);
+  return useAccountResource("device_catalog");
 }
-
 export function useDeviceDocuments() {
-  return useSyncExternalStore(site.subscribe, () =>
-    site.get("device_documents"),
-  );
+  useEffect(() => account.watchPublic("device_documents"), []);
+  return useAccountResource("device_documents");
 }
 export function useDeviceDocument() {
-  return useSyncExternalStore(site.subscribe, () =>
-    site.get("device_document"),
-  );
+  return useAccountResource("device_document");
 }

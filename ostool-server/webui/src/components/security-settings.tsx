@@ -1,7 +1,11 @@
 import { MessageToast } from "@/components/message-toast";
 import { useEffect, useState, type FormEvent } from "react";
 import { api, type MfaEnrollment, type EmailChallenge } from "@/api/client";
-import { security, useSecurityResource, useSecurityErrors } from "@/api/events";
+import {
+  pageEvents,
+  useSecurityResource,
+  useSecurityError,
+} from "@/api/events";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -23,7 +27,7 @@ export function SecuritySettings({
 }) {
   const status = useSecurityResource("security"),
     sessions = useSecurityResource("security_sessions"),
-    errors = useSecurityErrors();
+    error = useSecurityError();
   const [enrollment, setEnrollment] = useState<MfaEnrollment>(),
     [code, setCode] = useState(""),
     [codes, setCodes] = useState<string[]>(),
@@ -41,9 +45,14 @@ export function SecuritySettings({
   }
   const task = useAction();
   useEffect(() => {
-    security.connect();
-    return security.disconnect;
-  }, []);
+    const store = pageEvents();
+    if (enrollmentOnly) {
+      store.setScope("auth/security");
+      return () => store.setScope("site");
+    }
+    store.setSecurity(true);
+    return () => store.setSecurity(false);
+  }, [enrollmentOnly]);
   async function begin() {
     await task.run(async () => {
       setEnrollment(await api.enrollMfa());
@@ -66,9 +75,7 @@ export function SecuritySettings({
   }
   return (
     <div className="security-settings">
-      {Object.entries(errors).map(([key, value]) => (
-        <MessageToast key={key} message={value} />
-      ))}
+      {error && <MessageToast message={error} />}
       {!status ? (
         <Skeleton className="h-32 w-full" />
       ) : (

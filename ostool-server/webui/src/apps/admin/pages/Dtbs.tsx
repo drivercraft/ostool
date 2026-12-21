@@ -8,9 +8,9 @@ import { RowAction } from "@/components/row-action";
 import { PagePanel } from "@/components/page-panel";
 import { useListPage } from "@/components/list-pagination";
 import { ListToolbar } from "@/components/list-toolbar";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "@/api/client";
-import { useList } from "@/api/events";
+import { admin, useList } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -32,6 +32,7 @@ import {
 } from "@/components/forms";
 import type { DtbFileResponse } from "@/types/api";
 export function validateFile(file: File | null) {
+  if (file?.size === 0) throw new Error("DTB 文件不能为空");
   if (file && file.size > 10 * 1024 * 1024)
     throw new Error("DTB 文件大小不能超过 10 MiB");
 }
@@ -43,9 +44,6 @@ export function DtbUpload({
   disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [file, setFile] = useState<File | null>(null);
-  const task = useAction();
   return (
     <>
       <Button
@@ -57,64 +55,9 @@ export function DtbUpload({
       >
         上传 DTB
       </Button>
-      <Dialog
-        open={open}
-        onOpenChange={(v) => {
-          if (!task.pending) setOpen(v);
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>上传 DTB</DialogTitle>
-          </DialogHeader>
-          <DialogBody>
-            <DialogDescription>单个文件最大 10 MiB。</DialogDescription>
-            <FormGrid>
-              <TextField
-                label="文件"
-                type="file"
-                accept=".dtb,application/octet-stream"
-                onChange={(e) => {
-                  const f = e.target.files?.[0] ?? null;
-                  setFile(f);
-                  if (f) setName(f.name);
-                }}
-              />
-              <TextField label="文件名" value={name} onValue={setName} />
-            </FormGrid>
-          </DialogBody>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setOpen(false)}
-              disabled={task.pending}
-            >
-              取消
-            </Button>
-            <Button
-              type="button"
-              disabled={task.pending}
-              onClick={() =>
-                void task.run(async () => {
-                  if (!file) throw new Error("请选择 DTB 文件");
-                  validateFile(file);
-                  const result = await api.createDtb(
-                    name.trim() || file.name,
-                    file,
-                  );
-                  onUploaded?.(result.name);
-                  setOpen(false);
-                  setFile(null);
-                  setName("");
-                }, "DTB 已上传")
-              }
-            >
-              {task.pending ? "上传中…" : "上传"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {open && (
+        <DtbDialog onUploaded={onUploaded} close={() => setOpen(false)} />
+      )}
     </>
   );
 }
@@ -187,7 +130,9 @@ export default function Dtbs() {
                         name={`DTB ${d.name}`}
                         permission="dtbs.manage"
                         action={(enabled) =>
-                          api.setDtbDisabled(d.name, !enabled)
+                          admin.mutateDtb(d.name, () =>
+                            api.setDtbDisabled(d.name, !enabled),
+                          )
                         }
                       />
                     )
@@ -205,7 +150,12 @@ export default function Dtbs() {
                     icon={ActionDelete}
                     label="删除"
                     description={`删除 DTB ${d.name}？已被板卡引用的文件不能删除。`}
-                    action={() => api.deleteDtb(d.name)}
+                    action={() =>
+                      admin.mutateDtb(d.name, async () => {
+                        await api.deleteDtb(d.name);
+                        return null;
+                      })
+                    }
                   />
                 </ListActions>
               </Cell>
@@ -214,7 +164,7 @@ export default function Dtbs() {
         </DataTable>
       </PagePanel>
       {editing && (
-        <EditDtb
+        <DtbDialog
           key={editing.name}
           dtb={editing}
           close={() => setEditing(null)}
@@ -223,10 +173,51 @@ export default function Dtbs() {
     </>
   );
 }
-function EditDtb({ dtb, close }: { dtb: DtbFileResponse; close: () => void }) {
-  const [name, setName] = useState(dtb.name);
-  const file = useRef<File | null>(null);
+function DtbDialog({
+  dtb,
+  close,
+  onUploaded,
+}: {
+  dtb?: DtbFileResponse;
+  close: () => void;
+  onUploaded?: (name: string) => void;
+}) {
+  const [name, setName] = useState(dtb?.name ?? "");
+  const [file, setFile] = useState<File | null>(null);
+  const [sent, setSent] = useState(0);
+  const active = useRef<AbortController | null>(null);
   const task = useAction();
+  useEffect(() => () => active.current?.abort(), []);
+
+  async function save() {
+    validateFile(file);
+    const target = name.trim() || (dtb ? "" : file?.name);
+    if (!dtb && !file) throw new Error("请选择 DTB 文件");
+    if (!target) throw new Error("文件名不能为空");
+    if (target === dtb?.name && !file)
+      throw new Error("请修改文件名或选择替换文件");
+    // The DTB name is sent as an HTTP header, including on rename.
+    if (!/^[\x20-\x7e]+\.dtb$/.test(target) || /[/\\]/.test(target))
+      throw new Error("请使用不含路径的 ASCII 文件名，并以 .dtb 结尾");
+
+    const controller = new AbortController();
+    active.current = controller;
+    setSent(0);
+    const options = { signal: controller.signal, uploadProgress: setSent };
+    try {
+      const result = await admin.mutateDtb(dtb?.name ?? target, () =>
+        dtb
+          ? api.updateDtb(dtb.name, target, file, options)
+          : api.createDtb(target, file!, options),
+      );
+      onUploaded?.(result.name);
+      close();
+    } finally {
+      active.current = null;
+    }
+  }
+
+  const sending = file && sent < file.size;
   return (
     <Dialog
       open
@@ -234,45 +225,76 @@ function EditDtb({ dtb, close }: { dtb: DtbFileResponse; close: () => void }) {
         if (!v && !task.pending) close();
       }}
     >
-      <DialogContent>
+      <DialogContent showCloseButton={!task.pending}>
         <DialogHeader>
-          <DialogTitle>修改 DTB</DialogTitle>
+          <DialogTitle>{dtb ? "修改 DTB" : "上传 DTB"}</DialogTitle>
         </DialogHeader>
         <DialogBody>
           <DialogDescription>
-            可重命名或替换文件，单个文件最大 10 MiB。
+            {dtb && "可重命名或替换文件，"}单个文件最大 10 MiB。
           </DialogDescription>
           <FormGrid>
-            <TextField label="文件名" value={name} onValue={setName} />
             <TextField
-              label="替换文件"
+              label={dtb ? "替换文件" : "文件"}
               type="file"
               accept=".dtb,application/octet-stream"
+              disabled={task.pending}
               onChange={(e) => {
-                file.current = e.target.files?.[0] ?? null;
-                if (file.current) setName(file.current.name);
+                const selected = e.target.files?.[0] ?? null;
+                setFile(selected);
+                if (selected) setName(selected.name);
               }}
             />
+            <TextField
+              label="文件名"
+              value={name}
+              onValue={setName}
+              disabled={task.pending}
+            />
           </FormGrid>
+          {task.pending && (
+            <div
+              className="grid gap-1 text-sm text-muted-foreground"
+              role="status"
+            >
+              {sending
+                ? sent
+                  ? `正在发送 ${formatSize(sent)} / ${formatSize(file.size)}`
+                  : "等待发送文件…"
+                : file
+                  ? "文件已发送，等待服务器确认…"
+                  : "等待服务器确认…"}
+              <progress
+                className="w-full accent-primary"
+                aria-label="DTB 请求进度"
+                max={file?.size ?? 1}
+                value={sending ? sent : undefined}
+              />
+            </div>
+          )}
         </DialogBody>
         <DialogFooter>
-          <Button variant="outline" onClick={close} disabled={task.pending}>
-            取消
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => (task.pending ? active.current?.abort() : close())}
+          >
+            {task.pending ? "取消请求" : "取消"}
           </Button>
           <Button
+            type="button"
             disabled={task.pending}
             onClick={() =>
-              void task.run(async () => {
-                validateFile(file.current);
-                if (!name.trim()) throw new Error("文件名不能为空");
-                if (name === dtb.name && !file.current)
-                  throw new Error("请修改文件名或选择替换文件");
-                await api.updateDtb(dtb.name, name, file.current);
-                close();
-              }, "DTB 已更新")
+              void task.run(save, dtb ? "DTB 已更新" : "DTB 已上传")
             }
           >
-            保存修改
+            {task.pending
+              ? sending
+                ? "上传中…"
+                : "保存中…"
+              : dtb
+                ? "保存修改"
+                : "上传"}
           </Button>
         </DialogFooter>
       </DialogContent>

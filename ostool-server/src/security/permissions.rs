@@ -370,7 +370,7 @@ pub fn required(method: &Method, path: &str) -> Option<&'static str> {
     let tail = path.strip_prefix("/api/v1/admin/")?;
     let section = tail.split('/').next()?;
     Some(match section {
-        "events" | "permissions" | "deployment" => "console.access",
+        "events" | "live" | "permissions" | "deployment" => "console.access",
         "dashboard" | "overview" => "dashboard.read",
         "device-documents" => {
             if read {
@@ -418,6 +418,7 @@ pub fn required(method: &Method, path: &str) -> Option<&'static str> {
                 "sessions.manage"
             }
         }
+        "rentals" if tail == "rentals/editor" => "rentals.manage",
         "rentals" => {
             if read {
                 "rentals.read"
@@ -480,12 +481,12 @@ pub fn required(method: &Method, path: &str) -> Option<&'static str> {
 }
 pub fn topic_required(topic: &str) -> Option<&'static str> {
     Some(match topic {
-        "site" | "device_catalog" | "security_revision" | "deployment" | "permissions" => {
-            "console.access"
+        "site" | "device_catalog" | "deployment" | "permissions" => "console.access",
+        "boards" | "runtimes" | "loaders" | "virtual" | "serial" | "serial_manager" | "network" => {
+            "devices.read"
         }
-        "boards" | "board_revision" | "runtimes" | "loaders" | "virtual" | "serial"
-        | "serial_manager" | "network" => "devices.read",
-        "device_documents" | "device_document" => "devices.read",
+        "device_documents" => "devices.read",
+        "rental_editor" => "rentals.manage",
         "board_editor" => "devices.manage",
         "dtbs" => "dtbs.read",
         "sessions" | "session_history" => "sessions.read",

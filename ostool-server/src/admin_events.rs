@@ -1,6 +1,6 @@
 //! Revisioned management projection. Business owners invalidate affected topics;
 //! one projector serializes reads and publication. Subscribers never read owners.
-use crate::AppState;
+use crate::{AppState, api::error::ApiError};
 use axum::{
     extract::{Query, State},
     http::HeaderMap,
@@ -16,31 +16,32 @@ use std::{
 };
 use tokio::sync::{Notify, watch};
 
-pub const TOPICS: &[&str] = &[
+const LIVE_TOPICS: &[&str] = &[
+    "dashboard",
+    "runtimes",
+    "sessions",
+    "power_actions",
+    "jobs",
+    "loaders",
+    "ota",
+    "serial",
+    "serial_manager",
+    "tftp_status",
+    "virtual",
+];
+const REST_TOPICS: &[&str] = &[
     "site",
     "device_catalog",
     "device_documents",
     "legal_history",
     "mail_deliveries",
-    "security_revision",
     "boards",
-    "board_revision",
-    "runtimes",
-    "sessions",
-    "jobs",
     "session_history",
-    "loaders",
-    "ota",
-    "virtual",
     "dtbs",
-    "serial",
-    "serial_manager",
     "network",
     "server",
     "tftp",
-    "tftp_status",
     "overview",
-    "power_actions",
     "users",
     "roles",
     "permissions",
@@ -48,12 +49,11 @@ pub const TOPICS: &[&str] = &[
     "account_settings",
     "rentals",
     "rental_requests",
-    "dashboard",
     "audit",
 ];
 const HISTORY_LIMIT: usize = 256;
 
-pub(crate) fn local_topic_enabled(topic: &str) -> bool {
+fn local_topic_enabled(topic: &str) -> bool {
     !matches!(
         topic,
         "account_settings"
@@ -65,7 +65,6 @@ pub(crate) fn local_topic_enabled(topic: &str) -> bool {
             | "rental_requests"
             | "mail_deliveries"
             | "legal_history"
-            | "security_revision"
             | "listing"
             | "rental_editor"
     )
@@ -77,13 +76,16 @@ pub struct Update {
     pub revision: u64,
     pub kind: &'static str,
     pub data: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    invalidated: BTreeSet<&'static str>,
     #[serde(skip)]
     board_ids: BTreeSet<String>,
 }
 
 impl Update {
     fn refreshes_editor(&self, id: &str) -> bool {
-        self.kind == "snapshot" || self.data.contains_key("serial") || self.board_ids.contains(id)
+        self.invalidated.contains("boards")
+            && (self.board_ids.is_empty() || self.board_ids.contains(id))
     }
 }
 
@@ -91,7 +93,6 @@ impl Update {
 struct Projection {
     epoch: String,
     revision: u64,
-    initialized: bool,
     data: BTreeMap<String, Value>,
     history: VecDeque<Update>,
     pending_board_ids: BTreeSet<String>,
@@ -102,8 +103,6 @@ pub struct AdminEvents {
     dirty: Arc<Mutex<BTreeSet<&'static str>>>,
     wake: Arc<Notify>,
     changed: watch::Sender<u64>,
-    lease_revision: Arc<std::sync::atomic::AtomicU64>,
-    revisions: Arc<Mutex<BTreeMap<&'static str, u64>>>,
 }
 impl Default for AdminEvents {
     fn default() -> Self {
@@ -111,7 +110,6 @@ impl Default for AdminEvents {
             projection: Arc::new(Mutex::new(Projection {
                 epoch: uuid::Uuid::new_v4().to_string(),
                 revision: 0,
-                initialized: false,
                 data: BTreeMap::new(),
                 history: VecDeque::new(),
                 pending_board_ids: BTreeSet::new(),
@@ -119,19 +117,10 @@ impl Default for AdminEvents {
             dirty: Arc::new(Mutex::new(BTreeSet::new())),
             wake: Arc::new(Notify::new()),
             changed: watch::channel(0).0,
-            lease_revision: Arc::default(),
-            revisions: Arc::default(),
         }
     }
 }
 impl AdminEvents {
-    pub(crate) fn revision(&self, topic: &str) -> u64 {
-        *self.revisions.lock().unwrap().get(topic).unwrap_or(&0)
-    }
-    pub(crate) fn lease_revision(&self) -> u64 {
-        self.lease_revision
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
     pub(crate) fn boards_changed(&self, ids: &[&str]) {
         self.projection
             .lock()
@@ -144,19 +133,13 @@ impl AdminEvents {
     pub fn invalidate(&self, topics: &[&'static str]) {
         let mut dirty = self.dirty.lock().unwrap();
         for topic in topics {
-            *self.revisions.lock().unwrap().entry(topic).or_default() += 1;
             dirty.insert(topic);
-            if *topic == "session_history" {
-                self.lease_revision
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
             match *topic {
                 "users" => {
                     dirty.insert("roles");
                 }
                 "boards" => {
                     dirty.extend([
-                        "board_revision",
                         "runtimes",
                         "loaders",
                         "overview",
@@ -188,29 +171,27 @@ impl AdminEvents {
         drop(dirty);
         self.wake.notify_one();
     }
-    fn publish(&self, values: BTreeMap<String, Value>) {
+    fn publish(&self, values: BTreeMap<String, Value>, invalidated: BTreeSet<&'static str>) {
         let mut p = self.projection.lock().unwrap();
         let changes: BTreeMap<_, _> = values
             .into_iter()
             .filter(|(k, v)| p.data.get(k) != Some(v))
             .collect();
-        if changes.is_empty() && p.initialized {
+        if changes.is_empty() && invalidated.is_empty() {
             return;
         }
-        p.initialized = true;
         p.revision += 1;
         p.data.extend(changes.clone());
         let update = Update {
             epoch: p.epoch.clone(),
             revision: p.revision,
             kind: "update",
-            // List and revision are published separately. Only the revision covers
-            // all edits, including fields omitted from the list (e.g. notes).
-            board_ids: if changes.contains_key("board_revision") {
+            board_ids: if invalidated.contains("boards") {
                 std::mem::take(&mut p.pending_board_ids)
             } else {
                 BTreeSet::new()
             },
+            invalidated,
             data: changes,
         };
         p.history.push_back(update);
@@ -219,7 +200,21 @@ impl AdminEvents {
         }
         self.changed.send_replace(p.revision);
     }
+    #[cfg(test)]
     fn after(&self, cursor: Option<&str>) -> VecDeque<Update> {
+        self.after_filtered(cursor, |_| true)
+    }
+    fn after_filtered(
+        &self,
+        cursor: Option<&str>,
+        copy_value: impl Fn(&str) -> bool,
+    ) -> VecDeque<Update> {
+        let copy_data = |data: &BTreeMap<String, Value>| {
+            data.iter()
+                .filter(|(key, _)| copy_value(key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        };
         let p = self.projection.lock().unwrap();
         if let Some((epoch, revision)) = cursor.and_then(|c| c.rsplit_once(':'))
             && epoch == p.epoch
@@ -227,20 +222,28 @@ impl AdminEvents {
             && revision <= p.revision
             && p.history
                 .front()
-                .is_some_and(|first| revision >= first.revision.saturating_sub(1))
+                .is_none_or(|first| revision >= first.revision.saturating_sub(1))
         {
             return p
                 .history
                 .iter()
                 .filter(|e| e.revision > revision)
-                .cloned()
+                .map(|e| Update {
+                    epoch: e.epoch.clone(),
+                    revision: e.revision,
+                    kind: e.kind,
+                    invalidated: e.invalidated.clone(),
+                    data: copy_data(&e.data),
+                    board_ids: e.board_ids.clone(),
+                })
                 .collect();
         }
         VecDeque::from([Update {
             epoch: p.epoch.clone(),
             revision: p.revision,
             kind: "snapshot",
-            data: p.data.clone(),
+            invalidated: REST_TOPICS.iter().copied().collect(),
+            data: copy_data(&p.data),
             board_ids: BTreeSet::new(),
         }])
     }
@@ -254,14 +257,19 @@ impl AdminEvents {
                 updates.invalidate(&["jobs"]);
             }
         });
-        events.invalidate(TOPICS);
+        events.dirty.lock().unwrap().extend(LIVE_TOPICS);
+        events.wake.notify_one();
         tokio::spawn(async move {
             loop {
                 events.wake.notified().await;
                 // Merge bursts of mutations into one projection pass.
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                let mut topics = std::mem::take(&mut *events.dirty.lock().unwrap());
-                let overview = topics.remove("overview");
+                // REST resources never enter the value cache or replay history.
+                let dirty = std::mem::take(&mut *events.dirty.lock().unwrap());
+                let (mut topics, invalidated): (BTreeSet<_>, _) = dirty
+                    .into_iter()
+                    .partition(|topic| LIVE_TOPICS.contains(topic));
+                events.publish(BTreeMap::new(), invalidated);
                 let mut reads = futures_util::stream::FuturesUnordered::new();
                 while !topics.is_empty() || !reads.is_empty() {
                     while reads.len() < 4 {
@@ -277,100 +285,180 @@ impl AdminEvents {
                         let value = result
                             .unwrap_or_else(|error| serde_json::json!({"error":error.message}));
                         // Publish each ready resource without waiting for unrelated I/O.
-                        events.publish(BTreeMap::from([(topic.to_string(), value)]));
+                        events.publish(
+                            BTreeMap::from([(topic.to_string(), value)]),
+                            BTreeSet::new(),
+                        );
                     }
-                }
-                if overview {
-                    let status = {
-                        events
-                            .projection
-                            .lock()
-                            .unwrap()
-                            .data
-                            .get("tftp_status")
-                            .cloned()
-                    }
-                    .unwrap_or(Value::Null);
-                    let value = crate::api::router::projected_overview(&state, status)
-                        .await
-                        .unwrap_or_else(|error| serde_json::json!({"error":error.message}));
-                    events.publish(BTreeMap::from([("overview".into(), value)]));
                 }
             }
         });
     }
 }
 
+pub async fn live(
+    State(state): State<AppState>,
+    access: Option<axum::Extension<crate::security::permissions::Access>>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Result<axum::Json<BTreeMap<String, Value>>, ApiError> {
+    let public = state.config.read().await.edition.is_public();
+    let topics = query
+        .get("topics")
+        .map(String::as_str)
+        .unwrap_or("")
+        .split(',')
+        .collect::<BTreeSet<_>>();
+    for topic in &topics {
+        if !LIVE_TOPICS.contains(topic) {
+            return Err(ApiError::bad_request("未知实时资源"));
+        }
+        if public
+            && !crate::security::permissions::topic_required(topic)
+                .is_some_and(|code| access.as_ref().is_some_and(|a| a.allows(code)))
+        {
+            return Err(ApiError::forbidden("无权读取实时资源"));
+        }
+    }
+    let events = &state.admin_events;
+    let mut changed = events.changed.subscribe();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        {
+            let projection = events.projection.lock().unwrap();
+            if topics.iter().all(|key| projection.data.contains_key(*key)) {
+                return Ok(axum::Json(
+                    topics
+                        .iter()
+                        .map(|key| (key.to_string(), projection.data[*key].clone()))
+                        .collect(),
+                ));
+            }
+        }
+        if !matches!(
+            tokio::time::timeout_at(deadline, changed.changed()).await,
+            Ok(Ok(()))
+        ) {
+            return Err(ApiError::service_unavailable("实时资源暂不可用"));
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionQuery {
+    surface: Option<String>,
+    topics: Option<String>,
+    include_site: Option<u8>,
+    include_security: Option<u8>,
+    list_view: Option<String>,
+    board_editor_id: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Site,
+    Admin,
+    Account(uuid::Uuid),
+    Security(uuid::Uuid),
+}
+
 pub async fn subscribe(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<BTreeMap<String, String>>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, crate::api::error::ApiError> {
-    subscribe_scoped(state, headers, query, None).await
+    Query(query): Query<SubscriptionQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    subscribe_scoped(state, headers, query, Scope::Admin).await
 }
 
 pub async fn subscribe_site(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(mut query): Query<BTreeMap<String, String>>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, crate::api::error::ApiError> {
-    query.insert("public_site".into(), "1".into());
-    subscribe_scoped(state, headers, query, None).await
+    Query(query): Query<SubscriptionQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    subscribe_scoped(state, headers, query, Scope::Site).await
 }
+
 pub async fn subscribe_account(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<BTreeMap<String, String>>,
-    axum::extract::Extension(crate::api::auth::CurrentUser(user)): axum::extract::Extension<
+    Query(query): Query<SubscriptionQuery>,
+    axum::Extension(crate::api::auth::CurrentUser(user)): axum::Extension<
         crate::api::auth::CurrentUser,
     >,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, crate::api::error::ApiError> {
-    subscribe_scoped(state, headers, query, Some(user.id)).await
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    subscribe_scoped(state, headers, query, Scope::Account(user.id)).await
 }
 
 pub async fn subscribe_security(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(mut query): Query<BTreeMap<String, String>>,
-    axum::extract::Extension(crate::api::auth::CurrentUser(user)): axum::extract::Extension<
+    Query(query): Query<SubscriptionQuery>,
+    axum::Extension(crate::api::auth::CurrentUser(user)): axum::Extension<
         crate::api::auth::CurrentUser,
     >,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, crate::api::error::ApiError> {
-    query.insert("security_view".into(), "1".into());
-    subscribe_scoped(state, headers, query, Some(user.id)).await
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    subscribe_scoped(state, headers, query, Scope::Security(user.id)).await
 }
 
 async fn subscribe_scoped(
     state: AppState,
     headers: HeaderMap,
-    query: BTreeMap<String, String>,
-    account: Option<uuid::Uuid>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, crate::api::error::ApiError> {
+    query: SubscriptionQuery,
+    scope: Scope,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let events = state.admin_events.clone();
-    let mut changed = events.changed.subscribe();
-    // Subscribe before checking readiness; publication and its cursor share a lock.
-    while !events.projection.lock().unwrap().initialized {
-        if changed.changed().await.is_err() {
-            break;
-        }
-    }
+    let changed = events.changed.subscribe();
+    let admin = matches!(scope, Scope::Admin);
     let cursor = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let cookie_config = state.config.read().await.clone();
     let local = !cookie_config.edition.is_public();
+    let requested_topics = if admin {
+        query
+            .topics
+            .map(|value| value.split(',').map(str::to_owned).collect::<BTreeSet<_>>())
+    } else {
+        None
+    };
+    let include_site = matches!(scope, Scope::Site) || (!admin && query.include_site == Some(1));
+    let include_security = matches!(scope, Scope::Security(_))
+        || (!matches!(scope, Scope::Site) && query.include_security == Some(1));
+    let listing = if matches!(scope, Scope::Admin | Scope::Account(_)) {
+        query.list_view
+    } else {
+        None
+    };
     if local
-        && (query.contains_key("list_view")
-            || query.contains_key("editor_view")
-            || query.get("security_view").is_some_and(|value| value == "1")
-            || query
-                .get("topics")
-                .is_some_and(|topics| topics.split(',').any(|topic| !local_topic_enabled(topic))))
+        && (listing.is_some()
+            || include_security
+            || requested_topics
+                .as_ref()
+                .is_some_and(|topics| topics.iter().any(|topic| !local_topic_enabled(topic))))
     {
-        return Err(crate::api::error::ApiError::not_found(
+        return Err(ApiError::not_found(
             "this feature is unavailable in local edition",
         ));
+    }
+    if requested_topics.as_ref().is_some_and(|topics| {
+        topics.iter().any(|topic| {
+            topic != "listing" && crate::security::permissions::topic_required(topic).is_none()
+        })
+    }) {
+        return Err(ApiError::bad_request("未知订阅资源"));
+    }
+    if let Some(view) = listing.as_deref()
+        && !(matches!(view, "rentals" | "rental_requests") || (admin && view == "users"))
+    {
+        return Err(ApiError::bad_request("未知列表"));
+    }
+    let board_editor = if admin { query.board_editor_id } else { None };
+    if board_editor
+        .as_ref()
+        .is_some_and(|id| id.is_empty() || id.len() > 256)
+    {
+        return Err(ApiError::bad_request("设备标识无效"));
     }
     let credential = headers
         .get("authorization")
@@ -378,123 +466,32 @@ async fn subscribe_scoped(
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_owned)
         .or_else(|| {
-            let surface = if query.get("surface").is_some_and(|value| value == "admin") {
+            let surface = if admin || query.surface.as_deref() == Some("admin") {
                 crate::security::web::Surface::Admin
-            } else if account.is_some() {
-                crate::security::web::Surface::Website
             } else {
-                crate::security::web::Surface::Admin
+                crate::security::web::Surface::Website
             };
             let name = surface.cookie_name(false, crate::security::web::secure(&cookie_config));
             crate::security::web::cookie(&headers, &name).map(str::to_owned)
         });
-    let public_site = query.get("public_site").is_some_and(|v| v == "1");
-    let database = if !public_site && cookie_config.edition.is_public() {
-        Some(state.database.clone())
-    } else {
-        None
-    };
-    let audit_filters =
-        if account.is_none() && query.get("audit_view").is_some_and(|value| value == "1") {
-            Some(crate::audit::Filters::from_stream(&query)?)
-        } else {
-            None
-        };
-    let lease_filters =
-        if !public_site && account.is_none() && query.get("lease_view").is_some_and(|v| v == "1") {
-            Some(
-                crate::persistence::leases::LeaseFilters::from_stream(&query)
-                    .map_err(|error| crate::api::error::ApiError::bad_request(error.to_string()))?,
-            )
-        } else {
-            None
-        };
-    let security_only = query.get("security_view").is_some_and(|value| value == "1");
-    let requested_topics = if !public_site && account.is_none() {
-        query
-            .get("topics")
-            .map(|value| value.split(',').map(str::to_owned).collect::<BTreeSet<_>>())
-    } else {
-        None
-    };
-    if requested_topics.as_ref().is_some_and(|topics| {
-        topics.iter().any(|topic| {
-            !TOPICS.contains(&topic.as_str())
-                && !matches!(
-                    topic.as_str(),
-                    "listing" | "rental_editor" | "board_editor" | "device_document"
-                )
-        })
-    }) {
-        return Err(crate::api::error::ApiError::bad_request("未知订阅资源"));
-    }
-    let listing = if !security_only && !public_site {
-        crate::api::listing::Filters::from_stream(&query)?
-    } else {
-        None
-    };
-    let editor = if !security_only && !public_site {
-        crate::api::listing::EditorFilters::from_stream(&query)?
-    } else {
-        None
-    };
-    // Editor details are computed for this subscription only, never stored in
-    // the shared projection/replay buffer or accepted by member/public streams.
-    let board_editor = if !public_site && account.is_none() {
-        query.get("board_editor_id").cloned()
-    } else {
-        None
-    };
-    if board_editor
-        .as_ref()
-        .is_some_and(|id| id.is_empty() || id.len() > 256)
-    {
-        return Err(crate::api::error::ApiError::bad_request("设备标识无效"));
-    }
-    let document_id = if account.is_none() {
-        query.get("device_document_id").cloned()
-    } else {
-        None
-    };
-    if document_id
-        .as_ref()
-        .is_some_and(|id| id.is_empty() || id.len() > 256)
-    {
-        return Err(crate::api::error::ApiError::bad_request("设备标识无效"));
-    }
-    let current_session = if !local && let Some(token) = credential.as_ref() {
-        state
-            .database
-            .authenticate_credential(token)
-            .await?
-            .and_then(|value| value.session_id)
-    } else {
-        None
-    };
     let guard = state.monitor.stream();
     let initial = Subscription {
+        scope,
         events,
         changed,
         cursor,
         queue: VecDeque::new(),
-        database,
         credential,
         check_at: tokio::time::Instant::now(),
         security_revision: state
             .security_revision
             .load(std::sync::atomic::Ordering::Relaxed),
         finished: false,
-        account,
-        security_only,
-        public_site,
-        current_session,
+        include_site,
+        include_security,
         state,
-        audit_filters,
-        lease_filters,
         listing,
-        editor,
         board_editor,
-        document_id,
         access: None,
         requested_topics,
         local,
@@ -505,80 +502,24 @@ async fn subscribe_scoped(
             return None;
         }
         loop {
+            if subscription.queue.is_empty() {
+                subscription.queue = subscription
+                    .events
+                    .after_filtered(subscription.cursor.as_deref(), |key| {
+                        matches!(subscription.scope, Scope::Admin) && subscription.requested(key)
+                    });
+            }
+            let security_revision = subscription
+                .state
+                .security_revision
+                .load(std::sync::atomic::Ordering::Relaxed);
             if tokio::time::Instant::now() >= subscription.check_at
-                || subscription.security_revision
-                    != subscription
-                        .state
-                        .security_revision
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                || (subscription.account.is_none()
-                    && subscription.queue.front().is_some_and(|update| {
-                        update.data.contains_key("account_settings")
-                            || update.data.contains_key("security_revision")
-                            || subscription
-                                .board_editor
-                                .as_deref()
-                                .is_some_and(|id| update.refreshes_editor(id))
-                    }))
+                || subscription.security_revision != security_revision
+                || subscription.needs_access_check()
             {
-                if let Some(db) = &subscription.database {
-                    let user = if let Some(token) = &subscription.credential {
-                        match db.authenticate_token(token).await {
-                            Ok(user) => user,
-                            Err(error) => {
-                                log::warn!(
-                                    "closing event stream: credential store unavailable: {error:#}"
-                                );
-                                return None;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let mut valid = user
-                        .as_ref()
-                        .is_some_and(|user| subscription.account.is_none_or(|id| user.id == id));
-                    if valid && subscription.account.is_none() {
-                        match crate::security::permissions::access(
-                            db,
-                            user.as_ref().expect("validated user"),
-                        )
-                        .await
-                        {
-                            Ok(access) => {
-                                valid = access.allows("console.access");
-                                subscription.access = Some(access);
-                            }
-                            Err(_) => return None,
-                        }
-                    }
-                    if valid
-                        && subscription.account.is_none()
-                        && subscription
-                            .state
-                            .config
-                            .read()
-                            .await
-                            .security
-                            .require_admin_mfa
-                    {
-                        let enrolled = sqlx::query_scalar::<_, bool>(
-                            "SELECT EXISTS(SELECT 1 FROM mfa_credentials WHERE user_id=$1)",
-                        )
-                        .bind(user.as_ref().expect("validated subscription user").id)
-                        .fetch_one(db.pool())
-                        .await;
-                        valid = match enrolled {
-                            Ok(enrolled) => enrolled,
-                            Err(error) => {
-                                log::warn!(
-                                    "closing event stream: MFA store unavailable: {error:#}"
-                                );
-                                return None;
-                            }
-                        };
-                    }
-                    if !valid {
+                match subscription.authorized().await {
+                    Ok(true) => {}
+                    Ok(false) => {
                         subscription.finished = true;
                         return Some((
                             Ok(Event::default()
@@ -587,258 +528,168 @@ async fn subscribe_scoped(
                             subscription,
                         ));
                     }
+                    // A storage outage must not log out a valid browser session.
+                    Err(_) => return None,
                 }
-                subscription.security_revision = subscription
-                    .state
-                    .security_revision
-                    .load(std::sync::atomic::Ordering::Relaxed);
+                subscription.security_revision = security_revision;
                 subscription.check_at =
                     tokio::time::Instant::now() + std::time::Duration::from_secs(15);
             }
             if let Some(mut update) = subscription.queue.pop_front() {
-                let permitted =
-                    |code: &str| subscription.access.as_ref().is_none_or(|a| a.allows(code));
-                if !subscription.public_site && subscription.account.is_none() {
-                    if let Some(id) = &subscription.board_editor
-                        && permitted("devices.manage")
-                        && update.refreshes_editor(id)
-                    {
-                        let value = match crate::api::router::get_board(
-                            axum::extract::Path(id.clone()),
-                            State(subscription.state.clone()),
-                        )
-                        .await
-                        {
-                            Ok(board) => {
-                                match crate::device_security::projection(&subscription.state, id)
-                                    .await
-                                {
-                                    Ok(connection) => {
-                                        serde_json::json!({"id":id,"board":board.0,"device_connection":connection})
-                                    }
-                                    Err(error) => {
-                                        log::warn!(
-                                            "device connection projection failed: {error:#}"
-                                        );
-                                        serde_json::json!({"error":"设备认证配置暂时不可用"})
-                                    }
-                                }
-                            }
-                            Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
-                                serde_json::json!({"id":id,"board":null})
-                            }
-                            Err(error) => serde_json::json!({"error":error.message}),
-                        };
-                        update.data.insert("board_editor".into(), value);
-                    }
-                    if let Some(filters) = &subscription.listing
-                        && permitted(match filters.view.as_str() {
-                            "users" => "users.read",
-                            "rentals" => "rentals.read",
-                            _ => "requests.read",
-                        })
-                        && (update.kind == "snapshot" || filters.affected(&update.data))
-                    {
-                        let value = crate::api::listing::page(&subscription.state, filters)
-                            .await
-                            .unwrap_or_else(|error| serde_json::json!({"error":error.message}));
-                        update.data.insert("listing".into(), value);
-                    }
-                    if let Some(filters) = &subscription.editor
-                        && permitted("rentals.manage")
-                        && (update.kind == "snapshot"
-                            || ["users", "rentals"]
-                                .iter()
-                                .any(|key| update.data.contains_key(*key)))
-                    {
-                        let value = crate::api::listing::editor(&subscription.state, filters)
-                            .await
-                            .unwrap_or_else(|error| serde_json::json!({"error":error.message}));
-                        update.data.insert("rental_editor".into(), value);
-                    }
-                }
-                if let Some(id) = &subscription.document_id
-                    && (subscription.public_site
-                        || (subscription.account.is_none() && permitted("devices.read")))
-                    && (update.kind == "snapshot"
-                        || update.data.contains_key("device_documents")
-                        || update.data.contains_key("device_catalog"))
-                {
-                    let value =
-                        match crate::api::documents::projection(&subscription.state, id).await {
-                            Ok(view) => serde_json::to_value(view).expect("document projection"),
-                            Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
-                                serde_json::json!({"id":id,"revision":0,"document":null})
-                            }
-                            Err(error) => serde_json::json!({"error":error.message}),
-                        };
-                    update.data.insert("device_document".into(), value);
-                }
-                if subscription.public_site {
-                    update.data.retain(|key, _| {
-                        matches!(
-                            key.as_str(),
-                            "site" | "device_catalog" | "device_documents" | "device_document"
-                        )
-                    });
-                } else if let Some(user) = subscription.account {
-                    let relevant = update.kind == "snapshot"
-                        || [
-                            "users",
-                            "rentals",
-                            "rental_requests",
-                            "boards",
-                            "sessions",
-                            "runtimes",
-                            "security_revision",
-                        ]
-                        .iter()
-                        .any(|key| update.data.contains_key(*key));
-                    update.data.clear();
-                    if relevant {
-                        if let Some(filters) = &subscription.editor {
-                            match crate::api::account::availability(&subscription.state, filters)
-                                .await
-                            {
-                                Ok(value) => {
-                                    update
-                                        .data
-                                        .insert("availability".into(), value["items"].clone());
-                                    update.data.insert(
-                                        "availability_query".into(),
-                                        value["query"].clone(),
-                                    );
-                                }
-                                Err(error) => {
-                                    update.data.insert(
-                                        "availability".into(),
-                                        serde_json::json!({"error":error.message}),
-                                    );
-                                }
-                            }
-                        }
-                        if let Some(filters) = &subscription.listing {
-                            let page = crate::api::listing::scoped_page(
-                                &subscription.state,
-                                filters,
-                                Some(user),
-                            )
-                            .await
-                            .unwrap_or_else(|error| serde_json::json!({"error":error.message}));
-                            update.data.insert("listing".into(), page);
-                        }
-                        let projection = if subscription.security_only {
-                            crate::security::projection(
-                                &subscription.state,
-                                user,
-                                subscription.current_session,
-                            )
-                            .await
-                        } else {
-                            crate::api::account::projection(&subscription.state, user).await
-                        };
-                        match projection {
-                            Ok(Value::Object(data)) => update.data.extend(data),
-                            Ok(_) => unreachable!("object projection"),
-                            Err(error) => {
-                                update.data.insert(
-                                    "profile".into(),
-                                    serde_json::json!({"error":error.message}),
-                                );
-                            }
-                        }
-                    }
-                } else if update.data.contains_key("audit")
-                    && permitted("audits.read")
-                    && let Some(filters) = &subscription.audit_filters
-                {
-                    let data = crate::audit::page(&subscription.state, filters)
-                        .await
-                        .unwrap_or_else(|error| serde_json::json!({"error":error.message}));
-                    update.data.insert("audit".into(), data);
-                }
-                if !subscription.public_site
-                    && subscription.account.is_none()
-                    && permitted("sessions.read")
-                    && update.data.contains_key("session_history")
-                    && let Some(filters) = &subscription.lease_filters
-                {
-                    let data = subscription
-                        .state
-                        .database
-                        .lease_page(filters)
-                        .await
-                        .and_then(|page| Ok(serde_json::to_value(page)?))
-                        .unwrap_or_else(|error| {
-                            log::warn!("lease history query failed: {error:#}");
-                            serde_json::json!({"error":"会话历史数据库暂时不可用"})
-                        });
-                    update.data.insert("session_history".into(), data);
-                }
-                if !subscription.public_site && subscription.account.is_none() {
-                    update.data.retain(|topic, _| match topic.as_str() {
-                        "listing" => subscription.listing.as_ref().is_some_and(|f| {
-                            permitted(match f.view.as_str() {
-                                "users" => "users.read",
-                                "rentals" => "rentals.read",
-                                _ => "requests.read",
-                            })
-                        }),
-                        "rental_editor" => permitted("rentals.manage"),
-                        _ => crate::security::permissions::topic_required(topic)
-                            .is_some_and(permitted),
-                    });
-                }
-                if let Some(topics) = &subscription.requested_topics {
-                    update.data.retain(|topic, _| topics.contains(topic));
-                }
-                if subscription.local {
-                    update.data.retain(|topic, _| local_topic_enabled(topic));
-                }
-                let id = format!("{}:{}", update.epoch, update.revision);
-                subscription.cursor = Some(id.clone());
-                let event = Event::default()
-                    .id(id)
-                    .event(update.kind)
-                    .json_data(update)
-                    .expect("serializable projection");
-                return Some((Ok(event), subscription));
+                subscription.select_changes(&mut update);
+                return Some(subscription.send(update));
             }
-            subscription.queue = subscription.events.after(subscription.cursor.as_deref());
-            if !subscription.queue.is_empty() {
-                continue;
+            tokio::select! {
+                result = subscription.changed.changed() => { result.ok()?; },
+                _ = tokio::time::sleep_until(subscription.check_at) => {}
             }
-            tokio::select! {result=subscription.changed.changed()=>{if result.is_err(){return None;}},_=tokio::time::sleep_until(subscription.check_at)=>{}}
         }
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 struct Subscription {
+    scope: Scope,
     local: bool,
     events: AdminEvents,
     changed: watch::Receiver<u64>,
     cursor: Option<String>,
     queue: VecDeque<Update>,
-    database: Option<crate::persistence::postgres::Database>,
     credential: Option<String>,
     check_at: tokio::time::Instant,
     security_revision: u64,
     finished: bool,
-    account: Option<uuid::Uuid>,
-    security_only: bool,
-    public_site: bool,
-    current_session: Option<uuid::Uuid>,
+    include_site: bool,
+    include_security: bool,
     state: AppState,
-    audit_filters: Option<crate::audit::Filters>,
-    lease_filters: Option<crate::persistence::leases::LeaseFilters>,
-    listing: Option<crate::api::listing::Filters>,
-    editor: Option<crate::api::listing::EditorFilters>,
+    listing: Option<String>,
     board_editor: Option<String>,
-    document_id: Option<String>,
     access: Option<crate::security::permissions::Access>,
     requested_topics: Option<BTreeSet<String>>,
     _guard: crate::dashboard::StreamGuard,
+}
+
+impl Subscription {
+    fn needs_access_check(&self) -> bool {
+        matches!(self.scope, Scope::Admin)
+            && self.queue.front().is_some_and(|update| {
+                update.invalidated.contains("account_settings")
+                    || update.invalidated.contains("security_revision")
+                    || self
+                        .board_editor
+                        .as_deref()
+                        .is_some_and(|id| update.refreshes_editor(id))
+            })
+    }
+
+    async fn authorized(&mut self) -> Result<bool, ApiError> {
+        if self.local || matches!(self.scope, Scope::Site) {
+            return Ok(true);
+        }
+        let db = &self.state.database;
+        let Some(token) = self.credential.as_deref() else {
+            return Ok(false);
+        };
+        let Some(identity) = db.authenticate_credential(token).await? else {
+            return Ok(false);
+        };
+        if let Scope::Account(id) | Scope::Security(id) = self.scope {
+            return Ok(identity.user.id == id);
+        }
+        let access = crate::security::permissions::access(db, &identity.user).await?;
+        if !access.allows("console.access") {
+            return Ok(false);
+        }
+        self.access = Some(access);
+        if !self.state.config.read().await.security.require_admin_mfa {
+            return Ok(true);
+        }
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mfa_credentials WHERE user_id=$1)")
+                .bind(identity.user.id)
+                .fetch_one(db.pool())
+                .await?,
+        )
+    }
+
+    fn send(mut self, update: Update) -> (Result<Event, Infallible>, Self) {
+        let id = format!("{}:{}", update.epoch, update.revision);
+        self.cursor = Some(id.clone());
+        let event = Event::default()
+            .id(id)
+            .event(update.kind)
+            .json_data(update)
+            .expect("serializable projection");
+        (Ok(event), self)
+    }
+
+    fn requested(&self, key: &str) -> bool {
+        self.requested_topics
+            .as_ref()
+            .is_none_or(|topics| topics.contains(key))
+    }
+
+    fn select_changes(&self, update: &mut Update) {
+        let admin = matches!(self.scope, Scope::Admin);
+        let permitted = |code: &str| self.access.as_ref().is_none_or(|a| a.allows(code));
+        let allowed = |key: &str| {
+            admin
+                && self.requested(key)
+                && (!self.local || local_topic_enabled(key))
+                && crate::security::permissions::topic_required(key).is_some_and(permitted)
+        };
+        update.data.retain(|key, _| allowed(key));
+        let changed = |key: &str| update.invalidated.contains(key);
+        let mut invalidated = BTreeSet::new();
+        for &key in &update.invalidated {
+            if allowed(key)
+                || (self.include_site
+                    && matches!(key, "site" | "device_catalog" | "device_documents"))
+            {
+                invalidated.insert(key);
+            }
+        }
+        if self.include_security && (changed("security_revision") || changed("users")) {
+            invalidated.insert("security");
+        }
+        if matches!(self.scope, Scope::Account(_)) {
+            if changed("rentals") || changed("boards") {
+                invalidated.insert("availability");
+            }
+            if [
+                "users",
+                "rentals",
+                "rental_requests",
+                "boards",
+                "security_revision",
+            ]
+            .iter()
+            .any(|key| changed(key))
+            {
+                invalidated.insert("profile");
+            }
+        }
+        if let Some(view) = self.listing.as_deref()
+            && (!admin
+                || (self.requested("listing")
+                    && crate::security::permissions::topic_required(view).is_some_and(permitted)))
+            && (changed(view) || changed("users"))
+        {
+            invalidated.insert("listing");
+        }
+        if allowed("rental_editor") && (changed("users") || changed("rentals")) {
+            invalidated.insert("rental_editor");
+        }
+        if allowed("board_editor")
+            && self
+                .board_editor
+                .as_deref()
+                .is_some_and(|id| update.refreshes_editor(id))
+        {
+            invalidated.insert("board_editor");
+        }
+        update.invalidated = invalidated;
+    }
 }
 
 #[cfg(test)]
@@ -850,25 +701,22 @@ mod tests {
         let first = hub.after(None).pop_front().unwrap();
         assert!(first.refreshes_editor("other"));
         let cursor = format!("{}:{}", first.epoch, first.revision);
+        assert!(hub.after(Some(&cursor)).is_empty());
         hub.boards_changed(&["old", "new"]);
         hub.boards_changed(&["second"]);
-        hub.publish(BTreeMap::from([("boards".into(), serde_json::json!([]))]));
-        hub.publish(BTreeMap::from([(
-            "board_revision".into(),
-            serde_json::json!(2),
-        )]));
+        hub.publish(BTreeMap::new(), BTreeSet::from(["boards"]));
         let replay = hub.after(Some(&cursor));
         for id in ["old", "new", "second"] {
             assert_eq!(replay.iter().filter(|u| u.refreshes_editor(id)).count(), 1);
         }
         assert!(!replay.iter().any(|u| u.refreshes_editor("other")));
         assert!(
-            serde_json::to_value(&replay[1])
+            serde_json::to_value(&replay[0])
                 .unwrap()
                 .get("board_ids")
                 .is_none()
         );
-        hub.publish(BTreeMap::from([("serial".into(), serde_json::json!([]))]));
+        hub.publish(BTreeMap::new(), BTreeSet::from(["boards"]));
         assert!(
             hub.after(Some(&cursor))
                 .back()
@@ -880,20 +728,26 @@ mod tests {
     #[test]
     fn replay_gap_restart_and_snapshot_cursor_are_consistent() {
         let hub = AdminEvents::default();
-        hub.publish(BTreeMap::from([("boards".into(), serde_json::json!([]))]));
+        hub.publish(
+            BTreeMap::from([("sessions".into(), serde_json::json!([]))]),
+            BTreeSet::new(),
+        );
         let first = hub.after(None).pop_front().unwrap();
         let cursor = format!("{}:{}", first.epoch, first.revision);
         assert!(hub.after(Some(&cursor)).is_empty());
-        hub.publish(BTreeMap::from([(
-            "boards".into(),
-            serde_json::json!([{"id":"one"}]),
-        )]));
+        hub.publish(
+            BTreeMap::from([("sessions".into(), serde_json::json!([{"id":"one"}]))]),
+            BTreeSet::new(),
+        );
         let replay = hub.after(Some(&cursor));
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].kind, "update");
-        assert_eq!(replay[0].data["boards"][0]["id"], "one");
+        assert_eq!(replay[0].data["sessions"][0]["id"], "one");
         for n in 0..=HISTORY_LIMIT {
-            hub.publish(BTreeMap::from([("boards".into(), serde_json::json!([n]))]));
+            hub.publish(
+                BTreeMap::from([("sessions".into(), serde_json::json!([n]))]),
+                BTreeSet::new(),
+            );
         }
         assert_eq!(hub.after(Some(&cursor))[0].kind, "snapshot");
         assert_eq!(hub.after(Some("other:1"))[0].kind, "snapshot");

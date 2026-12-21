@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
     body::{Body, to_bytes},
     extract::{ConnectInfo, MatchedPath, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Postgres, QueryBuilder, Row};
 use std::{
-    collections::BTreeMap,
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
@@ -136,62 +135,6 @@ pub struct Filters {
     pub page_size: Option<i64>,
 }
 impl Filters {
-    pub fn from_stream(query: &BTreeMap<String, String>) -> Result<Self, ApiError> {
-        let values = query
-            .iter()
-            .filter_map(|(k, v)| {
-                k.strip_prefix("audit_")
-                    .filter(|k| *k != "view")
-                    .map(|k| (k.to_string(), v.clone()))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let mut result = Self::default();
-        for (key, value) in values {
-            if value.is_empty() {
-                continue;
-            }
-            match key.as_str() {
-                "q" => result.q = Some(value),
-                "action" => result.action = Some(value),
-                "resource" => result.resource = Some(value),
-                "result" => result.result = Some(value),
-                "source" => result.source = Some(value),
-                "actor" => result.actor = Some(value),
-                "ip" => result.ip = Some(value),
-                "from" => {
-                    result.from = Some(
-                        value
-                            .parse()
-                            .map_err(|_| ApiError::bad_request("起始时间无效"))?,
-                    )
-                }
-                "to" => {
-                    result.to = Some(
-                        value
-                            .parse()
-                            .map_err(|_| ApiError::bad_request("截止时间无效"))?,
-                    )
-                }
-                "page" => {
-                    result.page = Some(
-                        value
-                            .parse()
-                            .map_err(|_| ApiError::bad_request("页码无效"))?,
-                    )
-                }
-                "page_size" => {
-                    result.page_size = Some(
-                        value
-                            .parse()
-                            .map_err(|_| ApiError::bad_request("分页大小无效"))?,
-                    )
-                }
-                _ => {}
-            }
-        }
-        result.validate()?;
-        Ok(result)
-    }
     pub fn validate(&self) -> Result<(), ApiError> {
         if [
             self.q.as_ref(),
@@ -329,7 +272,6 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/audits", get(list))
         .route("/api/v1/admin/audits/export", get(export))
-        .route("/api/v1/admin/audits/view", post(viewed))
         .route("/api/v1/admin/audits/cleanup", post(manual_cleanup))
         .route("/api/v1/admin/audits/{id}", get(detail))
 }
@@ -338,9 +280,6 @@ async fn list(
     Query(filters): Query<Filters>,
 ) -> Result<Json<Value>, ApiError> {
     page(&state, &filters).await.map(Json)
-}
-async fn viewed() -> StatusCode {
-    StatusCode::NO_CONTENT
 }
 async fn detail(
     State(state): State<AppState>,
@@ -841,22 +780,10 @@ async fn audited_request(state: &AppState, request: Request, next: Next) -> Resp
             value
                 .strip_prefix("Bearer ")
                 .or_else(|| value.strip_prefix("bearer "))
-        })
-        .map(str::to_owned)
-        .or_else(|| {
-            if matches!(
-                path.as_str(),
-                "/api/v1/admin/events" | "/api/v1/account/events"
-            ) {
-                url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
-                    .find_map(|(key, value)| (key == "access_token").then(|| value.into_owned()))
-            } else {
-                None
-            }
         });
     if authenticated
         && let Some(token) = token
-        && let Ok(Some(user)) = state.database.authenticate_token(&token).await
+        && let Ok(Some(user)) = state.database.authenticate_token(token).await
     {
         actor = Actor::user(&user);
     }
@@ -1009,6 +936,11 @@ async fn audited_request(state: &AppState, request: Request, next: Next) -> Resp
     );
     response
 }
+struct PendingAudit {
+    id: Uuid,
+    notify: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn begin(
     state: &AppState,
@@ -1020,19 +952,23 @@ async fn begin(
     method: Option<&str>,
     route: Option<&str>,
     details: &Value,
-) -> Result<Uuid, ApiError> {
+) -> Result<PendingAudit, ApiError> {
     let id = Uuid::new_v4();
     let result=sqlx::query("INSERT INTO audit_events(id,request_id,actor_id,actor_name,actor_kind,source,action,summary,resource,target_id,method,route,ip,user_agent,result,details) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'pending',$15)").bind(id).bind(ctx.request_id).bind(ctx.actor.id).bind(&ctx.actor.name).bind(&ctx.actor.kind).bind(&ctx.source).bind(action).bind(summary).bind(resource).bind(target).bind(method).bind(route).bind(&ctx.ip).bind(&ctx.user_agent).bind(details).execute(state.database.pool()).await;
     if let Err(error) = result {
         state.audit.failed();
         return Err(db_error(error));
     }
-    state.audit.changed(state);
-    Ok(id)
+    // Record list reads, but don't make a REST refresh invalidate itself.
+    let notify = !(method == Some("GET") && route == Some("/api/v1/admin/audits"));
+    if notify {
+        state.audit.changed(state);
+    }
+    Ok(PendingAudit { id, notify })
 }
 async fn finish(
     state: &AppState,
-    id: Uuid,
+    PendingAudit { id, notify }: PendingAudit,
     actor: &Actor,
     result: &str,
     status: Option<u16>,
@@ -1044,7 +980,9 @@ async fn finish(
         state.audit.failed();
         return Err(db_error(error));
     }
-    state.audit.changed(state);
+    if notify {
+        state.audit.changed(state);
+    }
     Ok(())
 }
 pub async fn system_event(

@@ -30,7 +30,15 @@ fn db_error(error: sqlx::Error) -> ApiError {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/rentals", get(list).post(create))
+        .route("/api/v1/admin/rentals/editor", get(editor))
         .route("/api/v1/admin/rentals/{id}", put(update).delete(cancel))
+}
+async fn editor(
+    State(state): State<AppState>,
+    axum::extract::Query(filters): axum::extract::Query<super::listing::EditorFilters>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    filters.validate()?;
+    super::listing::editor(&state, &filters).await.map(Json)
 }
 pub async fn list(
     State(state): State<AppState>,
