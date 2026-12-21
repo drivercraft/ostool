@@ -149,7 +149,7 @@ async fn save(
     };
     sqlx::query("INSERT INTO device_connections(board_id,endpoint,ca_pem,token_ciphertext) VALUES($1,$2,$3,$4) ON CONFLICT(board_id) DO UPDATE SET endpoint=excluded.endpoint,ca_pem=excluded.ca_pem,token_ciphertext=excluded.token_ciphertext,updated_at=now()")
         .bind(&id).bind(&endpoint).bind(&ca_pem).bind(ciphertext).execute(state.database.pool()).await?;
-    state.admin_events.invalidate(&["boards"]);
+    state.admin_events.boards_changed(&[&id]);
     Ok(Json(ConnectionView {
         endpoint,
         ca_pem,
@@ -179,10 +179,10 @@ async fn remove(
         return Err(ApiError::conflict("请先禁用开发板再移除设备认证"));
     }
     sqlx::query("DELETE FROM device_connections WHERE board_id=$1")
-        .bind(id)
+        .bind(&id)
         .execute(state.database.pool())
         .await?;
-    state.admin_events.invalidate(&["boards"]);
+    state.admin_events.boards_changed(&[&id]);
     Ok(StatusCode::NO_CONTENT)
 }
 pub async fn connection(state: &AppState, id: &str) -> anyhow::Result<DeviceConnection> {

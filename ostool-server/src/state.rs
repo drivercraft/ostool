@@ -1107,13 +1107,9 @@ impl AppState {
         self.database.finish_lease(id, "admin_forced").await?;
         self.complete_session_release(&snapshot.board_id, id)
             .await?;
-        self.admin_events.invalidate(&[
-            "boards",
-            "sessions",
-            "runtimes",
-            "session_history",
-            "rentals",
-        ]);
+        self.admin_events.boards_changed(&[&snapshot.board_id]);
+        self.admin_events
+            .invalidate(&["sessions", "runtimes", "session_history", "rentals"]);
         self.rental_changed.notify_one();
         crate::audit::system_event(
             self,

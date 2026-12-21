@@ -77,7 +77,16 @@ pub struct Update {
     pub revision: u64,
     pub kind: &'static str,
     pub data: BTreeMap<String, Value>,
+    #[serde(skip)]
+    board_ids: BTreeSet<String>,
 }
+
+impl Update {
+    fn refreshes_editor(&self, id: &str) -> bool {
+        self.kind == "snapshot" || self.data.contains_key("serial") || self.board_ids.contains(id)
+    }
+}
+
 #[derive(Debug)]
 struct Projection {
     epoch: String,
@@ -85,6 +94,7 @@ struct Projection {
     initialized: bool,
     data: BTreeMap<String, Value>,
     history: VecDeque<Update>,
+    pending_board_ids: BTreeSet<String>,
 }
 #[derive(Clone, Debug)]
 pub struct AdminEvents {
@@ -104,6 +114,7 @@ impl Default for AdminEvents {
                 initialized: false,
                 data: BTreeMap::new(),
                 history: VecDeque::new(),
+                pending_board_ids: BTreeSet::new(),
             })),
             dirty: Arc::new(Mutex::new(BTreeSet::new())),
             wake: Arc::new(Notify::new()),
@@ -121,6 +132,15 @@ impl AdminEvents {
         self.lease_revision
             .load(std::sync::atomic::Ordering::Relaxed)
     }
+    pub(crate) fn boards_changed(&self, ids: &[&str]) {
+        self.projection
+            .lock()
+            .unwrap()
+            .pending_board_ids
+            .extend(ids.iter().map(|id| id.to_string()));
+        self.invalidate(&["boards"]);
+    }
+
     pub fn invalidate(&self, topics: &[&'static str]) {
         let mut dirty = self.dirty.lock().unwrap();
         for topic in topics {
@@ -184,6 +204,13 @@ impl AdminEvents {
             epoch: p.epoch.clone(),
             revision: p.revision,
             kind: "update",
+            // List and revision are published separately. Only the revision covers
+            // all edits, including fields omitted from the list (e.g. notes).
+            board_ids: if changes.contains_key("board_revision") {
+                std::mem::take(&mut p.pending_board_ids)
+            } else {
+                BTreeSet::new()
+            },
             data: changes,
         };
         p.history.push_back(update);
@@ -214,6 +241,7 @@ impl AdminEvents {
             revision: p.revision,
             kind: "snapshot",
             data: p.data.clone(),
+            board_ids: BTreeSet::new(),
         }])
     }
     pub(crate) fn start(&self, state: AppState) {
@@ -487,9 +515,10 @@ async fn subscribe_scoped(
                     && subscription.queue.front().is_some_and(|update| {
                         update.data.contains_key("account_settings")
                             || update.data.contains_key("security_revision")
-                            || (subscription.board_editor.is_some()
-                                && (update.data.contains_key("boards")
-                                    || update.data.contains_key("board_revision")))
+                            || subscription
+                                .board_editor
+                                .as_deref()
+                                .is_some_and(|id| update.refreshes_editor(id))
                     }))
             {
                 if let Some(db) = &subscription.database {
@@ -572,9 +601,7 @@ async fn subscribe_scoped(
                 if !subscription.public_site && subscription.account.is_none() {
                     if let Some(id) = &subscription.board_editor
                         && permitted("devices.manage")
-                        && (update.kind == "snapshot"
-                            || update.data.contains_key("boards")
-                            || update.data.contains_key("board_revision"))
+                        && update.refreshes_editor(id)
                     {
                         let value = match crate::api::router::get_board(
                             axum::extract::Path(id.clone()),
@@ -817,6 +844,39 @@ struct Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn board_editor_refreshes_once_for_affected_ids_including_replay() {
+        let hub = AdminEvents::default();
+        let first = hub.after(None).pop_front().unwrap();
+        assert!(first.refreshes_editor("other"));
+        let cursor = format!("{}:{}", first.epoch, first.revision);
+        hub.boards_changed(&["old", "new"]);
+        hub.boards_changed(&["second"]);
+        hub.publish(BTreeMap::from([("boards".into(), serde_json::json!([]))]));
+        hub.publish(BTreeMap::from([(
+            "board_revision".into(),
+            serde_json::json!(2),
+        )]));
+        let replay = hub.after(Some(&cursor));
+        for id in ["old", "new", "second"] {
+            assert_eq!(replay.iter().filter(|u| u.refreshes_editor(id)).count(), 1);
+        }
+        assert!(!replay.iter().any(|u| u.refreshes_editor("other")));
+        assert!(
+            serde_json::to_value(&replay[1])
+                .unwrap()
+                .get("board_ids")
+                .is_none()
+        );
+        hub.publish(BTreeMap::from([("serial".into(), serde_json::json!([]))]));
+        assert!(
+            hub.after(Some(&cursor))
+                .back()
+                .unwrap()
+                .refreshes_editor("other")
+        );
+    }
+
     #[test]
     fn replay_gap_restart_and_snapshot_cursor_are_consistent() {
         let hub = AdminEvents::default();

@@ -578,6 +578,7 @@ async fn create_board(
         .await
         .insert(board.id.clone(), board.clone());
     state.sync_board_runtime_states().await;
+    state.admin_events.boards_changed(&[&board.id]);
     state.refresh_serial_exclusions().await?;
     Ok((
         StatusCode::CREATED,
@@ -719,6 +720,7 @@ async fn update_board_locked(
         boards.insert(board.id.clone(), board.clone());
     }
     state.sync_board_runtime_states().await;
+    state.admin_events.boards_changed(&[&board_id, &board.id]);
     state.refresh_serial_exclusions().await?;
 
     Ok(axum::Json(board))
@@ -1252,12 +1254,18 @@ async fn update_dtb(
                     ApiError::from(err)
                 }
             })?;
-        for board in state.boards.write().await.values_mut() {
+        let mut boards = state.boards.write().await;
+        let mut changed = Vec::new();
+        for board in boards.values_mut() {
             if let BootConfig::Uboot(profile) = &mut board.boot
                 && profile.dtb_name.as_deref() == Some(current_name.as_str())
             {
                 profile.dtb_name = Some(new_name.to_owned());
+                changed.push(board.id.as_str());
             }
+        }
+        if !changed.is_empty() {
+            state.admin_events.boards_changed(&changed);
         }
         effective_name = new_name.to_string();
     }
@@ -1353,14 +1361,11 @@ async fn delete_board(
     state.board_store.delete_board(&board_id).await?;
     state.boards.write().await.remove(&board_id);
     state.sync_board_runtime_states().await;
+    state.admin_events.boards_changed(&[&board_id]);
     state.refresh_serial_exclusions().await?;
-    state.admin_events.invalidate(&[
-        "boards",
-        "sessions",
-        "runtimes",
-        "rentals",
-        "session_history",
-    ]);
+    state
+        .admin_events
+        .invalidate(&["sessions", "runtimes", "rentals", "session_history"]);
     state.rental_changed.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3158,8 +3163,6 @@ async fn notify_admin_changes(
             &["mail_deliveries"]
         } else if path.contains("/loaders/") {
             &["loaders"]
-        } else if path.contains("/boards") {
-            &["boards"]
         } else if path.contains("/sessions") {
             &["sessions", "virtual"]
         } else if path.contains("/virtual-devices") {
