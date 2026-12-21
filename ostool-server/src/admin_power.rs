@@ -330,10 +330,10 @@ pub async fn create(
     let boards = state.boards.read().await;
     let runtimes = state.board_runtimes.read().await;
     for board in boards.values() {
-        if !resource_keys.is_disjoint(&keys(&board.power_management))
-            && runtimes
-                .get(&board.id)
-                .is_some_and(|r| r.lease_state != BoardLeaseState::Idle)
+        if runtimes
+            .get(&board.id)
+            .is_some_and(|r| r.lease_state != BoardLeaseState::Idle)
+            && !resource_keys.is_disjoint(&keys(&board.power_management))
         {
             return Err(ApiError::conflict(format!(
                 "power resource belongs to busy board `{}`",
