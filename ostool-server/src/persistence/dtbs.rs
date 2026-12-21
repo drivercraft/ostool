@@ -77,20 +77,28 @@ impl DtbStore {
     pub async fn rename(&self, current_name: &str, new_name: &str) -> anyhow::Result<DtbFile> {
         let current_name = normalize_dtb_name(current_name)?;
         let new_name = normalize_dtb_name(new_name)?;
-        let db = &self.database;
-        if current_name != new_name {
-            let count =
-                sqlx::query("UPDATE dtb_records SET name=$2,updated_at=now() WHERE name=$1")
-                    .bind(&current_name)
-                    .bind(&new_name)
-                    .execute(db.pool())
-                    .await?
-                    .rows_affected();
-            if count == 0 {
-                bail!("DTB {current_name} not found");
-            }
+        if current_name == new_name {
+            return self.get(&new_name).await?.context("renamed DTB missing");
         }
-        self.get(&new_name).await?.context("renamed DTB missing")
+        // Rename and rewrite every reference in one atomic PostgreSQL statement.
+        let row = sqlx::query(
+            "WITH renamed AS (
+                UPDATE dtb_records SET name=$2, updated_at=now() WHERE name=$1
+                RETURNING name,size,disabled,updated_at
+            ), updated AS (
+                UPDATE board_records SET
+                    payload=jsonb_set(payload,'{boot,dtb_name}',to_jsonb($2::text)),
+                    updated_at=now()
+                WHERE boot_kind='uboot' AND payload#>>'{boot,dtb_name}'=$1
+                    AND EXISTS (SELECT 1 FROM renamed)
+            ) SELECT * FROM renamed",
+        )
+        .bind(&current_name)
+        .bind(&new_name)
+        .fetch_optional(self.database.pool())
+        .await?
+        .with_context(|| format!("DTB {current_name} not found"))?;
+        dtb_from_row(&row)
     }
     pub async fn delete(&self, name: &str) -> anyhow::Result<()> {
         let name = normalize_dtb_name(name)?;

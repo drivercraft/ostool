@@ -1251,7 +1251,13 @@ async fn update_dtb(
                     ApiError::from(err)
                 }
             })?;
-        rewrite_board_dtb_references(&state, &current_name, new_name).await?;
+        for board in state.boards.write().await.values_mut() {
+            if let BootConfig::Uboot(profile) = &mut board.boot
+                && profile.dtb_name.as_deref() == Some(current_name.as_str())
+            {
+                profile.dtb_name = Some(new_name.to_owned());
+            }
+        }
         effective_name = new_name.to_string();
     }
 
@@ -3156,43 +3162,6 @@ async fn ensure_session_preset_dtb_file(
         .await
         .map_err(|err| ApiError::service_unavailable(format!("{err:#}")))?;
     Ok(Some(file))
-}
-
-async fn rewrite_board_dtb_references(
-    state: &AppState,
-    old_name: &str,
-    new_name: &str,
-) -> Result<(), ApiError> {
-    let affected = {
-        let boards = state.boards.read().await;
-        boards
-            .values()
-            .filter_map(|board| {
-                let mut next = board.clone();
-                let BootConfig::Uboot(profile) = &mut next.boot else {
-                    return None;
-                };
-                if profile.dtb_name.as_deref() != Some(old_name) {
-                    return None;
-                }
-                profile.dtb_name = Some(new_name.to_string());
-                Some(next)
-            })
-            .collect::<Vec<_>>()
-    };
-
-    for board in &affected {
-        state.board_store.write_board(board).await?;
-    }
-
-    if !affected.is_empty() {
-        let mut boards = state.boards.write().await;
-        for board in affected {
-            boards.insert(board.id.clone(), board);
-        }
-    }
-
-    Ok(())
 }
 
 async fn notify_admin_changes(
@@ -5420,7 +5389,7 @@ mod tests {
 
     #[tokio::test]
     async fn renaming_dtb_updates_board_references_and_referenced_dtb_cannot_be_deleted() {
-        let app = test_router().await;
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
         assert_eq!(
             upload_dtb(&app, "board.dtb", "dtb").await,
             StatusCode::CREATED
@@ -5442,6 +5411,10 @@ mod tests {
             .await,
             StatusCode::CREATED
         );
+
+        let mut second = state.boards.read().await["rk3568-dtb"].clone();
+        second.id = "second".into();
+        assert_eq!(create_board(&app, second).await, StatusCode::CREATED);
 
         let delete_referenced = app
             .clone()
@@ -5469,6 +5442,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rename_response.status(), StatusCode::OK);
+
+        let stored = state.board_store.load_all().await.unwrap();
+        for id in ["rk3568-dtb", "second"] {
+            assert_eq!(
+                super::board_preset_dtb_name(&stored[id]),
+                Some("board-renamed.dtb")
+            );
+        }
 
         let board_response = app
             .clone()
