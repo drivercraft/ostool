@@ -38,7 +38,8 @@ use crate::{
     },
     board_pool::BoardAllocationWithIdStatus,
     config::{
-        BoardConfig, BootConfig, PowerManagementConfig, ServerConfig, TftpConfig, UbootNetworkMode,
+        BoardConfig, BootConfig, PowerManagementConfig, SerialPortKey, SerialPortKeyKind,
+        ServerConfig, TftpConfig, UbootNetworkMode,
     },
     http_boot::publish::{KernelPublishInput, publish_kernel},
     persistence::dtbs::normalize_dtb_name,
@@ -290,14 +291,13 @@ async fn build_admin_overview(
     state: &AppState,
     tftp_status: crate::tftp::status::TftpStatus,
 ) -> AdminOverviewResponse {
-    let boards = state.boards.read().await;
-    let runtimes = state.board_runtimes.read().await;
+    // Relay discovery may be slow. Don't hold inventory locks while projecting the overview.
+    let boards = state.boards.read().await.clone();
+    let runtimes = state.board_runtimes.read().await.clone();
     let board_types = summarize_board_types(&boards, &runtimes, state);
     let board_count_total = boards.len();
     let disabled_board_count = boards.values().filter(|board| board.disabled).count();
     let board_count_available = board_types.iter().map(|kind| kind.available).sum();
-    drop(runtimes);
-    drop(boards);
 
     let config = state.config.read().await.clone();
     AdminOverviewResponse {
@@ -318,15 +318,12 @@ async fn build_admin_overview(
 async fn list_boards(
     State(state): State<AppState>,
 ) -> Result<axum::Json<Vec<AdminBoardSummary>>, ApiError> {
-    let boards = state
-        .boards
-        .read()
-        .await
-        .values()
-        .cloned()
+    let boards = state.boards.read().await.clone();
+    let boards = boards
+        .into_values()
         .map(with_resolved_serial_config)
         .map(AdminBoardSummary::from)
-        .collect::<Vec<_>>();
+        .collect();
     Ok(axum::Json(boards))
 }
 
@@ -743,7 +740,6 @@ fn ensure_unique_serial_ports(
     candidate: &BoardConfig,
     replaced_board_id: Option<&str>,
 ) -> Result<(), ApiError> {
-    use crate::config::SerialPortKey;
     fn ports(board: &BoardConfig) -> Vec<&SerialPortKey> {
         let mut keys = Vec::new();
         if !matches!(board.boot, BootConfig::UefiHttp(_))
@@ -756,17 +752,25 @@ fn ensure_unique_serial_ports(
         }
         keys
     }
-    fn same(a: &SerialPortKey, b: &SerialPortKey) -> bool {
-        a == b
-            || crate::serial::discovery::resolve_serial_key(a)
-                .ok()
-                .zip(crate::serial::discovery::resolve_serial_key(b).ok())
-                .is_some_and(|(a, b)| a.current_device_path == b.current_device_path)
-    }
     if candidate.disabled {
         return Ok(());
     }
     let keys = ports(candidate);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let devices = BoardPorts::default();
+    let path = |key: &SerialPortKey| devices.resolve(key).map(|(path, _)| path);
+    let mut paths = BTreeMap::new();
+    let mut same = |a: &SerialPortKey, b: &SerialPortKey| {
+        if a == b {
+            return true;
+        }
+        let Some(device) = paths.entry(a.clone()).or_insert_with(|| path(a)) else {
+            return false;
+        };
+        path(b).as_ref() == Some(device)
+    };
     if keys.len() == 2 && same(keys[0], keys[1]) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -778,8 +782,9 @@ fn ensure_unique_serial_ports(
         if board.disabled || Some(id.as_str()) == replaced_board_id {
             continue;
         }
+        let other_ports = ports(board);
         for key in &keys {
-            if ports(board).iter().any(|other| same(key, other)) {
+            if other_ports.iter().any(|other| same(key, other)) {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
                     "serial_port_conflict",
@@ -1987,6 +1992,44 @@ async fn get_serial_status(
     response.runtime = response.runtime.public_view().management_view();
     response.manager = Default::default();
     Ok(axum::Json(response))
+}
+
+/// One lazy enumeration per board list or ownership check, never shared across requests.
+#[derive(Default)]
+struct BoardPorts {
+    devices: std::cell::OnceCell<Option<Vec<SerialPortSummary>>>,
+}
+
+impl BoardPorts {
+    fn resolve(&self, key: &SerialPortKey) -> Option<(String, Option<String>)> {
+        use SerialPortKeyKind::*;
+        let devices = self
+            .devices
+            .get_or_init(|| discover_serial_ports().ok())
+            .as_ref()?;
+        let mut matches = devices.iter().filter(|port| {
+            let value = match key.kind {
+                SerialNumber => &port.serial_number,
+                UsbId => &port.usb_id,
+                UsbPath => &port.usb_path,
+                Qemu => return false,
+            };
+            value.as_ref() == Some(&key.value)
+        });
+        if let Some(port) = matches.next() {
+            return matches
+                .next()
+                .is_none()
+                .then(|| (port.current_device_path.clone(), port.usb_path.clone()));
+        }
+        if !matches!(key.kind, UsbId | UsbPath) {
+            return None;
+        }
+        let path = std::fs::canonicalize(&key.value).ok()?;
+        let usb_path = (key.kind == UsbPath && key.value.starts_with("/dev/serial/by-path"))
+            .then(|| key.value.clone());
+        Some((path.to_string_lossy().into_owned(), usb_path))
+    }
 }
 
 fn with_resolved_serial_config(mut board: BoardConfig) -> BoardConfig {
@@ -4311,6 +4354,8 @@ mod tests {
         std::fs::write(&port, "").unwrap();
         std::os::unix::fs::symlink(&port, &alias).unwrap();
         let mut first = sample_board("owner");
+        first.serial = None;
+        first.boot = BootConfig::Pxe(Default::default());
         first.power_management =
             PowerManagementConfig::ZhongshengRelay(crate::config::ZhongshengRelayPowerManagement {
                 control: Default::default(),
