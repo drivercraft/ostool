@@ -1516,9 +1516,9 @@ async fn get_tftp_status(
             ApiError::service_unavailable(format!("failed to get TFTP status: {err}"))
         })?;
     let config = state.config.read().await.clone();
-    status.resolved_server_ip =
-        resolve_server_network(&config)?.and_then(|network| network.server_ip);
-    status.resolved_netmask = resolve_server_network(&config)?.and_then(|network| network.netmask);
+    let network = resolve_server_network(&config)?;
+    status.resolved_server_ip = network.as_ref().and_then(|n| n.server_ip.clone());
+    status.resolved_netmask = network.and_then(|n| n.netmask);
     Ok(axum::Json(AdminTftpStatusResponse { status }))
 }
 
