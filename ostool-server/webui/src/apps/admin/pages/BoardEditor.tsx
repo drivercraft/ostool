@@ -1,3 +1,4 @@
+import { indexSerialPorts } from "@/apps/admin/serial-owners";
 import { isStudio } from "@/api/studio";
 import { Copy } from "lucide-react";
 import {
@@ -13,7 +14,7 @@ import { MessageToast } from "@/components/message-toast";
 import { toast } from "sonner";
 import { usePermissions } from "@/components/permissions";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Link,
   useNavigate,
@@ -206,39 +207,10 @@ function Editor({ board }: { board?: BoardConfig }) {
         : { ...f, serial_key_kind: kind, serial_key_value: key },
     );
   }
-  function portOwners(key: SerialPortKey) {
-    if (!key.value) return [];
-    const paths = matchingSerialPorts(serial, key).map(
-      (p) => p.current_device_path,
-    );
-    return boards
-      .filter(
-        (b) =>
-          !b.disabled &&
-          b.id !== board?.id &&
-          [
-            ...(b.boot.kind !== "httpboot" && b.serial
-              ? [{ key: b.serial.key, path: b.serial.resolved_device_path }]
-              : []),
-            ...(b.power_management.kind === "zhongsheng_relay"
-              ? [
-                  {
-                    key: b.power_management.key,
-                    path: b.power_management.resolved_device_path,
-                  },
-                ]
-              : []),
-          ].some(
-            (port) =>
-              (key.kind === port.key.kind && key.value === port.key.value) ||
-              (port.path && paths.includes(port.path)) ||
-              matchingSerialPorts(serial, port.key).some((p) =>
-                paths.includes(p.current_device_path),
-              ),
-          ),
-      )
-      .map((b) => b.id);
-  }
+  const { matches: matchingSerialPorts, portOwners } = useMemo(
+    () => indexSerialPorts(boards, serial, board?.id),
+    [boards, serial, board?.id],
+  );
   const serialWarnings = [
     ...(form.boot_kind !== "httpboot" && form.serial_enabled
       ? [
@@ -280,13 +252,14 @@ function Editor({ board }: { board?: BoardConfig }) {
       kind: form.relay_serial_key_kind,
       value: form.relay_serial_key_value,
     };
+    const controlPaths = new Set(
+      matchingSerialPorts(control).map((p) => p.current_device_path),
+    );
     if (
       (communication.kind === control.kind &&
         communication.value === control.value) ||
-      matchingSerialPorts(serial, communication).some((p) =>
-        matchingSerialPorts(serial, control).some(
-          (r) => r.current_device_path === p.current_device_path,
-        ),
+      matchingSerialPorts(communication).some((p) =>
+        controlPaths.has(p.current_device_path),
       )
     )
       serialWarnings.push(
@@ -321,7 +294,7 @@ function Editor({ board }: { board?: BoardConfig }) {
     const value = `${key.kind}:${key.value}`;
     if (!key.value || choices.some((choice) => choice.value === value))
       return choices;
-    const matches = matchingSerialPorts(serial, key);
+    const matches = matchingSerialPorts(key);
     if (matches.length > 0) {
       choices.push({
         value,
@@ -640,7 +613,7 @@ function Editor({ board }: { board?: BoardConfig }) {
             <SelectField
               label="稳定串口"
               disabled={form.boot_kind === "httpboot" || !form.serial_enabled}
-              hint={serialDetails(serial, {
+              hint={serialDetails(matchingSerialPorts, {
                 kind: form.serial_key_kind,
                 value: form.serial_key_value,
               })}
@@ -906,7 +879,7 @@ function Editor({ board }: { board?: BoardConfig }) {
           <SelectField
             disabled={form.power_management_kind !== "zhongsheng_relay"}
             label="继电器"
-            hint={serialDetails(serial, {
+            hint={serialDetails(matchingSerialPorts, {
               kind: form.relay_serial_key_kind,
               value: form.relay_serial_key_value,
             })}
@@ -1066,15 +1039,6 @@ function Editor({ board }: { board?: BoardConfig }) {
     </PagePanel>
   );
 }
-function matchingSerialPorts(ports: SerialPortSummary[], key: SerialPortKey) {
-  const { kind, value } = key;
-  if (!value || kind === "qemu") return [];
-  return ports.filter((port) =>
-    kind === "serial_number"
-      ? port.serial_number === value
-      : port.usb_id === value || port.usb_path === value,
-  );
-}
 function serialLabel(p: SerialPortSummary, key?: SerialPortKey) {
   const keyKind = key?.kind ?? p.primary_key_kind;
   const kind =
@@ -1086,11 +1050,11 @@ function serialLabel(p: SerialPortSummary, key?: SerialPortKey) {
   return `${kind} ${key?.value ?? p.primary_key_value ?? "无稳定标识"} · ${p.current_device_path} · ${p.manufacturer ?? ""} ${p.product ?? ""}`;
 }
 function serialDetails(
-  ports: SerialPortSummary[],
+  matchingSerialPorts: (key: SerialPortKey) => SerialPortSummary[],
   portKey: SerialPortKey,
 ): string | undefined {
   if (!portKey.value) return undefined;
-  const matches = matchingSerialPorts(ports, portKey);
+  const matches = matchingSerialPorts(portKey);
   if (matches.length > 1)
     return "匹配多个串口接口，请选择 USB ID 或 USB PATH。";
   const port = matches[0];
