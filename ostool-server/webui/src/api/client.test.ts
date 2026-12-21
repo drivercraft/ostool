@@ -32,6 +32,53 @@ describe("api client", () => {
     vi.unstubAllGlobals();
   });
 
+  it("submits a power test outside Studio when session storage is blocked", async () => {
+    vi.stubGlobal("sessionStorage", {
+      getItem() {
+        throw new DOMException("blocked", "SecurityError");
+      },
+    });
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(
+        Response.json(
+          { id: "test", action: "off", state: "running" },
+          { status: 202 },
+        ),
+      );
+    vi.stubGlobal("fetch", fetch);
+    const request = {
+      request_id: "test",
+      action: "off",
+      power_management: { kind: "qemu", virtual_device_id: "local" },
+    } as const;
+    await api.powerAction(request);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [path, options] = fetch.mock.calls[0];
+    expect(path).toBe("/api/v1/admin/power-actions");
+    expect(JSON.parse(options.body)).toEqual(request);
+  });
+
+  it("omits Studio auth header when session storage is blocked in Studio", async () => {
+    const meta = document.createElement("meta");
+    meta.setAttribute("name", "ostool-studio");
+    document.head.appendChild(meta);
+    try {
+      vi.resetModules();
+      vi.stubGlobal("sessionStorage", {
+        getItem() {
+          throw new DOMException("blocked", "SecurityError");
+        },
+      });
+      const { isStudio, studioHeaders } = await import("./studio");
+      expect(isStudio).toBe(true);
+      const headers = studioHeaders();
+      expect(headers.has("authorization")).toBe(false);
+    } finally {
+      meta.remove();
+      vi.resetModules();
+    }
+  });
   it("prechecks registration email without submitting account credentials", async () => {
     const fetch = vi
       .fn()
