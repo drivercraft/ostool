@@ -71,9 +71,7 @@ impl From<&PowerManagementConfig> for AdminPowerSummary {
             PowerManagementConfig::ZhongshengRelay(relay) => Self::ZhongshengRelay {
                 key: relay.key.clone(),
                 control: relay.control.clone(),
-                resolved_device_path: crate::serial::discovery::resolve_serial_key(&relay.key)
-                    .ok()
-                    .map(|p| p.current_device_path),
+                resolved_device_path: None,
             },
             PowerManagementConfig::Qemu { virtual_device_id } => Self::Qemu {
                 virtual_device_id: virtual_device_id.clone(),

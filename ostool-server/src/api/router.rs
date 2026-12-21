@@ -38,8 +38,8 @@ use crate::{
     },
     board_pool::BoardAllocationWithIdStatus,
     config::{
-        BoardConfig, BootConfig, PowerManagementConfig, SerialPortKey, SerialPortKeyKind,
-        ServerConfig, TftpConfig, UbootNetworkMode,
+        BoardConfig, BootConfig, PowerManagementConfig, SerialConfig, SerialPortKey,
+        SerialPortKeyKind, ServerConfig, TftpConfig, UbootNetworkMode,
     },
     http_boot::publish::{KernelPublishInput, publish_kernel},
     persistence::dtbs::normalize_dtb_name,
@@ -318,12 +318,20 @@ async fn build_admin_overview(
 async fn list_boards(
     State(state): State<AppState>,
 ) -> Result<axum::Json<Vec<AdminBoardSummary>>, ApiError> {
-    let boards = state.boards.read().await.clone();
-    let boards = boards
-        .into_values()
-        .map(with_resolved_serial_config)
+    let mut boards = state
+        .boards
+        .read()
+        .await
+        .values()
+        .cloned()
         .map(AdminBoardSummary::from)
-        .collect();
+        .collect::<Vec<_>>();
+    let boards = tokio::task::spawn_blocking(move || {
+        BoardPorts::default().resolve_list(&mut boards);
+        boards
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
     Ok(axum::Json(boards))
 }
 
@@ -356,14 +364,17 @@ pub(crate) async fn get_board(
     Path(board_id): Path<String>,
     State(state): State<AppState>,
 ) -> Result<axum::Json<BoardConfig>, ApiError> {
-    let board = state
+    let mut board = state
         .boards
         .read()
         .await
         .get(&board_id)
         .cloned()
         .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
-    Ok(axum::Json(with_resolved_serial_config(board)))
+    if let Some(serial) = &mut board.serial {
+        BoardPorts::default().resolve_serial(serial);
+    }
+    Ok(axum::Json(board))
 }
 
 async fn get_board_power_status(
@@ -2030,20 +2041,32 @@ impl BoardPorts {
             .then(|| key.value.clone());
         Some((path.to_string_lossy().into_owned(), usb_path))
     }
-}
 
-fn with_resolved_serial_config(mut board: BoardConfig) -> BoardConfig {
-    if let Some(serial) = board.serial.as_mut() {
-        if serial.key.kind == crate::config::SerialPortKeyKind::Qemu {
-            serial.resolved_device_path = Some(format!("qemu:{}", serial.key.value));
-            serial.resolved_usb_path = None;
-        } else if let Ok(resolved) = resolve_serial_config(serial) {
-            serial.resolved_device_path = Some(resolved.current_device_path);
-            serial.resolved_usb_path = resolved.usb_path;
+    fn resolve_list(&self, boards: &mut [AdminBoardSummary]) {
+        for board in boards {
+            if let Some(serial) = &mut board.serial {
+                self.resolve_serial(serial);
+            }
+            if let super::models::AdminPowerSummary::ZhongshengRelay {
+                key,
+                resolved_device_path,
+                ..
+            } = &mut board.power_management
+            {
+                *resolved_device_path = self.resolve(key).map(|(path, _)| path);
+            }
         }
     }
 
-    board
+    fn resolve_serial(&self, serial: &mut SerialConfig) {
+        if serial.key.kind == SerialPortKeyKind::Qemu {
+            serial.resolved_device_path = Some(format!("qemu:{}", serial.key.value));
+            serial.resolved_usb_path = None;
+        } else if let Some((path, usb_path)) = self.resolve(&serial.key) {
+            serial.resolved_device_path = Some(path);
+            serial.resolved_usb_path = usb_path;
+        }
+    }
 }
 
 async fn serial_ws(
@@ -4343,6 +4366,45 @@ mod tests {
             StatusCode::CONFLICT
         );
         assert_eq!(put_board(&app, &first.id, &first).await, StatusCode::OK);
+    }
+
+    #[test]
+    fn board_list_uses_one_inventory_for_communication_and_relay_aliases() {
+        let devices = (0..2)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "current_device_path": format!("tty{i}"), "port_type": "usb",
+                    "label": "test", "stable_identity": true, "serial_number": "shared",
+                    "usb_id": format!("id{i}"), "usb_path": format!("path{i}")
+                }))
+                .unwrap()
+            })
+            .collect();
+        let ports = super::BoardPorts {
+            devices: Some(devices).into(),
+        };
+        let mut board = sample_board("board");
+        board.serial.as_mut().unwrap().key.value = "path0".into();
+        board.power_management =
+            PowerManagementConfig::ZhongshengRelay(ZhongshengRelayPowerManagement {
+                control: Default::default(),
+                key: SerialPortKey {
+                    kind: SerialPortKeyKind::UsbId,
+                    value: "id1".into(),
+                },
+            });
+        let mut other = sample_board("ambiguous");
+        other.serial.as_mut().unwrap().key = SerialPortKey {
+            kind: SerialPortKeyKind::SerialNumber,
+            value: "shared".into(),
+        };
+        let mut list = [board.into(), other.into()];
+        ports.resolve_list(&mut list);
+        let list = serde_json::to_value(list).unwrap();
+        assert_eq!(list[0]["serial"]["resolved_device_path"], "tty0");
+        assert_eq!(list[0]["serial"]["resolved_usb_path"], "path0");
+        assert_eq!(list[0]["power_management"]["resolved_device_path"], "tty1");
+        assert!(list[1]["serial"]["resolved_device_path"].is_null());
     }
 
     #[cfg(unix)]
