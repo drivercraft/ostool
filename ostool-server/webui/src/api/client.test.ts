@@ -58,6 +58,27 @@ describe("api client", () => {
     expect(path).toBe("/api/v1/admin/power-actions");
     expect(JSON.parse(options.body)).toEqual(request);
   });
+
+  it("omits Studio auth header when session storage is blocked in Studio", async () => {
+    const meta = document.createElement("meta");
+    meta.setAttribute("name", "ostool-studio");
+    document.head.appendChild(meta);
+    try {
+      vi.resetModules();
+      vi.stubGlobal("sessionStorage", {
+        getItem() {
+          throw new DOMException("blocked", "SecurityError");
+        },
+      });
+      const { isStudio, studioHeaders } = await import("./studio");
+      expect(isStudio).toBe(true);
+      const headers = studioHeaders();
+      expect(headers.has("authorization")).toBe(false);
+    } finally {
+      meta.remove();
+      vi.resetModules();
+    }
+  });
   it("prechecks registration email without submitting account credentials", async () => {
     const fetch = vi
       .fn()
