@@ -1,4 +1,4 @@
-use crate::config::{PowerManagementConfig, SerialPortKey, SerialPortKeyKind};
+use crate::config::{BoardConfig, PowerManagementConfig, SerialPortKey, SerialPortKeyKind};
 use ostool_core::{
     discovery::{self, SerialPortSummary},
     resource::ResourceId,
@@ -75,6 +75,18 @@ impl BoardPorts {
             path.to_string_lossy().into_owned()
         };
         keys.insert(ResourceId::SerialLocator(name));
+    }
+
+    pub(crate) fn board_resources(&self, board: &BoardConfig) -> Resources {
+        let mut keys = self.power_resources(&board.power_management);
+        keys.insert(ResourceId::Board(board.id.clone()));
+        if let Some(network) = &board.network_identity {
+            keys.insert(ResourceId::Boot(network.mac_address.to_string()));
+        }
+        if let Some(serial) = &board.serial {
+            self.add_serial(&mut keys, &serial.key);
+        }
+        keys
     }
 
     pub(crate) fn power_resources(&self, power: &PowerManagementConfig) -> Resources {

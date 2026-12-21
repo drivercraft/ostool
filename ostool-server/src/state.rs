@@ -23,6 +23,7 @@ use crate::{
         PowerAction, PowerActionError, RelayButtonExecutionError, execute_power_action_for_board,
         execute_power_recovery_for_board,
     },
+    serial::ports::BoardPorts,
     session::{Session, SessionState, SessionStopReason},
     tftp::service::TftpManager,
     virtual_qemu::VirtualBoardManager,
@@ -380,22 +381,24 @@ impl AppState {
     ) -> Result<Session, BoardAllocationWithIdStatus> {
         loop {
             let _inventory_guard = self.board_inventory_gate.lock().await;
-            let boards = self.boards.read().await;
+            let mut choices = {
+                let boards = self.boards.read().await;
+                candidates(&boards, board_type, board_id.map(str::trim), required_tags)?
+            };
             let runtimes = self.board_runtimes.read().await;
-            let mut unavailable_board_ids = runtimes
+            choices.retain(|board| {
+                allowed_boards.is_none_or(|allowed| allowed.contains(&board.id))
+                    && runtimes
+                        .get(&board.id)
+                        .is_none_or(|runtime| runtime.lease_state == BoardLeaseState::Idle)
+            });
+            drop(runtimes);
+            if choices
                 .iter()
-                .filter(|(_, runtime)| runtime.lease_state != BoardLeaseState::Idle)
-                .map(|(board_id, _)| board_id.clone())
-                .collect::<BTreeSet<_>>();
-            if let Some(allowed) = allowed_boards {
-                unavailable_board_ids
-                    .extend(boards.keys().filter(|id| !allowed.contains(*id)).cloned());
-            }
-            let disabled_dtbs = if boards
-                .values()
                 .any(|b| matches!(&b.boot, BootConfig::Uboot(p) if p.dtb_name.is_some()))
             {
-                self.dtb_store
+                let disabled_dtbs = self
+                    .dtb_store
                     .list_all()
                     .await
                     .map_err(|error| {
@@ -405,38 +408,32 @@ impl AppState {
                     .into_iter()
                     .filter(|d| d.disabled)
                     .map(|d| d.name)
-                    .collect::<BTreeSet<_>>()
-            } else {
-                BTreeSet::new()
-            };
-            for board in boards.values() {
-                if matches!(&board.boot, BootConfig::Uboot(p) if p.dtb_name.as_ref().is_some_and(|name| disabled_dtbs.contains(name)))
-                {
-                    unavailable_board_ids.insert(board.id.clone());
-                }
-                if self.admin_power.is_busy(&board.power_management) {
-                    unavailable_board_ids.insert(board.id.clone());
-                }
-            }
-            let session_id = uuid::Uuid::new_v4().to_string();
-            let mut choices =
-                candidates(&boards, board_type, board_id.map(str::trim), required_tags)?;
-            choices.retain(|board| !unavailable_board_ids.contains(&board.id));
-            drop(runtimes);
-            drop(boards);
-            if choices.is_empty() {
-                return Err(BoardAllocationWithIdStatus::NoAvailableBoard);
+                    .collect::<BTreeSet<_>>();
+                choices.retain(|board| match &board.boot {
+                    BootConfig::Uboot(profile) => profile
+                        .dtb_name
+                        .as_ref()
+                        .is_none_or(|name| !disabled_dtbs.contains(name)),
+                    _ => true,
+                });
             }
             // The inventory gate keeps the bindings stable until the lease is recorded.
+            let power = self.admin_power.clone();
             let (mut choices, sets) = tokio::task::spawn_blocking(move || {
+                let ports = BoardPorts::default();
+                choices.retain(|board| !power.is_busy_with_ports(&board.power_management, &ports));
                 let sets = choices
                     .iter()
-                    .map(ostool_core::resource::board_resources)
+                    .map(|board| ports.board_resources(board))
                     .collect();
                 (choices, sets)
             })
             .await
             .map_err(|_| BoardAllocationWithIdStatus::NoAvailableBoard)?;
+            if choices.is_empty() {
+                return Err(BoardAllocationWithIdStatus::NoAvailableBoard);
+            }
+            let session_id = uuid::Uuid::new_v4().to_string();
             let (index, mut lease) = self
                 .scheduler
                 .acquire(session_id.clone(), sets, None)
@@ -1463,6 +1460,26 @@ mod tests {
                 },
             });
         board
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn candidate_resources_match_individual_discovery() {
+        let relay = tempfile::NamedTempFile::new().unwrap();
+        let mut board = button_board(relay.path().display().to_string());
+        board.serial = Some(crate::config::SerialConfig {
+            key: SerialPortKey {
+                kind: SerialPortKeyKind::Qemu,
+                value: "demo".into(),
+            },
+            baud_rate: 115200,
+            resolved_device_path: None,
+            resolved_usb_path: None,
+        });
+        assert_eq!(
+            super::BoardPorts::default().board_resources(&board),
+            ostool_core::resource::board_resources(&board)
+        );
     }
 
     #[test]
