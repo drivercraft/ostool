@@ -1366,13 +1366,15 @@ async fn list_admin_sessions(
     let ids: Vec<_> = sessions.iter().map(|session| session.id.clone()).collect();
     let owners = sqlx::query("SELECT s.session_id,s.user_id,u.username,s.rental_id,r.starts_at,r.ends_at FROM session_owners s LEFT JOIN users u ON u.id=s.user_id LEFT JOIN board_rentals r ON r.id=s.rental_id WHERE s.session_id=ANY($1)")
         .bind(ids).fetch_all(state.database.pool()).await?;
+    let owners = owners
+        .into_iter()
+        .map(|row| Ok((row.try_get::<String, _>("session_id")?, row)))
+        .collect::<Result<BTreeMap<_, _>, sqlx::Error>>()?;
     let sessions = sessions
         .into_iter()
         .map(|mut session| {
             session.serial_runtime = session.serial_runtime.management_view();
-            let owner = owners
-                .iter()
-                .find(|row| row.get::<String, _>("session_id") == session.id);
+            let owner = owners.get(&session.id);
             Ok(super::models::AdminSession {
                 session,
                 owner_username: owner
