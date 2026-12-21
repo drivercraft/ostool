@@ -157,6 +157,18 @@ to traverse it. For a different root, add a separate systemd drop-in with
 files with mode `0644`. Built-in and disabled providers keep database cache
 files at `0600`.
 
+Saving TFTP settings and checking status create and remove a temporary file
+in each of `ostool/.incoming` and `ostool/sessions` under the selected root.
+Both directories must be writable even when TFTP is disabled, as uploads and
+session files use them. A failed check rejects the update and leaves the
+previous settings in effect.
+
+Keep `manage_config=false` with the default systemd unit and configure
+`tftpd-hpa` manually. When the provider and `manage_config` are both enabled,
+reconciliation overwrites the configured file and restarts the TFTP service.
+The default unit does not grant permission to write `/etc/default/tftpd-hpa`
+or restart the service.
+
 The default systemd service cannot enter the virtual QEMU network namespace.
 Setting `OSTOOL_VIRTUAL_QEMU_ENABLED=true` alone does not grant this permission.
 For isolated, trusted labs, see the [opt-in systemd configuration and TAP ownership requirements](docs/axloader-network-control.md#3-内建-qemu-虚拟板).

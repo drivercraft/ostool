@@ -736,7 +736,9 @@ systemd `tftpd-hpa` provider 示例：
 
 systemd 部署脚本会安装 `ostool-server.service.d/10-tftp.conf`，允许服务写入已存在的 `/srv/tftp`。启用前请创建目录，授予 `ostool` 写权限，并确保 TFTP 用户可以进入该目录。使用自定义根目录时，在单独的 systemd 覆盖文件的 `[Service]` 段中加入 `ReadWritePaths=/实际根目录`，重新加载 systemd 并重启 `ostool-server`。启用外部 `tftpd-hpa` 时，通过校验的会话文件以 `0644` 发布，内置服务及停用状态下的数据库缓存文件保持 `0600`。
 
-更新时服务端创建 `root_dir`、启动新 provider，并对 `system_tftpd_hpa` 立即执行协调；成功后持久化配置并返回 `200 OK`。启动或协调失败时返回 `503 Service Unavailable`，旧 manager 保持生效。
+保存配置和查询状态时，服务端会在 `root_dir` 下创建所需的 `ostool/.incoming` 和 `ostool/sessions` 目录，并分别创建和删除临时文件。即使关闭 TFTP，上传和会话缓存仍需这些目录。检查失败时，状态中的 `writable` 为 `false`，更新请求返回 `400 Bad Request` 并保留原配置。
+
+检查通过后，服务端启动新 provider，并对 `system_tftpd_hpa` 立即执行协调。启用该服务且 `manage_config=true` 时，协调会覆盖 `config_path` 指定的文件并重启 `service_name` 指定的服务。默认 systemd 部署未授予这些权限，请保持 `manage_config=false` 并手动管理 `tftpd-hpa`。更新时无权写入配置文件会返回 `400 Bad Request`，其他启动或协调错误返回 `503 Service Unavailable`，原 provider 保持生效。成功后持久化配置并返回 `200 OK`。
 
 ```http
 GET /api/v1/admin/tftp/status

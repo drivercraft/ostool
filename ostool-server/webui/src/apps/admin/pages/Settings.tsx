@@ -219,6 +219,7 @@ function TftpForm({
             />
             <TextField
               label="根目录"
+              hint="服务需要在此目录下写入上传和会话文件。systemd 部署使用自定义目录时，请先配置 ReadWritePaths 并授予 ostool 写权限。"
               value={config.root_dir}
               onValue={(v) => patch("root_dir", v)}
               required
@@ -249,7 +250,8 @@ function TftpForm({
                   />
                 ))}
                 <CheckField
-                  label="允许服务端管理配置文件与重启 service"
+                  label="允许服务端写入配置并重启服务"
+                  hint="开启后，保存或执行 Reconcile 会覆盖配置文件并重启 TFTP 服务。默认 systemd 部署没有这些权限，请保持关闭并手动管理 tftpd-hpa。"
                   checked={config.manage_config}
                   onChange={(v) => patch("manage_config", v)}
                 />

@@ -23,11 +23,23 @@ use crate::{
     },
 };
 
-fn ensure_ostool_prefix(root_dir: &Path) -> anyhow::Result<()> {
+pub(crate) async fn check_storage_writable(root_dir: &Path) -> anyhow::Result<()> {
     let ostool_dir = root_dir.join("ostool");
-    std::fs::create_dir_all(&ostool_dir)
-        .with_context(|| format!("failed to create {}", ostool_dir.display()))?;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        // Existing directories can be read-only inside the systemd sandbox.
+        // Probe both upload staging and session publication as the service user.
+        for dir in [ostool_dir.join(".incoming"), ostool_dir.join("sessions")] {
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("failed to create {}", dir.display()))?;
+            tempfile::NamedTempFile::new_in(&dir)
+                .and_then(|probe| probe.close())
+                .with_context(|| {
+                    format!("failed to create or remove a file in {}", dir.display())
+                })?;
+        }
+        Ok(())
+    })
+    .await?
 }
 
 #[async_trait]
@@ -133,13 +145,13 @@ impl TftpManager for BuiltinTftpManager {
     }
 
     async fn status(&self) -> anyhow::Result<TftpStatus> {
-        let writable = ensure_ostool_prefix(&self.config.root_dir).is_ok();
+        let storage_error = check_storage_writable(&self.config.root_dir).await.err();
         let start_result = self.start_result.lock().unwrap();
         Ok(TftpStatus {
             provider: "builtin".to_string(),
             enabled: self.config.enabled,
             healthy: matches!(*start_result, Some(Ok(()))),
-            writable,
+            writable: storage_error.is_none(),
             resolved_server_ip: None,
             resolved_netmask: None,
             root_dir: self.config.root_dir.clone(),
@@ -148,7 +160,8 @@ impl TftpManager for BuiltinTftpManager {
             last_error: start_result
                 .as_ref()
                 .and_then(|result| result.as_ref().err())
-                .cloned(),
+                .cloned()
+                .or_else(|| storage_error.map(|err| format!("{err:#}"))),
         })
     }
 
@@ -190,6 +203,15 @@ impl TftpManager for BuiltinTftpManager {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "cannot write {path}: {source}; set `tftp.manage_config = false` and manage tftpd-hpa manually"
+)]
+pub(crate) struct TftpConfigWriteDenied {
+    path: std::path::PathBuf,
+    source: std::io::Error,
+}
+
 pub struct SystemTftpdHpaManager {
     config: SystemTftpdHpaConfig,
     last_error: Mutex<Option<String>>,
@@ -211,6 +233,31 @@ impl SystemTftpdHpaManager {
             self.config.address,
             self.config.options
         )
+    }
+
+    fn write_config(&self) -> anyhow::Result<()> {
+        let path = &self.config.config_path;
+        let write = || {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, self.render_config())
+        };
+        match write() {
+            Err(source)
+                if matches!(
+                    source.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                Err(TftpConfigWriteDenied {
+                    path: path.clone(),
+                    source,
+                }
+                .into())
+            }
+            result => result.with_context(|| format!("failed to write {}", path.display())),
+        }
     }
 
     fn ensure_binary_installed(&self) -> anyhow::Result<()> {
@@ -256,23 +303,9 @@ impl TftpManager for SystemTftpdHpaManager {
         self.start_if_needed().await?;
 
         if self.config.manage_config {
-            if let Some(parent) = self.config.config_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("failed to create {}", parent.display()))?;
-            }
-            if let Err(err) = std::fs::write(&self.config.config_path, self.render_config()) {
-                if err.kind() == ErrorKind::PermissionDenied {
-                    let message = format!(
-                        "failed to write {}: permission denied; rerun with sudo, or set `tftp.manage_config = false` and manage the file manually",
-                        self.config.config_path.display()
-                    );
-                    set_last_error(&self.last_error, message.clone());
-                    bail!(message);
-                }
-                return Err(err).with_context(|| {
-                    format!("failed to write {}", self.config.config_path.display())
-                });
-            }
+            self.write_config().inspect_err(|err| {
+                set_last_error(&self.last_error, format!("{err:#}"));
+            })?;
             let status = Command::new("systemctl")
                 .arg("restart")
                 .arg(&self.config.service_name)
@@ -307,24 +340,19 @@ impl TftpManager for SystemTftpdHpaManager {
         } else {
             false
         };
-        let writable = match ensure_ostool_prefix(&self.config.root_dir) {
-            Ok(()) => true,
-            Err(err) => {
-                set_last_error(&self.last_error, format!("{err:#}"));
-                false
-            }
-        };
+        let storage_error = check_storage_writable(&self.config.root_dir).await.err();
         Ok(TftpStatus {
             provider: "system_tftpd_hpa".to_string(),
             enabled: self.config.enabled,
             healthy,
-            writable,
+            writable: storage_error.is_none(),
             resolved_server_ip: None,
             resolved_netmask: None,
             root_dir: self.config.root_dir.clone(),
             bind_addr_or_address: Some(self.config.address.clone()),
             service_state: system_service_state(&self.config.service_name),
-            last_error: current_last_error(&self.last_error),
+            last_error: current_last_error(&self.last_error)
+                .or_else(|| storage_error.map(|err| format!("{err:#}"))),
         })
     }
 
@@ -440,6 +468,65 @@ impl TftpManager for DatabaseTftpManager {
 mod tests {
     use super::*;
     use std::net::UdpSocket;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tftp_status_detects_read_only_storage_and_recovers_without_leaving_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let builtin =
+            BuiltinTftpManager::new(BuiltinTftpConfig::default_with_root(root.path().into()));
+        let external = SystemTftpdHpaManager::new(SystemTftpdHpaConfig {
+            root_dir: root.path().into(),
+            ..Default::default()
+        });
+        check_storage_writable(root.path()).await.unwrap();
+        for path in ["ostool/.incoming", "ostool/sessions"] {
+            let dir = root.path().join(path);
+            let permissions = dir.metadata().unwrap().permissions();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            // Privileged test runners may bypass the directory's mode bits.
+            let can_bypass = tempfile::NamedTempFile::new_in(&dir).is_ok();
+            for manager in [&builtin as &dyn TftpManager, &external] {
+                let status = manager.status().await.unwrap();
+                assert_eq!(status.writable, can_bypass);
+                assert_eq!(status.last_error.is_none(), can_bypass);
+            }
+            std::fs::set_permissions(&dir, permissions).unwrap();
+            for manager in [&builtin as &dyn TftpManager, &external] {
+                let status = manager.status().await.unwrap();
+                assert!(status.writable);
+                assert!(status.last_error.is_none());
+            }
+            assert!(dir.read_dir().unwrap().next().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tftp_managed_config_reports_denied_writes_without_restarting_a_service() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tftpd-hpa");
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return; // Privileged runners can override mode bits.
+        }
+        let manager = SystemTftpdHpaManager::new(SystemTftpdHpaConfig {
+            config_path: path.clone(),
+            ..Default::default()
+        });
+        assert!(
+            manager
+                .write_config()
+                .unwrap_err()
+                .is::<TftpConfigWriteDenied>()
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
 
     #[tokio::test]
     async fn builtin_reports_bind_failure_and_can_retry() {

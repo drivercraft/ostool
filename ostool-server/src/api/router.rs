@@ -58,7 +58,7 @@ use crate::{
     static_assets::{serve_admin_asset, serve_page},
     tftp::{
         files::{TftpFileRef, normalize_relative_path},
-        service::build_tftp_manager,
+        service::{TftpConfigWriteDenied, build_tftp_manager, check_storage_writable},
         status::resolve_interface_ipv4,
     },
 };
@@ -1453,9 +1453,10 @@ async fn update_tftp_config(
 
     tftp.validate_for_edition(state.config.read().await.edition)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    tokio::fs::create_dir_all(tftp.root_dir())
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
+    check_storage_writable(tftp.root_dir()).await.map_err(|err| {
+        log::warn!("TFTP storage check failed: {err:#}");
+        ApiError::bad_request("无法在 TFTP 根目录下创建或删除文件，请检查目录权限和 systemd 的 ReadWritePaths 设置")
+    })?;
     let new_manager = build_tftp_manager(&tftp);
     new_manager.start_if_needed().await.map_err(|err| {
         ApiError::service_unavailable(format!("failed to start TFTP provider: {err}"))
@@ -1463,6 +1464,12 @@ async fn update_tftp_config(
     if matches!(tftp, TftpConfig::SystemTftpdHpa(_))
         && let Err(err) = new_manager.reconcile().await
     {
+        if err.is::<TftpConfigWriteDenied>() {
+            log::warn!("TFTP configuration rejected: {err:#}");
+            return Err(ApiError::bad_request(
+                "服务无权写入 TFTP 配置文件，请关闭自动管理并手动配置 tftpd-hpa",
+            ));
+        }
         return Err(ApiError::service_unavailable(format!(
             "failed to reconcile TFTP provider: {err}"
         )));
@@ -5820,6 +5827,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn tftp_update_rejects_unusable_storage_before_switching_providers() {
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        let original = state.tftp_manager.read().await.clone();
+        let root = tempdir().unwrap();
+        let prefix = root.path().join("ostool");
+        std::fs::create_dir(&prefix).unwrap();
+        std::fs::write(prefix.join("sessions"), b"keep").unwrap();
+        let config = TftpConfig::SystemTftpdHpa(crate::SystemTftpdHpaConfig {
+            root_dir: root.path().into(),
+            ..Default::default()
+        });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/admin/tftp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&config).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let message = std::str::from_utf8(&body).unwrap();
+        assert!(message.contains("ReadWritePaths"));
+        assert!(!message.contains(root.path().to_str().unwrap()));
+        assert_eq!(std::fs::read(prefix.join("sessions")).unwrap(), b"keep");
+        assert_eq!(
+            state.config.read().await.tftp.root_dir(),
+            original.root_dir()
+        );
+        assert!(Arc::ptr_eq(&original, &*state.tftp_manager.read().await));
     }
 
     #[tokio::test]

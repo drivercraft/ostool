@@ -670,7 +670,9 @@ systemd `tftpd-hpa` provider 示例：
 }
 ```
 
-更新时服务端创建 `root_dir`、启动新 provider，并对 `system_tftpd_hpa` 立即执行协调；成功后持久化配置并返回 `200 OK`。启动或协调失败时返回 `503 Service Unavailable`，旧 manager 保持生效。
+保存配置和查询状态时，服务端会在 `root_dir` 下创建所需的 `ostool/.incoming` 和 `ostool/sessions` 目录，并分别创建和删除临时文件。即使关闭 TFTP，上传和会话缓存仍需这些目录。检查失败时，状态中的 `writable` 为 `false`，更新请求返回 `400 Bad Request` 并保留原配置。自定义目录需授予服务用户写权限，systemd 部署还需在服务覆盖文件中配置相应的 `ReadWritePaths`。
+
+检查通过后，服务端启动新 provider，并对 `system_tftpd_hpa` 立即执行协调。启用该服务且 `manage_config=true` 时，协调会覆盖 `config_path` 指定的文件并重启 `service_name` 指定的服务。默认 systemd 部署未授予这些权限，请保持 `manage_config=false` 并手动管理 `tftpd-hpa`。更新时无权写入配置文件会返回 `400 Bad Request`，其他启动或协调错误返回 `503 Service Unavailable`，原 provider 保持生效。成功后持久化配置并返回 `200 OK`。
 
 ```http
 GET /api/v1/admin/tftp/status
