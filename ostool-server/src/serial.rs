@@ -1,5 +1,6 @@
 pub use ostool_core::discovery;
 pub use ostool_service::serial::network;
+pub(crate) mod ports;
 mod transport;
 pub mod ws;
 

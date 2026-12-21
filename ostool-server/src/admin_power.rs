@@ -8,6 +8,7 @@ use crate::{
         PowerAction, RelayButtonExecutionError, execute_power_action, execute_power_recovery,
         relay_button_failure_message,
     },
+    serial::ports::BoardPorts,
 };
 use axum::{
     Json,
@@ -82,7 +83,7 @@ fn relay_resource_key(key: &SerialPortKey) -> String {
 }
 
 // Ignore control mode and pulse timing when identifying the same relay.
-fn keys(config: &PowerManagementConfig) -> BTreeSet<String> {
+fn keys(config: &PowerManagementConfig, ports: &BoardPorts) -> BTreeSet<String> {
     let mut result =
         BTreeSet::from([serde_json::to_string(config).expect("power config serializes")]);
     if let PowerManagementConfig::Custom(custom) = config {
@@ -97,7 +98,7 @@ fn keys(config: &PowerManagementConfig) -> BTreeSet<String> {
     }
     if let PowerManagementConfig::ZhongshengRelay(relay) = config {
         result.insert(relay_resource_key(&relay.key));
-        if let Ok(serial) = crate::serial::discovery::resolve_serial_key(&relay.key) {
+        if let Some(serial) = ports.resolve(&relay.key) {
             result.insert(format!("relay:{}", serial.current_device_path));
             for (kind, value) in [
                 (SerialPortKeyKind::UsbId, serial.usb_id),
@@ -180,12 +181,20 @@ impl AdminPower {
     }
 
     pub fn is_busy(&self, config: &PowerManagementConfig) -> bool {
+        self.is_busy_with_ports(config, &BoardPorts::default())
+    }
+
+    pub(crate) fn is_busy_with_ports(
+        &self,
+        config: &PowerManagementConfig,
+        ports: &BoardPorts,
+    ) -> bool {
         let actions = self.0.lock().unwrap();
         if actions.busy.is_empty() && actions.recovery_holds.is_empty() {
             return false;
         }
         drop(actions);
-        let resource_keys = keys(config);
+        let resource_keys = keys(config, ports);
         let actions = self.0.lock().unwrap();
         !actions.busy.is_disjoint(&resource_keys) || actions.requires_recovery(&resource_keys)
     }
@@ -317,7 +326,8 @@ pub async fn create(
             }
         }
     }
-    let mut resource_keys = keys(&request.power_management);
+    let ports = BoardPorts::default();
+    let mut resource_keys = keys(&request.power_management, &ports);
     if let Some(target) = &relay_target {
         resource_keys.insert(relay_resource_key(&target.key));
     }
@@ -333,7 +343,7 @@ pub async fn create(
         if runtimes
             .get(&board.id)
             .is_some_and(|r| r.lease_state != BoardLeaseState::Idle)
-            && !resource_keys.is_disjoint(&keys(&board.power_management))
+            && !resource_keys.is_disjoint(&keys(&board.power_management, &ports))
         {
             return Err(ApiError::conflict(format!(
                 "power resource belongs to busy board `{}`",

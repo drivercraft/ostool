@@ -51,6 +51,7 @@ use crate::{
             default_non_loopback_interface_name,
             list_network_interfaces as discover_network_interfaces,
         },
+        ports::BoardPorts,
         ws::run_serial_ws,
     },
     session::SessionStopReason,
@@ -771,7 +772,7 @@ fn ensure_unique_serial_ports(
         return Ok(());
     }
     let devices = BoardPorts::default();
-    let path = |key: &SerialPortKey| devices.resolve(key).map(|(path, _)| path);
+    let path = |key: &SerialPortKey| devices.resolve(key).map(|port| port.current_device_path);
     let mut paths = BTreeMap::new();
     let mut same = |a: &SerialPortKey, b: &SerialPortKey| {
         if a == b {
@@ -1592,13 +1593,15 @@ async fn list_board_types(
         }
         _ => None,
     };
-    let boards = state.boards.read().await;
-    let visible = boards
+    let visible = state
+        .boards
+        .read()
+        .await
         .iter()
         .filter(|(id, _)| allowed.as_ref().is_none_or(|a| a.contains_key(*id)))
         .map(|(id, board)| (id.clone(), board.clone()))
         .collect();
-    let runtimes = state.board_runtimes.read().await;
+    let runtimes = state.board_runtimes.read().await.clone();
     Ok(axum::Json(summarize_board_types(
         &visible, &runtimes, &state,
     )))
@@ -2013,43 +2016,7 @@ async fn get_serial_status(
     Ok(axum::Json(response))
 }
 
-/// One lazy enumeration per board list or ownership check, never shared across requests.
-#[derive(Default)]
-struct BoardPorts {
-    devices: std::cell::OnceCell<Option<Vec<SerialPortSummary>>>,
-}
-
 impl BoardPorts {
-    fn resolve(&self, key: &SerialPortKey) -> Option<(String, Option<String>)> {
-        use SerialPortKeyKind::*;
-        let devices = self
-            .devices
-            .get_or_init(|| discover_serial_ports().ok())
-            .as_ref()?;
-        let mut matches = devices.iter().filter(|port| {
-            let value = match key.kind {
-                SerialNumber => &port.serial_number,
-                UsbId => &port.usb_id,
-                UsbPath => &port.usb_path,
-                Qemu => return false,
-            };
-            value.as_ref() == Some(&key.value)
-        });
-        if let Some(port) = matches.next() {
-            return matches
-                .next()
-                .is_none()
-                .then(|| (port.current_device_path.clone(), port.usb_path.clone()));
-        }
-        if !matches!(key.kind, UsbId | UsbPath) {
-            return None;
-        }
-        let path = std::fs::canonicalize(&key.value).ok()?;
-        let usb_path = (key.kind == UsbPath && key.value.starts_with("/dev/serial/by-path"))
-            .then(|| key.value.clone());
-        Some((path.to_string_lossy().into_owned(), usb_path))
-    }
-
     fn resolve_list(&self, boards: &mut [AdminBoardSummary]) {
         for board in boards {
             if let Some(serial) = &mut board.serial {
@@ -2061,7 +2028,7 @@ impl BoardPorts {
                 ..
             } = &mut board.power_management
             {
-                *resolved_device_path = self.resolve(key).map(|(path, _)| path);
+                *resolved_device_path = self.resolve(key).map(|port| port.current_device_path);
             }
         }
     }
@@ -2070,9 +2037,9 @@ impl BoardPorts {
         if serial.key.kind == SerialPortKeyKind::Qemu {
             serial.resolved_device_path = Some(format!("qemu:{}", serial.key.value));
             serial.resolved_usb_path = None;
-        } else if let Some((path, usb_path)) = self.resolve(&serial.key) {
-            serial.resolved_device_path = Some(path);
-            serial.resolved_usb_path = usb_path;
+        } else if let Some(port) = self.resolve(&serial.key) {
+            serial.resolved_device_path = Some(port.current_device_path);
+            serial.resolved_usb_path = port.usb_path;
         }
     }
 }
@@ -2895,6 +2862,7 @@ fn summarize_board_types(
     runtimes: &BTreeMap<String, crate::state::BoardRuntimeState>,
     state: &AppState,
 ) -> Vec<BoardTypeSummary> {
+    let ports = BoardPorts::default();
     let mut aggregate = BTreeMap::<String, (BTreeSet<String>, usize, usize)>::new();
     for board in boards.values().filter(|board| !board.disabled) {
         let entry = aggregate
@@ -2908,12 +2876,12 @@ fn summarize_board_types(
             .get(&board.id)
             .map(|runtime| runtime.lease_state == BoardLeaseState::Idle)
             .unwrap_or(false)
-            && !state.admin_power.is_busy(&board.power_management)
+            && !state
+                .admin_power
+                .is_busy_with_ports(&board.power_management, &ports)
             && !state
                 .scheduler
-                .busy(&ostool_core::resource::power_resources(
-                    &board.power_management,
-                ))
+                .busy(&ports.power_resources(&board.power_management))
         {
             entry.2 += 1;
         }
