@@ -337,6 +337,42 @@ describe("one event stream per page", () => {
     };
   }
 
+  it("loads each resource once when changing topics during a native retry", async () => {
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (path: string) => {
+      requests.push(path);
+      return Response.json(path.endsWith("/site") ? {} : []);
+    });
+    const { store, sources } = setup();
+    store.setScope("admin", "one");
+    store.setTopics(["boards"]);
+    const snapshot = {
+      epoch: "a",
+      revision: 1,
+      kind: "snapshot" as const,
+      data: {},
+      invalidated: ["boards", "dtbs", "site"],
+    };
+    store.apply(snapshot);
+    await vi.advanceTimersByTimeAsync(1);
+    const previous = sources.at(-1)!;
+    previous.readyState = 0;
+    previous.onerror?.();
+    expect(store.getConnection()).toBe("reconnecting");
+    requests.length = 0;
+    store.setTopics(["boards", "dtbs"]);
+    expect(previous.close).toHaveBeenCalledOnce();
+    expect(store.getConnection()).toBe("connecting");
+    store.apply(snapshot);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests.sort()).toEqual([
+      "/api/v1/admin/boards",
+      "/api/v1/admin/dtbs",
+      "/api/v1/site",
+    ]);
+    store.disconnect();
+  });
+
   it("releases HTTP/1.1 immediately and resumes once with the latest filters and a new snapshot", () => {
     const { store, sources, show } = setup();
     store.setScope("admin", "one");

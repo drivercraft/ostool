@@ -476,7 +476,9 @@ export class AdminStore {
   private resubscribe() {
     if (!this.source) return this.syncQueries();
     this.close();
-    if (this.connection === "connected") {
+    // Retained queries may have missed updates while the old stream was down.
+    if (this.connection === "reconnecting") this.queries.sync([]);
+    if (this.connection !== "connecting") {
       this.connection = "connecting";
       this.emit();
     }
