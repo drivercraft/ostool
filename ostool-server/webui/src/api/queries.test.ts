@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { AdminStore } from "./events";
 import { api } from "./client";
+import { QueryCache } from "./queries";
 
 const stores: AdminStore[] = [];
 function setup(scope: "admin" | "account" = "admin") {
@@ -222,4 +223,68 @@ it("revalidates REST queries on a reconnect snapshot without reloading live data
   });
   await vi.advanceTimersByTimeAsync(100);
   expect(paths).toEqual(["/api/v1/admin/dtbs"]);
+});
+
+it("refreshes REST data on a replay gap but skips duplicate reads on subscription changes", async () => {
+  const store = setup();
+  vi.stubGlobal(
+    "EventSource",
+    class extends EventTarget {
+      close() {}
+    },
+  );
+  const paths: string[] = [];
+  vi.stubGlobal("fetch", async (path: string) => {
+    paths.push(path);
+    return Response.json([]);
+  });
+  const snapshot = (revision: number, topic: string) =>
+    store.apply({
+      kind: "snapshot",
+      epoch: "test",
+      revision,
+      data: {},
+      invalidated: [topic],
+    });
+  store.setTopics(["dtbs"]);
+  store.connect();
+  snapshot(1, "dtbs");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(paths).toEqual(["/api/v1/site", "/api/v1/admin/dtbs"]);
+  paths.length = 0;
+  snapshot(300, "dtbs");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(paths).toEqual(["/api/v1/admin/dtbs"]);
+  paths.length = 0;
+  store.setTopics(["roles"]);
+  snapshot(301, "roles");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(paths).toEqual(["/api/v1/admin/roles"]);
+});
+
+it("keeps invalidations while a superseded DTB read is still settling", async () => {
+  vi.useFakeTimers();
+  const publish = vi.fn();
+  const cache = new QueryCache(publish);
+  const reads: { signal: AbortSignal; finish: () => void }[] = [];
+  cache.sync([
+    {
+      key: "dtbs",
+      path: "admin/dtbs",
+      load: (signal) =>
+        new Promise((resolve) => {
+          reads.push({ signal, finish: () => resolve({ dtbs: [] }) });
+        }),
+    },
+  ]);
+  cache.supersede("dtbs");
+  expect(reads[0].signal.aborted).toBe(true);
+  cache.invalidate(["dtbs"]);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(reads).toHaveLength(2);
+  reads[0].finish();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(publish).not.toHaveBeenCalled();
+  cache.sync([]);
+  expect(reads[1].signal.aborted).toBe(true);
 });

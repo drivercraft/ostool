@@ -429,7 +429,10 @@ impl AppState {
                 (choices, sets)
             })
             .await
-            .map_err(|_| BoardAllocationWithIdStatus::NoAvailableBoard)?;
+            .map_err(|error| {
+                log::error!("failed to discover board resources: {error}");
+                BoardAllocationWithIdStatus::NoAvailableBoard
+            })?;
             if choices.is_empty() {
                 return Err(BoardAllocationWithIdStatus::NoAvailableBoard);
             }

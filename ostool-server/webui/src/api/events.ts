@@ -355,11 +355,11 @@ export class AdminStore {
       const { live, ...rest } = this.errors;
       this.errors = rest;
     }
-    // A reconnect snapshot describes every active REST resource. Live values
-    // have already been merged and need no duplicate GET.
+    // Only a fresh subscription has already started its REST reads. A snapshot
+    // on an existing stream can replace updates lost to a replay gap.
     if (
       event.invalidated?.length &&
-      (event.kind === "update" || this.connection === "reconnecting")
+      (event.kind === "update" || this.connection !== "connecting")
     )
       this.queries.invalidate(event.invalidated);
     if (event.kind === "snapshot") this.queries.retryFailed();
@@ -444,9 +444,12 @@ export class AdminStore {
     this.close();
   };
   private resubscribe() {
-    this.syncQueries();
-    if (!this.source) return;
+    if (!this.source) return this.syncQueries();
     this.close();
+    if (this.connection === "connected") {
+      this.connection = "connecting";
+      this.emit();
+    }
     this.open();
   }
   private open() {

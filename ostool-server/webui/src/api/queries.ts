@@ -297,8 +297,15 @@ export class QueryCache {
   // A successful write has already patched this resource locally.
   supersede(key: Topic) {
     const entry = this.entries.get(key);
-    entry?.controller?.abort();
-    if (entry?.dirty) {
+    if (!entry?.controller) return;
+    entry.controller.abort();
+    this.finish(entry);
+  }
+
+  private finish(entry: Entry) {
+    entry.controller = undefined;
+    entry.pushed = undefined;
+    if (entry.dirty) {
       entry.dirty = false;
       entry.timer = setTimeout(() => void this.load(entry), 50);
     }
@@ -356,12 +363,7 @@ export class QueryCache {
         },
       );
     } finally {
-      entry.controller = undefined;
-      entry.pushed = undefined;
-      if (entry.dirty && !controller.signal.aborted) {
-        entry.dirty = false;
-        entry.timer = setTimeout(() => void this.load(entry), 50);
-      }
+      if (!controller.signal.aborted) this.finish(entry);
     }
   }
 }

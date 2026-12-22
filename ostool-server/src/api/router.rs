@@ -274,28 +274,25 @@ pub fn build_router(state: AppState) -> Router {
 async fn get_admin_overview(
     State(state): State<AppState>,
 ) -> Result<axum::Json<AdminOverviewResponse>, ApiError> {
-    let status = get_tftp_status(State(state.clone())).await?.0.status;
-    Ok(axum::Json(build_admin_overview(&state, status).await))
-}
-
-async fn build_admin_overview(
-    state: &AppState,
-    tftp_status: crate::tftp::status::TftpStatus,
-) -> AdminOverviewResponse {
-    // Relay discovery may be slow. Don't hold inventory locks while projecting the overview.
-    let boards = state.boards.read().await.clone();
-    let runtimes = state.board_runtimes.read().await.clone();
-    let board_types = summarize_board_types(&boards, &runtimes, state);
+    let tftp_status = get_tftp_status(State(state.clone())).await?.0.status;
+    let boards = state
+        .boards
+        .read()
+        .await
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
     let board_count_total = boards.len();
-    let disabled_board_count = boards.values().filter(|board| board.disabled).count();
+    let disabled_board_count = boards.iter().filter(|board| board.disabled).count();
+    let board_types = summarize_board_types(&state, boards).await?;
     let board_count_available = board_types.iter().map(|kind| kind.available).sum();
 
     let config = state.config.read().await.clone();
-    AdminOverviewResponse {
+    Ok(axum::Json(AdminOverviewResponse {
         board_count_total,
         board_count_available,
         disabled_board_count,
-        active_session_count: session_snapshots(state)
+        active_session_count: session_snapshots(&state)
             .await
             .into_iter()
             .filter(|session| session.state == crate::session::SessionLifecycleState::Active)
@@ -303,7 +300,7 @@ async fn build_admin_overview(
         board_types,
         tftp_status,
         server: readonly_server_config(&config),
-    }
+    }))
 }
 
 async fn list_boards(
@@ -346,9 +343,13 @@ async fn list_network_interfaces() -> Result<axum::Json<Vec<NetworkInterfaceSumm
 }
 
 async fn list_serial_ports() -> Result<axum::Json<Vec<SerialPortSummary>>, ApiError> {
-    Ok(axum::Json(discover_serial_ports().map_err(|err| {
-        ApiError::service_unavailable(format!("failed to enumerate serial ports: {err:#}"))
-    })?))
+    let ports = tokio::task::spawn_blocking(discover_serial_ports)
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(|err| {
+            ApiError::service_unavailable(format!("failed to enumerate serial ports: {err:#}"))
+        })?;
+    Ok(axum::Json(ports))
 }
 
 pub(crate) async fn get_board(
@@ -362,8 +363,14 @@ pub(crate) async fn get_board(
         .get(&board_id)
         .cloned()
         .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
-    if let Some(serial) = &mut board.serial {
-        BoardPorts::default().resolve_serial(serial);
+    if let Some(mut serial) = board.serial {
+        let resolved = tokio::task::spawn_blocking(move || {
+            BoardPorts::default().resolve_serial(&mut serial);
+            serial
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
+        board.serial = Some(resolved);
     }
     Ok(axum::Json(board))
 }
@@ -1594,12 +1601,9 @@ async fn list_board_types(
         .await
         .iter()
         .filter(|(id, _)| allowed.as_ref().is_none_or(|a| a.contains_key(*id)))
-        .map(|(id, board)| (id.clone(), board.clone()))
+        .map(|(_, board)| board.clone())
         .collect();
-    let runtimes = state.board_runtimes.read().await.clone();
-    Ok(axum::Json(summarize_board_types(
-        &visible, &runtimes, &state,
-    )))
+    Ok(axum::Json(summarize_board_types(&state, visible).await?))
 }
 
 async fn create_session(
@@ -2852,45 +2856,44 @@ fn hex_sha256(bytes: &[u8]) -> String {
     hex
 }
 
-fn summarize_board_types(
-    boards: &BTreeMap<String, BoardConfig>,
-    runtimes: &BTreeMap<String, crate::state::BoardRuntimeState>,
+async fn summarize_board_types(
     state: &AppState,
-) -> Vec<BoardTypeSummary> {
-    let ports = BoardPorts::default();
-    let mut aggregate = BTreeMap::<String, (BTreeSet<String>, usize, usize)>::new();
-    for board in boards.values().filter(|board| !board.disabled) {
-        let entry = aggregate
-            .entry(board.board_type.clone())
-            .or_insert_with(|| (BTreeSet::new(), 0, 0));
-        for tag in &board.tags {
-            entry.0.insert(tag.clone());
+    boards: Vec<BoardConfig>,
+) -> Result<Vec<BoardTypeSummary>, ApiError> {
+    // Relay discovery can scan USB devices. Release inventory locks before offloading it.
+    let runtimes = state.board_runtimes.read().await.clone();
+    let power = state.admin_power.clone();
+    let scheduler = state.scheduler.clone();
+    let summaries = tokio::task::spawn_blocking(move || {
+        let ports = BoardPorts::default();
+        let mut aggregate = BTreeMap::<String, (BTreeSet<String>, usize, usize)>::new();
+        for board in boards.into_iter().filter(|board| !board.disabled) {
+            let entry = aggregate.entry(board.board_type).or_default();
+            entry.0.extend(board.tags);
+            entry.1 += 1;
+            if runtimes
+                .get(&board.id)
+                .is_some_and(|runtime| runtime.lease_state == BoardLeaseState::Idle)
+                && !power.is_busy_with_ports(&board.power_management, &ports)
+                && !scheduler.busy(&ports.power_resources(&board.power_management))
+            {
+                entry.2 += 1;
+            }
         }
-        entry.1 += 1;
-        if runtimes
-            .get(&board.id)
-            .map(|runtime| runtime.lease_state == BoardLeaseState::Idle)
-            .unwrap_or(false)
-            && !state
-                .admin_power
-                .is_busy_with_ports(&board.power_management, &ports)
-            && !state
-                .scheduler
-                .busy(&ports.power_resources(&board.power_management))
-        {
-            entry.2 += 1;
-        }
-    }
 
-    aggregate
-        .into_iter()
-        .map(|(board_type, (tags, total, available))| BoardTypeSummary {
-            board_type,
-            tags: tags.into_iter().collect(),
-            total,
-            available,
-        })
-        .collect::<Vec<_>>()
+        aggregate
+            .into_iter()
+            .map(|(board_type, (tags, total, available))| BoardTypeSummary {
+                board_type,
+                tags: tags.into_iter().collect(),
+                total,
+                available,
+            })
+            .collect()
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
+    Ok(summaries)
 }
 
 async fn session_snapshots(state: &AppState) -> Vec<crate::session::Session> {
@@ -3499,12 +3502,11 @@ mod tests {
             .unwrap();
         assert!(restored.is_busy(&board.power_management));
         assert!(restored.snapshots()[0].recovery_required);
-        let availability = super::summarize_board_types(
-            &*state.boards.read().await,
-            &*state.board_runtimes.read().await,
-            &state,
-        );
-        assert_eq!(availability[0].available, 0);
+        let Json(overview) = super::get_admin_overview(State(state.clone()))
+            .await
+            .unwrap();
+        assert_eq!(overview.board_types[0].available, 0);
+        assert_eq!(overview.board_count_available, 0);
         let mut retry = action.clone();
         retry["request_id"] = json!("unsafe-retry");
         assert_eq!(post_power(&app, retry).await.status(), StatusCode::CONFLICT);
