@@ -306,8 +306,24 @@ async fn get_admin_overview(
 async fn list_boards(
     State(state): State<AppState>,
 ) -> Result<axum::Json<Vec<AdminBoardSummary>>, ApiError> {
-    // Startup recovery can disable a board for this process only.
-    let timestamps = state.board_store.timestamps().await?;
+    // Startup recovery can disable a board for this process only. Optional
+    // timestamps must not block access to the in-memory inventory during an outage.
+    let timestamps = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        state.board_store.timestamps(),
+    )
+    .await
+    {
+        Ok(Ok(times)) => times,
+        Ok(Err(error)) => {
+            log::warn!("failed to load board timestamps: {error}");
+            Default::default()
+        }
+        Err(_) => {
+            log::warn!("timed out loading board timestamps");
+            Default::default()
+        }
+    };
     let mut boards = state
         .boards
         .read()
@@ -4165,6 +4181,21 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let _: Vec<crate::api::models::SerialPortSummary> = serde_json::from_slice(&body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn board_list_keeps_in_memory_status_when_timestamps_are_unavailable() {
+        let (_, state) = test_router_and_state_with_config(|_| {}).await;
+        let mut board = sample_board("offline");
+        board.disabled = true;
+        state.boards.write().await.insert(board.id.clone(), board);
+        state.database.pool().close().await;
+
+        let Json(boards) = super::list_boards(State(state)).await.unwrap();
+        assert_eq!(boards[0].id, "offline");
+        assert!(boards[0].disabled);
+        assert_eq!(boards[0].created_at, None);
+        assert_eq!(boards[0].updated_at, None);
     }
 
     #[tokio::test]

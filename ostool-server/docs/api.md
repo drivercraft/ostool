@@ -371,7 +371,7 @@ GET /api/v1/admin/boards/{board_id}
 `allow_instant_use`、`serial`、`network_identity`、`boot.kind`、`power_management` 摘要、
 `created_at` 和 `updated_at`，不包含电源/恢复命令、备注和完整启动网络配置。
 列表以服务端内存中的板卡和禁用状态为准，包含启动恢复失败时临时禁用的板卡。
-时间为只读的 RFC 3339 时间戳，修改或重命名开发板保留原创建时间。查询时未匹配到数据库记录的板卡，两个时间字段均为 `null`。
+时间为只读的 RFC 3339 时间戳，修改或重命名开发板保留原创建时间。板卡未匹配到数据库记录、时间查询失败或超时时，列表仍返回内存中的板卡，两个时间字段均为 `null`。
 单板接口返回一个 `BoardConfig`，仅供已授权管理员维护当前设备。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
 
 `GET /api/v1/admin/events?topics=board_editor&board_editor_id={board_id}` 订阅当前设备的变更通知。
