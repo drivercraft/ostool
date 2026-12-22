@@ -846,6 +846,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn job_list_accepts_snapshots_without_creation_time() {
+        let jobs: Vec<super::JobSnapshot> = serde_json::from_str(
+            r#"[{"id":"one","session_id":"s","kind":"qemu","phase":"running","bytes":0,"log_truncated":false}]"#,
+        )
+        .unwrap();
+        assert_eq!(jobs[0].created_at, None);
+    }
+
+    #[test]
     fn board_type_summary_accepts_response_without_leases() {
         let summaries: Vec<BoardTypeSummary> = serde_json::from_str(
             r#"[

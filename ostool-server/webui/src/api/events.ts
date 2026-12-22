@@ -45,7 +45,7 @@ export interface Runtime {
 }
 export interface Resources {
   jobs: {
-    created_at: string;
+    created_at?: string | null;
     id: string;
     session_id: string;
     phase: string;

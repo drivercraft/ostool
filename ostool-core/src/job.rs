@@ -20,7 +20,7 @@ pub enum Phase {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
     pub id: String,
     pub session_id: String,
     pub kind: String,
@@ -177,7 +177,7 @@ impl Jobs {
         let job = Job(Arc::new(Mutex::new(Record {
             changes: self.1.clone(),
             snapshot: Snapshot {
-                created_at: chrono::Utc::now(),
+                created_at: Some(chrono::Utc::now()),
                 id: uuid::Uuid::new_v4().to_string(),
                 session_id,
                 kind: kind.into(),
