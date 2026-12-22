@@ -44,6 +44,9 @@ importers:
       sonner:
         specifier: ^2.0.8
         version: 2.0.8(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+      strip-ansi:
+        specifier: 7.2.0
+        version: 7.2.0
       tailwindcss:
         specifier: ^4.1.0
         version: 4.3.3

@@ -39,6 +39,26 @@ describe("api client", () => {
     vi.unstubAllGlobals();
   });
 
+  it("reads colored serial output as plain text for job logs", async () => {
+    const raw =
+      "\x1b[37m[ 43.830194 0 \x1b[37max_runtime::bootstrap:99] " +
+      "\x1b[32mLogging is enabled.\x1b[m\x1b[m\r\n" +
+      "\x1b[1;33m启动完成\x1b[0m\tC:\\boot\\\r\n";
+    vi.stubGlobal("fetch", async () => new Response(raw));
+    expect(await api.jobLog("one", new AbortController().signal)).toBe(
+      "[ 43.830194 0 ax_runtime::bootstrap:99] Logging is enabled.\r\n" +
+        "启动完成\tC:\\boot\\\r\n",
+    );
+  });
+
+  it("hides a partial color sequence until the next log snapshot", async () => {
+    const snapshots = ["OK\x1b[38;5;", "OK\x1b[38;5;42m!\x1b[m"];
+    vi.stubGlobal("fetch", async () => new Response(snapshots.shift()));
+    const { signal } = new AbortController();
+    expect(await api.jobLog("one", signal)).toBe("OK");
+    expect(await api.jobLog("one", signal)).toBe("OK!");
+  });
+
   it("submits a power test outside Studio when session storage is blocked", async () => {
     vi.stubGlobal("sessionStorage", {
       getItem() {
