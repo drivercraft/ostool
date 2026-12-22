@@ -23,6 +23,7 @@ import { useList, useResource } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
+import { SerialPort } from "../components/serial-port";
 import {
   DataTable,
   Row,
@@ -292,11 +293,13 @@ export default function Boards() {
                     )}
                   </Cell>
                   <Cell className="mono">
-                    {b.boot.kind === "httpboot"
-                      ? "自动绑定"
-                      : (b.serial?.resolved_device_path ??
-                        b.serial?.key.value ??
-                        "无串口")}
+                    {b.boot.kind === "httpboot" ? (
+                      "自动绑定"
+                    ) : b.serial ? (
+                      <SerialPort port={b.serial} />
+                    ) : (
+                      "无串口"
+                    )}
                     <small>
                       {b.network_identity?.mac_address ?? "未绑定 MAC"}
                     </small>
@@ -304,8 +307,7 @@ export default function Boards() {
                   <Cell className="mono">
                     {b.power_management.kind === "zhongsheng_relay" ? (
                       <>
-                        {b.power_management.resolved_device_path ??
-                          b.power_management.key.value}
+                        <SerialPort port={b.power_management} relay />
                         <small>
                           中盛继电器 ·{" "}
                           {b.power_management.control?.mode ?? "switch"}
