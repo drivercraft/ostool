@@ -37,7 +37,7 @@ import {
 const pageTitles: Record<string, string> = {
   "/overview": "运行状态",
   "/jobs": "后台任务",
-  "/runtime-jobs": "运行任务",
+  "/runtime-jobs": "会话任务",
   "/operations": "运营状态",
   "/audits": "审计日志",
   "/boards": "设备列表",
@@ -75,6 +75,7 @@ const topicPaths: Record<string, string> = {
 };
 const topicLabels: Record<string, string> = {
   audit: "审计日志",
+  jobs: "会话任务",
   dashboard: "仪表盘",
   boards: "开发板",
   runtimes: "板卡运行状态",
@@ -383,13 +384,15 @@ export function AdminTopbar({
   const { pathname } = useLocation();
   const title =
     pageTitles[pathname] ??
-    (pathname.startsWith("/device-documents/")
-      ? "编辑设备文档"
-      : pathname.startsWith("/boards/")
-        ? "编辑开发板"
-        : pathname.startsWith("/rentals/")
-          ? "编辑租赁"
-          : "设备管理控制台");
+    (pathname.startsWith("/runtime-jobs/")
+      ? "任务详情"
+      : pathname.startsWith("/device-documents/")
+        ? "编辑设备文档"
+        : pathname.startsWith("/boards/")
+          ? "编辑开发板"
+          : pathname.startsWith("/rentals/")
+            ? "编辑租赁"
+            : "设备管理控制台");
   useEffect(() => {
     document.title = title + " · " + settings.name;
   }, [title, settings.name]);

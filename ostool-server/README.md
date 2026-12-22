@@ -41,8 +41,9 @@ Both server editions expose the Lab API. The per-user `ostool service` process u
 a separate Local inventory. The two services share the hardware scheduler, board
 configuration, serial discovery, power control and job records from `ostool-core`.
 Each process keeps its own job history. Use `ostool job --server URL list` or
-open **会话管理 → 运行任务** in the admin console. In the public edition, users
-can access their own session jobs and system administrators can access all jobs.
+open **会话管理 → 会话任务** in the admin console. Select a job to view, copy or
+download its recent output. In the public edition, the console page is restricted
+to system administrators. Users can access their own session jobs through the API.
 See the [runtime guide](../docs/runtime.md) and [API reference](../docs/api.md).
 
 Use `manual` for manually powered boards. Assign the same `resource_id` to

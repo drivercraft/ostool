@@ -46,7 +46,10 @@ fn is_document_path(path: &str, public: bool) -> bool {
                 | "session-history" | "tftp" | "server" | "settings" | "users" | "account"
                 | "rental-requests" | "rentals",
             ] => true,
-            ["boards" | "device-documents" | "rentals", id] if !id.is_empty() => true,
+            [
+                "boards" | "device-documents" | "rentals" | "runtime-jobs",
+                id,
+            ] if !id.is_empty() => true,
             ["users", "roles"] => true,
             ["users", "roles", id] if !id.is_empty() => true,
             _ => false,
@@ -194,6 +197,7 @@ mod tests {
             "/qcl/overview",
             "/qcl/sessions",
             "/qcl/runtime-jobs",
+            "/qcl/runtime-jobs/demo",
             "/qcl/session-history",
             "/qcl/boards/new",
             "/qcl/boards/demo",
@@ -217,6 +221,7 @@ mod tests {
             "/account/missing",
             "/qcl/missing",
             "/qcl/boards/demo/missing",
+            "/qcl/runtime-jobs/demo/missing",
             "/qcl/users/roles/demo/missing",
         ] {
             assert!(!is_document_path(path, true), "{path}");
@@ -230,6 +235,7 @@ mod tests {
             "/admin/",
             "/admin/overview",
             "/admin/runtime-jobs",
+            "/admin/runtime-jobs/demo",
             "/admin/boards/demo",
             "/admin/settings",
         ] {

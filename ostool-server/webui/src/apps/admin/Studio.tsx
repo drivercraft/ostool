@@ -28,7 +28,7 @@ export default function Studio() {
           <header className="flex flex-wrap items-center gap-5 border-b pb-4">
             <strong>ostool Studio</strong>
             {[
-              ["jobs", "运行任务"],
+              ["jobs", "会话任务"],
               ["boards", "开发板"],
               ["dtbs", "DTB 管理"],
               ["sessions", "当前会话"],
@@ -54,7 +54,7 @@ export default function Studio() {
             </span>
           </header>
           <Routes>
-            <Route path="/jobs" element={<Jobs />} />
+            <Route path="/jobs/:jobId?" element={<Jobs />} />
             <Route path="/boards" element={<Boards />} />
             <Route path="/boards/new" element={<BoardEditor />} />
             <Route path="/boards/:boardId" element={<BoardEditor />} />

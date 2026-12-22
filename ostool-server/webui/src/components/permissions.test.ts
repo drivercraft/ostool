@@ -54,14 +54,12 @@ describe("edition capabilities", () => {
     );
   });
   it("limits the shared job feed to system administrators in the public edition", () => {
-    expect(pagePermission("/runtime-jobs")).toBe("system.admin");
-    expect(
-      hasPermission(
-        undefined,
-        true,
-        pagePermission("/runtime-jobs", false, true),
-      ),
-    ).toBe(true);
+    for (const path of ["/runtime-jobs", "/runtime-jobs/demo"]) {
+      expect(pagePermission(path)).toBe("system.admin");
+      expect(
+        hasPermission(undefined, true, pagePermission(path, false, true)),
+      ).toBe(true);
+    }
   });
   it("preserves public edition role permissions and administrator access", () => {
     expect(hasPermission(undefined, false, "devices.read")).toBe(false);

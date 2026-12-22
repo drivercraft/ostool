@@ -67,7 +67,7 @@ const boardNavigation = [
 ] as const;
 const sessionNavigation = [
   ["sessions", "当前会话"],
-  ["runtime-jobs", "运行任务"],
+  ["runtime-jobs", "会话任务"],
   ["session-history", "会话历史"],
 ] as const;
 const userNavigation = [
@@ -408,7 +408,7 @@ function AdminConsole({
                     />
                     <Route path="/dtbs" element={<Dtbs />} />
                     <Route path="/sessions" element={<Sessions />} />
-                    <Route path="/runtime-jobs" element={<Jobs />} />
+                    <Route path="/runtime-jobs/:jobId?" element={<Jobs />} />
                     <Route path="/session-history" element={<LeaseHistory />} />
                     <Route
                       path="/tftp"
@@ -528,7 +528,7 @@ function AdminConsole({
 function ResourceLoading({ children }: { children: ReactNode }) {
   const { pathname, search } = useLocation();
   const topic =
-    pathname === "/runtime-jobs"
+    pathname === "/runtime-jobs" || pathname.startsWith("/runtime-jobs/")
       ? "jobs"
       : pathname.startsWith("/users/roles")
         ? "roles"
@@ -554,7 +554,7 @@ function ResourceLoading({ children }: { children: ReactNode }) {
       ...(can("devices.power") ? ["power_actions"] : []),
     ];
     const topics =
-      pathname === "/runtime-jobs"
+      topic === "jobs"
         ? ["jobs"]
         : ["/overview", "/jobs", "/operations"].some((path) =>
               pathname.startsWith(path),
@@ -636,7 +636,7 @@ function ResourceLoading({ children }: { children: ReactNode }) {
       ...(!local && pathname.startsWith("/users/roles") ? ["permissions"] : []),
       ...((editing || copyId) && can("devices.manage") ? ["board_editor"] : []),
     ]);
-  }, [pathname, search, local, user]);
+  }, [pathname, search, local, user, topic]);
   if (local && !can(pagePermission(pathname, false, local)))
     return <Navigate replace to={firstPage(can)} />;
   if (!can(pagePermission(pathname, false, local)))
