@@ -30,6 +30,7 @@ const VIRTUAL_SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 
 #[derive(Debug, Clone)]
 pub struct VirtualDeviceSnapshot {
+    pub created_at: chrono::DateTime<chrono::Utc>,
     pub id: String,
     pub mac_address: MacAddress,
     pub tap: String,
@@ -46,6 +47,7 @@ pub struct VirtualBoardManager {
 }
 
 struct VirtualDevice {
+    created_at: chrono::DateTime<chrono::Utc>,
     id: String,
     mac_address: MacAddress,
     tap: String,
@@ -147,6 +149,7 @@ impl VirtualBoardManager {
         self.devices.write().await.insert(
             id.to_string(),
             Arc::new(VirtualDevice {
+                created_at: chrono::Utc::now(),
                 id: id.to_string(),
                 mac_address,
                 tap: self
@@ -205,6 +208,7 @@ impl VirtualBoardManager {
         self.observe_serial(&hub);
         let run_dir = self.config.runtime_dir.join(id);
         let device = Arc::new(VirtualDevice {
+            created_at: chrono::Utc::now(),
             id: id.to_string(),
             mac_address,
             tap,
@@ -326,6 +330,7 @@ impl VirtualBoardManager {
         let mut runtime = device.runtime.lock().await;
         let powered = child_is_running(&mut runtime.child)?;
         Ok(VirtualDeviceSnapshot {
+            created_at: device.created_at,
             id: device.id.clone(),
             mac_address: device.mac_address,
             tap: device.tap.clone(),

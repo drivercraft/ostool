@@ -306,13 +306,14 @@ async fn get_admin_overview(
 async fn list_boards(
     State(state): State<AppState>,
 ) -> Result<axum::Json<Vec<AdminBoardSummary>>, ApiError> {
+    // Startup recovery can disable a board for this process only.
+    let timestamps = state.board_store.timestamps().await?;
     let mut boards = state
         .boards
         .read()
         .await
         .values()
-        .cloned()
-        .map(AdminBoardSummary::from)
+        .map(|board| AdminBoardSummary::from_board(board, timestamps.get(&board.id).copied()))
         .collect::<Vec<_>>();
     let boards = tokio::task::spawn_blocking(move || {
         BoardPorts::default().resolve_list(&mut boards);
@@ -937,6 +938,7 @@ fn virtual_device_summary(
     snapshot: crate::virtual_qemu::VirtualDeviceSnapshot,
 ) -> VirtualDeviceSummary {
     VirtualDeviceSummary {
+        created_at: snapshot.created_at,
         id: snapshot.id,
         mac_address: snapshot.mac_address,
         tap: snapshot.tap,
@@ -3502,6 +3504,11 @@ mod tests {
             .unwrap();
         assert!(restored.is_busy(&board.power_management));
         assert!(restored.snapshots()[0].recovery_required);
+        assert!(failed["created_at"].is_string());
+        assert_eq!(
+            serde_json::to_value(restored.snapshots()[0].created_at).unwrap(),
+            failed["created_at"]
+        );
         let Json(overview) = super::get_admin_overview(State(state.clone()))
             .await
             .unwrap();
@@ -3530,6 +3537,9 @@ mod tests {
         assert_eq!(startup_failures.len(), 1);
         assert!(startup_failures[0].1.contains("board restore skipped"));
         assert!(restarted.boards.read().await[&board.id].disabled);
+        let Json(list) = super::list_boards(State(restarted.clone())).await.unwrap();
+        assert!(list[0].disabled);
+        assert!(list[0].created_at.is_some());
         // A path-only relay is not touched automatically after process restart.
         assert!(writes.try_recv().is_err());
         assert!(restarted.admin_power.is_busy(&board.power_management));
@@ -4286,7 +4296,7 @@ mod tests {
             kind: SerialPortKeyKind::SerialNumber,
             value: "shared".into(),
         };
-        let mut list = [board.into(), other.into()];
+        let mut list = [&board, &other].map(|b| super::AdminBoardSummary::from_board(b, None));
         ports.resolve_list(&mut list);
         let list = serde_json::to_value(list).unwrap();
         assert_eq!(list[0]["serial"]["resolved_device_path"], "tty0");
@@ -4739,6 +4749,7 @@ mod tests {
         let boards: Vec<crate::api::models::AdminBoardSummary> =
             serde_json::from_slice(&boards_body).unwrap();
         assert_eq!(boards[0].id, "demo-board-renamed");
+        assert!(boards[0].updated_at.unwrap() > boards[0].created_at.unwrap());
     }
 
     #[tokio::test]

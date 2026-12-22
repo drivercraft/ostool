@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { queryFilter, useListQuery } from "@/components/list-query";
 import { Copy, CircuitBoard, Terminal } from "lucide-react";
 import { ListActions } from "@/components/list-actions";
@@ -144,8 +145,8 @@ export default function Rentals() {
                   r.user_email ||
                   r.user_id}
               </Cell>
-              <Cell>{new Date(r.starts_at).toLocaleString("zh-CN")}</Cell>
-              <Cell>{new Date(r.ends_at).toLocaleString("zh-CN")}</Cell>
+              <Cell>{formatDateTime(r.starts_at)}</Cell>
+              <Cell>{formatDateTime(r.ends_at)}</Cell>
               <Cell>
                 <Badge
                   variant={

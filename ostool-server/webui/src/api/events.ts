@@ -30,6 +30,7 @@ import type {
   TftpStatus,
 } from "@/types/api";
 export interface PowerResult {
+  created_at: string | null;
   id: string;
   action: "on" | "off";
   state: "running" | "succeeded" | "failed" | "recovered";
@@ -44,6 +45,7 @@ export interface Runtime {
 }
 export interface Resources {
   jobs: {
+    created_at: string;
     id: string;
     session_id: string;
     phase: string;
@@ -169,6 +171,25 @@ export class AdminStore {
     this.emit();
     this.resubscribe();
   };
+  boardSaved(previous: BoardConfig, saved: BoardConfig) {
+    if (saved.id !== previous.id) return;
+    // Only replace the version we edited. A newer response may already have arrived.
+    if (isStudio) {
+      const boards = this.data.boards;
+      if (!boards?.some((b) => b === previous)) return;
+      this.merge({
+        boards: boards.map((b) =>
+          b === previous ? { ...saved, updated_at: b.updated_at } : b,
+        ) as AdminBoardSummary[],
+      });
+    } else {
+      const editor = this.data.board_editor;
+      if (editor?.board !== previous) return;
+      this.queries.supersede("board_editor");
+      this.merge({ board_editor: { ...editor, board: saved } });
+    }
+    this.emit();
+  }
   private listingFilters: import("@/types/api").ListFilters | null = null;
   setListingFilters = (filters: import("@/types/api").ListFilters | null) => {
     if (JSON.stringify(filters) === JSON.stringify(this.listingFilters)) return;

@@ -250,7 +250,10 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
     assert_eq!(list.status, StatusCode::OK);
     assert_eq!(list.body.as_array().unwrap().len(), 2);
     for board in list.body.as_array().unwrap() {
-        assert_eq!(board.as_object().unwrap().len(), 9);
+        assert_eq!(board.as_object().unwrap().len(), 11);
+        for key in ["created_at", "updated_at"] {
+            chrono::DateTime::parse_from_rfc3339(board[key].as_str().unwrap())?;
+        }
         assert_eq!(board["power_management"], json!({"kind":"custom"}));
         for field in ["reset_command", "notes"] {
             assert!(board.get(field).is_none());
@@ -611,6 +614,7 @@ fn runtime_and_history_serialization_omit_binding_credentials_and_raw_diagnostic
     }))?;
     assert!(!serde_json::to_string(&history)?.contains("PRIVATE_RELEASE_ERROR"));
     let job = ostool_server::ota::Job {
+        created_at: Some(Utc::now()),
         board_id: "board".into(),
         mac_address: "02:00:00:00:00:01".parse()?,
         update_id: "update".into(),

@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { isStudio } from "@/api/studio";
 import { EnableAction } from "@/components/enable-action";
 import { Badge } from "@/components/ui/badge";
@@ -110,7 +111,7 @@ export default function Dtbs() {
                 </Badge>
               </Cell>
               <Cell>{formatSize(d.size)}</Cell>
-              <Cell>{new Date(d.updated_at).toLocaleString()}</Cell>
+              <Cell>{formatDateTime(d.updated_at)}</Cell>
               <Cell className="mono">{d.relative_tftp_path_template}</Cell>
               <Cell>
                 <ListActions

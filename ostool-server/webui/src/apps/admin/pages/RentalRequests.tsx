@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { ListActions } from "@/components/list-actions";
 import { CircuitBoard } from "lucide-react";
 import { MessageToast } from "@/components/message-toast";
@@ -97,9 +98,9 @@ export default function RentalRequests() {
                 <small className="block">{r.notes || "—"}</small>
               </Cell>
               <Cell>
-                {new Date(r.starts_at).toLocaleString()}
+                {formatDateTime(r.starts_at)}
                 <br />
-                {new Date(r.ends_at).toLocaleString()}
+                {formatDateTime(r.ends_at)}
               </Cell>
               <Cell>
                 <Badge

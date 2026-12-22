@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { useEffect, useState, type ComponentProps } from "react";
 import { CircleStop, Terminal } from "lucide-react";
 import { api } from "@/api/client";
@@ -114,7 +115,7 @@ export default function Jobs() {
       >
         <DataTable
           rowOffset={pagination.rowOffset}
-          headers={["任务", "状态", "会话", "日志大小", "操作"]}
+          headers={["任务", "状态", "会话", "日志大小", "创建时间", "操作"]}
           empty={!filtered.length}
         >
           {pagination.rows.map((j) => (
@@ -141,6 +142,7 @@ export default function Jobs() {
               <Cell className="tabular-nums">
                 {j.bytes.toLocaleString("zh-CN")} B
               </Cell>
+              <Cell>{formatDateTime(j.created_at)}</Cell>
               <Cell className="min-w-32">
                 <ListActions
                   primary={[

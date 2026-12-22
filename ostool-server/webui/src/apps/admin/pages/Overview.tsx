@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { MessageToast } from "@/components/message-toast";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -36,9 +37,7 @@ const bytes = (value: number | null | undefined) => {
   return `${(value / 1024 ** index).toFixed(1)} ${["B", "KiB", "MiB", "GiB"][index]}`;
 };
 const date = (value: string | null | undefined) =>
-  value
-    ? new Date(value).toLocaleString("zh-CN", { hour12: false })
-    : "尚未执行";
+  value ? formatDateTime(value) : "尚未执行";
 const duration = (seconds: number) =>
   `${Math.floor(seconds / 86400)} 天 ${Math.floor((seconds % 86400) / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分`;
 function DashboardHero({
@@ -812,7 +811,7 @@ function Jobs({ data }: { data: DashboardInfo }) {
         </header>
         <DataTable
           layout="table"
-          headers={["操作 ID", "动作", "结果", "说明"]}
+          headers={["操作 ID", "动作", "结果", "说明", "操作时间"]}
           empty={!power.length}
         >
           {power.map((task) => (
@@ -835,6 +834,7 @@ function Jobs({ data }: { data: DashboardInfo }) {
                 </Badge>
               </Cell>
               <Cell>{task.message ?? "—"}</Cell>
+              <Cell>{formatDateTime(task.created_at)}</Cell>
             </Row>
           ))}
         </DataTable>
@@ -846,7 +846,7 @@ function Jobs({ data }: { data: DashboardInfo }) {
         </header>
         <DataTable
           layout="table"
-          headers={["开发板", "阶段", "镜像版本", "投递次数"]}
+          headers={["开发板", "阶段", "镜像版本", "投递次数", "创建时间"]}
           empty={!ota.length}
         >
           {ota.map((job) => (
@@ -882,6 +882,7 @@ function Jobs({ data }: { data: DashboardInfo }) {
               </Cell>
               <Cell>{job.image.version || job.image.sha256.slice(0, 12)}</Cell>
               <Cell>{job.delivery_attempts}</Cell>
+              <Cell>{formatDateTime(job.created_at)}</Cell>
             </Row>
           ))}
         </DataTable>

@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { Copy, UsersRound } from "lucide-react";
 import { ListActions } from "@/components/list-actions";
 import { Pencil, Trash2 } from "lucide-react";
@@ -133,11 +134,7 @@ export default function Roles() {
             </Cell>
             <Cell>{role.user_count}</Cell>
             <Cell>{role.description || "—"}</Cell>
-            <Cell>
-              {role.updated_at
-                ? new Date(role.updated_at).toLocaleString()
-                : "—"}
-            </Cell>
+            <Cell>{formatDateTime(role.updated_at)}</Cell>
             <Cell>
               <ListActions
                 edit={

@@ -14,7 +14,7 @@ import { MessageToast } from "@/components/message-toast";
 import { toast } from "sonner";
 import { usePermissions } from "@/components/permissions";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   Link,
   useNavigate,
@@ -23,6 +23,7 @@ import {
 } from "react-router-dom";
 import { api } from "@/api/client";
 import {
+  admin,
   useList,
   useResource,
   useErrors,
@@ -112,9 +113,13 @@ function Editor({ board }: { board?: BoardConfig }) {
   const sourceError = useErrors().board_editor;
   const [copyOpen, setCopyOpen] = useState(false);
   const [selectedCopy, setSelectedCopy] = useState("");
-  const copied = useRef<string | null>(null);
-  const [copyRequest, setCopyRequest] = useState(0);
+  const copySources =
+    board && !boards.some((b) => b.id === board.id)
+      ? [board, ...boards]
+      : boards;
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const copyId = !board ? query.get("copy") : null;
+  const pendingCopy = copyId !== copiedId ? copyId : null;
   const navigate = useNavigate();
   const [form, setForm] = useState<BoardEditorFormState>(() => {
     const f = board ? boardToFormState(board) : defaultFormState();
@@ -127,10 +132,10 @@ function Editor({ board }: { board?: BoardConfig }) {
   });
   useEffect(() => {
     if (
-      !copyId ||
-      source?.id !== copyId ||
-      !source.board ||
-      copied.current === copyId
+      !pendingCopy ||
+      sourceError ||
+      source?.id !== pendingCopy ||
+      !source.board
     )
       return;
     const next = boardToFormState(source.board);
@@ -138,9 +143,9 @@ function Editor({ board }: { board?: BoardConfig }) {
     if (query.get("mac")) next.network_mac = query.get("mac")!;
     if (!local && next.boot_kind === "httpboot") next.disabled = true;
     setForm(next);
-    copied.current = copyId;
+    setCopiedId(pendingCopy);
     toast.success("已复制开发板配置，请确认设备绑定后保存");
-  }, [copyId, source, local, query, copyRequest]);
+  }, [pendingCopy, source, sourceError, local, query]);
   const [baseline, setBaseline] = useState(() =>
     JSON.stringify(board ? boardToFormState(board) : null),
   );
@@ -329,6 +334,7 @@ function Editor({ board }: { board?: BoardConfig }) {
       const saved = board
         ? await api.updateBoard(board.id, payload)
         : await api.createBoard(payload);
+      if (board) admin.boardSaved(board, saved);
       setPreviousSource(live);
       setForm((draft) => ({
         ...boardToFormState(saved),
@@ -358,6 +364,25 @@ function Editor({ board }: { board?: BoardConfig }) {
   const boundLoader = loaders.find(
     (d) => d.mac_address === board?.network_identity?.mac_address.toLowerCase(),
   );
+  if (pendingCopy) {
+    if (!sourceError && (source?.id !== pendingCopy || source.board))
+      return <Skeleton className="h-40 w-full" />;
+    return (
+      <Notice>
+        {sourceError || "复制来源不存在或已被删除。"}
+        <Button
+          variant="link"
+          onClick={() => {
+            const next = new URLSearchParams(query);
+            next.delete("copy");
+            setQuery(next, { replace: true });
+          }}
+        >
+          返回表单
+        </Button>
+      </Notice>
+    );
+  }
   return (
     <PagePanel
       footer={
@@ -372,20 +397,18 @@ function Editor({ board }: { board?: BoardConfig }) {
                   : ""
           }
         >
-          {!board && (
-            <Button
-              type="button"
-              variant="outline"
-              disabled={save.pending || !boards.length}
-              onClick={() => {
-                setSelectedCopy("");
-                setCopyOpen(true);
-              }}
-            >
-              <Copy />
-              复制已有数据
-            </Button>
-          )}
+          <Button
+            type="button"
+            variant="outline"
+            disabled={save.pending || !copySources.length}
+            onClick={() => {
+              setSelectedCopy(board?.id ?? "");
+              setCopyOpen(true);
+            }}
+          >
+            <Copy />
+            复制已有数据
+          </Button>
           {board && (
             <ConfirmAction
               label="删除开发板"
@@ -406,11 +429,7 @@ function Editor({ board }: { board?: BoardConfig }) {
           <Button
             type="submit"
             form={formId}
-            disabled={
-              save.pending ||
-              conflict ||
-              (!!copyId && !sourceError && source?.id !== copyId)
-            }
+            disabled={save.pending || conflict}
           >
             {save.pending ? "保存中…" : "保存开发板"}
           </Button>
@@ -427,18 +446,15 @@ function Editor({ board }: { board?: BoardConfig }) {
           服务器配置已被其他操作修改。你的草稿已保留，请载入最新配置后重新编辑。
         </ReloadNotice>
       )}
-      {!board && copyId && sourceError && (
-        <MessageToast message={sourceError} />
-      )}
-      {!board && copyId && source?.id === copyId && !source.board && (
-        <Notice>复制来源不存在或已被删除，请重新选择开发板。</Notice>
-      )}
       <Dialog open={copyOpen} onOpenChange={setCopyOpen}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>复制已有开发板数据</DialogTitle>
             <DialogDescription>
-              复制会替换当前表单，ID 留空自动生成。串口、MAC
+              {board
+                ? "将使用已保存的配置新建开发板，当前未保存的修改会丢失。"
+                : "复制会替换当前表单。"}
+              ID 留空自动生成。串口、MAC
               和电源配置会一并复制，请确认它们属于新设备；设备认证需单独配置。
             </DialogDescription>
           </DialogHeader>
@@ -449,7 +465,7 @@ function Editor({ board }: { board?: BoardConfig }) {
               onValue={setSelectedCopy}
               options={[
                 { value: "", label: "请选择开发板" },
-                ...boards.map((b) => ({
+                ...copySources.map((b) => ({
                   value: b.id,
                   label: `${b.id} · ${b.board_type}`,
                 })),
@@ -466,10 +482,15 @@ function Editor({ board }: { board?: BoardConfig }) {
             </Button>
             <Button
               type="button"
-              disabled={!boards.some((b) => b.id === selectedCopy)}
+              disabled={!copySources.some((b) => b.id === selectedCopy)}
               onClick={() => {
-                copied.current = null;
-                setCopyRequest((value) => value + 1);
+                if (board) {
+                  navigate(
+                    `/boards/new?copy=${encodeURIComponent(selectedCopy)}`,
+                  );
+                  return;
+                }
+                if (selectedCopy === copiedId) setCopiedId(null);
                 setQuery((old) => {
                   const next = new URLSearchParams(old);
                   next.set("copy", selectedCopy);
@@ -478,7 +499,7 @@ function Editor({ board }: { board?: BoardConfig }) {
                 setCopyOpen(false);
               }}
             >
-              复制到当前表单
+              {board ? "复制并新建" : "复制到当前表单"}
             </Button>
           </DialogFooter>
         </DialogContent>

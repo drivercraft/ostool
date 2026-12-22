@@ -43,6 +43,7 @@ impl Phase {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
     pub board_id: String,
     pub mac_address: httpboot_protocol::MacAddress,
     pub update_id: String,
@@ -245,6 +246,7 @@ impl OtaStore {
             );
         }
         let job = Job {
+            created_at: Some(chrono::Utc::now()),
             board_id: board_id.clone(),
             mac_address,
             update_id: uuid::Uuid::new_v4().to_string(),
@@ -1013,6 +1015,8 @@ mod tests {
         let mut legacy: serde_json::Value =
             store.database.record("ota-jobs").await.unwrap().unwrap();
         let old_job = legacy["board-1"].as_object_mut().unwrap();
+        assert!(job.created_at.is_some());
+        old_job.remove("created_at");
         old_job.remove("next_delivery_at");
         old_job.remove("waiting_for_device_change");
         store
@@ -1041,6 +1045,7 @@ mod tests {
             .unwrap();
         drop(store);
         let store = test_store(dir.path()).await;
+        assert_eq!(store.job("board-1").await.unwrap().created_at, None);
         let mut state = LoaderOtaState {
             active_sha256: "11".repeat(32),
             running_sha256: "11".repeat(32),

@@ -113,6 +113,7 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle() -
     assert_eq!(summaries.status(), StatusCode::OK);
     let summaries: Value = serde_json::from_slice(&to_bytes(summaries.into_body(), 65536).await?)?;
     assert_eq!(summaries["doc-board"]["title"], "Public detail");
+    chrono::DateTime::parse_from_rfc3339(summaries["doc-board"]["updated_at"].as_str().unwrap())?;
     assert!(summaries["doc-board"].get("description").is_none());
     assert!(!summaries.to_string().contains("PRIVATE"));
     let response = call(

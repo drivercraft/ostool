@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { useSearchParams } from "react-router-dom";
 import { Copy, UsersRound, Calendar } from "lucide-react";
 import { ListActions } from "@/components/list-actions";
@@ -162,11 +163,11 @@ export default function Users() {
               </Cell>
               <Cell>
                 {user.last_login_at
-                  ? new Date(user.last_login_at).toLocaleString()
+                  ? formatDateTime(user.last_login_at)
                   : "尚未登录"}
                 <small>{user.last_login_ip}</small>
               </Cell>
-              <Cell>{new Date(user.created_at).toLocaleString()}</Cell>
+              <Cell>{formatDateTime(user.created_at)}</Cell>
               <Cell>
                 <ListActions
                   edit={

@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { ListActions } from "@/components/list-actions";
 import { usePermissions } from "@/components/permissions";
 import { useEffect, useId, useState } from "react";
@@ -493,9 +494,7 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
                       <Row key={item.version}>
                         <Cell>v{item.version}</Cell>
                         <Cell>{item.title}</Cell>
-                        <Cell>
-                          {new Date(item.published_at).toLocaleString()}
-                        </Cell>
+                        <Cell>{formatDateTime(item.published_at)}</Cell>
                         <Cell>
                           <ListActions
                             primary={[

@@ -95,6 +95,42 @@ it("keeps the stream across page changes, ignores late responses and coalesces n
   expect(requests).toEqual(["/api/v1/admin/users?page=2&q=private-filter"]);
 });
 
+it("makes the saved board immediately available to copy and ignores an older read", async () => {
+  const store = setup();
+  let resolve!: (r: Response) => void;
+  const board = { id: "demo", board_type: "before" };
+  let reads = 0;
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (!path.endsWith("/boards/demo")) return Response.json({});
+    if (++reads === 1) return Response.json(board);
+    return new Promise<Response>((done) => {
+      resolve = done;
+    });
+  });
+  store.setTopics(["board_editor"]);
+  store.setBoardEditor(board.id);
+  store.connect();
+  await vi.advanceTimersByTimeAsync(1);
+  const editor = store.get("board_editor")!;
+  const previous = editor.board!;
+  store.apply({ kind: "snapshot", epoch: "test", revision: 1, data: {} });
+  store.apply({
+    kind: "update",
+    epoch: "test",
+    revision: 2,
+    data: {},
+    invalidated: ["board_editor"],
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  const saved = { ...previous, board_type: "after" };
+  store.boardSaved(previous, saved);
+  expect(store.get("board_editor")).toEqual({ ...editor, board: saved });
+  resolve(Response.json(board));
+  await vi.advanceTimersByTimeAsync(1);
+  store.boardSaved(previous, previous);
+  expect(store.get("board_editor")?.board).toEqual(saved);
+});
+
 it("does not overwrite newer live data with a delayed bootstrap response", async () => {
   const store = setup();
   let resolve!: (r: Response) => void;

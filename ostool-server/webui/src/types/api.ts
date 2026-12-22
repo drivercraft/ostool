@@ -190,6 +190,8 @@ export type AdminPowerSummary =
     }
   | { kind: "qemu"; virtual_device_id: string };
 export interface AdminBoardSummary {
+  created_at?: string | null;
+  updated_at?: string | null;
   power_management: AdminPowerSummary;
   allow_instant_use?: boolean;
   id: string;
@@ -246,6 +248,7 @@ export interface LoaderImage {
 }
 
 export interface LoaderUpdateJob {
+  created_at: string | null;
   board_id: string;
   mac_address: string;
   update_id: string;
@@ -271,6 +274,7 @@ export interface LoaderOtaResources {
 }
 
 export interface VirtualDeviceSummary {
+  created_at: string;
   id: string;
   mac_address: string;
   tap: string;
@@ -712,6 +716,7 @@ export interface DashboardInfo {
   };
   audit: { healthy: boolean; write_failures: number };
   power_actions: {
+    created_at: string | null;
     id: string;
     action: string;
     state: string;
@@ -933,6 +938,7 @@ export interface DeviceDocumentView {
   document: DeviceDocument | null;
 }
 export interface DeviceDocumentSummary {
+  updated_at: string;
   title: string;
   summary: string;
   image_url: string;

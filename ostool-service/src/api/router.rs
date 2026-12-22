@@ -263,17 +263,38 @@ async fn build_admin_overview(
     }
 }
 
+#[derive(serde::Serialize)]
+struct StudioBoard {
+    #[serde(flatten)]
+    board: BoardConfig,
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 async fn list_boards(
     State(state): State<AppState>,
-) -> Result<axum::Json<Vec<BoardConfig>>, ApiError> {
+) -> Result<axum::Json<Vec<StudioBoard>>, ApiError> {
     let boards = state
         .boards
         .read()
         .await
         .values()
         .cloned()
-        .map(with_resolved_serial_config)
         .collect::<Vec<_>>();
+    let store = state.board_store.clone();
+    let boards = tokio::task::spawn_blocking(move || {
+        boards
+            .into_iter()
+            .map(|board| StudioBoard {
+                updated_at: std::fs::metadata(store.path_for_id(&board.id))
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .map(Into::into),
+                board: with_resolved_serial_config(board),
+            })
+            .collect()
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
     Ok(axum::Json(boards))
 }
 
@@ -699,6 +720,7 @@ fn virtual_device_summary(
     snapshot: crate::virtual_qemu::VirtualDeviceSnapshot,
 ) -> VirtualDeviceSummary {
     VirtualDeviceSummary {
+        created_at: snapshot.created_at,
         id: snapshot.id,
         mac_address: snapshot.mac_address,
         tap: snapshot.tap,

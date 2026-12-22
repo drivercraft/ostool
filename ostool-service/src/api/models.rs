@@ -93,6 +93,7 @@ pub struct CreateVirtualDeviceRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualDeviceSummary {
+    pub created_at: chrono::DateTime<chrono::Utc>,
     pub id: String,
     pub mac_address: MacAddress,
     pub tap: String,

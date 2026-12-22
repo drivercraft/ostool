@@ -29,6 +29,7 @@ pub struct DocumentView {
 }
 #[derive(Serialize)]
 pub struct DocumentSummary {
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub title: String,
     pub summary: String,
     pub image_url: String,
@@ -95,12 +96,13 @@ impl Database {
     pub async fn device_document_summaries(
         &self,
     ) -> anyhow::Result<BTreeMap<String, DocumentSummary>> {
-        let rows=sqlx::query("SELECT board_id,revision,document->>'title' title,document->>'summary' summary,document->>'image_url' image_url FROM device_documents ORDER BY board_id").fetch_all(self.pool()).await?;
+        let rows=sqlx::query("SELECT board_id,revision,updated_at,document->>'title' title,document->>'summary' summary,document->>'image_url' image_url FROM device_documents ORDER BY board_id").fetch_all(self.pool()).await?;
         rows.iter()
             .map(|row| {
                 Ok((
                     row.try_get("board_id")?,
                     DocumentSummary {
+                        updated_at: row.try_get("updated_at")?,
                         title: row.try_get("title")?,
                         summary: row.try_get("summary")?,
                         image_url: row.try_get("image_url")?,

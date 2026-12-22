@@ -1,3 +1,4 @@
+import { formatDateTime as date } from "@/utils/time";
 import { BoardName } from "@/apps/web/components/board-name";
 import { MessageToast } from "@/components/message-toast";
 import { SecuritySettings } from "@/components/security-settings";
@@ -55,8 +56,6 @@ const rentalLabels: Record<string, string> = {
   expired: "已结束",
   cancelled: "已取消",
 };
-const date = (value: string) =>
-  new Date(value).toLocaleString("zh-CN", { hour12: false });
 const navigation = [
   {
     title: "工作空间",

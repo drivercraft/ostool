@@ -39,6 +39,8 @@ impl From<&BoardConfig> for PublicDevice {
 /// belong only in the explicitly selected administrator editor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminBoardSummary {
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
     pub allow_instant_use: bool,
     pub id: String,
     pub board_type: String,
@@ -83,17 +85,23 @@ impl From<&PowerManagementConfig> for AdminPowerSummary {
 pub struct AdminBootSummary {
     pub kind: String,
 }
-impl From<BoardConfig> for AdminBoardSummary {
-    fn from(board: BoardConfig) -> Self {
+impl AdminBoardSummary {
+    pub(crate) fn from_board(
+        board: &BoardConfig,
+        timestamps: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    ) -> Self {
+        let (created_at, updated_at) = timestamps.unzip();
         Self {
+            created_at,
+            updated_at,
             power_management: AdminPowerSummary::from(&board.power_management),
             allow_instant_use: board.allow_instant_use,
-            id: board.id,
-            board_type: board.board_type,
-            tags: board.tags,
+            id: board.id.clone(),
+            board_type: board.board_type.clone(),
+            tags: board.tags.clone(),
             disabled: board.disabled,
-            serial: board.serial,
-            network_identity: board.network_identity,
+            serial: board.serial.clone(),
+            network_identity: board.network_identity.clone(),
             boot: AdminBootSummary {
                 kind: board.boot.kind_name().into(),
             },
@@ -192,6 +200,7 @@ pub struct CreateVirtualDeviceRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualDeviceSummary {
+    pub created_at: chrono::DateTime<chrono::Utc>,
     pub id: String,
     pub mac_address: MacAddress,
     pub tap: String,

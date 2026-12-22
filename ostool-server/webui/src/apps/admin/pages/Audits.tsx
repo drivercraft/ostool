@@ -1,3 +1,4 @@
+import { formatDateTime as date } from "@/utils/time";
 import { ListActions } from "@/components/list-actions";
 import { ListPagination } from "@/components/list-pagination";
 import { MessageToast } from "@/components/message-toast";
@@ -72,8 +73,6 @@ const actors: Record<string, string> = {
   anonymous: "未认证",
   system: "系统",
 };
-const date = (value: string | null) =>
-  value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
 const validIp = (value: string) => {
   if (value.includes(":")) {
     try {

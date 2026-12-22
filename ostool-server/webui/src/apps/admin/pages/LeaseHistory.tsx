@@ -1,3 +1,4 @@
+import { formatDateTime as date } from "@/utils/time";
 import { ListActions } from "@/components/list-actions";
 import { ListPagination } from "@/components/list-pagination";
 import { MessageToast } from "@/components/message-toast";
@@ -44,8 +45,6 @@ const reasons: Record<string, string> = {
   server_interrupted: "服务中断后恢复",
   session_dropped: "会话被回收",
 };
-const date = (value: string | null) =>
-  value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
 const key = (filters: LeaseFilters) =>
   JSON.stringify(
     Object.entries(filters)

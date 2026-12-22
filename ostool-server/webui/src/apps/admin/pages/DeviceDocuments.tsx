@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { ListActions } from "@/components/list-actions";
 import { RowAction } from "@/components/row-action";
 import { Pencil, CircuitBoard } from "lucide-react";
@@ -68,7 +69,7 @@ export default function DeviceDocuments() {
     >
       <DataTable
         rowOffset={pagination.rowOffset}
-        headers={["开发板", "公开标题", "文档状态", "操作"]}
+        headers={["开发板", "公开标题", "文档状态", "文档更新时间", "操作"]}
         empty={!filtered.length}
       >
         {pagination.rows.map((board) => (
@@ -79,6 +80,7 @@ export default function DeviceDocuments() {
             </Cell>
             <Cell>{summaries[board.id]?.title || "尚未填写"}</Cell>
             <Cell>{summaries[board.id] ? "已发布" : "待编写"}</Cell>
+            <Cell>{formatDateTime(summaries[board.id]?.updated_at)}</Cell>
             <Cell>
               <ListActions
                 edit={

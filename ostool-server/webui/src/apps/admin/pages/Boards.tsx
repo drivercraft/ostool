@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { isStudio } from "@/api/studio";
 import { Copy, Terminal, Calendar, FileText } from "lucide-react";
 import { ListActions } from "@/components/list-actions";
@@ -243,6 +244,7 @@ export default function Boards() {
                 "通信端口",
                 "控制端口",
                 "启动方式",
+                isStudio ? "更新时间" : "创建 / 更新时间",
                 "操作",
               ]}
               empty={!filtered.length}
@@ -329,6 +331,16 @@ export default function Boards() {
                       : b.boot.kind === "pxe"
                         ? "PXE"
                         : "HTTP Boot"}
+                  </Cell>
+                  <Cell>
+                    {isStudio ? (
+                      formatDateTime(b.updated_at)
+                    ) : (
+                      <>
+                        创建 {formatDateTime(b.created_at)}
+                        <small>更新 {formatDateTime(b.updated_at)}</small>
+                      </>
+                    )}
                   </Cell>
                   <Cell>
                     <ListActions
@@ -468,7 +480,14 @@ export default function Boards() {
           >
             <DataTable
               rowOffset={discoveryPage.rowOffset}
-              headers={["MAC / IP", "硬件", "架构 / Loader", "状态", "操作"]}
+              headers={[
+                "MAC / IP",
+                "硬件",
+                "架构 / Loader",
+                "状态",
+                "最后上报时间",
+                "操作",
+              ]}
               empty={!filteredLoaders.length}
             >
               {discoveryPage.rows.map((d) => (
@@ -508,10 +527,8 @@ export default function Boards() {
                         ? `已绑定 ${d.bound_board_id}`
                         : "未绑定"}
                     </small>
-                    <small>
-                      最后上报 {new Date(d.last_seen_at).toLocaleString()}
-                    </small>
                   </Cell>
+                  <Cell>{formatDateTime(d.last_seen_at)}</Cell>
                   <Cell>
                     <ListActions
                       primary={[
@@ -591,7 +608,13 @@ export default function Boards() {
             >
               <DataTable
                 rowOffset={virtualPage.rowOffset}
-                headers={["设备", "MAC / TAP", "电源 / 串口", "操作"]}
+                headers={[
+                  "设备",
+                  "MAC / TAP",
+                  "电源 / 串口",
+                  "创建时间",
+                  "操作",
+                ]}
                 empty={!filteredVirtual.length}
               >
                 {virtualPage.rows.map((d) => (
@@ -610,6 +633,7 @@ export default function Boards() {
                         {d.serial_connected ? "串口已连接" : "串口未连接"}
                       </small>
                     </Cell>
+                    <Cell>{formatDateTime(d.created_at)}</Cell>
                     <Cell>
                       <ListActions
                         primary={[

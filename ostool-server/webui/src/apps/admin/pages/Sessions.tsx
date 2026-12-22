@@ -8,7 +8,7 @@ import { PagePanel } from "@/components/page-panel";
 import { useListPage } from "@/components/list-pagination";
 import { ListToolbar } from "@/components/list-toolbar";
 import { useEffect, useState } from "react";
-import { formatLeaseRemaining } from "@/utils/time";
+import { formatDateTime, formatLeaseRemaining } from "@/utils/time";
 import { useList, useResource } from "@/api/events";
 import { api } from "@/api/client";
 import { usePermissions } from "@/components/permissions";
@@ -132,22 +132,15 @@ function ActiveSessions() {
                     </small>
                   )}
                   {s.rental_ends_at && (
-                    <small>
-                      使用至{" "}
-                      {new Date(s.rental_ends_at).toLocaleString("zh-CN")}
-                    </small>
+                    <small>使用至 {formatDateTime(s.rental_ends_at)}</small>
                   )}
                 </Cell>
               )}
               <Cell>{s.client_name ?? "—"}</Cell>
               <Cell>
                 <LeaseClock expires={s.expires_at} />
-                <small>
-                  创建 {new Date(s.created_at).toLocaleString("zh-CN")}
-                </small>
-                <small>
-                  到期 {new Date(s.expires_at).toLocaleString("zh-CN")}
-                </small>
+                <small>创建 {formatDateTime(s.created_at)}</small>
+                <small>到期 {formatDateTime(s.expires_at)}</small>
               </Cell>
               <Cell>
                 <SessionStatus

@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { MessageToast } from "@/components/message-toast";
 import { useEffect, useState, type FormEvent } from "react";
 import { api, type MfaEnrollment, type EmailChallenge } from "@/api/client";
@@ -238,7 +239,7 @@ export function SecuritySettings({
                 </strong>
                 <p>
                   {session.ip || "地址未知"} ·{" "}
-                  {new Date(session.last_seen_at).toLocaleString()}
+                  {formatDateTime(session.last_seen_at)}
                 </p>
                 <p>{session.user_agent || "未提供设备信息"}</p>
               </div>

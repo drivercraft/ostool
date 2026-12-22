@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/utils/time";
 import { MailSettings } from "@/apps/admin/components/mail-settings";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field } from "@/components/ui/field";
@@ -1108,7 +1109,7 @@ function AccountForm({
                         />
                       </Cell>
                     )}
-                    <Cell>{new Date(mail.created_at).toLocaleString()}</Cell>
+                    <Cell>{formatDateTime(mail.created_at)}</Cell>
                   </Row>
                 ))}
               </DataTable>

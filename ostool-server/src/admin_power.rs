@@ -36,6 +36,7 @@ pub enum Action {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct PowerResult {
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
     pub id: String,
     pub action: Action,
     pub state: &'static str,
@@ -48,6 +49,7 @@ const RECOVERY_RECORD_PREFIX: &str = "power-button-recovery:";
 
 #[derive(Clone, Deserialize, Serialize)]
 struct RecoveryHold {
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
     request: PowerRequest,
     target: ZhongshengRelayPowerManagement,
     resource_keys: BTreeSet<String>,
@@ -167,6 +169,7 @@ impl AdminPower {
             let request = hold.request.clone();
             let id = request.request_id.clone();
             let result = PowerResult {
+                created_at: hold.created_at,
                 id: id.clone(),
                 action: request.action,
                 state: "failed",
@@ -359,7 +362,9 @@ pub async fn create(
         .acquire(request.request_id.clone(), vec![resources], None)
         .await
         .map_err(|_| ApiError::conflict("power resource unavailable"))?;
+    let created_at = Some(chrono::Utc::now());
     let result = PowerResult {
+        created_at,
         id: request.request_id.clone(),
         action: request.action,
         state: "running",
@@ -391,6 +396,7 @@ pub async fn create(
     tokio::spawn(async move {
         let started = std::time::Instant::now();
         let hold = relay_target.map(|target| RecoveryHold {
+            created_at,
             request: request.clone(),
             target,
             resource_keys: resource_keys.clone(),

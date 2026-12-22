@@ -2,7 +2,9 @@
 use super::postgres::Database;
 use crate::config::BoardConfig;
 use anyhow::{Context, bail};
-use std::collections::{BTreeMap, BTreeSet};
+use chrono::{DateTime, Utc};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
 #[derive(Debug)]
 pub struct BoardStore {
     database: Database,
@@ -11,6 +13,21 @@ impl BoardStore {
     pub fn new(database: Database) -> Self {
         Self { database }
     }
+
+    pub(crate) async fn timestamps(
+        &self,
+    ) -> Result<HashMap<String, (DateTime<Utc>, DateTime<Utc>)>, sqlx::Error> {
+        let rows = sqlx::query_as::<_, (String, DateTime<Utc>, DateTime<Utc>)>(
+            "SELECT id,created_at,updated_at FROM board_records",
+        )
+        .fetch_all(self.database.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, created, updated)| (id, (created, updated)))
+            .collect())
+    }
+
     pub async fn load_all(&self) -> anyhow::Result<BTreeMap<String, BoardConfig>> {
         let database = &self.database;
         use sqlx::Row;

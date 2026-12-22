@@ -367,8 +367,11 @@ GET /api/v1/admin/boards
 GET /api/v1/admin/boards/{board_id}
 ```
 
-列表接口返回 `AdminBoardSummary` 数组，只包含 `id`、`board_type`、`tags`、`disabled`、
-`serial`、`network_identity`、`boot.kind`、`virtual_device_id`，不包含电源/恢复命令、备注和完整启动网络配置。
+列表接口返回 `AdminBoardSummary` 数组，包含 `id`、`board_type`、`tags`、`disabled`、
+`allow_instant_use`、`serial`、`network_identity`、`boot.kind`、`power_management` 摘要、
+`created_at` 和 `updated_at`，不包含电源/恢复命令、备注和完整启动网络配置。
+列表以服务端内存中的板卡和禁用状态为准，包含启动恢复失败时临时禁用的板卡。
+时间为只读的 RFC 3339 时间戳，修改或重命名开发板保留原创建时间。查询时未匹配到数据库记录的板卡，两个时间字段均为 `null`。
 单板接口返回一个 `BoardConfig`，仅供已授权管理员维护当前设备。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
 
 `GET /api/v1/admin/events?topics=board_editor&board_editor_id={board_id}` 订阅当前设备的变更通知。
@@ -1294,7 +1297,9 @@ WebSocket 契约保持不变。
 
 - `GET /api/v1/admin/live?topics=runtimes,sessions` 按主题返回当前实时快照。支持的主题见[管理界面](admin-ui.md)。
   指定空主题或非实时资源返回 400。公网版按每个主题校验权限，缺少任一权限返回 403。快照在 5 秒内未就绪返回 503。
-- `GET /api/v1/site/device-documents` 公开返回按设备 ID 索引的文档摘要，包含标题、摘要、图片地址和版本。
+- `jobs`、`virtual.devices`、`power_actions` 和 `ota.jobs` 的列表项提供 `created_at`。
+  虚拟设备记录当前实例的创建时间。没有记录创建时间的历史 OTA 任务和电源恢复记录返回 `null`。
+- `GET /api/v1/site/device-documents` 公开返回按设备 ID 索引的文档摘要，包含标题、摘要、图片地址、版本和最近更新时间 `updated_at`。
   正文单独通过 `GET /api/v1/site/device-documents/{id}` 读取。
 - `GET /api/v1/admin/rentals/editor` 需要 `rentals.manage`，可传 `id`、`user`、`q`、`board`、`from`、`to`。
   响应包含 `query`、`users`、`more_users`、`rental` 和 `bookings`。本地版返回 404。
