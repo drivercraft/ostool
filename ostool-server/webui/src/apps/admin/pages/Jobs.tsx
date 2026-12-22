@@ -2,6 +2,7 @@ import { formatDateTime } from "@/utils/time";
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentProps,
@@ -29,6 +30,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { parseJobLog } from "../job-log";
 
 type Job = Resources["jobs"][number];
 const kinds: Record<string, string> = {
@@ -233,7 +235,10 @@ function JobDetail({ job }: { job: Job }) {
     const el = output.current;
     if (follow && el) el.scrollTop = el.scrollHeight;
   }, [log, follow]);
-  const text = typeof log === "string" ? log : "";
+  const { text, parts } = useMemo(
+    () => parseJobLog(typeof log === "string" ? log : ""),
+    [log],
+  );
 
   async function copy() {
     try {
@@ -335,9 +340,17 @@ function JobDetail({ job }: { job: Job }) {
               )
                 setFollow(false);
             }}
-            className="min-h-48 flex-1 overflow-auto rounded-md border bg-muted p-4 font-mono text-sm wrap-anywhere whitespace-pre-wrap"
+            className="min-h-48 flex-1 overflow-auto rounded-md border bg-zinc-950 p-4 font-mono text-sm text-zinc-100 wrap-anywhere whitespace-pre-wrap"
           >
-            {log === undefined ? "正在加载日志…" : log || "暂无输出"}
+            {log === undefined
+              ? "正在加载日志…"
+              : !text
+                ? "暂无输出"
+                : parts.map(({ value, style }, index) => (
+                    <span key={index} style={style}>
+                      {value}
+                    </span>
+                  ))}
           </pre>
         )}
       </div>

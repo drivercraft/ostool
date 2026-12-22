@@ -1,4 +1,3 @@
-import stripAnsi from "strip-ansi";
 import { studioHeaders, isStudio } from "./studio";
 import { parseHumanChallenge } from "@/human-verification";
 import {
@@ -308,9 +307,7 @@ export const api = {
       "/api/v1/jobs/" + encodeURIComponent(id) + "/log",
       { signal },
     );
-    // Live snapshots can end mid-CSI. The next snapshot includes the full sequence.
-    const text = await response.text();
-    return stripAnsi(text.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*$|\x1b$/, ""));
+    return response.text();
   },
   saveDeviceDocument: (
     id: string,
