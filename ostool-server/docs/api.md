@@ -619,7 +619,7 @@ Content-Type: application/octet-stream
 <optional replacement bytes>
 ```
 
-只重命名时允许空请求体；未提供 `X-Dtb-Name` 且没有替换内容时返回 `400 Bad Request`。重命名会同步修改所有开发板 U-Boot 配置中的 `dtb_name` 引用。成功返回更新后的 DTB 元数据。
+只重命名时允许空请求体；未提供 `X-Dtb-Name` 且没有替换内容时返回 `400 Bad Request`。重命名、可选的内容替换以及所有开发板 U-Boot 配置中的 `dtb_name` 引用更新在同一条数据库语句中完成。目标名称被其他 DTB 占用时返回 `409 Conflict`，原文件和引用保持不变。成功返回更新后的 DTB 元数据。
 
 ```http
 DELETE /api/v1/admin/dtbs/{dtb_name}

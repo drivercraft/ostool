@@ -1,7 +1,7 @@
 //! OS notifications feed the management projection; no periodic list polling.
 #[cfg(target_os = "linux")]
 mod linux {
-    use crate::{AppState, admin_events::AdminEvents};
+    use crate::{AppState, ServerConfig, TftpConfig, admin_events::AdminEvents};
     use anyhow::Context;
     use futures_util::StreamExt;
     use notify::Watcher;
@@ -187,9 +187,10 @@ mod linux {
             }
         }));
         let events = state.admin_events.clone();
+        let config = state.config.clone();
         tasks.push(tokio::spawn(async move {
             loop {
-                if let Err(error) = systemd(events.clone()).await {
+                if let Err(error) = systemd(&events, &config).await {
                     log::warn!("systemd event connection unavailable: {error:#}");
                 }
                 // Connection retry, not status polling. Keep the last projection.
@@ -198,7 +199,10 @@ mod linux {
         }));
         Ok(Monitors { tasks })
     }
-    async fn systemd(events: AdminEvents) -> anyhow::Result<()> {
+    async fn systemd(
+        events: &AdminEvents,
+        config: &tokio::sync::RwLock<ServerConfig>,
+    ) -> anyhow::Result<()> {
         let connection = zbus::Connection::system().await?;
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
@@ -215,10 +219,15 @@ mod linux {
         )
         .await?;
         manager.call::<_, _, ()>("Subscribe", &()).await?;
-        events.invalidate(&["tftp_status"]);
-        while let Some(message) = messages.next().await {
+        loop {
+            // The provider can change without restarting the server.
+            if matches!(config.read().await.tftp, TftpConfig::SystemTftpdHpa(_)) {
+                events.invalidate(&["tftp_status"]);
+            }
+            let Some(message) = messages.next().await else {
+                break;
+            };
             message.context("systemd event stream")?;
-            events.invalidate(&["tftp_status"]);
         }
         Ok(())
     }

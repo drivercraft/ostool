@@ -335,12 +335,14 @@ impl TftpManager for SystemTftpdHpaManager {
     }
 
     async fn status(&self) -> anyhow::Result<TftpStatus> {
-        let healthy = if self.config.enabled {
-            udp_port_69_is_listening().unwrap_or(false)
-        } else {
-            false
-        };
+        let enabled = self.config.enabled;
+        let name = self.config.service_name.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            let healthy = enabled && udp_port_69_is_listening().unwrap_or(false);
+            (healthy, system_service_state(&name))
+        });
         let storage_error = check_storage_writable(&self.config.root_dir).await.err();
+        let (healthy, service_state) = probe.await?;
         Ok(TftpStatus {
             provider: "system_tftpd_hpa".to_string(),
             enabled: self.config.enabled,
@@ -350,7 +352,7 @@ impl TftpManager for SystemTftpdHpaManager {
             resolved_netmask: None,
             root_dir: self.config.root_dir.clone(),
             bind_addr_or_address: Some(self.config.address.clone()),
-            service_state: system_service_state(&self.config.service_name),
+            service_state,
             last_error: current_last_error(&self.last_error)
                 .or_else(|| storage_error.map(|err| format!("{err:#}"))),
         })

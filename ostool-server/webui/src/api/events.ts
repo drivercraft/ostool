@@ -365,7 +365,16 @@ export class AdminStore {
     }
     this.epoch = event.epoch;
     this.revision = event.revision;
-    this.queries.pushed(Object.keys(event.data));
+    const keys = Object.keys(event.data);
+    // Filtered updates advance the shared cursor without changing this page.
+    if (
+      event.kind === "update" &&
+      this.connection === "connected" &&
+      !keys.length &&
+      !event.invalidated?.length
+    )
+      return;
+    this.queries.pushed(keys);
     this.merge(event.data);
     if (
       this.errors.live &&

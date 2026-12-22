@@ -3,10 +3,11 @@ use super::Database;
 use crate::tftp::files::{self, TftpFileRef};
 use anyhow::{Context, ensure};
 use chrono::{DateTime, Utc};
+use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::path::Path;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 pub const CHUNK_SIZE: usize = 256 * 1024;
@@ -203,14 +204,8 @@ impl SessionFileStore {
     }
     pub async fn read(&self, file: &StoredFile) -> anyhow::Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(usize::try_from(file.size)?);
-        for index in 0..file.size.div_ceil(CHUNK_SIZE as u64) {
-            bytes.extend(self.chunk(file.id, index).await?);
-        }
-        ensure!(
-            bytes.len() as u64 == file.size
-                && format!("{:x}", Sha256::digest(&bytes)) == file.sha256,
-            "session file integrity check failed"
-        );
+        let mut connection = self.database.pool().acquire().await?;
+        copy_verified(&mut connection, file, &mut bytes).await?;
         Ok(bytes)
     }
     pub async fn materialize(&self, file: &StoredFile, root: &Path) -> anyhow::Result<TftpFileRef> {
@@ -231,26 +226,9 @@ impl SessionFileStore {
             reference.disk_path.parent().context("invalid cache path")?,
         )?;
         let mut output = tokio::fs::File::from_std(temp.reopen()?);
-        let mut digest = Sha256::new();
-        let mut size = 0u64;
-        for index in 0..file.size.div_ceil(CHUNK_SIZE as u64) {
-            let chunk: Vec<u8> = sqlx::query_scalar(
-                "SELECT content FROM session_file_chunks WHERE file_id=$1 AND chunk_index=$2",
-            )
-            .bind(file.id)
-            .bind(i64::try_from(index)?)
-            .fetch_one(&mut *tx)
-            .await?;
-            digest.update(&chunk);
-            size += chunk.len() as u64;
-            output.write_all(&chunk).await?;
-        }
+        copy_verified(&mut tx, file, &mut output).await?;
         output.flush().await?;
         drop(output);
-        ensure!(
-            size == file.size && format!("{:x}", digest.finalize()) == file.sha256,
-            "session file integrity check failed"
-        );
         ensure!(
             session_active(&mut tx, &file.session_id).await?,
             "session has ended"
@@ -295,6 +273,40 @@ impl SessionFileStore {
         Ok(())
     }
 }
+// Stream complete artifacts in primary-key order. HTTP range downloads still
+// release the database connection before waiting for the client to consume a chunk.
+async fn copy_verified(
+    connection: &mut sqlx::PgConnection,
+    file: &StoredFile,
+    output: &mut (impl AsyncWrite + Unpin),
+) -> anyhow::Result<()> {
+    let mut rows = sqlx::query(
+        "SELECT chunk_index,content FROM session_file_chunks WHERE file_id=$1 ORDER BY chunk_index",
+    )
+    .bind(file.id)
+    .fetch(connection);
+    let mut digest = Sha256::new();
+    let mut size = 0u64;
+    let mut index = 0i64;
+    while let Some(row) = rows.try_next().await? {
+        ensure!(
+            row.try_get::<i64, _>("chunk_index")? == index,
+            "session file chunk not found"
+        );
+        let chunk: &[u8] = row.try_get("content")?;
+        size += chunk.len() as u64;
+        ensure!(size <= file.size, "session file integrity check failed");
+        digest.update(chunk);
+        output.write_all(chunk).await?;
+        index += 1;
+    }
+    ensure!(
+        size == file.size && format!("{:x}", digest.finalize()) == file.sha256,
+        "session file integrity check failed"
+    );
+    Ok(())
+}
+
 fn from_row(row: &sqlx::postgres::PgRow) -> anyhow::Result<StoredFile> {
     Ok(StoredFile {
         id: row.try_get("id")?,

@@ -8,6 +8,23 @@ afterEach(() => {
   vi.useRealTimers();
 });
 describe("management event projection", () => {
+  it("advances filtered revisions without notifying the page or creating a gap", () => {
+    const store = new AdminStore();
+    store.apply({ kind: "snapshot", epoch: "e", revision: 1, data: {} });
+    const listener = vi.fn();
+    const unsubscribe = store.subscribe(listener);
+    store.apply({ kind: "update", epoch: "e", revision: 2, data: {} });
+    expect(listener).not.toHaveBeenCalled();
+    store.apply({
+      kind: "update",
+      epoch: "e",
+      revision: 3,
+      data: { jobs: [] },
+    });
+    expect(store.get("jobs")).toEqual([]);
+    expect(listener).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
   it("waits for fresh data after reconnecting and preserves the previous projection", () => {
     const source = new (class extends EventTarget {
       onopen: ((event: Event) => void) | null = null;

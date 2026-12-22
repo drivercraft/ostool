@@ -240,7 +240,9 @@ async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scop
     let f = Fixture::new().await?;
     f.board("files", false, false).await?;
     let sid = f.session("files").await?;
-    let data = vec![73; 3 * persistence::files::CHUNK_SIZE + 17];
+    let data: Vec<u8> = (0..3 * persistence::files::CHUNK_SIZE + 17)
+        .map(|offset| (offset % 251) as u8)
+        .collect();
     assert_eq!(
         f.upload(&sid, "dir/blob.bin", data.clone()).await?,
         StatusCode::CREATED
@@ -360,6 +362,26 @@ async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scop
             assert_eq!(tokio::fs::read(&restored.disk_path).await?, b"image");
         }
     }
+    // An incomplete stream must never replace a valid cache file.
+    sqlx::query("DELETE FROM session_file_chunks WHERE file_id=$1 AND chunk_index=1")
+        .bind(file.id)
+        .execute(f.state.database.pool())
+        .await?;
+    assert!(f.state.session_files.read(&file).await.is_err());
+    assert!(
+        f.state
+            .session_files
+            .materialize(&file, &cache)
+            .await
+            .is_err()
+    );
+    assert_eq!(tokio::fs::read(&cached.disk_path).await?, data);
+    let chunk = persistence::files::CHUNK_SIZE;
+    sqlx::query("INSERT INTO session_file_chunks (file_id,chunk_index,content) VALUES ($1,1,$2)")
+        .bind(file.id)
+        .bind(&data[chunk..2 * chunk])
+        .execute(f.state.database.pool())
+        .await?;
     let fresh = device_security::file_url(&f.state, &sid, "dir/blob.bin").await?;
     f.state
         .request_session_stop(&sid, session::SessionStopReason::ApiDelete)

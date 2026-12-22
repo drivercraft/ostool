@@ -42,7 +42,7 @@ use crate::{
         SerialPortKeyKind, ServerConfig, TftpConfig, UbootNetworkMode,
     },
     http_boot::publish::{KernelPublishInput, publish_kernel},
-    persistence::dtbs::normalize_dtb_name,
+    persistence::dtbs::{board_preset_dtb_name, normalize_dtb_name},
     power::{PowerAction, PowerActionError},
     serial::{
         discovery::list_serial_ports as discover_serial_ports,
@@ -496,13 +496,11 @@ async fn create_dtb(
     if body.is_empty() {
         return Err(ApiError::bad_request("DTB upload body must not be empty"));
     }
-    if state.dtb_store.get(&dtb_name).await?.is_some() {
-        return Err(ApiError::conflict(format!(
-            "DTB `{dtb_name}` already exists"
-        )));
-    }
-
-    let file = state.dtb_store.write(&dtb_name, &body).await?;
+    let file = state
+        .dtb_store
+        .create(&dtb_name, &body)
+        .await?
+        .ok_or_else(|| ApiError::conflict(format!("DTB `{dtb_name}` already exists")))?;
     Ok((
         StatusCode::CREATED,
         axum::extract::Extension(crate::audit::Target(dtb_name)),
@@ -1212,20 +1210,15 @@ async fn update_dtb(
             normalize_dtb_name(value).map_err(|err| ApiError::bad_request(err.to_string()))
         })
         .transpose()?;
-    let mut effective_name = current_name.clone();
     let body = read_limited_body(request, DTB_UPLOAD_MAX_MIB, "DTB").await?;
-    let _inventory = state.board_inventory_gate.lock().await;
-
-    if requested_name.as_deref() == Some(current_name.as_str()) && body.is_empty() {
-        let file = state
-            .dtb_store
-            .get(&current_name)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("DTB `{current_name}` not found")))?;
-        return Ok(axum::Json(DtbFileResponse::from_dtb(file)));
+    if requested_name.is_none() && body.is_empty() {
+        return Err(ApiError::bad_request(
+            "DTB update requires a new name or replacement file body",
+        ));
     }
-
-    if let Some(new_name) = requested_name.as_deref()
+    let _inventory = state.board_inventory_gate.lock().await;
+    let missing = || ApiError::not_found(format!("DTB `{current_name}` not found"));
+    let file = if let Some(new_name) = requested_name.as_deref()
         && new_name != current_name
     {
         if state
@@ -1239,20 +1232,26 @@ async fn update_dtb(
                 "DTB 正在被活动会话使用，请先释放会话再重命名",
             ));
         }
-        state
+        let file = state
             .dtb_store
-            .rename(&current_name, new_name)
+            .rename_with_content(
+                &current_name,
+                new_name,
+                (!body.is_empty()).then_some(body.as_ref()),
+            )
             .await
             .map_err(|err| {
-                let message = err.to_string();
-                if message.contains("already exists") {
-                    ApiError::conflict(message)
-                } else if message.contains("not found") {
-                    ApiError::not_found(message)
+                if err
+                    .downcast_ref::<sqlx::Error>()
+                    .and_then(sqlx::Error::as_database_error)
+                    .is_some_and(|e| e.is_unique_violation())
+                {
+                    ApiError::conflict(format!("DTB `{new_name}` already exists"))
                 } else {
                     ApiError::from(err)
                 }
-            })?;
+            })?
+            .ok_or_else(missing)?;
         let mut boards = state.boards.write().await;
         let mut changed = Vec::new();
         for board in boards.values_mut() {
@@ -1266,22 +1265,16 @@ async fn update_dtb(
         if !changed.is_empty() {
             state.admin_events.boards_changed(&changed);
         }
-        effective_name = new_name.to_string();
-    }
-
-    if !body.is_empty() {
-        state.dtb_store.write(&effective_name, &body).await?;
-    } else if requested_name.is_none() {
-        return Err(ApiError::bad_request(
-            "DTB update requires a new name or replacement file body",
-        ));
-    }
-
-    let file = state
-        .dtb_store
-        .get(&effective_name)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("DTB `{effective_name}` not found")))?;
+        file
+    } else if body.is_empty() {
+        state
+            .dtb_store
+            .get(&current_name)
+            .await?
+            .ok_or_else(missing)?
+    } else {
+        state.dtb_store.write(&current_name, &body).await?
+    };
     Ok(axum::Json(DtbFileResponse::from_dtb(file)))
 }
 
@@ -1291,6 +1284,7 @@ async fn delete_dtb(
 ) -> Result<StatusCode, ApiError> {
     let dtb_name =
         normalize_dtb_name(&dtb_name).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    let _inventory = state.board_inventory_gate.lock().await;
     let boards = state.boards.read().await;
     let referenced_by = boards_referencing_dtb(&boards, &dtb_name);
     drop(boards);
@@ -1300,10 +1294,9 @@ async fn delete_dtb(
             referenced_by.join(", ")
         )));
     }
-    if state.dtb_store.get(&dtb_name).await?.is_none() {
+    if !state.dtb_store.delete_if_present(&dtb_name).await? {
         return Err(ApiError::not_found(format!("DTB `{dtb_name}` not found")));
     }
-    state.dtb_store.delete(&dtb_name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1374,7 +1367,12 @@ async fn list_admin_sessions(
 ) -> Result<axum::Json<AdminSessionsResponse>, ApiError> {
     use sqlx::Row;
     let sessions = session_snapshots(&state).await;
-    let ids: Vec<_> = sessions.iter().map(|session| session.id.clone()).collect();
+    if sessions.is_empty() {
+        return Ok(axum::Json(AdminSessionsResponse {
+            sessions: Vec::new(),
+        }));
+    }
+    let ids: Vec<_> = sessions.iter().map(|session| session.id.as_str()).collect();
     let owners = sqlx::query("SELECT s.session_id,s.user_id,u.username,s.rental_id,r.starts_at,r.ends_at FROM session_owners s LEFT JOIN users u ON u.id=s.user_id LEFT JOIN board_rentals r ON r.id=s.rental_id WHERE s.session_id=ANY($1)")
         .bind(ids).fetch_all(state.database.pool()).await?;
     let owners = owners
@@ -2267,7 +2265,7 @@ pub(crate) async fn read_stored_file_response(
                         "file changed during download",
                     ));
                 }
-                let bytes = Bytes::copy_from_slice(&chunk[offset..offset + n]);
+                let bytes = Bytes::from(chunk).slice(offset..offset + n);
                 position += n;
                 remaining -= n;
                 sender.send(Ok(bytes)).await.map_err(|_| {
@@ -3084,13 +3082,6 @@ fn dtb_name_header(headers: &HeaderMap, name: &str) -> Result<String, ApiError> 
     normalize_dtb_name(value).map_err(|err| ApiError::bad_request(err.to_string()))
 }
 
-fn board_preset_dtb_name(board: &BoardConfig) -> Option<&str> {
-    let BootConfig::Uboot(profile) = &board.boot else {
-        return None;
-    };
-    profile.dtb_name.as_deref()
-}
-
 fn session_dtb_file_path(dtb_name: &str) -> String {
     format!("boot/dtb/{dtb_name}")
 }
@@ -3137,42 +3128,55 @@ async fn notify_admin_changes(
     request: Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let mutation =
-        request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD;
-    let path = request.uri().path().to_owned();
-    let response = next.run(request).await;
-    if mutation {
-        if response.status().is_success()
-            && (path.starts_with("/api/v1/auth/")
-                || path.starts_with("/api/v1/admin/auth/")
-                || path.starts_with("/oauth/")
-                || path.starts_with("/api/v1/admin/users")
-                || path.starts_with("/api/v1/admin/roles"))
-        {
-            state
-                .security_revision
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            state.admin_events.invalidate(&["security_revision"]);
-        }
-        let topics: &[&str] = if path.contains("/auth/") {
-            &["mail_deliveries"]
-        } else if path.contains("/loaders/") {
-            &["loaders"]
-        } else if path.contains("/sessions") {
-            &["sessions", "virtual"]
-        } else if path.contains("/virtual-devices") {
-            &["virtual", "serial"]
-        } else if path.contains("/dtbs") {
-            &["dtbs"]
-        } else if path.contains("/tftp") {
-            &["tftp"]
-        } else if path.contains("/server-config") {
-            &["server"]
-        } else {
-            &[]
-        };
-        state.admin_events.invalidate(topics);
+    if matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        return next.run(request).await;
     }
+    // Match the route template so a filename or board ID cannot select another topic.
+    let path = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|route| route.as_str())
+        .unwrap_or_else(|| request.uri().path());
+    if path == "/api/v1/sessions/{session_id}/heartbeat" {
+        let response = next.run(request).await;
+        if response.status().is_success() {
+            state.admin_events.session_heartbeat();
+        }
+        return response;
+    }
+    let security_change = path.starts_with("/api/v1/auth/")
+        || path.starts_with("/api/v1/admin/auth/")
+        || path.starts_with("/oauth/")
+        || path.starts_with("/api/v1/admin/users")
+        || path.starts_with("/api/v1/admin/roles");
+    let topics: &[&str] = if path.contains("/auth/") {
+        &["mail_deliveries"]
+    } else if path.contains("/loaders/") {
+        &["loaders"]
+    } else if path.contains("/sessions") {
+        &["sessions", "virtual"]
+    } else if path.contains("/virtual-devices") {
+        &["virtual", "serial"]
+    } else if path.contains("/dtbs") {
+        &["dtbs"]
+    } else if path.contains("/tftp") {
+        &["tftp"]
+    } else if path.contains("/server-config") {
+        &["server"]
+    } else {
+        &[]
+    };
+    let response = next.run(request).await;
+    if security_change && response.status().is_success() {
+        state
+            .security_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.admin_events.invalidate(&["security_revision"]);
+    }
+    state.admin_events.invalidate(topics);
     response
 }
 
@@ -3195,11 +3199,11 @@ pub(crate) async fn admin_topic(
         "power_actions" => serde_json::to_value(state.admin_power.snapshots()),
         "dashboard" => Ok(crate::dashboard::projection(state).await),
         "runtimes" => {
-            let mut values = BTreeMap::new();
+            let mut values = serde_json::Map::new();
             for (id, r) in state.board_runtimes.read().await.iter() {
                 values.insert(id.clone(), serde_json::json!({"lease_state":r.lease_state,"active_session_id":r.active_session_id,"last_release_error":r.last_release_error.as_ref().map(|_|"设备释放失败，请检查服务器日志"),"updated_at":r.updated_at}));
             }
-            serde_json::to_value(values)
+            Ok(serde_json::Value::Object(values))
         }
         _ => return Err(ApiError::bad_request("unknown admin topic")),
     };
@@ -5212,6 +5216,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dashboard_counts_dtbs_and_only_exposes_account_metrics_in_public_edition() {
+        let (_, state) = test_router_and_state_with_config(|_| {}).await;
+        state.dtb_store.write("first.dtb", b"one").await.unwrap();
+        state.dtb_store.write("second.dtb", b"two").await.unwrap();
+        state
+            .dtb_store
+            .set_disabled("second.dtb", true)
+            .await
+            .unwrap();
+        let local = crate::dashboard::projection(&state).await;
+        assert_eq!(local["operations"]["dtbs"], 2);
+        assert_eq!(local["operations"]["database_available"], true);
+        assert!(local["operations"].get("users").is_none());
+        state.config.write().await.edition = crate::config::Edition::Public;
+        let public = crate::dashboard::projection(&state).await;
+        let counts = &public["operations"];
+        assert_eq!(counts["dtbs"], 2);
+        assert_eq!(counts["users"], 1);
+        assert_eq!(counts["enabled_users"], 1);
+        assert_eq!(counts["active_rentals"], 0);
+        assert_eq!(counts["recent_failures"], 0);
+    }
+
+    #[tokio::test]
+    async fn competing_dtb_creates_and_rename_conflicts_preserve_existing_bytes() {
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        let (first, second) = tokio::join!(
+            upload_dtb(&app, "same.dtb", "first"),
+            upload_dtb(&app, "same.dtb", "second"),
+        );
+        let expected = match (first, second) {
+            (StatusCode::CREATED, StatusCode::CONFLICT) => "first",
+            (StatusCode::CONFLICT, StatusCode::CREATED) => "second",
+            other => panic!("expected one successful upload, got {other:?}"),
+        };
+        assert_eq!(
+            upload_dtb(&app, "other.dtb", "other").await,
+            StatusCode::CREATED
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/admin/dtbs/other.dtb")
+                    .header("X-Dtb-Name", "same.dtb")
+                    .body(Body::from("replacement"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            state.dtb_store.read("same.dtb").await.unwrap(),
+            expected.as_bytes()
+        );
+        assert_eq!(state.dtb_store.read("other.dtb").await.unwrap(), b"other");
+    }
+
+    #[tokio::test]
     async fn admin_dtb_endpoints_support_create_rename_replace_and_delete() {
         let app = test_router().await;
 
@@ -5364,13 +5427,18 @@ mod tests {
                     .method("PUT")
                     .uri("/api/v1/admin/dtbs/board.dtb")
                     .header("X-Dtb-Name", "board-renamed.dtb")
-                    .body(Body::empty())
+                    .body(Body::from("replacement"))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(rename_response.status(), StatusCode::OK);
 
+        assert_eq!(
+            state.dtb_store.read("board-renamed.dtb").await.unwrap(),
+            b"replacement"
+        );
+        assert!(state.dtb_store.get("board.dtb").await.unwrap().is_none());
         let stored = state.board_store.load_all().await.unwrap();
         for id in ["rk3568-dtb", "second"] {
             assert_eq!(

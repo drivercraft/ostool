@@ -349,30 +349,57 @@ pub async fn projection(state: &AppState) -> Value {
     drop(boards);
     let public = state.config.read().await.edition.is_public();
     let devices = state.loader_registry.snapshots().await;
-    let mut operations = json!({"boards":total,"board_states":counts,"sessions":state.sessions.read().await.len(),"devices":devices.len(),"online_devices":devices.iter().filter(|d|d.online).count(),"conflicting_devices":devices.iter().filter(|d|d.conflict).count(),"dtbs":state.dtb_store.list_all().await.map(|v|v.len()).ok(),"public":public});
-    {
-        let db = &state.database;
-        let result=tokio::time::timeout(Duration::from_secs(2),sqlx::query("SELECT (SELECT count(*) FROM users) users,(SELECT count(*) FROM users WHERE NOT disabled) enabled_users,(SELECT count(*) FROM board_rentals WHERE cancelled_at IS NULL AND starts_at<=now() AND ends_at>now()) active_rentals,(SELECT count(*) FROM board_rentals WHERE cancelled_at IS NULL AND starts_at>now()) scheduled_rentals,(SELECT count(*) FROM board_rentals WHERE cancelled_at IS NOT NULL) cancelled_rentals,(SELECT count(*) FROM rental_requests WHERE status='pending') pending_requests,(SELECT count(*) FROM audit_events WHERE created_at>now()-interval '24 hours') recent_audits,(SELECT count(*) FROM audit_events WHERE created_at>now()-interval '24 hours' AND result IN ('failed','denied')) recent_failures").fetch_one(db.pool())).await;
-        if let Ok(Ok(row)) = result {
-            operations["database_available"] = json!(true);
-            for key in ["recent_audits", "recent_failures"] {
+    let sessions = state.sessions.read().await.len();
+    let mut operations = json!({
+        "boards": total,
+        "board_states": counts,
+        "sessions": sessions,
+        "devices": devices.len(),
+        "online_devices": devices.iter().filter(|d| d.online).count(),
+        "conflicting_devices": devices.iter().filter(|d| d.conflict).count(),
+        "dtbs": null,
+        "public": public,
+    });
+    // Aggregate each table once. The public-only scans are gated by the edition.
+    let counts = sqlx::query(
+        "SELECT (SELECT count(*) FROM dtb_records) AS dtbs,
+                (SELECT count(*) FROM rental_requests WHERE $1 AND status='pending') AS pending_requests,
+                audits.*, accounts.*, rentals.*
+         FROM (
+             SELECT count(*) AS recent_audits,
+                    count(*) FILTER (WHERE result IN ('failed','denied')) AS recent_failures
+             FROM audit_events WHERE created_at > now() - interval '24 hours'
+         ) audits
+         CROSS JOIN (
+             SELECT count(*) AS users, count(*) FILTER (WHERE NOT disabled) AS enabled_users
+             FROM users WHERE $1
+         ) accounts
+         CROSS JOIN (
+             SELECT count(*) FILTER (WHERE cancelled_at IS NULL AND starts_at <= now() AND ends_at > now()) AS active_rentals,
+                    count(*) FILTER (WHERE cancelled_at IS NULL AND starts_at > now()) AS scheduled_rentals,
+                    count(*) FILTER (WHERE cancelled_at IS NOT NULL) AS cancelled_rentals
+             FROM board_rentals WHERE $1
+         ) rentals",
+    ).bind(public).fetch_one(state.database.pool());
+    if let Ok(Ok(row)) = tokio::time::timeout(Duration::from_secs(2), counts).await {
+        operations["database_available"] = json!(true);
+        for key in ["dtbs", "recent_audits", "recent_failures"] {
+            operations[key] = json!(row.get::<i64, _>(key));
+        }
+        if public {
+            for key in [
+                "users",
+                "enabled_users",
+                "active_rentals",
+                "scheduled_rentals",
+                "cancelled_rentals",
+                "pending_requests",
+            ] {
                 operations[key] = json!(row.get::<i64, _>(key));
             }
-            if public {
-                for key in [
-                    "users",
-                    "enabled_users",
-                    "active_rentals",
-                    "scheduled_rentals",
-                    "cancelled_rentals",
-                    "pending_requests",
-                ] {
-                    operations[key] = json!(row.get::<i64, _>(key));
-                }
-            }
-        } else {
-            operations["database_available"] = json!(false);
         }
+    } else {
+        operations["database_available"] = json!(false);
     }
     json!({"runtime":state.monitor.snapshot(),"operations":operations,"audit":state.audit.snapshot(),"power_actions":state.admin_power.snapshots(),"ota_jobs":state.ota.jobs().await.into_iter().map(crate::ota::Job::management_view).collect::<Vec<_>>(),"audit_retention_days":state.config.read().await.audit.retention_days})
 }

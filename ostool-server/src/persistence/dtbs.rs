@@ -1,11 +1,13 @@
 //! PostgreSQL DTB metadata and binary-content repository.
 use super::postgres::Database;
+use crate::config::{BoardConfig, BootConfig};
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     path::{Component, Path},
 };
@@ -33,6 +35,16 @@ impl DtbStore {
             .iter()
             .map(dtb_from_row)
             .collect()
+    }
+    pub(crate) async fn disabled_names(
+        &self,
+        names: &[&str],
+    ) -> Result<BTreeSet<String>, sqlx::Error> {
+        sqlx::query_scalar("SELECT name FROM dtb_records WHERE disabled AND name = ANY($1)")
+            .bind(names)
+            .fetch_all(self.database.pool())
+            .await
+            .map(|rows| rows.into_iter().collect())
     }
     pub async fn get(&self, name: &str) -> anyhow::Result<Option<DtbFile>> {
         let name = normalize_dtb_name(name)?;
@@ -68,22 +80,65 @@ impl DtbStore {
             .as_ref().map(dtb_from_row).transpose()
     }
     pub async fn write(&self, name: &str, bytes: &[u8]) -> anyhow::Result<DtbFile> {
-        let name = normalize_dtb_name(name)?;
-        let db = &self.database;
-        sqlx::query("INSERT INTO dtb_records (name,size,sha256,content) VALUES ($1,$2,$3,$4) ON CONFLICT (name) DO UPDATE SET size=excluded.size,sha256=excluded.sha256,content=excluded.content,updated_at=now()")
-                .bind(&name).bind(bytes.len() as i64).bind(format!("{:x}",Sha256::digest(bytes))).bind(bytes).execute(db.pool()).await?;
-        self.get(&name).await?.context("saved DTB missing")
+        self.save(name, bytes, true)
+            .await?
+            .context("saved DTB missing")
     }
+
+    pub(crate) async fn create(&self, name: &str, bytes: &[u8]) -> anyhow::Result<Option<DtbFile>> {
+        self.save(name, bytes, false).await
+    }
+
+    async fn save(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        replace: bool,
+    ) -> anyhow::Result<Option<DtbFile>> {
+        let name = normalize_dtb_name(name)?;
+        // The conflict predicate also protects concurrent create-only uploads.
+        sqlx::query(
+            "INSERT INTO dtb_records (name,size,sha256,content) VALUES ($1,$2,$3,$4)
+             ON CONFLICT (name) DO UPDATE SET size=excluded.size, sha256=excluded.sha256,
+                 content=excluded.content, updated_at=now() WHERE $5
+             RETURNING name,size,disabled,updated_at",
+        )
+        .bind(name)
+        .bind(bytes.len() as i64)
+        .bind(format!("{:x}", Sha256::digest(bytes)))
+        .bind(bytes)
+        .bind(replace)
+        .fetch_optional(self.database.pool())
+        .await?
+        .as_ref()
+        .map(dtb_from_row)
+        .transpose()
+    }
+
     pub async fn rename(&self, current_name: &str, new_name: &str) -> anyhow::Result<DtbFile> {
         let current_name = normalize_dtb_name(current_name)?;
         let new_name = normalize_dtb_name(new_name)?;
         if current_name == new_name {
             return self.get(&new_name).await?.context("renamed DTB missing");
         }
-        // Rename and rewrite every reference in one atomic PostgreSQL statement.
-        let row = sqlx::query(
+        self.rename_with_content(&current_name, &new_name, None)
+            .await?
+            .with_context(|| format!("DTB {current_name} not found"))
+    }
+
+    // The caller has normalized both names. Commit optional replacement bytes and
+    // all board references in the same statement as the rename.
+    pub(crate) async fn rename_with_content(
+        &self,
+        current_name: &str,
+        new_name: &str,
+        content: Option<&[u8]>,
+    ) -> anyhow::Result<Option<DtbFile>> {
+        sqlx::query(
             "WITH renamed AS (
-                UPDATE dtb_records SET name=$2, updated_at=now() WHERE name=$1
+                UPDATE dtb_records SET name=$2, updated_at=now(),
+                    content=COALESCE($3,content), size=COALESCE($4,size), sha256=COALESCE($5,sha256)
+                WHERE name=$1
                 RETURNING name,size,disabled,updated_at
             ), updated AS (
                 UPDATE board_records SET
@@ -93,23 +148,38 @@ impl DtbStore {
                     AND EXISTS (SELECT 1 FROM renamed)
             ) SELECT * FROM renamed",
         )
-        .bind(&current_name)
-        .bind(&new_name)
+        .bind(current_name)
+        .bind(new_name)
+        .bind(content)
+        .bind(content.map(|bytes| bytes.len() as i64))
+        .bind(content.map(|bytes| format!("{:x}", Sha256::digest(bytes))))
         .fetch_optional(self.database.pool())
         .await?
-        .with_context(|| format!("DTB {current_name} not found"))?;
-        dtb_from_row(&row)
+        .as_ref()
+        .map(dtb_from_row)
+        .transpose()
     }
     pub async fn delete(&self, name: &str) -> anyhow::Result<()> {
-        let name = normalize_dtb_name(name)?;
-        let db = &self.database;
-        sqlx::query("DELETE FROM dtb_records WHERE name=$1")
-            .bind(name)
-            .execute(db.pool())
-            .await?;
+        self.delete_if_present(name).await?;
         Ok(())
     }
+
+    pub(crate) async fn delete_if_present(&self, name: &str) -> anyhow::Result<bool> {
+        let result = sqlx::query("DELETE FROM dtb_records WHERE name=$1")
+            .bind(normalize_dtb_name(name)?)
+            .execute(self.database.pool())
+            .await?;
+        Ok(result.rows_affected() != 0)
+    }
 }
+
+pub(crate) fn board_preset_dtb_name(board: &BoardConfig) -> Option<&str> {
+    let BootConfig::Uboot(profile) = &board.boot else {
+        return None;
+    };
+    profile.dtb_name.as_deref()
+}
+
 fn dtb_from_row(row: &sqlx::postgres::PgRow) -> anyhow::Result<DtbFile> {
     Ok(DtbFile {
         name: row.try_get("name")?,

@@ -8,7 +8,10 @@ use axum::{
 };
 use futures_util::{Stream, StreamExt, stream};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{
+    Value,
+    value::{RawValue, to_raw_value},
+};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     convert::Infallible,
@@ -53,6 +56,10 @@ const REST_TOPICS: &[&str] = &[
 ];
 const HISTORY_LIMIT: usize = 256;
 
+// Encode each topic once. The latest projection, replay buffer and subscribers
+// share the same JSON bytes, while each subscriber filters its own map.
+type Payload = BTreeMap<String, Arc<RawValue>>;
+
 fn local_topic_enabled(topic: &str) -> bool {
     !matches!(
         topic,
@@ -75,7 +82,7 @@ pub struct Update {
     pub epoch: String,
     pub revision: u64,
     pub kind: &'static str,
-    pub data: BTreeMap<String, Value>,
+    pub data: Payload,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     invalidated: BTreeSet<&'static str>,
     #[serde(skip)]
@@ -93,7 +100,7 @@ impl Update {
 struct Projection {
     epoch: String,
     revision: u64,
-    data: BTreeMap<String, Value>,
+    data: Payload,
     history: VecDeque<Update>,
     pending_board_ids: BTreeSet<String>,
 }
@@ -130,7 +137,16 @@ impl AdminEvents {
         self.invalidate(&["boards"]);
     }
 
+    // Lease renewal only changes timestamps, not the board state or session count.
+    pub(crate) fn session_heartbeat(&self) {
+        self.dirty.lock().unwrap().insert("sessions");
+        self.wake.notify_one();
+    }
+
     pub fn invalidate(&self, topics: &[&'static str]) {
+        if topics.is_empty() {
+            return;
+        }
         let mut dirty = self.dirty.lock().unwrap();
         for topic in topics {
             dirty.insert(topic);
@@ -161,7 +177,10 @@ impl AdminEvents {
                 }
                 _ => {}
             }
-            if !matches!(*topic, "dashboard" | "audit" | "jobs") {
+            if !matches!(
+                *topic,
+                "dashboard" | "audit" | "jobs" | "virtual" | "serial_manager" | "tftp_status"
+            ) {
                 dirty.insert("dashboard");
             }
             if *topic == "ota" {
@@ -172,11 +191,15 @@ impl AdminEvents {
         self.wake.notify_one();
     }
     fn publish(&self, values: BTreeMap<String, Value>, invalidated: BTreeSet<&'static str>) {
-        let mut p = self.projection.lock().unwrap();
-        let changes: BTreeMap<_, _> = values
+        let mut changes: Payload = values
             .into_iter()
-            .filter(|(k, v)| p.data.get(k) != Some(v))
+            .map(|(key, value)| {
+                let json = to_raw_value(&value).expect("serializable projection");
+                (key, Arc::from(json))
+            })
             .collect();
+        let mut p = self.projection.lock().unwrap();
+        changes.retain(|key, value| p.data.get(key).is_none_or(|old| old.get() != value.get()));
         if changes.is_empty() && invalidated.is_empty() {
             return;
         }
@@ -209,7 +232,7 @@ impl AdminEvents {
         cursor: Option<&str>,
         copy_value: impl Fn(&str) -> bool,
     ) -> VecDeque<Update> {
-        let copy_data = |data: &BTreeMap<String, Value>| {
+        let copy_data = |data: &Payload| {
             data.iter()
                 .filter(|(key, _)| copy_value(key))
                 .map(|(key, value)| (key.clone(), value.clone()))
@@ -219,15 +242,12 @@ impl AdminEvents {
         if let Some((epoch, revision)) = cursor.and_then(|c| c.rsplit_once(':'))
             && epoch == p.epoch
             && let Ok(revision) = revision.parse::<u64>()
-            && revision <= p.revision
-            && p.history
-                .front()
-                .is_none_or(|first| revision >= first.revision.saturating_sub(1))
+            && let Some(pending) = p.revision.checked_sub(revision)
+            && pending <= p.history.len() as u64
         {
             return p
                 .history
-                .iter()
-                .filter(|e| e.revision > revision)
+                .range(p.history.len() - pending as usize..)
                 .map(|e| Update {
                     epoch: e.epoch.clone(),
                     revision: e.revision,
@@ -266,30 +286,24 @@ impl AdminEvents {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 // REST resources never enter the value cache or replay history.
                 let dirty = std::mem::take(&mut *events.dirty.lock().unwrap());
-                let (mut topics, invalidated): (BTreeSet<_>, _) = dirty
+                let (topics, invalidated): (BTreeSet<_>, _) = dirty
                     .into_iter()
                     .partition(|topic| LIVE_TOPICS.contains(topic));
-                events.publish(BTreeMap::new(), invalidated);
-                let mut reads = futures_util::stream::FuturesUnordered::new();
-                while !topics.is_empty() || !reads.is_empty() {
-                    while reads.len() < 4 {
-                        let Some(topic) = topics.pop_first() else {
-                            break;
-                        };
-                        let state = state.clone();
-                        reads.push(async move {
-                            (topic, crate::api::router::admin_topic(&state, topic).await)
-                        });
-                    }
-                    if let Some((topic, result)) = reads.next().await {
-                        let value = result
-                            .unwrap_or_else(|error| serde_json::json!({"error":error.message}));
-                        // Publish each ready resource without waiting for unrelated I/O.
-                        events.publish(
-                            BTreeMap::from([(topic.to_string(), value)]),
-                            BTreeSet::new(),
-                        );
-                    }
+                if !invalidated.is_empty() {
+                    events.publish(BTreeMap::new(), invalidated);
+                }
+                // Publish each ready resource without waiting for unrelated I/O.
+                let state = &state;
+                let mut reads = stream::iter(topics.into_iter().map(str::to_owned))
+                    .map(|topic| async move {
+                        let result = crate::api::router::admin_topic(state, &topic).await;
+                        (topic, result)
+                    })
+                    .buffer_unordered(4);
+                while let Some((topic, result)) = reads.next().await {
+                    let value =
+                        result.unwrap_or_else(|error| serde_json::json!({"error":error.message}));
+                    events.publish(BTreeMap::from([(topic, value)]), BTreeSet::new());
                 }
             }
         });
@@ -300,7 +314,7 @@ pub async fn live(
     State(state): State<AppState>,
     access: Option<axum::Extension<crate::security::permissions::Access>>,
     Query(query): Query<BTreeMap<String, String>>,
-) -> Result<axum::Json<BTreeMap<String, Value>>, ApiError> {
+) -> Result<axum::Json<Payload>, ApiError> {
     let public = state.config.read().await.edition.is_public();
     let topics = query
         .get("topics")
@@ -696,6 +710,25 @@ impl Subscription {
 mod tests {
     use super::*;
     #[test]
+    fn host_status_changes_do_not_recalculate_dashboard_counts() {
+        let hub = AdminEvents::default();
+        hub.invalidate(&["virtual", "serial_manager", "tftp_status"]);
+        let dirty = hub.dirty.lock().unwrap();
+        assert!(dirty.contains("tftp_status") && dirty.contains("overview"));
+        assert!(!dirty.contains("dashboard"));
+    }
+
+    #[test]
+    fn heartbeats_only_refresh_the_session_list() {
+        let hub = AdminEvents::default();
+        hub.session_heartbeat();
+        assert_eq!(*hub.dirty.lock().unwrap(), BTreeSet::from(["sessions"]));
+        hub.invalidate(&["runtimes"]);
+        hub.session_heartbeat();
+        assert!(hub.dirty.lock().unwrap().contains("dashboard"));
+    }
+
+    #[test]
     fn board_editor_refreshes_once_for_affected_ids_including_replay() {
         let hub = AdminEvents::default();
         let first = hub.after(None).pop_front().unwrap();
@@ -742,7 +775,19 @@ mod tests {
         let replay = hub.after(Some(&cursor));
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].kind, "update");
-        assert_eq!(replay[0].data["sessions"][0]["id"], "one");
+        let snapshot = hub.after(None);
+        assert!(Arc::ptr_eq(
+            &snapshot[0].data["sessions"],
+            &replay[0].data["sessions"]
+        ));
+        let wire = serde_json::to_value(&replay[0]).unwrap();
+        assert_eq!(wire["data"]["sessions"][0]["id"], "one");
+        hub.publish(
+            BTreeMap::from([("sessions".into(), wire["data"]["sessions"].clone())]),
+            BTreeSet::new(),
+        );
+        assert_eq!(hub.after(Some(&cursor)).len(), 1);
+        assert!(hub.after_filtered(None, |_| false)[0].data.is_empty());
         for n in 0..=HISTORY_LIMIT {
             hub.publish(
                 BTreeMap::from([("sessions".into(), serde_json::json!([n]))]),

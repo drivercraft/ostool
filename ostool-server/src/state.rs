@@ -13,11 +13,11 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 
 use crate::{
     board_pool::{BoardAllocationStatus, BoardAllocationWithIdStatus, candidates},
-    config::{BoardConfig, BootConfig, PowerManagementConfig, ServerConfig},
+    config::{BoardConfig, PowerManagementConfig, ServerConfig},
     loader::LoaderRegistry,
     ota::OtaStore,
     persistence::boards::BoardStore,
-    persistence::dtbs::DtbStore,
+    persistence::dtbs::{DtbStore, board_preset_dtb_name},
     persistence::postgres::Database,
     power::{
         PowerAction, PowerActionError, RelayButtonExecutionError, execute_power_action_for_board,
@@ -393,28 +393,18 @@ impl AppState {
                         .is_none_or(|runtime| runtime.lease_state == BoardLeaseState::Idle)
             });
             drop(runtimes);
-            if choices
-                .iter()
-                .any(|b| matches!(&b.boot, BootConfig::Uboot(p) if p.dtb_name.is_some()))
-            {
-                let disabled_dtbs = self
+            let names: Vec<_> = choices.iter().filter_map(board_preset_dtb_name).collect();
+            if !names.is_empty() {
+                let disabled = self
                     .dtb_store
-                    .list_all()
+                    .disabled_names(&names)
                     .await
                     .map_err(|error| {
                         log::error!("failed to read DTB availability: {error:#}");
                         BoardAllocationWithIdStatus::DatabaseUnavailable
-                    })?
-                    .into_iter()
-                    .filter(|d| d.disabled)
-                    .map(|d| d.name)
-                    .collect::<BTreeSet<_>>();
-                choices.retain(|board| match &board.boot {
-                    BootConfig::Uboot(profile) => profile
-                        .dtb_name
-                        .as_ref()
-                        .is_none_or(|name| !disabled_dtbs.contains(name)),
-                    _ => true,
+                    })?;
+                choices.retain(|board| {
+                    board_preset_dtb_name(board).is_none_or(|name| !disabled.contains(name))
                 });
             }
             // The inventory gate keeps the bindings stable until the lease is recorded.
