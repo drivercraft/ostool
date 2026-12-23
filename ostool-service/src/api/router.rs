@@ -2404,6 +2404,7 @@ async fn summarize_board_types(
                 tags: tags.into_iter().collect(),
                 total,
                 available,
+                leases: None,
             })
             .collect()
     })

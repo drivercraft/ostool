@@ -34,23 +34,6 @@ impl fmt::Debug for BoardServerClient {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
-pub struct BoardTypeSummary {
-    pub board_type: String,
-    pub tags: Vec<String>,
-    pub total: usize,
-    pub available: usize,
-    #[serde(skip_serializing)]
-    pub leases: Option<Vec<BoardLease>>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct BoardLease {
-    pub board_id: String,
-    pub date_begin: String,
-    pub date_end: String,
-}
-
 pub use crate::contract::*;
 pub use ostool_core::job::{Phase as JobPhase, Snapshot as JobSnapshot};
 
@@ -113,16 +96,7 @@ pub struct UefiHttpProfile {
     pub serial_parameters: Option<httpboot_protocol::SerialParameters>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct BootProfileResponse {
-    #[serde(default)]
-    pub server_side_operations: bool,
-    pub boot: BootConfig,
-    pub server_ip: Option<String>,
-    pub netmask: Option<String>,
-    pub interface: Option<String>,
-    pub http_base_url: Option<Url>,
-}
+pub type BootProfileResponse = crate::contract::BootProfileResponse<BootConfig>;
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct UbootPrepareRequest {
@@ -138,18 +112,7 @@ pub struct UbootPrepared {
     pub fit_load_addr: u64,
     pub fdt_load_addr: Option<u64>,
 }
-#[derive(Debug, Clone, Deserialize)]
-pub struct SerialStatusResponse {
-    pub available: bool,
-    pub connected: bool,
-    pub port: Option<String>,
-    pub baud_rate: Option<u32>,
-    pub ws_url: Option<String>,
-    #[serde(default)]
-    pub runtime: Option<SerialRuntimeStatus>,
-    #[serde(default)]
-    pub manager: ostool_serial::ManagerSnapshot,
-}
+pub type SerialStatusResponse = crate::contract::SerialStatusResponse<Option<SerialRuntimeStatus>>;
 #[derive(Debug, Clone, Deserialize)]
 pub struct SerialRuntimeStatus {
     pub phase: String,

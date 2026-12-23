@@ -18,7 +18,7 @@ pub mod device;
 #[cfg(feature = "server")]
 pub mod http_boot;
 #[cfg(feature = "server")]
-pub mod loader;
+pub use ostool_core::loader;
 #[cfg(feature = "server")]
 pub mod ota;
 #[cfg(feature = "server")]
