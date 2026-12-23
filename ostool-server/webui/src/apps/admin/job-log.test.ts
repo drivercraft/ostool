@@ -73,6 +73,26 @@ it("resets stale colors and partial sequences after a gap", () => {
   expect(utf8.text).toBe("memory");
 });
 
+it.each(["32m wait", "m is unknown", "512mib", "12ms", "256MB"])(
+  "preserves real text after a gap or a local clip: %s",
+  (text) => {
+    const log = new JobLog();
+    const [block] = log.append({ start: 17, bytes: encoder.encode(text) });
+    expect(block.text).toBe(text);
+    expect(block.parts.map((part) => part.value).join("")).toBe(text);
+    const local = new JobLog();
+    local.append({
+      start: 0,
+      bytes: encoder.encode(("!" + text).padEnd(256 * 1024)),
+    });
+    const [head] = local.append({
+      start: local.offset,
+      bytes: encoder.encode("x"),
+    });
+    expect(head.text.startsWith(text)).toBe(true);
+  },
+);
+
 it("keeps unchanged blocks and clips only the expired byte range", () => {
   const log = new JobLog();
   const input = encoder.encode("\x1b[32m" + "x".repeat(256 * 1024 - 5));
@@ -85,4 +105,11 @@ it("keeps unchanged blocks and clips only the expired byte range", () => {
   expect(after.map((b) => b.text).join("")).toBe(
     "x".repeat(256 * 1024 - 5) + "ab",
   );
+  for (let i = 0; i < 3; i++) {
+    const [head] = log.append({
+      start: log.offset,
+      bytes: encoder.encode("y"),
+    });
+    expect(head.text.startsWith("x")).toBe(true);
+  }
 });

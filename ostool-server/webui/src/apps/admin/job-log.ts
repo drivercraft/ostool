@@ -30,11 +30,17 @@ class LogParser {
         bytes = bytes.subarray(1);
     }
     let raw = this.pending + this.decoder.decode(bytes, { stream: true });
-    if (truncated)
+    if (truncated) {
+      // Local clips retain the original block prefix. A gap from the server
+      // has no such evidence, so preserve ambiguous text like "32m" or "m".
+      const prefix = new TextDecoder().decode(
+        new Uint8Array(bytes.buffer, 0, bytes.byteOffset),
+      );
       raw = raw.replace(
-        /^(?:\[[\d;]*m|[\d;]*;[\d;]*m|\d{1,3}m(?!s\b)|m(?=\s|\x1b|$))/,
+        /(?:\x1b\[|\x9b)[\d;]*$/.test(prefix) ? /^[\d;]*m/ : /^(?:\[|;)[\d;]*m/,
         "",
       );
+    }
     // Keep unfinished control sequences out of both the DOM and plain-text exports.
     this.pending =
       /(?:\x1b\[|\x9b)[0-?]*[ -/]*$|\x1b\][^\x07\x1b\x9c]*\x1b?$|\x1b$/.exec(
@@ -87,7 +93,7 @@ export class JobLog {
     // Reparse only the clipped head, without disturbing the live parser.
     const head = blocks[0];
     if (head && head.start < first) {
-      const rest = head.bytes.slice(first - head.start);
+      const rest = head.bytes.subarray(first - head.start);
       blocks[0] = {
         start: first,
         bytes: rest,
