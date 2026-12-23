@@ -152,16 +152,20 @@ fn board() -> BoardConfig {
         }),
     }
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_local_lease_lifecycle_persists_filters_and_survives_restart() {
-    local_lease_lifecycle_persists_filters_and_survives_restart(false).await;
+
+test_database::contracts! {
+    local_lease_lifecycle_persists_filters_and_survives_restart,
+    rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history,
+    interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons,
+    failed_history_write_cannot_allocate_hardware,
+    history_deletion_only_removes_ended_records_and_keeps_the_board,
+    history_deletion_requires_session_management_permission,
+    recovers_completed_sessions_after_storage_outage,
 }
-#[tokio::test]
-async fn sqlite_local_lease_lifecycle_persists_filters_and_survives_restart() {
-    local_lease_lifecycle_persists_filters_and_survives_restart(true).await;
-}
-async fn local_lease_lifecycle_persists_filters_and_survives_restart(sqlite: bool) {
+
+async fn local_lease_lifecycle_persists_filters_and_survives_restart(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     let f = Fixture::new(false, sqlite).await;
     let id = f.create(None).await;
     let first = f
@@ -278,19 +282,11 @@ async fn local_lease_lifecycle_persists_filters_and_survives_restart(sqlite: boo
             .total,
         1
     );
-}
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history() {
-    rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history(false).await;
-}
-#[tokio::test]
-async fn sqlite_rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history() {
-    rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history(true).await;
+    Ok(())
 }
 async fn rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history(
     sqlite: bool,
-) {
+) -> anyhow::Result<()> {
     let f = Fixture::new(true, sqlite).await;
     let db = &f.state.database;
     let (user_id, rental, token) = f.rent().await;
@@ -359,21 +355,11 @@ async fn rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_
             .unwrap(),
         0
     );
-}
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons()
- {
-    interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons(false).await;
-}
-#[tokio::test]
-async fn sqlite_interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons()
-{
-    interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons(true).await;
+    Ok(())
 }
 async fn interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons(
     sqlite: bool,
-) {
+) -> anyhow::Result<()> {
     let f = Fixture::new(false, sqlite).await;
     let db = &f.state.history;
     let orphan = Session::new("history-board".into(), Some("crashed-client".into()));
@@ -464,17 +450,9 @@ async fn interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distin
         .unwrap();
     assert_eq!(page.page, 2);
     assert_eq!(page.items.len(), 1);
+    Ok(())
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_failed_history_write_cannot_allocate_hardware() {
-    failed_history_write_cannot_allocate_hardware(false).await;
-}
-#[tokio::test]
-async fn sqlite_failed_history_write_cannot_allocate_hardware() {
-    failed_history_write_cannot_allocate_hardware(true).await;
-}
-async fn failed_history_write_cannot_allocate_hardware(sqlite: bool) {
+async fn failed_history_write_cannot_allocate_hardware(sqlite: bool) -> anyhow::Result<()> {
     let f = Fixture::new(false, sqlite).await;
     f.state
         .database
@@ -500,18 +478,12 @@ async fn failed_history_write_cannot_allocate_hardware(sqlite: bool) {
             .active_session_id
             .is_none()
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_history_deletion_only_removes_ended_records_and_keeps_the_board() {
-    history_deletion_only_removes_ended_records_and_keeps_the_board(false).await;
-}
-#[tokio::test]
-async fn sqlite_history_deletion_only_removes_ended_records_and_keeps_the_board() {
-    history_deletion_only_removes_ended_records_and_keeps_the_board(true).await;
-}
-async fn history_deletion_only_removes_ended_records_and_keeps_the_board(sqlite: bool) {
+async fn history_deletion_only_removes_ended_records_and_keeps_the_board(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     let f = Fixture::new(false, sqlite).await;
     let id = f.create(None).await;
     let path = format!("/api/v1/admin/session-history/{id}");
@@ -559,18 +531,12 @@ async fn history_deletion_only_removes_ended_records_and_keeps_the_board(sqlite:
         f.call("DELETE", &path, None, Value::Null).await.0,
         StatusCode::NOT_FOUND
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_history_deletion_requires_session_management_permission() {
-    history_deletion_requires_session_management_permission(false).await;
-}
-#[tokio::test]
-async fn sqlite_history_deletion_requires_session_management_permission() {
-    history_deletion_requires_session_management_permission(true).await;
-}
-async fn history_deletion_requires_session_management_permission(sqlite: bool) {
+async fn history_deletion_requires_session_management_permission(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     let f = Fixture::new(true, sqlite).await;
     let manager = f
         .state
@@ -681,18 +647,10 @@ async fn history_deletion_requires_session_management_permission(sqlite: bool) {
             .total,
         1
     );
+    Ok(())
 }
 
-#[tokio::test]
-async fn sqlite_recovers_completed_sessions_after_storage_outage() {
-    storage_outage(true).await;
-}
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_recovers_completed_sessions_after_storage_outage() {
-    storage_outage(false).await;
-}
-async fn storage_outage(sqlite: bool) {
+async fn recovers_completed_sessions_after_storage_outage(sqlite: bool) -> anyhow::Result<()> {
     for (public, instant) in [(false, false), (true, false), (true, true)] {
         let mut f = Fixture::new(public, sqlite).await;
         let rental = if public { Some(f.rent().await) } else { None };
@@ -793,4 +751,5 @@ async fn storage_outage(sqlite: bool) {
         let next = f.create(token).await;
         f.state.remove_session(&next).await.unwrap();
     }
+    Ok(())
 }

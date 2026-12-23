@@ -1,89 +1,22 @@
-//! Member isolation, atomic application approval and account security against real PostgreSQL.
+#[path = "support/database.rs"]
+mod test_database;
 #[path = "support/security.rs"]
 mod test_security;
-use test_security::access_cookie;
-static TEST_DATABASE: std::sync::OnceLock<ostool_server::persistence::Database> =
-    std::sync::OnceLock::new();
 use axum::{
-    Router,
-    body::{Body, to_bytes},
+    body::Body,
     http::{Request, StatusCode},
 };
 use futures_util::StreamExt;
 use ostool_server::{
-    AuthConfig, BoardConfig, BootConfig, BuiltinTftpConfig, CustomPowerManagement, DatabaseConfig,
-    PowerManagementConfig, PxeProfile, ServerConfig, TftpConfig, build_app_state, build_router,
-    config::Edition,
-    persistence::{BoardStore, Database},
-    tftp::service::build_tftp_manager,
+    AuthConfig, BoardConfig, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
+    PowerManagementConfig, PxeProfile, ServerConfig, TftpConfig, build_app_state, config::Edition,
+    persistence::BoardStore, tftp::service::build_tftp_manager,
 };
 use serde_json::{Value, json};
+use test_security::{TestApp, access_cookie, call};
 use tower::ServiceExt;
 
-async fn call(
-    app: &Router,
-    method: &str,
-    path: &str,
-    token: Option<&str>,
-    mut body: Value,
-) -> (StatusCode, Value, axum::http::HeaderMap) {
-    if (path == "/api/v1/auth/register" || path.starts_with("/api/v1/admin/users"))
-        && body.is_object()
-        && body.get("username").is_none()
-    {
-        body["username"] = json!(
-            body["email"]
-                .as_str()
-                .unwrap_or("fixture")
-                .split('@')
-                .next()
-                .unwrap()
-                .replace('.', "_")
-        );
-    }
-    if method == "POST"
-        && matches!(
-            path,
-            "/api/v1/auth/login" | "/api/v1/admin/auth/login" | "/api/v1/auth/register"
-        )
-    {
-        let headers = axum::http::HeaderMap::new();
-        let client = ostool_server::security::store::ClientContext::new("unknown".into(), &headers);
-        let action = if path.ends_with("register") {
-            ostool_server::security::captcha::HumanAction::Register
-        } else if path.starts_with("/api/v1/admin/") {
-            ostool_server::security::captcha::HumanAction::AdminLogin
-        } else {
-            ostool_server::security::captcha::HumanAction::Login
-        };
-        if path.ends_with("/register") {
-            body["legal"] = json!({"accepted":true,"terms_version":1,"privacy_version":1});
-        }
-        body["verification"] =
-            test_security::proof(app, TEST_DATABASE.get().unwrap(), action, &client).await;
-    }
-    let mut request = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("content-type", "application/json");
-    if let Some(token) = token {
-        request = request.header("authorization", format!("Bearer {token}"));
-    }
-    let response = app
-        .clone()
-        .oneshot(request.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap();
-    let status = response.status();
-    let headers = response.headers().clone();
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        headers,
-    )
-}
-async fn account(app: &Router, token: &str) -> Value {
+async fn account(app: &TestApp, token: &str) -> Value {
     let (status, mut value, _value_headers) =
         call(app, "GET", "/api/v1/account", Some(token), Value::Null).await;
     assert_eq!(status, StatusCode::OK);
@@ -98,21 +31,13 @@ async fn account(app: &Router, token: &str) -> Value {
     value
 }
 
-#[tokio::test]
-#[ignore = "requires OSTOOL_TEST_DATABASE_URL and disposable PostgreSQL"]
-async fn member_workspace_isolation_approvals_and_security() {
-    let database_url = std::env::var("OSTOOL_TEST_DATABASE_URL").unwrap();
-    let root = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let schema = format!("ostool_account_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(&root)
-        .await
-        .unwrap();
-    let mut url = url::Url::parse(&database_url).unwrap();
-    url.query_pairs_mut()
-        .append_pair("options", &format!("-c search_path={schema},public"));
+test_database::contracts! {
+    member_workspace_isolation_approvals_and_security,
+}
+
+async fn member_workspace_isolation_approvals_and_security(sqlite: bool) -> anyhow::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let config = ServerConfig {
+    let mut config = ServerConfig {
         runtime: ostool_service::RuntimeConfig {
             data_dir: dir.path().join("data"),
 
@@ -126,10 +51,6 @@ async fn member_workspace_isolation_approvals_and_security() {
             ..Default::default()
         },
         edition: Edition::Public,
-        database: DatabaseConfig {
-            url: Some(url.to_string()),
-            ..Default::default()
-        },
         auth: AuthConfig {
             enabled: true,
             public_base_url: Some("http://127.0.0.1:2999".into()),
@@ -139,7 +60,9 @@ async fn member_workspace_isolation_approvals_and_security() {
         },
         ..Default::default()
     };
-    let store = BoardStore::new(Database::connect(&config.database).await.unwrap());
+    let store = BoardStore::new(
+        test_database::prepare_backend(sqlite, &dir.path().join("server.env"), &mut config).await?,
+    );
     store
         .write_board(&BoardConfig {
             allow_instant_use: false,
@@ -167,8 +90,7 @@ async fn member_workspace_isolation_approvals_and_security() {
     )
     .await
     .unwrap();
-    TEST_DATABASE.set(state.database.clone()).unwrap();
-    let app = build_router(state.clone());
+    let app = TestApp::new(state.clone());
     let (status, _grant, _grant_headers) = call(
         &app,
         "POST",
@@ -415,6 +337,7 @@ async fn member_workspace_isolation_approvals_and_security() {
         StatusCode::CONFLICT
     );
     let response = app
+        .router
         .clone()
         .oneshot(
             Request::builder()
@@ -612,7 +535,7 @@ async fn member_workspace_isolation_approvals_and_security() {
     );
     let mut local = config.clone();
     local.edition = Edition::Local;
-    let local = build_router(
+    let local = TestApp::new(
         build_app_state(
             dir.path().join("local.toml"),
             local.clone(),
@@ -631,9 +554,5 @@ async fn member_workspace_isolation_approvals_and_security() {
             StatusCode::NOT_FOUND
         );
     }
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&root)
-        .await
-        .unwrap();
-    root.close().await;
+    Ok(())
 }

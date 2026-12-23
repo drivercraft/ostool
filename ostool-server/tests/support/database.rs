@@ -1,6 +1,7 @@
 //! Disposable database fixtures. Only PostgreSQL-specific assertions use the pool.
 #![allow(dead_code)]
 use ostool_server::{AppState, ServerConfig, persistence::Database, tftp::service::TftpManager};
+use ostool_service::persistence::query::Statement;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,9 +35,48 @@ macro_rules! contracts {
 #[allow(unused_imports)]
 pub(crate) use contracts;
 
+/// Fail one kind of write in an isolated test database. All SQL fragments are test constants.
+pub async fn reject_write(
+    db: &Database,
+    operation: &'static str,
+    table: &'static str,
+    condition: &'static str,
+) -> anyhow::Result<()> {
+    let mut tx = db.begin().await?;
+    tx.postgres_only(
+        "CREATE FUNCTION fail_write() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'injected write failure'; END $$",
+    )
+    .await?;
+    let trigger = format!(
+        "CREATE TRIGGER fail_write BEFORE {operation} ON {table} FOR EACH ROW WHEN ({condition})"
+    );
+    tx.query(Statement::dialect(
+        &format!("{trigger} EXECUTE FUNCTION fail_write()"),
+        &format!("{trigger} BEGIN SELECT RAISE(ABORT, 'injected write failure'); END"),
+    ))
+    .execute()
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn restore_writes(db: &Database, table: &'static str) -> anyhow::Result<()> {
+    let mut tx = db.begin().await?;
+    tx.query(Statement::dialect(
+        &format!("DROP TRIGGER fail_write ON {table}"),
+        "DROP TRIGGER fail_write",
+    ))
+    .execute()
+    .await?;
+    tx.postgres_only("DROP FUNCTION fail_write()").await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn rent_board(db: &Database, board: &str, user: uuid::Uuid) -> anyhow::Result<()> {
     let now = chrono::Utc::now();
-    db.query(ostool_service::persistence::query::Statement::common(
+    db.query(Statement::common(
         "INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES($1,$2,$3,$4)",
     ))
     .bind(board)
@@ -49,7 +89,7 @@ pub async fn rent_board(db: &Database, board: &str, user: uuid::Uuid) -> anyhow:
 }
 
 pub async fn expire_device_grants(db: &Database) -> anyhow::Result<()> {
-    db.query(ostool_service::persistence::query::Statement::common(
+    db.query(Statement::common(
         "UPDATE device_file_grants SET expires_at=$1",
     ))
     .bind(chrono::Utc::now() - chrono::Duration::seconds(1))
@@ -58,12 +98,6 @@ pub async fn expire_device_grants(db: &Database) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn prepare_postgres(
-    config_path: &Path,
-    config: &mut ServerConfig,
-) -> anyhow::Result<Database> {
-    prepare_backend(false, config_path, config).await
-}
 pub async fn prepare_backend(
     sqlite: bool,
     config_path: &Path,

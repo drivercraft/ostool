@@ -82,16 +82,12 @@ fn image() -> Vec<u8> {
     bytes[0x9c..0x9e].copy_from_slice(&[10, 0]);
     bytes
 }
-#[tokio::test]
-#[ignore = "requires OSTOOL_TEST_DATABASE_URL and disposable PostgreSQL"]
-async fn postgres_survives_restart_and_edition_switch_without_file_storage() {
-    restart(false).await;
+
+test_database::contracts! {
+    survives_restart_and_edition_switch,
 }
-#[tokio::test]
-async fn sqlite_survives_restart_and_edition_switch() {
-    restart(true).await;
-}
-async fn restart(sqlite: bool) {
+
+async fn survives_restart_and_edition_switch(sqlite: bool) -> anyhow::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let mut config = ServerConfig {
@@ -113,11 +109,10 @@ async fn restart(sqlite: bool) {
             "sqlite://{}",
             dir.path().join("inventory.db").display()
         ));
-    } else {
-        test_database::prepare_postgres(&path, &mut config)
-            .await
-            .unwrap();
     }
+    test_database::prepare_backend(sqlite, &path, &mut config)
+        .await
+        .unwrap();
     // Leftover old data is never discovered or imported by the running service.
     let old_boards = config.data_dir.join("boards");
     std::fs::create_dir_all(&old_boards).unwrap();
@@ -235,4 +230,5 @@ async fn restart(sqlite: bool) {
         json!(public.ota.job("board-one").await.unwrap().phase),
         "cancelled"
     );
+    Ok(())
 }

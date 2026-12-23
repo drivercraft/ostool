@@ -124,18 +124,18 @@ fn success(output: &Output) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
-#[tokio::test]
-async fn sqlite_imports_boards_and_referenced_dtbs_once_without_changing_sources() {
-    imports_boards_and_referenced_dtbs_once_without_changing_sources(true).await;
+
+test_database::contracts! {
+    imports_boards_and_referenced_dtbs_once_without_changing_sources,
+    conflicts_and_invalid_input_never_partially_import,
+    duplicate_macs_and_missing_referenced_dtb_are_rejected,
+    file_id_mismatch_and_dtb_conflict_preserve_database,
+    database_write_failure_rolls_back_the_entire_import,
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_imports_boards_and_referenced_dtbs_once_without_changing_sources() {
-    imports_boards_and_referenced_dtbs_once_without_changing_sources(false).await;
-}
-
-async fn imports_boards_and_referenced_dtbs_once_without_changing_sources(sqlite: bool) {
+async fn imports_boards_and_referenced_dtbs_once_without_changing_sources(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     let f = Fixture::new(sqlite).await;
     let mut first = board("board-a");
     first.network_identity = Some(ostool_server::BoardNetworkIdentity {
@@ -227,19 +227,9 @@ async fn imports_boards_and_referenced_dtbs_once_without_changing_sources(sqlite
             .len(),
         2
     );
+    Ok(())
 }
-#[tokio::test]
-async fn sqlite_conflicts_and_invalid_input_never_partially_import() {
-    conflicts_and_invalid_input_never_partially_import(true).await;
-}
-
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_conflicts_and_invalid_input_never_partially_import() {
-    conflicts_and_invalid_input_never_partially_import(false).await;
-}
-
-async fn conflicts_and_invalid_input_never_partially_import(sqlite: bool) {
+async fn conflicts_and_invalid_input_never_partially_import(sqlite: bool) -> anyhow::Result<()> {
     let f = Fixture::new(sqlite).await;
     let initial = board("board-z");
     ostool_server::persistence::BoardStore::new(f.database.clone())
@@ -262,19 +252,11 @@ async fn conflicts_and_invalid_input_never_partially_import(sqlite: bool) {
     .unwrap();
     assert!(!f.run(false).await.status.success());
     assert_eq!(f.count().await, 1);
+    Ok(())
 }
-#[tokio::test]
-async fn sqlite_duplicate_macs_and_missing_referenced_dtb_are_rejected() {
-    duplicate_macs_and_missing_referenced_dtb_are_rejected(true).await;
-}
-
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_duplicate_macs_and_missing_referenced_dtb_are_rejected() {
-    duplicate_macs_and_missing_referenced_dtb_are_rejected(false).await;
-}
-
-async fn duplicate_macs_and_missing_referenced_dtb_are_rejected(sqlite: bool) {
+async fn duplicate_macs_and_missing_referenced_dtb_are_rejected(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     let f = Fixture::new(sqlite).await;
     let mut a = board("board-a");
     a.network_identity = Some(ostool_server::BoardNetworkIdentity {
@@ -318,19 +300,9 @@ async fn duplicate_macs_and_missing_referenced_dtb_are_rejected(sqlite: bool) {
     f.source(&a);
     assert!(!f.run(false).await.status.success());
     assert_eq!(f.count().await, 1);
+    Ok(())
 }
-#[tokio::test]
-async fn sqlite_file_id_mismatch_and_dtb_conflict_preserve_database() {
-    file_id_mismatch_and_dtb_conflict_preserve_database(true).await;
-}
-
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_file_id_mismatch_and_dtb_conflict_preserve_database() {
-    file_id_mismatch_and_dtb_conflict_preserve_database(false).await;
-}
-
-async fn file_id_mismatch_and_dtb_conflict_preserve_database(sqlite: bool) {
+async fn file_id_mismatch_and_dtb_conflict_preserve_database(sqlite: bool) -> anyhow::Result<()> {
     let f = Fixture::new(sqlite).await;
     std::fs::write(
         f.root.path().join("boards/wrong.toml"),
@@ -368,6 +340,7 @@ async fn file_id_mismatch_and_dtb_conflict_preserve_database(sqlite: bool) {
             .unwrap(),
         b"database"
     );
+    Ok(())
 }
 
 #[tokio::test]
@@ -396,18 +369,7 @@ async fn normal_import_initializes_empty_schema_without_starting_server() {
     );
 }
 
-#[tokio::test]
-async fn sqlite_database_write_failure_rolls_back_the_entire_import() {
-    database_write_failure_rolls_back_the_entire_import(true).await;
-}
-
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn postgres_database_write_failure_rolls_back_the_entire_import() {
-    database_write_failure_rolls_back_the_entire_import(false).await;
-}
-
-async fn database_write_failure_rolls_back_the_entire_import(sqlite: bool) {
+async fn database_write_failure_rolls_back_the_entire_import(sqlite: bool) -> anyhow::Result<()> {
     let f = Fixture::new(sqlite).await;
     f.source(&board("board-a"));
     f.source(&board("board-z"));
@@ -427,6 +389,7 @@ async fn database_write_failure_rolls_back_the_entire_import(sqlite: bool) {
     assert_eq!(f.count().await, 0);
     assert_eq!(std::fs::read(source).unwrap(), original);
     assert_eq!(f.audit_count().await, 0);
+    Ok(())
 }
 
 #[tokio::test]

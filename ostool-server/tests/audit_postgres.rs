@@ -90,16 +90,12 @@ async fn call(
 fn board(id: &str) -> Value {
     json!({"id":id,"board_type":"fixture","serial":null,"network_identity":null,"notes":"NEVER_COPY_PAYLOAD","tags":[],"disabled":false,"boot":{"kind":"pxe","notes":null},"power_management":{"kind":"custom","power_on_cmd":"true # NEVER_COPY_COMMAND","power_off_cmd":"true # NEVER_COPY_COMMAND"}})
 }
-#[tokio::test]
-#[ignore = "requires OSTOOL_TEST_DATABASE_URL and disposable PostgreSQL"]
-async fn complete_audit_contract_with_real_postgres() {
-    audit_contract(false).await;
+
+test_database::contracts! {
+    audit_contract,
 }
-#[tokio::test]
-async fn complete_audit_contract_with_sqlite() {
-    audit_contract(true).await;
-}
-async fn audit_contract(sqlite: bool) {
+
+async fn audit_contract(sqlite: bool) -> anyhow::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let mut config = ServerConfig {
         runtime: ostool_service::RuntimeConfig {
@@ -616,4 +612,5 @@ async fn audit_contract(sqlite: bool) {
         StatusCode::OK
     );
     assert!(db.query(Statement::common("SELECT EXISTS(SELECT 1 FROM audit_events WHERE actor_kind='local' AND action='audit.view')")).scalar_one::<bool>().await.unwrap());
+    Ok(())
 }

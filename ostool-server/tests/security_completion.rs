@@ -16,6 +16,7 @@ use test_database::PostgresFixture as _;
 use tower::ServiceExt;
 
 test_database::contracts! {
+    public_session_owner_and_artifacts_are_atomic,
     public_requires_authentication_while_local_keeps_anonymous_board_access,
     applications_share_a_form_and_auto_approval_keeps_ownership_and_time_limits,
     configured_devices_validate_optional_tls_and_ignore_udp_callback_addresses,
@@ -1292,12 +1293,11 @@ async fn approval_policy_migration_updates_old_defaults_and_preserves_custom_lim
     Ok(())
 }
 
-#[tokio::test]
-async fn sqlite_public_session_owner_and_artifacts_are_atomic() -> Result<()> {
-    let f = Fixture::new(true).await?;
+async fn public_session_owner_and_artifacts_are_atomic(sqlite: bool) -> Result<()> {
+    let f = Fixture::new(sqlite).await?;
     f.board("contract", false, false).await?;
     let db = &f.state.database;
-    db.query(Statement::common("CREATE TRIGGER reject_owner BEFORE INSERT ON session_owners BEGIN SELECT RAISE(ABORT,'owner write failed'); END")).execute().await?;
+    test_database::reject_write(db, "INSERT", "session_owners", "true").await?;
     let (status, body) = f
         .call(
             "POST",
@@ -1314,9 +1314,7 @@ async fn sqlite_public_session_owner_and_artifacts_are_atomic() -> Result<()> {
             .await?,
         0
     );
-    db.query(Statement::common("DROP TRIGGER reject_owner"))
-        .execute()
-        .await?;
+    test_database::restore_writes(db, "session_owners").await?;
     let sid = f.session("contract").await?;
     let owner: uuid::Uuid = db
         .query(Statement::common(

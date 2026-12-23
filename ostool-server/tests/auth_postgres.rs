@@ -1,93 +1,27 @@
-//! Run with OSTOOL_TEST_DATABASE_URL pointing to a disposable PostgreSQL DB.
-//! Each run creates an isolated schema; no existing tables are modified.
+#[path = "support/database.rs"]
+mod test_database;
 #[path = "support/security.rs"]
 mod test_security;
-use test_security::access_cookie;
-static TEST_DATABASE: std::sync::OnceLock<ostool_server::persistence::Database> =
-    std::sync::OnceLock::new();
 use axum::{
-    Router,
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
 use ostool_server::{
-    AuthConfig, DatabaseConfig, ServerConfig, build_app_state, build_router,
+    AuthConfig, ServerConfig, build_app_state,
     config::{BuiltinTftpConfig, TftpConfig},
-    persistence::{BoardStore, Database},
+    persistence::BoardStore,
     tftp::service::build_tftp_manager,
 };
 use serde_json::{Value, json};
+use test_security::{TestApp, access_cookie, call};
 use tower::ServiceExt;
 
-async fn call(
-    app: &Router,
-    method: &str,
-    path: &str,
-    token: Option<&str>,
-    mut body: Value,
-) -> (StatusCode, Value, axum::http::HeaderMap) {
-    if (path == "/api/v1/auth/register" || path.starts_with("/api/v1/admin/users"))
-        && body.is_object()
-        && body.get("username").is_none()
-    {
-        body["username"] = json!(
-            body["email"]
-                .as_str()
-                .unwrap_or("fixture")
-                .split('@')
-                .next()
-                .unwrap()
-                .replace('.', "_")
-        );
-    }
-    if method == "POST"
-        && matches!(
-            path,
-            "/api/v1/auth/login" | "/api/v1/admin/auth/login" | "/api/v1/auth/register"
-        )
-    {
-        let headers = axum::http::HeaderMap::new();
-        let client = ostool_server::security::store::ClientContext::new("unknown".into(), &headers);
-        let action = if path.ends_with("register") {
-            ostool_server::security::captcha::HumanAction::Register
-        } else if path.starts_with("/api/v1/admin/") {
-            ostool_server::security::captcha::HumanAction::AdminLogin
-        } else {
-            ostool_server::security::captcha::HumanAction::Login
-        };
-        if path.ends_with("/register") {
-            body["legal"] = json!({"accepted":true,"terms_version":1,"privacy_version":1});
-        }
-        body["verification"] =
-            test_security::proof(app, TEST_DATABASE.get().unwrap(), action, &client).await;
-    }
-    let mut req = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("content-type", "application/json");
-    if let Some(token) = token {
-        req = req.header("authorization", format!("Bearer {token}"));
-    }
-    let response = app
-        .clone()
-        .oneshot(req.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap();
-    let status = response.status();
-    let headers = response.headers().clone();
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        headers,
-    )
-}
-
-async fn form(app: &Router, path: &str, fields: &[(&str, &str)]) -> (StatusCode, Value) {
+async fn form(app: &TestApp, path: &str, fields: &[(&str, &str)]) -> (StatusCode, Value) {
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(fields.iter().copied())
         .finish();
     let response = app
+        .router
         .clone()
         .oneshot(
             Request::builder()
@@ -107,20 +41,11 @@ async fn form(app: &Router, path: &str, fields: &[(&str, &str)]) -> (StatusCode,
     )
 }
 
-#[tokio::test]
-#[ignore = "requires OSTOOL_TEST_DATABASE_URL and PostgreSQL"]
-async fn registration_roles_revocation_and_inventory_restart() {
-    let database_url =
-        std::env::var("OSTOOL_TEST_DATABASE_URL").expect("OSTOOL_TEST_DATABASE_URL required");
-    let root = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let schema = format!("ostool_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(&root)
-        .await
-        .unwrap();
-    let mut url = url::Url::parse(&database_url).unwrap();
-    url.query_pairs_mut()
-        .append_pair("options", &format!("-c search_path={schema},public"));
+test_database::contracts! {
+    registration_roles_revocation_and_inventory_restart,
+}
+
+async fn registration_roles_revocation_and_inventory_restart(sqlite: bool) -> anyhow::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let mut config = ServerConfig {
         runtime: ostool_service::RuntimeConfig {
@@ -131,10 +56,6 @@ async fn registration_roles_revocation_and_inventory_restart() {
         ..Default::default()
     };
     config.network.interface = "lo".into();
-    config.database = DatabaseConfig {
-        url: Some(url.to_string()),
-        ..Default::default()
-    };
     config.auth = AuthConfig {
         enabled: true,
         bootstrap_admin_email: Some("admin@test.local".into()),
@@ -145,7 +66,9 @@ async fn registration_roles_revocation_and_inventory_restart() {
     let mut tftp = BuiltinTftpConfig::default_with_root(dir.path().join("tftp"));
     tftp.enabled = false;
     config.tftp = TftpConfig::Builtin(tftp);
-    let repository = BoardStore::new(Database::connect(&config.database).await.unwrap());
+    let repository = BoardStore::new(
+        test_database::prepare_backend(sqlite, &dir.path().join("server.env"), &mut config).await?,
+    );
     let board = ostool_server::BoardConfig {
         allow_instant_use: false,
         reset_command: None,
@@ -155,7 +78,7 @@ async fn registration_roles_revocation_and_inventory_restart() {
         serial: None,
         power_management: ostool_server::PowerManagementConfig::Custom(
             ostool_server::CustomPowerManagement {
-                resource_id: None,
+                resource_id: Some(dir.path().display().to_string()),
                 power_on_cmd: "true".into(),
                 power_off_cmd: "true".into(),
             },
@@ -173,8 +96,7 @@ async fn registration_roles_revocation_and_inventory_restart() {
     )
     .await
     .unwrap();
-    TEST_DATABASE.set(state.database.clone()).unwrap();
-    let app = build_router(state.clone());
+    let app = TestApp::new(state.clone());
     let (status, _login, _login_headers) = call(
         &app,
         "POST",
@@ -720,7 +642,7 @@ async fn registration_roles_revocation_and_inventory_restart() {
     )
     .await
     .unwrap();
-    let local_app = build_router(local_state);
+    let local_app = TestApp::new(local_state);
     assert_eq!(
         call(&local_app, "GET", "/api/v1/auth/config", None, Value::Null)
             .await
@@ -740,6 +662,7 @@ async fn registration_roles_revocation_and_inventory_restart() {
     }
     // The local edition has no CAPTCHA/auth routes; test rejection without preparing a proof.
     let local_login = local_app
+        .router
         .clone()
         .oneshot(
             Request::builder()
@@ -782,9 +705,5 @@ async fn registration_roles_revocation_and_inventory_restart() {
         .await
         .is_err()
     );
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&root)
-        .await
-        .unwrap();
-    root.close().await;
+    Ok(())
 }

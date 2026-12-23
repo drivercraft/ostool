@@ -94,3 +94,81 @@ pub fn refresh_cookie(headers: &HeaderMap) -> &str {
         .map(|(_, value)| value)
         .expect("refresh cookie")
 }
+
+pub struct TestApp {
+    pub router: Router,
+    database: Database,
+}
+
+impl TestApp {
+    pub fn new(state: ostool_server::AppState) -> Self {
+        Self {
+            database: state.database.clone(),
+            router: ostool_server::build_router(state),
+        }
+    }
+}
+
+pub async fn call(
+    app: &TestApp,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    mut body: Value,
+) -> (StatusCode, Value, HeaderMap) {
+    if (path == "/api/v1/auth/register" || path.starts_with("/api/v1/admin/users"))
+        && body.is_object()
+        && body.get("username").is_none()
+    {
+        body["username"] = json!(
+            body["email"]
+                .as_str()
+                .unwrap_or("fixture")
+                .split('@')
+                .next()
+                .unwrap()
+                .replace('.', "_")
+        );
+    }
+    if method == "POST"
+        && matches!(
+            path,
+            "/api/v1/auth/login" | "/api/v1/admin/auth/login" | "/api/v1/auth/register"
+        )
+    {
+        let headers = HeaderMap::new();
+        let client = ClientContext::new("unknown".into(), &headers);
+        let action = if path.ends_with("register") {
+            HumanAction::Register
+        } else if path.starts_with("/api/v1/admin/") {
+            HumanAction::AdminLogin
+        } else {
+            HumanAction::Login
+        };
+        if path.ends_with("/register") {
+            body["legal"] = json!({"accepted":true,"terms_version":1,"privacy_version":1});
+        }
+        body["verification"] = proof(&app.router, &app.database, action, &client).await;
+    }
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let response = app
+        .router
+        .clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        headers,
+    )
+}

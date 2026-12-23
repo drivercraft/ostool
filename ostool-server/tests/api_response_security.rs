@@ -1,7 +1,7 @@
-//! Public security boundaries with real PostgreSQL; no production bypass switches.
+//! Public security boundaries with SQLite and PostgreSQL; no production bypass switches.
 #[path = "support/database.rs"]
 mod test_database;
-use test_database::PostgresFixture as _;
+use ostool_service::persistence::query::Statement;
 #[path = "support/security.rs"]
 mod test_security;
 use axum::{
@@ -31,7 +31,7 @@ struct Fixture {
     origin: String,
 }
 impl Fixture {
-    async fn new(public: bool) -> Self {
+    async fn new(public: bool, sqlite: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config = ServerConfig {
             runtime: ostool_service::RuntimeConfig {
@@ -56,7 +56,7 @@ impl Fixture {
             ..Default::default()
         };
         config.security.mfa_encryption_key = Some(STANDARD.encode([7u8; 32]));
-        test_database::prepare_postgres(&root.path().join("config.toml"), &mut config)
+        test_database::prepare_backend(sqlite, &root.path().join("config.toml"), &mut config)
             .await
             .unwrap();
         let state = build_app_state(
@@ -153,14 +153,18 @@ impl Fixture {
             .await;
         assert_eq!(result.status, StatusCode::OK, "{}", result.body);
         let id: Uuid = result.body["id"].as_str().unwrap().parse().unwrap();
-        sqlx::query("UPDATE security_challenges SET secret_hash=$2 WHERE id=$1")
+        self.state
+            .database
+            .query(Statement::common(
+                "UPDATE security_challenges SET secret_hash=$2 WHERE id=$1",
+            ))
             .bind(id)
             .bind(crypto::proof_hash(
                 &format!("captcha:{action}"),
                 id,
                 "AB29Q",
             ))
-            .execute(self.state.database.pool())
+            .execute()
             .await
             .unwrap();
         json!({"captcha_id":id,"captcha_code":"AB29Q"})
@@ -238,11 +242,17 @@ async fn snapshot(response: axum::response::Response) -> anyhow::Result<Value> {
     Ok(event)
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor_keeps_working()
--> anyhow::Result<()> {
-    let f = Fixture::new(true).await;
+test_database::contracts! {
+    inventory_and_unscoped_events_never_return_commands_but_selected_editor_keeps_working,
+    editor_scope_never_bypasses_management_authentication_or_public_member_projection,
+    errors_and_power_results_are_redacted_and_have_correlatable_request_ids,
+    revoked_editor_stream_does_not_receive_subsequent_device_configuration,
+}
+
+async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor_keeps_working(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     add_boards(&f).await?;
     let login = f.login(true).await;
     assert_eq!(login.status, StatusCode::OK);
@@ -446,11 +456,10 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn editor_scope_never_bypasses_management_authentication_or_public_member_projection()
--> anyhow::Result<()> {
-    let f = Fixture::new(true).await;
+async fn editor_scope_never_bypasses_management_authentication_or_public_member_projection(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     add_boards(&f).await?;
     let member = f
         .state
@@ -529,11 +538,10 @@ async fn editor_scope_never_bypasses_management_authentication_or_public_member_
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn errors_and_power_results_are_redacted_and_have_correlatable_request_ids()
--> anyhow::Result<()> {
-    let f = Fixture::new(true).await;
+async fn errors_and_power_results_are_redacted_and_have_correlatable_request_ids(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let login = f.login(true).await;
     let cookie = test_security::cookie_header(&login.headers);
     let directory = f.state.config.read().await.data_dir.clone();
@@ -563,8 +571,12 @@ async fn errors_and_power_results_are_redacted_and_have_correlatable_request_ids
         }
     })
     .await?;
-    sqlx::query("ALTER TABLE ota_images RENAME COLUMN sha256 TO private_digest")
-        .execute(f.state.database.pool())
+    f.state
+        .database
+        .query(Statement::common(
+            "ALTER TABLE ota_images RENAME COLUMN sha256 TO private_digest",
+        ))
+        .execute()
         .await?;
     let error = f
         .request(
@@ -581,11 +593,15 @@ async fn errors_and_power_results_are_redacted_and_have_correlatable_request_ids
     }
     let id = error.headers.get("x-request-id").unwrap().to_str()?;
     let request_id = Uuid::parse_str(id)?;
-    let logged: Uuid =
-        sqlx::query_scalar("SELECT request_id FROM audit_events WHERE request_id=$1 LIMIT 1")
-            .bind(request_id)
-            .fetch_one(f.state.database.pool())
-            .await?;
+    let logged: Uuid = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT request_id FROM audit_events WHERE request_id=$1 LIMIT 1",
+        ))
+        .bind(request_id)
+        .scalar_one()
+        .await?;
     assert_eq!(logged, request_id);
     assert_eq!(error.headers.get("cache-control").unwrap(), "no-store");
     Ok(())
@@ -658,12 +674,11 @@ fn runtime_and_history_serialization_omit_binding_credentials_and_raw_diagnostic
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn revoked_editor_stream_does_not_receive_subsequent_device_configuration()
--> anyhow::Result<()> {
+async fn revoked_editor_stream_does_not_receive_subsequent_device_configuration(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     use futures_util::StreamExt;
-    let f = Fixture::new(true).await;
+    let f = Fixture::new(true, sqlite).await;
     add_boards(&f).await?;
     let login = f.login(true).await;
     let cookie = test_security::cookie_header(&login.headers);
@@ -678,8 +693,11 @@ async fn revoked_editor_stream_does_not_receive_subsequent_device_configuration(
     let first = events.next().await.unwrap()?;
     assert!(String::from_utf8_lossy(&first).contains("board_editor"));
     assert!(!String::from_utf8_lossy(&first).contains("PRIVATE_"));
-    sqlx::query("UPDATE oauth_sessions SET revoked_at=now()")
-        .execute(f.state.database.pool())
+    f.state
+        .database
+        .query(Statement::common("UPDATE oauth_sessions SET revoked_at=$1"))
+        .bind(chrono::Utc::now())
+        .execute()
         .await?;
     f.state
         .boards

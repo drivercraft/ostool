@@ -1,4 +1,4 @@
-//! DTB enable/disable contracts against an isolated PostgreSQL schema.
+//! DTB selection, download and access control on SQLite and PostgreSQL.
 #[path = "support/database.rs"]
 mod test_database;
 use axum::{
@@ -12,9 +12,9 @@ use ostool_server::{
     config::{Edition, UbootProfile},
     tftp::service::build_tftp_manager,
 };
+use ostool_service::persistence::query::Statement;
 use ostool_service::runtime::SessionHost as _;
 use serde_json::{Value, json};
-use test_database::PostgresFixture as _;
 use tower::ServiceExt;
 struct Fixture {
     state: AppState,
@@ -120,23 +120,20 @@ fn board() -> BoardConfig {
             ..Default::default()
         }),
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
-            resource_id: None,
+            resource_id: Some(uuid::Uuid::new_v4().to_string()),
             power_on_cmd: "true".into(),
             power_off_cmd: "true".into(),
         }),
     }
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn disabled_dtbs_cannot_be_selected_allocated_or_read_and_status_survives_replacement() {
-    dtb_selection_and_replacement(false).await;
+test_database::contracts! {
+    dtb_selection_and_replacement,
+    dtb_session_and_download_protection,
+    dtb_status_changes_require_management_permission,
 }
-#[tokio::test]
-async fn sqlite_dtb_selection_and_replacement() {
-    dtb_selection_and_replacement(true).await;
-}
-async fn dtb_selection_and_replacement(sqlite: bool) {
+
+async fn dtb_selection_and_replacement(sqlite: bool) -> anyhow::Result<()> {
     let f = Fixture::new(false, sqlite).await;
     let (status,_)=f.call("POST","/api/v1/admin/boards",None,json!({"id":"missing","board_type":"test","disabled":true,"boot":{"kind":"uboot","dtb_name":"missing.dtb"},"power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -214,18 +211,10 @@ async fn dtb_selection_and_replacement(sqlite: bool) {
         .0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn active_sessions_protect_dtbs_and_cached_downloads_still_check_status() {
-    dtb_session_and_download_protection(false).await;
-}
-#[tokio::test]
-async fn sqlite_dtb_session_and_download_protection() {
-    dtb_session_and_download_protection(true).await;
-}
-async fn dtb_session_and_download_protection(sqlite: bool) {
+async fn dtb_session_and_download_protection(sqlite: bool) -> anyhow::Result<()> {
     let f = Fixture::new(false, sqlite).await;
     let id = f.create(None).await;
     let path = format!("/api/v1/sessions/{id}/dtb");
@@ -299,12 +288,11 @@ async fn dtb_session_and_download_protection(sqlite: bool) {
         Value::Null,
     )
     .await;
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn dtb_status_changes_require_management_permission() {
-    let f = Fixture::new(true, false).await;
+async fn dtb_status_changes_require_management_permission(sqlite: bool) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let path = "/api/v1/admin/dtbs/board.dtb";
     assert_eq!(
         f.call("PATCH", path, None, json!({"disabled":true}))
@@ -322,8 +310,7 @@ async fn dtb_status_changes_require_management_permission() {
             None,
             true,
         )
-        .await
-        .unwrap();
+        .await?;
     let manager = f
         .state
         .database
@@ -333,13 +320,8 @@ async fn dtb_status_changes_require_management_permission() {
             "board:operate",
             &f.state.config.read().await.auth,
         )
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(f.call("POST", "/api/v1/admin/roles", Some(&manager.access_token), json!({"code":"dtb_reader","name":"DTB reader","enabled":true,"description":"","permissions":["dtbs.read"]})).await.0, StatusCode::CREATED);
-    let role: String = sqlx::query_scalar("SELECT id FROM roles WHERE code='dtb_reader'")
-        .fetch_one(f.state.database.pool())
-        .await
-        .unwrap();
     let reader = f
         .state
         .database
@@ -350,20 +332,20 @@ async fn dtb_status_changes_require_management_permission() {
             None,
             false,
         )
-        .await
-        .unwrap();
-    sqlx::query("UPDATE users SET role_id=$1 WHERE id=$2")
-        .bind(role)
+        .await?;
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE users SET role_id=(SELECT id FROM roles WHERE code='dtb_reader') WHERE id=$1",
+        ))
         .bind(reader.id)
-        .execute(f.state.database.pool())
-        .await
-        .unwrap();
+        .execute()
+        .await?;
     let reader = f
         .state
         .database
         .find_user("dtb-reader@test.local")
-        .await
-        .unwrap()
+        .await?
         .unwrap();
     let reader = f
         .state
@@ -374,8 +356,7 @@ async fn dtb_status_changes_require_management_permission() {
             "board:operate",
             &f.state.config.read().await.auth,
         )
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(
         f.call("GET", path, Some(&reader.access_token), Value::Null)
             .await
@@ -402,4 +383,5 @@ async fn dtb_status_changes_require_management_permission() {
             .unwrap()
             .disabled
     );
+    Ok(())
 }

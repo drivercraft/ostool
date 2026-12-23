@@ -16,11 +16,11 @@ use ostool_server::{
     build_app_state, build_router, config::Edition, persistence::BoardStore,
     tftp::service::build_tftp_manager,
 };
+use ostool_service::persistence::query::Statement;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use serialport::SerialPort;
 use std::{io::Write, path::Path, time::Duration};
-use test_database::PostgresFixture as _;
 use tokio::process::Command;
 
 // Production BoardEndpoint::new requires HTTPS. Only this isolated loopback fixture
@@ -70,9 +70,11 @@ async fn wait_file(path: &Path) -> Result<String> {
     .context("CLI probe did not reach its checkpoint")
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
+test_database::contracts! {
+    website_rentals_authorize_real_ostool_clients,
+}
+
+async fn website_rentals_authorize_real_ostool_clients(sqlite: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let (mut serial_master, mut serial_slave) = serialport::TTYPort::pair()?;
     serial_slave.set_exclusive(false)?;
@@ -99,7 +101,8 @@ async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
     // anonymous traffic is tested separately; it must not mask missing CLI credentials.
     config.http_boot.root_dir = root.path().join("http-boot");
     let database =
-        test_database::prepare_postgres(&root.path().join("config.toml"), &mut config).await?;
+        test_database::prepare_backend(sqlite, &root.path().join("config.toml"), &mut config)
+            .await?;
     let board = BoardConfig {
         allow_instant_use: false,
         reset_command: Some("true # private-restore-credential".into()),
@@ -120,7 +123,7 @@ async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
             ..Default::default()
         }),
         power_management: PowerManagementConfig::Custom(CustomPowerManagement {
-            resource_id: None,
+            resource_id: Some(root.path().display().to_string()),
             power_on_cmd: "true # private-power-credential".into(),
             power_off_cmd: "true".into(),
         }),
@@ -188,13 +191,15 @@ async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
         .issue_grant(other, "ostool-cli", "board:operate", &config.auth)
         .await?;
     // Equivalent to a completed browser login; proof/step-up flows have separate tests.
-    sqlx::query(
-        "UPDATE oauth_sessions SET step_up_until=now()+interval '10 minutes' WHERE id IN ($1,$2)",
-    )
-    .bind(web.session_id)
-    .bind(admin.session_id)
-    .execute(database.pool())
-    .await?;
+    database
+        .query(Statement::common(
+            "UPDATE oauth_sessions SET step_up_until=$3 WHERE id IN ($1,$2)",
+        ))
+        .bind(web.session_id)
+        .bind(admin.session_id)
+        .bind(Utc::now() + ChronoDuration::minutes(10))
+        .execute()
+        .await?;
     let code: Value = client
         .post(format!("{base}oauth/device/code"))
         .form(&[
@@ -464,11 +469,23 @@ async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
             // Browser CAPTCHA/MFA have their own real browser tests; no CLI bypass.
             let code: String = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    let code: Option<String> = sqlx::query_scalar("SELECT user_code FROM oauth_device_codes WHERE user_id IS NULL AND expires_at>now() ORDER BY expires_at DESC LIMIT 1").fetch_optional(database.pool()).await.unwrap();
-                    if let Some(code) = code { break code; }
+                    let code: Option<String> = database
+                        .query(Statement::common(
+                            "SELECT user_code FROM oauth_device_codes
+                             WHERE user_id IS NULL AND expires_at>$1
+                             ORDER BY expires_at DESC LIMIT 1",
+                        ))
+                        .bind(Utc::now())
+                        .scalar_optional()
+                        .await
+                        .unwrap();
+                    if let Some(code) = code {
+                        break code;
+                    }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-            }).await?;
+            })
+            .await?;
             request(
                 &client,
                 &base,
@@ -491,11 +508,14 @@ async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
         }
         serial_master.write_all(b"contract serial payload\n")?;
         let sid = wait_file(&checkpoint).await?;
-        let owner: (uuid::Uuid, uuid::Uuid) =
-            sqlx::query_as("SELECT user_id,rental_id FROM session_owners WHERE session_id=$1")
-                .bind(&sid)
-                .fetch_one(database.pool())
-                .await?;
+        let owner: (uuid::Uuid, uuid::Uuid) = database
+            .query(Statement::common(
+                "SELECT user_id,rental_id FROM session_owners WHERE session_id=$1",
+            ))
+            .bind(&sid)
+            .typed_optional()
+            .await?
+            .context("missing session owner")?;
         assert_eq!(owner, (member.id, rental.parse()?));
         if scenario == "cancel" {
             let jobs = request(

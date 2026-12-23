@@ -32,10 +32,79 @@ struct Fixture {
     origin: String,
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn anonymous_missing_pages_return_html_404_without_bypassing_api_authentication() {
-    let fixture = Fixture::new(true).await;
+test_database::contracts! {
+    force_delete_rolls_back_rental_cancellation_on_failure,
+    public_rentals_and_paging,
+    personal_access_token_revocation,
+    anonymous_missing_pages_return_html_404_without_bypassing_api_authentication,
+    captcha_is_png_single_use_action_bound_expiring_and_server_required,
+    admin_actions_skip_step_up_but_keep_session_isolation_and_csrf,
+    failed_logins_are_bounded_and_forwarded_ip_cannot_bypass_limits,
+    logout_and_refresh_leave_no_active_session_in_the_revoked_family,
+    refresh_rotation_preserves_absolute_expiry_and_detects_replay,
+    totp_enrollment_login_recovery_codes_and_administrator_requirement,
+    local_edition_is_anonymous_and_omits_identity_features,
+    optional_smtp_verification_and_password_recovery_revoke_old_credentials,
+    administrator_enrollment_is_restricted_and_session_revocation_is_owner_scoped,
+    legal_publication_consent_and_configuration_are_atomic_and_versioned,
+    public_site_stream_cannot_expose_management_or_identity_data,
+    shared_fixed_windows_are_atomic,
+    hardware_access_rejects_external_and_invalid_proxy_sources,
+    account_settings_are_validated_private_versioned_persistent_and_enforced,
+    explicit_origins_preserve_auth_and_reject_unlisted_websites,
+    durable_browser_sessions_survive_server_state_recreation_and_refresh,
+    unavailable_session_storage_closes_stream_without_expiring_credentials,
+    global_usernames_are_required_unique_and_support_both_login_identifiers,
+    username_and_email_share_login_failure_limits,
+    page_bootstrap_is_safe_and_available_without_waiting_for_database_queries,
+    username_edits_revoke_credentials_but_display_name_edits_do_not,
+    settings_secrets_are_encrypted_write_only_versioned_and_recoverable,
+    management_pages_are_bounded_filtered_and_member_scoped,
+    reserved_names_are_enforced_at_registration_without_creating_partial_accounts,
+    reserved_name_settings_apply_to_admin_writes_and_survive_restart_without_locking_existing_accounts,
+    builtin_roles_include_advanced_members_with_only_approval_free_use_added,
+    capability_roles_gate_admin_login_http_and_scoped_events_and_prevent_escalation,
+    website_and_admin_cookies_cover_rental_submission_and_review,
+    member_rental_requests_reject_past_starts_without_persisting_records,
+    scheduled_rentals_share_one_board_by_time_and_calendar_privacy_is_scoped,
+    rental_applications_auto_approve_only_within_board_and_role_limits,
+    automatic_approval_uses_peak_concurrency_instead_of_intersection_count,
+    auto_approval_is_atomic_under_request_failure_and_competing_bookings,
+    role_codes_are_unique_immutable_and_disabling_revokes_all_credentials,
+    quick_status_board_patch_preserves_configuration_and_activation_guards,
+    quick_status_user_patch_preserves_identity_and_revokes_credentials,
+    force_release_admin_ends_disconnected_session_and_can_delete_busy_board,
+    force_release_requires_explicit_session_and_rental_management_permissions,
+    mail_limits_share_cooldowns_and_enforce_site_budget,
+    malformed_mail_codes_exhaust_attempts_and_reset_cannot_replay,
+    mail_submission_hides_unknown_accounts_and_delivery_failure,
+    mail_request_budget_applies_before_human_verification,
+    mail_recipient_and_ip_budgets_cannot_be_bypassed_by_switching_purpose,
+    registration_precheck_preserves_code_until_account_creation_commits,
+    registration_precheck_binds_email_expires_and_shares_failure_budget,
+    registration_precheck_is_rate_limited_origin_checked_and_feature_gated,
+    registration_resend_invalidates_prechecked_code_and_concurrent_creation_is_single_use,
+    development_registration_codes_allow_admin_testing_without_smtp_and_keep_public_proofs_hashed,
+    development_registration_previews_follow_resend_expiry_disabling_and_restart,
+    captcha_configuration_test_is_admin_only_action_bound_single_use_and_rate_limited,
+    captcha_provider_and_key_rotation_invalidate_outstanding_challenges_before_cloudflare_calls,
+    malformed_captcha_answers_consume_the_proof_and_cannot_be_retried,
+    runtime_credentials_are_write_only_and_debug_policy_is_persistent_without_environment_overrides,
+    old_account_settings_are_rejected_without_importing_or_rewriting_them,
+    audit_retention_runtime_settings_persist_across_restart_and_validate_before_mutation,
+    account_settings_snapshot_keeps_revision_and_values_together,
+    changing_mail_provider_never_reuses_the_previous_provider_credentials,
+    mail_profiles_keep_independent_encrypted_credentials_across_switches_and_restart,
+    mail_connection_tests_use_unsaved_drafts_without_sending_saving_or_bypassing_limits,
+    mail_connection_tests_authenticate_draft_username_with_saved_provider_password,
+    registration_reports_used_emails_without_issuing_challenges_or_mail,
+    password_reset_links_are_private_single_use_expiring_and_not_consumed_by_page_visits,
+}
+
+async fn anonymous_missing_pages_return_html_404_without_bypassing_api_authentication(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let fixture = Fixture::new(true, sqlite).await;
     for (path, status, content_type) in [
         ("/", StatusCode::OK, "text/html"),
         ("/devices", StatusCode::OK, "text/html"),
@@ -77,13 +146,11 @@ async fn anonymous_missing_pages_return_html_404_without_bypassing_api_authentic
             assert!(response.headers().contains_key("content-security-policy"));
         }
     }
+    Ok(())
 }
 
 impl Fixture {
-    async fn new(public: bool) -> Self {
-        Self::backend(public, false).await
-    }
-    async fn backend(public: bool, sqlite: bool) -> Self {
+    async fn new(public: bool, sqlite: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config = ServerConfig {
             runtime: ostool_service::RuntimeConfig {
@@ -107,12 +174,6 @@ impl Fixture {
             },
             ..Default::default()
         };
-        if sqlite {
-            config.database.url = Some(format!(
-                "sqlite://{}",
-                root.path().join("lab.sqlite3").display()
-            ));
-        }
         config.security.mfa_encryption_key = Some(STANDARD.encode([7u8; 32]));
         test_database::prepare_backend(sqlite, &root.path().join("config.toml"), &mut config)
             .await
@@ -232,10 +293,11 @@ impl Fixture {
         self.request("POST",if admin{"/api/v1/admin/auth/login"}else{"/api/v1/auth/login"},None,json!({"email":"admin@security.test","password":"security-admin-password-123","verification":self.proof(if admin{"admin_login"}else{"login"}).await})).await
     }
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn captcha_is_png_single_use_action_bound_expiring_and_server_required() {
-    let f = Fixture::new(true).await;
+
+async fn captcha_is_png_single_use_action_bound_expiring_and_server_required(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let image = f
         .request(
             "GET",
@@ -268,18 +330,22 @@ async fn captcha_is_png_single_use_action_bound_expiring_and_server_required() {
     let wrong_action = f.proof("register").await;
     let failed=f.request("POST","/api/v1/auth/login",None,json!({"email":"admin@security.test","password":"security-admin-password-123","verification":wrong_action})).await;
     assert_eq!(failed.body["code"], "captcha_invalid");
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM security_challenges WHERE id=$1)")
-            .bind(
-                wrong_action["captcha_id"]
-                    .as_str()
-                    .unwrap()
-                    .parse::<Uuid>()
-                    .unwrap(),
-            )
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let exists: bool = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT EXISTS(SELECT 1 FROM security_challenges WHERE id=$1)",
+        ))
+        .bind(
+            wrong_action["captcha_id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap(),
+        )
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(!exists);
     let proof = f.proof("login").await;
     let first=f.request("POST","/api/v1/auth/login",None,json!({"email":"admin@security.test","password":"security-admin-password-123","verification":proof})).await;
@@ -289,7 +355,11 @@ async fn captcha_is_png_single_use_action_bound_expiring_and_server_required() {
     let second=f.request("POST","/api/v1/auth/login",None,json!({"email":"admin@security.test","password":"security-admin-password-123","verification":proof})).await;
     assert_eq!(second.status, StatusCode::BAD_REQUEST);
     let expired = f.proof("admin_login").await;
-    sqlx::query("UPDATE security_challenges SET expires_at=now()-interval '1 second' WHERE id=$1")
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE security_challenges SET expires_at=$2 WHERE id=$1",
+        ))
         .bind(
             expired["captcha_id"]
                 .as_str()
@@ -297,16 +367,19 @@ async fn captcha_is_png_single_use_action_bound_expiring_and_server_required() {
                 .parse::<Uuid>()
                 .unwrap(),
         )
-        .execute(f.state.database.pool())
+        .bind(Utc::now() - chrono::Duration::seconds(1))
+        .execute()
         .await
         .unwrap();
     let result=f.request("POST","/api/v1/admin/auth/login",None,json!({"email":"admin@security.test","password":"security-admin-password-123","verification":expired})).await;
     assert_eq!(result.status, StatusCode::BAD_REQUEST);
+    Ok(())
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn admin_actions_skip_step_up_but_keep_session_isolation_and_csrf() {
-    let f = Fixture::new(true).await;
+
+async fn admin_actions_skip_step_up_but_keep_session_isolation_and_csrf(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let web = f.login(false).await;
     let website = test_security::cookie_header(&web.headers);
     assert_eq!(
@@ -377,8 +450,13 @@ async fn admin_actions_skip_step_up_but_keep_session_isolation_and_csrf() {
         .status,
         StatusCode::FORBIDDEN
     );
-    sqlx::query("UPDATE oauth_sessions SET step_up_until=now()-interval '1 second'")
-        .execute(f.state.database.pool())
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE oauth_sessions SET step_up_until=$1",
+        ))
+        .bind(Utc::now() - chrono::Duration::seconds(1))
+        .execute()
         .await
         .unwrap();
     let allowed = f
@@ -421,8 +499,12 @@ async fn admin_actions_skip_step_up_but_keep_session_isolation_and_csrf() {
     assert_eq!(blocked.status, StatusCode::UNAUTHORIZED);
     let web = f.login(false).await;
     let website = test_security::cookie_header(&web.headers);
-    sqlx::query("UPDATE oauth_sessions SET step_up_until=NULL WHERE client_id='web'")
-        .execute(f.state.database.pool())
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE oauth_sessions SET step_up_until=NULL WHERE client_id='web'",
+        ))
+        .execute()
         .await
         .unwrap();
     let blocked = f
@@ -470,11 +552,13 @@ async fn admin_actions_skip_step_up_but_keep_session_isolation_and_csrf() {
             .status,
         StatusCode::FORBIDDEN
     );
+    Ok(())
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn failed_logins_are_bounded_and_forwarded_ip_cannot_bypass_limits() {
-    let f = Fixture::new(true).await;
+
+async fn failed_logins_are_bounded_and_forwarded_ip_cannot_bypass_limits(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     for _ in 0..6 {
         let result=f.request("POST","/api/v1/auth/login",None,json!({"email":"admin@security.test","password":"incorrect-password","verification":f.proof("login").await})).await;
         assert_eq!(result.status, StatusCode::UNAUTHORIZED, "{}", result.body);
@@ -489,13 +573,13 @@ async fn failed_logins_are_bounded_and_forwarded_ip_cannot_bypass_limits() {
             > 0
     );
     assert!(!locked.body.to_string().contains("password_hash"));
+    Ok(())
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn logout_and_refresh_leave_no_active_session_in_the_revoked_family() -> anyhow::Result<()> {
-    revocation(Fixture::new(true).await).await
-}
-async fn revocation(f: Fixture) -> anyhow::Result<()> {
+
+async fn logout_and_refresh_leave_no_active_session_in_the_revoked_family(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let db = &f.state.database;
     let user = db.find_user("admin@security.test").await?.unwrap();
     let auth = f.state.config.read().await.auth.clone();
@@ -522,28 +606,35 @@ async fn revocation(f: Fixture) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn refresh_rotation_preserves_absolute_expiry_and_detects_replay() {
-    let f = Fixture::new(true).await;
+async fn refresh_rotation_preserves_absolute_expiry_and_detects_replay(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let login = f.login(false).await;
     let cookies = test_security::cookie_header(&login.headers);
-    let original: chrono::DateTime<Utc> =
-        sqlx::query_scalar("SELECT absolute_expires_at FROM oauth_sessions")
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let original: chrono::DateTime<Utc> = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT absolute_expires_at FROM oauth_sessions",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
     let refreshed = f
         .request("POST", "/api/v1/auth/refresh", Some(&cookies), Value::Null)
         .await;
     assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
     let next = test_security::cookie_header(&refreshed.headers);
-    let latest: chrono::DateTime<Utc> = sqlx::query_scalar(
-        "SELECT absolute_expires_at FROM oauth_sessions WHERE revoked_at IS NULL",
-    )
-    .fetch_one(f.state.database.pool())
-    .await
-    .unwrap();
+    let latest: chrono::DateTime<Utc> = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT absolute_expires_at FROM oauth_sessions WHERE revoked_at IS NULL",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
     assert_eq!(original, latest);
     assert_eq!(
         f.request("GET", "/api/v1/auth/me", Some(&next), Value::Null)
@@ -563,13 +654,13 @@ async fn refresh_rotation_preserves_absolute_expiry_and_detects_replay() {
             .status,
         StatusCode::UNAUTHORIZED
     );
+    Ok(())
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn totp_enrollment_login_recovery_codes_and_administrator_requirement() {
-    mfa(Fixture::new(true).await).await
-}
-async fn mfa(f: Fixture) {
+
+async fn totp_enrollment_login_recovery_codes_and_administrator_requirement(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let login = f.login(true).await;
     let cookies = test_security::cookie_header(&login.headers);
     let enrollment = f
@@ -671,11 +762,13 @@ async fn mfa(f: Fixture) {
     assert!(!text.contains("security-admin-password-123"));
     assert!(!text.contains(recovery[0].as_str().unwrap()));
     assert!(!text.contains(enrollment.body["secret"].as_str().unwrap()));
+    Ok(())
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn local_edition_is_anonymous_and_omits_identity_features() {
-    let f = Fixture::new(false).await;
+
+async fn local_edition_is_anonymous_and_omits_identity_features(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(false, sqlite).await;
     for path in [
         "/api/v1/auth/security",
         "/api/v1/account",
@@ -706,6 +799,7 @@ async fn local_edition_is_anonymous_and_omits_identity_features() {
             .status,
         StatusCode::OK
     );
+    Ok(())
 }
 
 /// A loopback SMTP sink exercises the real mail transport, without external delivery.
@@ -716,6 +810,7 @@ async fn smtp_sink() -> (
 ) {
     smtp_sink_with_auth(None).await
 }
+
 async fn smtp_sink_with_auth(
     expected: Option<(String, String)>,
 ) -> (
@@ -788,6 +883,7 @@ async fn smtp_sink_with_auth(
     });
     (port, receiver, task)
 }
+
 async fn mail_body(receiver: &mut tokio::sync::mpsc::Receiver<String>) -> String {
     let message = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
         .await
@@ -809,6 +905,7 @@ async fn mail_body(receiver: &mut tokio::sync::mpsc::Receiver<String>) -> String
     };
     body.replace("=3D", "=")
 }
+
 async fn mail_code(receiver: &mut tokio::sync::mpsc::Receiver<String>) -> String {
     let body = mail_body(receiver).await;
     if let Some(link) = body
@@ -825,10 +922,11 @@ async fn mail_code(receiver: &mut tokio::sync::mpsc::Receiver<String>) -> String
         .expect("mail contains a six digit code")
         .to_owned()
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn optional_smtp_verification_and_password_recovery_revoke_old_credentials() {
-    let f = Fixture::new(true).await;
+
+async fn optional_smtp_verification_and_password_recovery_revoke_old_credentials(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let (port, mut messages, mail_task) = smtp_sink().await;
     {
         let mut config = f.state.config.write().await;
@@ -857,12 +955,16 @@ async fn optional_smtp_verification_and_password_recovery_revoke_old_credentials
         "email_challenge_id":sent.body["challenge_id"],"email_code":code})).await;
     assert_eq!(register.status, StatusCode::CREATED, "{}", register.body);
     let cookies = test_security::cookie_header(&register.headers);
-    let verified: bool =
-        sqlx::query_scalar("SELECT email_verified_at IS NOT NULL FROM users WHERE email=$1")
-            .bind(email)
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let verified: bool = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT email_verified_at IS NOT NULL FROM users WHERE email=$1",
+        ))
+        .bind(email)
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(verified);
     let reused = f.request("POST", "/api/v1/auth/register", None,
         json!({"email":email,"password":"initial-mail-password-123","verification":f.proof("register").await,
@@ -885,20 +987,43 @@ async fn optional_smtp_verification_and_password_recovery_revoke_old_credentials
     let changed = f.request("POST", "/api/v1/auth/password-reset", None,
         json!({"challenge_id":reset.body["challenge_id"],"code":reset_code,"new_password":"replacement-mail-password-123"})).await;
     assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
-    let history: i64 = sqlx::query_scalar("SELECT count(*) FROM password_change_events")
-        .fetch_one(f.state.database.pool())
+    let history: i64 = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT count(*) FROM password_change_events",
+        ))
+        .scalar_one()
         .await
         .unwrap();
     assert_eq!(history, 1);
-    let delivery_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM mail_deliveries WHERE status='sent' AND completed_at IS NOT NULL",
-    )
-    .fetch_one(f.state.database.pool())
-    .await
-    .unwrap();
+    let delivery_count: i64 = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT count(*) FROM mail_deliveries WHERE status='sent' AND completed_at IS NOT NULL",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
     assert_eq!(delivery_count, 2);
-    let consumed:bool=sqlx::query_scalar("SELECT consumed_at IS NOT NULL AND length(code_hash)=64 FROM password_reset_tokens WHERE id=$1")
-        .bind(reset.body["challenge_id"].as_str().unwrap().parse::<Uuid>().unwrap()).fetch_one(f.state.database.pool()).await.unwrap();
+    let consumed: bool = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT consumed_at IS NOT NULL AND length(code_hash)=64
+             FROM password_reset_tokens WHERE id=$1",
+        ))
+        .bind(
+            reset.body["challenge_id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap(),
+        )
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(consumed);
 
     assert_eq!(
@@ -920,12 +1045,13 @@ async fn optional_smtp_verification_and_password_recovery_revoke_old_credentials
             .is_err()
     );
     mail_task.abort();
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn administrator_enrollment_is_restricted_and_session_revocation_is_owner_scoped() {
-    let f = Fixture::new(true).await;
+async fn administrator_enrollment_is_restricted_and_session_revocation_is_owner_scoped(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     f.state.config.write().await.security.require_admin_mfa = true;
     let enrollment = f.login(true).await;
     assert_eq!(enrollment.body["enrollment_required"], true);
@@ -1044,12 +1170,13 @@ async fn administrator_enrollment_is_restricted_and_session_revocation_is_owner_
         assert!(cookie.contains("; Secure"));
         assert!(!cookie.contains("Domain="));
     }
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn legal_publication_consent_and_configuration_are_atomic_and_versioned() {
-    let f = Fixture::new(true).await;
+async fn legal_publication_consent_and_configuration_are_atomic_and_versioned(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let logged = f.login(true).await;
     let cookies = test_security::cookie_header(&logged.headers);
     let initial = f.request("GET", "/api/v1/site", None, Value::Null).await;
@@ -1084,10 +1211,9 @@ async fn legal_publication_consent_and_configuration_are_atomic_and_versioned() 
         .await;
     assert_eq!(old.body["body"], initial.body["settings"]["terms_body"]);
     assert!(
-        sqlx::query(
-            "UPDATE legal_document_versions SET body='tampered' WHERE kind='terms' AND version=1"
-        )
-        .execute(f.state.database.pool())
+        f.state.database.query(Statement::common(
+            "UPDATE legal_document_versions SET body='tampered' WHERE kind='terms' AND version=1"))
+        .execute()
         .await
         .is_err()
     );
@@ -1107,11 +1233,15 @@ async fn legal_publication_consent_and_configuration_are_atomic_and_versioned() 
         .request("POST", "/api/v1/auth/register", None, register.clone())
         .await;
     assert_eq!(expired.body["code"], "legal_changed");
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM users WHERE email='consent@security.test'")
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let count: i64 = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT count(*) FROM users WHERE email='consent@security.test'",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
     assert_eq!(count, 0);
     register["legal"]["terms_version"] = json!(2);
     register["verification"] = f.proof("register").await;
@@ -1119,9 +1249,28 @@ async fn legal_publication_consent_and_configuration_are_atomic_and_versioned() 
         .request("POST", "/api/v1/auth/register", None, register)
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-    let proofs:i64=sqlx::query_scalar("SELECT count(*) FROM user_legal_acceptances a JOIN users u ON u.id=a.user_id WHERE u.email='consent@security.test' AND length(ip_hash)=64 AND length(user_agent_hash)=64").fetch_one(f.state.database.pool()).await.unwrap();
+    let proofs: i64 = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT count(*) FROM user_legal_acceptances a JOIN users u ON u.id=a.user_id
+             WHERE u.email='consent@security.test'
+             AND length(ip_hash)=64 AND length(user_agent_hash)=64",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
     assert_eq!(proofs, 2);
-    let metadata:bool=sqlx::query_scalar("SELECT last_login_at IS NOT NULL AND updated_at>=created_at FROM users WHERE email='consent@security.test'").fetch_one(f.state.database.pool()).await.unwrap();
+    let metadata: bool = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT last_login_at IS NOT NULL AND updated_at>=created_at
+             FROM users WHERE email='consent@security.test'",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(metadata);
     settings["support_url"] = json!("javascript:alert(1)");
     let invalid = f
@@ -1133,12 +1282,14 @@ async fn legal_publication_consent_and_configuration_are_atomic_and_versioned() 
         )
         .await;
     assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    Ok(())
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn public_site_stream_cannot_expose_management_or_identity_data() {
+
+async fn public_site_stream_cannot_expose_management_or_identity_data(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     use futures_util::StreamExt;
-    let f = Fixture::new(true).await;
+    let f = Fixture::new(true, sqlite).await;
     for disabled in [false, true] {
         let board = ostool_server::BoardConfig {
             allow_instant_use: false,
@@ -1218,21 +1369,12 @@ async fn public_site_stream_cannot_expose_management_or_identity_data() {
     assert!(!text.contains("password_hash"));
     assert!(!text.contains("mail_deliveries"));
     assert!(!text.contains("admin@security.test"));
-}
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn shared_fixed_windows_are_atomic() {
-    window_contract(false).await;
+    Ok(())
 }
 
-#[tokio::test]
-async fn sqlite_fixed_windows_are_atomic() {
-    window_contract(true).await;
-}
-
-async fn window_contract(sqlite: bool) {
+async fn shared_fixed_windows_are_atomic(sqlite: bool) -> anyhow::Result<()> {
     use ostool_server::security::rate_limit::{RateLimiter, Scope};
-    let f = Fixture::backend(true, sqlite).await;
+    let f = Fixture::new(true, sqlite).await;
     for scope in [Scope::AuthIp, Scope::LoginAccount] {
         let mut tasks = Vec::new();
         for _ in 0..30 {
@@ -1325,12 +1467,13 @@ async fn window_contract(sqlite: bool) {
         .await
         .unwrap();
     next.limit(Scope::WebLogin, "new", 1, 60).await.unwrap();
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn hardware_access_rejects_external_and_invalid_proxy_sources() {
-    let f = Fixture::new(true).await;
+async fn hardware_access_rejects_external_and_invalid_proxy_sources(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     // Direct public sources cannot claim loopback through an untrusted XFF.
     for path in [
         "/api/v1/loaders/poll",
@@ -1404,12 +1547,13 @@ async fn hardware_access_rejects_external_and_invalid_proxy_sources() {
         f.app.clone().oneshot(request).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn account_settings_are_validated_private_versioned_persistent_and_enforced() {
-    let f = Fixture::new(true).await;
+async fn account_settings_are_validated_private_versioned_persistent_and_enforced(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let endpoint = "/api/v1/admin/account-settings";
     assert_eq!(
         f.request("GET", endpoint, None, Value::Null).await.status,
@@ -1507,14 +1651,18 @@ async fn account_settings_are_validated_private_versioned_persistent_and_enforce
         reloaded.security.credentials().password.as_deref(),
         Some("deploy-smtp-secret")
     );
-    let persisted: Value =
-        sqlx::query_scalar("SELECT payload FROM server_records WHERE name='account-settings'")
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let persisted: Value = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT payload FROM server_records WHERE name='account-settings'",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(persisted["settings"].get("smtp_password").is_none());
     assert!(!persisted.to_string().contains("deploy-smtp-secret"));
-    let local = Fixture::new(false).await;
+    let local = Fixture::new(false, sqlite).await;
     let mut invalid = reloaded.clone();
     invalid.security.credentials_mut().username = None;
     assert!(
@@ -1549,8 +1697,22 @@ async fn account_settings_are_validated_private_versioned_persistent_and_enforce
         .unwrap()
         .unwrap();
     let proof = Uuid::new_v4();
-    sqlx::query("INSERT INTO email_verification_tokens(id,purpose,user_id,email_hash,code_hash,security_version,expires_at) VALUES($1,'email:verify',$2,$3,$4,$5,now()+interval '10 minutes')")
-        .bind(proof).bind(user.id).bind(crypto::hash(&user.email)).bind(crypto::proof_hash("email:verify",proof,"123456")).bind(user.security_version).execute(f.state.database.pool()).await.unwrap();
+    f.state
+        .database
+        .query(Statement::common(
+            "INSERT INTO email_verification_tokens
+             (id,purpose,user_id,email_hash,code_hash,security_version,expires_at)
+             VALUES($1,'email:verify',$2,$3,$4,$5,$6)",
+        ))
+        .bind(proof)
+        .bind(user.id)
+        .bind(crypto::hash(&user.email))
+        .bind(crypto::proof_hash("email:verify", proof, "123456"))
+        .bind(user.security_version)
+        .bind(Utc::now() + chrono::Duration::minutes(10))
+        .execute()
+        .await
+        .unwrap();
     for _ in 0..2 {
         assert_eq!(
             f.request(
@@ -1575,13 +1737,16 @@ async fn account_settings_are_validated_private_versioned_persistent_and_enforce
         .status,
         StatusCode::BAD_REQUEST
     );
-    let invalidated: bool = sqlx::query_scalar(
-        "SELECT invalidated_at IS NOT NULL FROM email_verification_tokens WHERE id=$1",
-    )
-    .bind(proof)
-    .fetch_one(f.state.database.pool())
-    .await
-    .unwrap();
+    let invalidated: bool = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT invalidated_at IS NOT NULL FROM email_verification_tokens WHERE id=$1",
+        ))
+        .bind(proof)
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(invalidated);
     // 强制管理员 MFA 时，已建立但未绑定验证器的后台推送也必须停止。
     use futures_util::StreamExt;
@@ -1624,19 +1789,20 @@ async fn account_settings_are_validated_private_versioned_persistent_and_enforce
     .await
     .unwrap();
     assert_eq!(
-        Fixture::new(false)
+        Fixture::new(false, sqlite)
             .await
             .request("GET", endpoint, None, Value::Null)
             .await
             .status,
         StatusCode::NOT_FOUND
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn explicit_origins_preserve_auth_and_reject_unlisted_websites() {
-    let mut f = Fixture::new(true).await;
+async fn explicit_origins_preserve_auth_and_reject_unlisted_websites(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let mut f = Fixture::new(true, sqlite).await;
     f.origin = "https://192.168.20.10:3443".into();
     // The same configuration supports localhost, LAN addresses and extra domains.
     {
@@ -1679,12 +1845,13 @@ async fn explicit_origins_preserve_auth_and_reject_unlisted_websites() {
             .status,
         StatusCode::UNAUTHORIZED
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn durable_browser_sessions_survive_server_state_recreation_and_refresh() {
-    let f = Fixture::new(true).await;
+async fn durable_browser_sessions_survive_server_state_recreation_and_refresh(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let website_login = f.login(false).await;
     let admin_login = f.login(true).await;
     assert_eq!(website_login.status, StatusCode::OK);
@@ -1725,8 +1892,14 @@ async fn durable_browser_sessions_survive_server_state_recreation_and_refresh() 
             .status,
         StatusCode::OK
     );
-    sqlx::query("UPDATE oauth_sessions SET access_expires_at=now()-interval '1 minute'")
-        .execute(restarted.state.database.pool())
+    restarted
+        .state
+        .database
+        .query(Statement::common(
+            "UPDATE oauth_sessions SET access_expires_at=$1",
+        ))
+        .bind(Utc::now() - chrono::Duration::seconds(60))
+        .execute()
         .await
         .unwrap();
     for cookie in [&website_cookie, &admin_cookie] {
@@ -1743,13 +1916,14 @@ async fn durable_browser_sessions_survive_server_state_recreation_and_refresh() 
             StatusCode::OK
         );
     }
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn unavailable_session_storage_closes_stream_without_expiring_credentials() {
+async fn unavailable_session_storage_closes_stream_without_expiring_credentials(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     use futures_util::StreamExt;
-    let f = Fixture::new(true).await;
+    let f = Fixture::new(true, sqlite).await;
     let login = f.login(true).await;
     assert_eq!(login.status, StatusCode::OK);
     let response = f
@@ -1765,7 +1939,7 @@ async fn unavailable_session_storage_closes_stream_without_expiring_credentials(
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    f.state.database.pool().close().await;
+    f.state.database.close().await;
     let mut stream = response.into_body().into_data_stream();
     let first = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
         .await
@@ -1774,12 +1948,13 @@ async fn unavailable_session_storage_closes_stream_without_expiring_credentials(
         first.is_none(),
         "a storage outage must close the stream, not publish auth-expired"
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn global_usernames_are_required_unique_and_support_both_login_identifiers() {
-    let f = Fixture::new(true).await;
+async fn global_usernames_are_required_unique_and_support_both_login_identifiers(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let password = "username-test-password-123";
     let registration = |username: &str, email: &str, verification: Value| json!({"username":username,"email":email,"password":password,"verification":verification});
     let first = f
@@ -1827,12 +2002,11 @@ async fn global_usernames_are_required_unique_and_support_both_login_identifiers
         db.login_subject("ALICE_01").await.unwrap(),
         db.login_subject("alice@identity.test").await.unwrap()
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn username_and_email_share_login_failure_limits() {
-    let f = Fixture::new(true).await;
+async fn username_and_email_share_login_failure_limits(sqlite: bool) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     for index in 0..7 {
         let identifier = if index % 2 == 0 {
             "admin"
@@ -1849,13 +2023,14 @@ async fn username_and_email_share_login_failure_limits() {
             }
         );
     }
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn page_bootstrap_is_safe_and_available_without_waiting_for_database_queries() {
-    let f = Fixture::new(true).await;
-    f.state.database.pool().close().await;
+async fn page_bootstrap_is_safe_and_available_without_waiting_for_database_queries(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
+    f.state.database.close().await;
     let response = f
         .app
         .clone()
@@ -1874,12 +2049,13 @@ async fn page_bootstrap_is_safe_and_available_without_waiting_for_database_queri
     assert!(html.contains("\"edition\":\"public\""));
     assert!(!html.contains("security-admin-password-123"));
     assert!(!html.contains("mfa_encryption_key"));
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn username_edits_revoke_credentials_but_display_name_edits_do_not() {
-    let f = Fixture::new(true).await;
+async fn username_edits_revoke_credentials_but_display_name_edits_do_not(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let login = f.login(true).await;
     let cookie = test_security::cookie_header(&login.headers);
     let me = f
@@ -1914,12 +2090,13 @@ async fn username_edits_revoke_credentials_but_display_name_edits_do_not() {
     );
     let login = f.request("POST", "/api/v1/admin/auth/login", None, json!({"email":"RENAMED-ENGINEER","password":"security-admin-password-123","verification":f.proof("admin_login").await})).await;
     assert_eq!(login.status, StatusCode::OK);
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn settings_secrets_are_encrypted_write_only_versioned_and_recoverable() {
-    let f = Fixture::new(true).await;
+async fn settings_secrets_are_encrypted_write_only_versioned_and_recoverable(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let login = f.login(true).await;
     let cookies = test_security::cookie_header(&login.headers);
     let endpoint = "/api/v1/admin/account-settings";
@@ -2007,8 +2184,13 @@ async fn settings_secrets_are_encrypted_write_only_versioned_and_recoverable() {
         false
     );
     assert_eq!(view["secrets"]["turnstile_secret"], false);
-    let audit = sqlx::query_scalar::<_, String>("SELECT details::text FROM audit_events")
-        .fetch_all(f.state.database.pool())
+    let audit = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT CAST(details AS TEXT) FROM audit_events",
+        ))
+        .scalar_all::<String>()
         .await
         .unwrap()
         .join(" ");
@@ -2016,18 +2198,25 @@ async fn settings_secrets_are_encrypted_write_only_versioned_and_recoverable() {
     assert!(!audit.contains("private-turnstile-key"));
     f.state.config.write().await.security.mfa_encryption_key = None;
     assert_eq!(f.request("PUT",endpoint,Some(&cookies),json!({"revision":view["revision"],"settings":view["settings"],"secret_updates":{"mail_credentials":{"smtp":{"username":"smtp-account","password":"must-not-store-without-key"}}}})).await.status,StatusCode::BAD_REQUEST);
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn management_pages_are_bounded_filtered_and_member_scoped() {
+async fn management_pages_are_bounded_filtered_and_member_scoped(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     use futures_util::StreamExt;
-    let f = Fixture::new(true).await;
+    let f = Fixture::new(true, sqlite).await;
     let admin = f.login(true).await;
     let cookies = test_security::cookie_header(&admin.headers);
-    let pool = f.state.database.pool();
-    sqlx::query("INSERT INTO users(username,email,password_hash) SELECT 'page_user_'||lpad(n::text,3,'0'),'page_user_'||n||'@security.test',password_hash FROM users CROSS JOIN generate_series(1,150) n WHERE is_admin")
-        .execute(pool).await.unwrap();
+    let db = &f.state.database;
+    let mut tx = db.begin().await?;
+    for index in 1..=150 {
+        tx.query(Statement::common("INSERT INTO users(username,email,password_hash) SELECT $1,$2,password_hash FROM users WHERE is_admin"))
+            .bind(format!("page_user_{index:03}"))
+            .bind(format!("page_user_{index}@security.test"))
+            .execute().await?;
+    }
+    tx.commit().await?;
     f.state.admin_events.invalidate(&["users"]);
     let first = f
         .request(
@@ -2096,17 +2285,30 @@ async fn management_pages_are_bounded_filtered_and_member_scoped() {
             StatusCode::BAD_REQUEST
         );
     }
-    let owner: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username='page_user_001'")
-        .fetch_one(pool)
+    let owner: Uuid = db
+        .query(Statement::common(
+            "SELECT id FROM users WHERE username='page_user_001'",
+        ))
+        .scalar_one()
         .await
         .unwrap();
     let base = Utc::now() + chrono::Duration::days(2);
-    sqlx::query("INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) SELECT 'page-board',$1,$2+n*interval '1 hour',$2+(n+1)*interval '1 hour' FROM generate_series(0,119) n")
-        .bind(owner).bind(base).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) SELECT 'other-board',id,$1,$1+interval '1 hour' FROM users WHERE is_admin")
-        .bind(base).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO rental_requests(board_id,user_id,starts_at,ends_at) SELECT board_id,user_id,starts_at,ends_at FROM board_rentals")
-        .execute(pool).await.unwrap();
+    let mut tx = db.begin().await?;
+    for hour in 0..120 {
+        tx.query(Statement::common("INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES('page-board',$1,$2,$3)"))
+            .bind(owner).bind(base + chrono::Duration::hours(hour)).bind(base + chrono::Duration::hours(hour+1))
+            .execute().await?;
+    }
+    tx.query(Statement::common("INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) SELECT 'other-board',id,$1,$2 FROM users WHERE is_admin"))
+        .bind(base).bind(base + chrono::Duration::hours(1)).execute().await?;
+    tx.commit().await?;
+    db.query(Statement::common(
+        "INSERT INTO rental_requests(board_id,user_id,starts_at,ends_at)
+             SELECT board_id,user_id,starts_at,ends_at FROM board_rentals",
+    ))
+    .execute()
+    .await
+    .unwrap();
     f.state
         .admin_events
         .invalidate(&["rentals", "rental_requests"]);
@@ -2150,8 +2352,9 @@ async fn management_pages_are_bounded_filtered_and_member_scoped() {
                 .iter()
                 .all(|row| row["user_id"] == owner.to_string())
         );
-        let admin_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE is_admin")
-            .fetch_one(pool)
+        let admin_id: Uuid = db
+            .query(Statement::common("SELECT id FROM users WHERE is_admin"))
+            .scalar_one()
             .await
             .unwrap();
         let scoped = f
@@ -2217,12 +2420,13 @@ async fn management_pages_are_bounded_filtered_and_member_scoped() {
     assert_eq!(event["data"], json!({}));
     assert_eq!(event["invalidated"], json!(["listing"]));
     assert!(frame.len() < 30000);
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn reserved_names_are_enforced_at_registration_without_creating_partial_accounts() {
-    let f = Fixture::new(true).await;
+async fn reserved_names_are_enforced_at_registration_without_creating_partial_accounts(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let mut safe = None;
     for (index, (username, name, code)) in [
         ("my_ADMIN", "研发成员", Some("reserved_username")),
@@ -2248,14 +2452,23 @@ async fn reserved_names_are_enforced_at_registration_without_creating_partial_ac
             safe = Some(reply);
         }
     }
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM users WHERE email LIKE '%@names.test'")
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let count: i64 = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT count(*) FROM users WHERE email LIKE '%@names.test'",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
     assert_eq!(count, 1);
-    let accepted: i64 = sqlx::query_scalar("SELECT count(*) FROM user_legal_acceptances")
-        .fetch_one(f.state.database.pool())
+    let accepted: i64 = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT count(*) FROM user_legal_acceptances",
+        ))
+        .scalar_one()
         .await
         .unwrap();
     assert_eq!(accepted, 2);
@@ -2270,19 +2483,23 @@ async fn reserved_names_are_enforced_at_registration_without_creating_partial_ac
         .await;
     assert_eq!(changed.status, StatusCode::BAD_REQUEST);
     assert_eq!(changed.body["code"], "reserved_display_name");
-    let name: Option<String> =
-        sqlx::query_scalar("SELECT display_name FROM users WHERE username='kernel_engineer'")
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let name: Option<String> = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT display_name FROM users WHERE username='kernel_engineer'",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
     assert_eq!(name.as_deref(), Some("操作系统研发工程师"));
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn reserved_name_settings_apply_to_admin_writes_and_survive_restart_without_locking_existing_accounts()
- {
-    let f = Fixture::new(true).await;
+async fn reserved_name_settings_apply_to_admin_writes_and_survive_restart_without_locking_existing_accounts(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let login = f.login(true).await;
     assert_eq!(login.status, StatusCode::OK);
     let cookie = test_security::cookie_header(&login.headers);
@@ -2461,13 +2678,13 @@ async fn reserved_name_settings_apply_to_admin_writes_and_survive_restart_withou
     assert_eq!(f.login(true).await.status, StatusCode::OK);
     let site = f.request("GET", "/api/v1/site", None, Value::Null).await;
     assert!(!site.body.to_string().contains("username_keywords"));
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn builtin_roles_include_advanced_members_with_only_approval_free_use_added()
--> anyhow::Result<()> {
-    let f = Fixture::new(true).await;
+async fn builtin_roles_include_advanced_members_with_only_approval_free_use_added(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let root = f.login(true).await;
     let cookie = test_security::cookie_header(&root.headers);
     let reply = f
@@ -2557,12 +2774,11 @@ async fn builtin_roles_include_advanced_members_with_only_approval_free_use_adde
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn capability_roles_gate_admin_login_http_and_scoped_events_and_prevent_escalation()
--> anyhow::Result<()> {
+async fn capability_roles_gate_admin_login_http_and_scoped_events_and_prevent_escalation(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     use futures_util::StreamExt;
-    let f = Fixture::new(true).await;
+    let f = Fixture::new(true, sqlite).await;
     let root = f.login(true).await;
     let cookie = test_security::cookie_header(&root.headers);
     let catalog = f
@@ -2584,8 +2800,13 @@ async fn capability_roles_gate_admin_login_http_and_scoped_events_and_prevent_es
     );
     let created=f.request("POST","/api/v1/admin/roles",Some(&cookie),json!({"code":"device_observer","enabled":true,"name":"设备观察员","description":"只读设备权限","permissions":["devices.read"]})).await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-    let role: String = sqlx::query_scalar("SELECT id FROM roles WHERE name='设备观察员'")
-        .fetch_one(f.state.database.pool())
+    let role: String = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT id FROM roles WHERE name='设备观察员'",
+        ))
+        .scalar_one()
         .await?;
     let member = f
         .state
@@ -2598,10 +2819,12 @@ async fn capability_roles_gate_admin_login_http_and_scoped_events_and_prevent_es
             false,
         )
         .await?;
-    sqlx::query("UPDATE users SET role_id=$1 WHERE id=$2")
+    f.state
+        .database
+        .query(Statement::common("UPDATE users SET role_id=$1 WHERE id=$2"))
         .bind(&role)
         .bind(member.id)
-        .execute(f.state.database.pool())
+        .execute()
         .await?;
     let logged=f.request("POST","/api/v1/admin/auth/login",None,json!({"email":"device_observer","password":"permissions-observer-password-123","verification":f.proof("admin_login").await})).await;
     assert_eq!(logged.status, StatusCode::OK, "{}", logged.body);
@@ -2736,14 +2959,11 @@ struct ApplicationFixture {
     normal: ostool_server::persistence::accounts::AccessGrant,
 }
 impl ApplicationFixture {
-    async fn new(concurrent: u32) -> anyhow::Result<Self> {
-        Self::backend(concurrent, false).await
-    }
-    async fn backend(concurrent: u32, sqlite: bool) -> anyhow::Result<Self> {
+    async fn new(concurrent: u32, sqlite: bool) -> anyhow::Result<Self> {
         use ostool_server::{
             BoardConfig, BootConfig, CustomPowerManagement, PowerManagementConfig,
         };
-        let f = Fixture::backend(true, sqlite).await;
+        let f = Fixture::new(true, sqlite).await;
         let login = f.login(true).await;
         let cookie = test_security::cookie_header(&login.headers);
         let policy = json!({
@@ -2776,7 +2996,7 @@ impl ApplicationFixture {
                 serial: None,
                 boot: BootConfig::Uboot(Default::default()),
                 power_management: PowerManagementConfig::Custom(CustomPowerManagement {
-                    resource_id: None,
+                    resource_id: Some(format!("{}/{id}", f._root.path().display())),
                     power_on_cmd: "true".into(),
                     power_off_cmd: "true".into(),
                 }),
@@ -2861,10 +3081,10 @@ fn tomorrow() -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() + 86400, 0).unwrap()
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn website_and_admin_cookies_cover_rental_submission_and_review() -> anyhow::Result<()> {
-    let fixture = ApplicationFixture::new(1).await?;
+async fn website_and_admin_cookies_cover_rental_submission_and_review(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let fixture = ApplicationFixture::new(1, sqlite).await?;
     let f = &fixture.f;
     let login = f
         .request(
@@ -2928,12 +3148,11 @@ async fn website_and_admin_cookies_cover_rental_submission_and_review() -> anyho
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn member_rental_requests_reject_past_starts_without_persisting_records() -> anyhow::Result<()>
-{
+async fn member_rental_requests_reject_past_starts_without_persisting_records(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     use chrono::Duration;
-    let f = ApplicationFixture::new(1).await?;
+    let f = ApplicationFixture::new(1, sqlite).await?;
     let now = Utc::now();
     for token in [&f.advanced.access_token, &f.normal.access_token] {
         for start in [now - Duration::minutes(29), now - Duration::microseconds(1)] {
@@ -2942,8 +3161,16 @@ async fn member_rental_requests_reject_past_starts_without_persisting_records() 
                 .await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
             assert!(reply.body["message"].as_str().unwrap().contains("开始时间"));
-            let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM rental_requests), (SELECT count(*) FROM board_rentals)")
-                .fetch_one(f.f.state.database.pool()).await?;
+            let counts: (i64, i64) =
+                f.f.state
+                    .database
+                    .query(Statement::common(
+                        "SELECT (SELECT count(*) FROM rental_requests),
+                     (SELECT count(*) FROM board_rentals)",
+                    ))
+                    .typed_optional()
+                    .await?
+                    .unwrap();
             assert_eq!(
                 counts,
                 (0, 0),
@@ -2971,7 +3198,7 @@ async fn member_rental_requests_reject_past_starts_without_persisting_records() 
 async fn member_rental_requests_recheck_time_after_waiting_for_transaction_locks()
 -> anyhow::Result<()> {
     use chrono::Duration;
-    let f = ApplicationFixture::new(1).await?;
+    let f = ApplicationFixture::new(1, false).await?;
     let pool = f.f.state.database.pool().clone();
     let mut blocker = pool.begin().await?;
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -3020,13 +3247,10 @@ async fn member_rental_requests_recheck_time_after_waiting_for_transaction_locks
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn scheduled_rentals_share_one_board_by_time_and_calendar_privacy_is_scoped()
--> anyhow::Result<()> {
-    rental_calendar(ApplicationFixture::new(1).await?).await
-}
-async fn rental_calendar(f: ApplicationFixture) -> anyhow::Result<()> {
+async fn scheduled_rentals_share_one_board_by_time_and_calendar_privacy_is_scoped(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = ApplicationFixture::new(1, sqlite).await?;
     use chrono::Duration;
     let start = tomorrow();
     let end = start + Duration::hours(1);
@@ -3142,12 +3366,11 @@ async fn rental_calendar(f: ApplicationFixture) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn rental_applications_auto_approve_only_within_board_and_role_limits() -> anyhow::Result<()>
-{
+async fn rental_applications_auto_approve_only_within_board_and_role_limits(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     use chrono::Duration;
-    let f = ApplicationFixture::new(1).await?;
+    let f = ApplicationFixture::new(1, sqlite).await?;
     let start = tomorrow();
     for (token, board, from, to) in [
         (
@@ -3191,9 +3414,13 @@ async fn rental_applications_auto_approve_only_within_board_and_role_limits() ->
                 .contains("等待管理员审核")
         );
         let stored: String =
-            sqlx::query_scalar("SELECT decision_note FROM rental_requests WHERE id=$1")
+            f.f.state
+                .database
+                .query(Statement::common(
+                    "SELECT decision_note FROM rental_requests WHERE id=$1",
+                ))
                 .bind(Uuid::parse_str(pending.body["id"].as_str().unwrap())?)
-                .fetch_one(f.f.state.database.pool())
+                .scalar_one()
                 .await?;
         assert_eq!(pending.body["decision_note"], stored);
         if board == "private-1" {
@@ -3221,20 +3448,23 @@ async fn rental_applications_auto_approve_only_within_board_and_role_limits() ->
         .await;
     assert_eq!(approved.status, StatusCode::CREATED, "{}", approved.body);
     assert_eq!(approved.body["status"], "auto_approved");
-    let rental: Value = sqlx::query_scalar("SELECT to_jsonb(r) FROM board_rentals r WHERE id=$1")
-        .bind(Uuid::parse_str(
-            approved.body["rental_id"].as_str().unwrap(),
-        )?)
-        .fetch_one(f.f.state.database.pool())
-        .await?;
+    let rental =
+        f.f.state
+            .database
+            .query(Statement::common(
+                "SELECT starts_at,ends_at,source FROM board_rentals WHERE id=$1",
+            ))
+            .bind(Uuid::parse_str(
+                approved.body["rental_id"].as_str().unwrap(),
+            )?)
+            .fetch_one()
+            .await?;
     assert_eq!(
-        chrono::DateTime::parse_from_rfc3339(rental["starts_at"].as_str().unwrap())?
-            .with_timezone(&chrono::Utc),
+        rental.try_get::<chrono::DateTime<Utc>, _>("starts_at")?,
         start
     );
     assert_eq!(
-        chrono::DateTime::parse_from_rfc3339(rental["ends_at"].as_str().unwrap())?
-            .with_timezone(&chrono::Utc),
+        rental.try_get::<chrono::DateTime<Utc>, _>("ends_at")?,
         start + Duration::hours(1)
     );
     let capacity = f
@@ -3276,36 +3506,46 @@ async fn rental_applications_auto_approve_only_within_board_and_role_limits() ->
     );
     // Approval creates a normal reservation: restarts and later permission changes
     // must not shorten a user's already approved time windows.
-    assert_eq!(rental["source"], "scheduled");
+    assert_eq!(rental.try_get::<String, _>("source")?, "scheduled");
     f.f.state.history.recover_interrupted_leases(&[]).await?;
-    sqlx::query("UPDATE users SET role_id='member' WHERE id=$1")
+    f.f.state
+        .database
+        .query(Statement::common(
+            "UPDATE users SET role_id='member' WHERE id=$1",
+        ))
         .bind(f.advanced.user.id)
-        .execute(f.f.state.database.pool())
+        .execute()
         .await?;
-    let active: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM board_rentals WHERE user_id=$1 AND cancelled_at IS NULL",
-    )
-    .bind(f.advanced.user.id)
-    .fetch_one(f.f.state.database.pool())
-    .await?;
+    let active: i64 =
+        f.f.state
+            .database
+            .query(Statement::common(
+                "SELECT count(*) FROM board_rentals WHERE user_id=$1 AND cancelled_at IS NULL",
+            ))
+            .bind(f.advanced.user.id)
+            .scalar_one()
+            .await?;
     assert_eq!(active, 2);
     let end: chrono::DateTime<chrono::Utc> =
-        sqlx::query_scalar("SELECT ends_at FROM board_rentals WHERE id=$1")
+        f.f.state
+            .database
+            .query(Statement::common(
+                "SELECT ends_at FROM board_rentals WHERE id=$1",
+            ))
             .bind(Uuid::parse_str(
                 approved.body["rental_id"].as_str().unwrap(),
             )?)
-            .fetch_one(f.f.state.database.pool())
+            .scalar_one()
             .await?;
     assert_eq!(end, start + Duration::hours(1));
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn automatic_approval_uses_peak_concurrency_instead_of_intersection_count()
--> anyhow::Result<()> {
+async fn automatic_approval_uses_peak_concurrency_instead_of_intersection_count(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     use chrono::Duration;
-    let f = ApplicationFixture::new(2).await?;
+    let f = ApplicationFixture::new(2, sqlite).await?;
     let start = tomorrow();
     assert_eq!(
         f.admin_rental(
@@ -3350,15 +3590,20 @@ async fn automatic_approval_uses_peak_concurrency_instead_of_intersection_count(
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn auto_approval_is_atomic_under_request_failure_and_competing_bookings() -> anyhow::Result<()>
-{
+async fn auto_approval_is_atomic_under_request_failure_and_competing_bookings(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     use chrono::Duration;
-    let f = ApplicationFixture::new(1).await?;
+    let f = ApplicationFixture::new(1, sqlite).await?;
     let start = tomorrow();
-    sqlx::query("CREATE FUNCTION reject_automatic_application() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.status='auto_approved' THEN RAISE EXCEPTION 'test request failure'; END IF; RETURN NEW; END $$").execute(f.f.state.database.pool()).await?;
-    sqlx::query("CREATE TRIGGER reject_automatic_application BEFORE INSERT ON rental_requests FOR EACH ROW EXECUTE FUNCTION reject_automatic_application()").execute(f.f.state.database.pool()).await?;
+    let db = &f.f.state.database;
+    test_database::reject_write(
+        db,
+        "INSERT",
+        "rental_requests",
+        "NEW.status='auto_approved'",
+    )
+    .await?;
     let failed = f
         .apply(
             &f.advanced.access_token,
@@ -3368,13 +3613,14 @@ async fn auto_approval_is_atomic_under_request_failure_and_competing_bookings() 
         )
         .await;
     assert_eq!(failed.status, StatusCode::SERVICE_UNAVAILABLE);
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM board_rentals")
-        .fetch_one(f.f.state.database.pool())
-        .await?;
+    let count: i64 =
+        f.f.state
+            .database
+            .query(Statement::common("SELECT count(*) FROM board_rentals"))
+            .scalar_one()
+            .await?;
     assert_eq!(count, 0, "failed application cannot leave an allocation");
-    sqlx::query("DROP TRIGGER reject_automatic_application ON rental_requests")
-        .execute(f.f.state.database.pool())
-        .await?;
+    test_database::restore_writes(db, "rental_requests").await?;
     let other =
         f.f.state
             .database
@@ -3386,9 +3632,13 @@ async fn auto_approval_is_atomic_under_request_failure_and_competing_bookings() 
                 false,
             )
             .await?;
-    sqlx::query("UPDATE users SET role_id='application_role' WHERE id=$1")
+    f.f.state
+        .database
+        .query(Statement::common(
+            "UPDATE users SET role_id='application_role' WHERE id=$1",
+        ))
         .bind(other.id)
-        .execute(f.f.state.database.pool())
+        .execute()
         .await?;
     let other = f.f.state.database.user_by_id(other.id).await?.unwrap();
     let other =
@@ -3415,8 +3665,12 @@ async fn auto_approval_is_atomic_under_request_failure_and_competing_bookings() 
         (StatusCode::CREATED, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::CREATED)
     ));
     let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM rental_requests WHERE status='auto_approved'")
-            .fetch_one(f.f.state.database.pool())
+        f.f.state
+            .database
+            .query(Statement::common(
+                "SELECT count(*) FROM rental_requests WHERE status='auto_approved'",
+            ))
+            .scalar_one()
             .await?;
     assert_eq!(count, 1);
     let (one, two) = tokio::join!(
@@ -3480,11 +3734,10 @@ async fn auto_approval_is_atomic_under_request_failure_and_competing_bookings() 
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn role_codes_are_unique_immutable_and_disabling_revokes_all_credentials()
--> anyhow::Result<()> {
-    let f = Fixture::new(true).await;
+async fn role_codes_are_unique_immutable_and_disabling_revokes_all_credentials(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let root = f.login(true).await;
     let cookie = test_security::cookie_header(&root.headers);
     let mut input = json!({"code":"device_reader","enabled":true,"name":"设备只读成员","description":"设备观察","permissions":["devices.read"]});
@@ -3510,8 +3763,13 @@ async fn role_codes_are_unique_immutable_and_disabling_revokes_all_credentials()
             .status,
         StatusCode::CONFLICT
     );
-    let role: String = sqlx::query_scalar("SELECT id FROM roles WHERE code='device_reader'")
-        .fetch_one(f.state.database.pool())
+    let role: String = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT id FROM roles WHERE code='device_reader'",
+        ))
+        .scalar_one()
         .await?;
     let user = f
         .state
@@ -3524,10 +3782,12 @@ async fn role_codes_are_unique_immutable_and_disabling_revokes_all_credentials()
             false,
         )
         .await?;
-    sqlx::query("UPDATE users SET role_id=$1 WHERE id=$2")
+    f.state
+        .database
+        .query(Statement::common("UPDATE users SET role_id=$1 WHERE id=$2"))
         .bind(&role)
         .bind(user.id)
-        .execute(f.state.database.pool())
+        .execute()
         .await?;
     let user = f.state.database.user_by_id(user.id).await?.unwrap();
     let auth = f.state.config.read().await.auth.clone();
@@ -3583,9 +3843,13 @@ async fn role_codes_are_unique_immutable_and_disabling_revokes_all_credentials()
         StatusCode::CONFLICT
     );
     assert!(
-        sqlx::query("UPDATE roles SET code='renamed_role' WHERE id=$1")
+        f.state
+            .database
+            .query(Statement::common(
+                "UPDATE roles SET code='renamed_role' WHERE id=$1"
+            ))
             .bind(&role)
-            .execute(f.state.database.pool())
+            .execute()
             .await
             .is_err()
     );
@@ -3709,16 +3973,16 @@ async fn role_codes_are_unique_immutable_and_disabling_revokes_all_credentials()
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn quick_status_board_patch_preserves_configuration_and_activation_guards() {
-    let f = Fixture::new(true).await;
+async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let cookie = test_security::cookie_header(&f.login(true).await.headers);
     let created = f.request("POST", "/api/v1/admin/boards", Some(&cookie), json!({
         "id":"quick-board", "board_type":"patch-test", "tags":["preserve"], "notes":"保留备注", "allow_instant_use":true,
         "reset_command":"true", "disabled":false, "serial":null, "network_identity":null,
         "boot":{"kind":"pxe","notes":"保留启动配置"},
-        "power_management":{"kind":"custom","resource_id":"quick-board-fixture","power_on_cmd":"true","power_off_cmd":"true"}
+        "power_management":{"kind":"custom","resource_id":f._root.path().display().to_string(),"power_on_cmd":"true","power_off_cmd":"true"}
     })).await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
     let path = "/api/v1/admin/boards/quick-board";
@@ -3831,8 +4095,8 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
             StatusCode::OK
         );
     }
-    sqlx::query("UPDATE device_connections SET token_ciphertext='invalid-fixture-ciphertext' WHERE board_id='quick-http'")
-        .execute(f.state.database.pool()).await.unwrap();
+    f.state.database.query(Statement::common("UPDATE device_connections SET token_ciphertext='invalid-fixture-ciphertext' WHERE board_id='quick-http'"))
+        .execute().await.unwrap();
     let rejected = f
         .request("PATCH", http_path, Some(&cookie), json!({"disabled":false}))
         .await;
@@ -3855,12 +4119,13 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
             .status,
         StatusCode::UNAUTHORIZED
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn quick_status_user_patch_preserves_identity_and_revokes_credentials() {
-    let f = Fixture::new(true).await;
+async fn quick_status_user_patch_preserves_identity_and_revokes_credentials(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let cookie = test_security::cookie_header(&f.login(true).await.headers);
     let target = f
         .state
@@ -3874,8 +4139,19 @@ async fn quick_status_user_patch_preserves_identity_and_revokes_credentials() {
         )
         .await
         .unwrap();
-    let original: Value = sqlx::query_scalar("SELECT jsonb_build_object('username',username,'email',email,'display_name',display_name,'role_id',role_id,'password_hash',password_hash) FROM users WHERE id=$1")
-        .bind(target.id).fetch_one(f.state.database.pool()).await.unwrap();
+    let identity = || async {
+        f.state
+            .database
+            .query(Statement::common(
+                "SELECT username,email,display_name,role_id,password_hash FROM users WHERE id=$1",
+            ))
+            .bind(target.id)
+            .typed_optional::<(String, String, Option<String>, String, String)>()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let original = identity().await;
     let login = f.request("POST", "/api/v1/auth/login", None, json!({"email":"quick-target@test.local","password":"quick-target-password-123","verification":f.proof("login").await})).await;
     assert_eq!(login.status, StatusCode::OK, "{}", login.body);
     let target_cookie = test_security::cookie_header(&login.headers);
@@ -3885,12 +4161,14 @@ async fn quick_status_user_patch_preserves_identity_and_revokes_credentials() {
             .request("PATCH", &path, Some(&cookie), json!({"disabled":disabled}))
             .await;
         assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.body);
-        let current: Value = sqlx::query_scalar("SELECT jsonb_build_object('username',username,'email',email,'display_name',display_name,'role_id',role_id,'password_hash',password_hash) FROM users WHERE id=$1")
-            .bind(target.id).fetch_one(f.state.database.pool()).await.unwrap();
+        let current = identity().await;
         assert_eq!(current, original);
-        let flag: bool = sqlx::query_scalar("SELECT disabled FROM users WHERE id=$1")
+        let flag: bool = f
+            .state
+            .database
+            .query(Statement::common("SELECT disabled FROM users WHERE id=$1"))
             .bind(target.id)
-            .fetch_one(f.state.database.pool())
+            .scalar_one()
             .await
             .unwrap();
         assert_eq!(flag, disabled);
@@ -3965,12 +4243,13 @@ async fn quick_status_user_patch_preserves_identity_and_revokes_credentials() {
         .status,
         StatusCode::FORBIDDEN
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board() {
-    let f = Fixture::new(true).await;
+async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let cookie = test_security::cookie_header(&f.login(true).await.headers);
     let actor = f
         .state
@@ -3992,7 +4271,7 @@ async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board
                     "boot": {"kind": "pxe"},
                     "power_management": {
                         "kind": "custom",
-                        "resource_id": id,
+                        "resource_id": format!("{}/{id}", f._root.path().display()),
                         "power_on_cmd": "true",
                         "power_off_cmd": "false",
                     },
@@ -4076,7 +4355,9 @@ async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board
             // Removing the disabled entry must not release the power controller.
             assert!(f.state.scheduler.busy(&resources));
         } else {
-            sqlx::query("INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES($1,$2,now()-interval '1 minute',now()+interval '1 hour')").bind(id).bind(actor.id).execute(f.state.database.pool()).await.unwrap();
+            test_database::rent_board(&f.state.database, id, actor.id)
+                .await
+                .unwrap();
             assert_eq!(
                 f.request(
                     "DELETE",
@@ -4107,20 +4388,36 @@ async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board
                     .unwrap()
                     .contains_key(id)
             );
-            let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM board_rentals WHERE board_id=$1 AND cancelled_at IS NULL)").bind(id).fetch_one(f.state.database.pool()).await.unwrap();
+            let active: bool = f
+                .state
+                .database
+                .query(Statement::common(
+                    "SELECT EXISTS(SELECT 1 FROM board_rentals
+                     WHERE board_id=$1 AND cancelled_at IS NULL)",
+                ))
+                .bind(id)
+                .scalar_one()
+                .await
+                .unwrap();
             assert!(!active);
         }
     }
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn force_release_requires_explicit_session_and_rental_management_permissions() {
-    let f = Fixture::new(true).await;
+async fn force_release_requires_explicit_session_and_rental_management_permissions(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let cookie = test_security::cookie_header(&f.login(true).await.headers);
     assert_eq!(f.request("POST", "/api/v1/admin/roles", Some(&cookie), json!({"code":"force_device_editor","name":"仅设备编辑","enabled":true,"description":"","permissions":["console.access","devices.manage"]})).await.status, StatusCode::CREATED);
-    let role: String = sqlx::query_scalar("SELECT id FROM roles WHERE code='force_device_editor'")
-        .fetch_one(f.state.database.pool())
+    let role: String = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT id FROM roles WHERE code='force_device_editor'",
+        ))
+        .scalar_one()
         .await
         .unwrap();
     let editor = f
@@ -4135,10 +4432,12 @@ async fn force_release_requires_explicit_session_and_rental_management_permissio
         )
         .await
         .unwrap();
-    sqlx::query("UPDATE users SET role_id=$2 WHERE id=$1")
+    f.state
+        .database
+        .query(Statement::common("UPDATE users SET role_id=$2 WHERE id=$1"))
         .bind(editor.id)
         .bind(role)
-        .execute(f.state.database.pool())
+        .execute()
         .await
         .unwrap();
     let login = f.request("POST", "/api/v1/admin/auth/login", None, json!({"email":"force-editor@test.local","password":"force-editor-password-123","verification":f.proof("admin_login").await})).await;
@@ -4169,6 +4468,7 @@ async fn force_release_requires_explicit_session_and_rental_management_permissio
         .status,
         StatusCode::FORBIDDEN
     );
+    Ok(())
 }
 
 async fn configure_test_mail(f: &Fixture, port: u16) {
@@ -4186,10 +4486,8 @@ async fn request_test_mail(f: &Fixture, email: &str, registration: bool) -> Repl
     })).await
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn mail_limits_share_cooldowns_and_enforce_site_budget() {
-    let f = Fixture::new(true).await;
+async fn mail_limits_share_cooldowns_and_enforce_site_budget(sqlite: bool) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let (port, mut messages, task) = smtp_sink().await;
     configure_test_mail(&f, port).await;
     f.state.config.write().await.security.mail_hourly_limit = 1;
@@ -4203,18 +4501,22 @@ async fn mail_limits_share_cooldowns_and_enforce_site_budget() {
     let global = request_test_mail(&f, "another@security.test", true).await;
     assert_eq!(global.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(global.headers.contains_key("retry-after"));
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_deliveries")
-        .fetch_one(f.state.database.pool())
+    let count: i64 = f
+        .state
+        .database
+        .query(Statement::common("SELECT count(*) FROM mail_deliveries"))
+        .scalar_one()
         .await
         .unwrap();
     assert_eq!(count, 1);
     task.abort();
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn malformed_mail_codes_exhaust_attempts_and_reset_cannot_replay() {
-    let f = Fixture::new(true).await;
+async fn malformed_mail_codes_exhaust_attempts_and_reset_cannot_replay(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let (port, mut messages, task) = smtp_sink().await;
     configure_test_mail(&f, port).await;
     f.state
@@ -4238,17 +4540,32 @@ async fn malformed_mail_codes_exhaust_attempts_and_reset_cannot_replay() {
             rejected.body
         );
     }
-    let invalid: bool = sqlx::query_scalar("SELECT invalidated_at IS NOT NULL AND consumed_at IS NULL FROM password_reset_tokens WHERE id=$1")
-        .bind(sent.body["challenge_id"].as_str().unwrap().parse::<Uuid>().unwrap())
-        .fetch_one(f.state.database.pool()).await.unwrap();
+    let invalid: bool = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT invalidated_at IS NOT NULL AND consumed_at IS NULL
+             FROM password_reset_tokens WHERE id=$1",
+        ))
+        .bind(
+            sent.body["challenge_id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap(),
+        )
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(invalid);
     task.abort();
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn mail_submission_hides_unknown_accounts_and_delivery_failure() {
-    let f = Fixture::new(true).await;
+async fn mail_submission_hides_unknown_accounts_and_delivery_failure(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     // Reserve then close a local port: delivery must fail without contacting any real provider.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -4264,25 +4581,39 @@ async fn mail_submission_hides_unknown_accounts_and_delivery_failure() {
     assert_eq!(unknown.body["message"], known.body["message"]);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let failed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mail_deliveries WHERE status='failed' AND error_code='smtp_delivery_failed')")
-                .fetch_one(f.state.database.pool()).await.unwrap();
-            if failed { break; }
+            let failed: bool = f
+                .state
+                .database
+                .query(Statement::common(
+                    "SELECT EXISTS(SELECT 1 FROM mail_deliveries
+                     WHERE status='failed' AND error_code='smtp_delivery_failed')",
+                ))
+                .scalar_one()
+                .await
+                .unwrap();
+            if failed {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
-    let invalid: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM password_reset_tokens WHERE invalidated_at IS NOT NULL",
-    )
-    .fetch_one(f.state.database.pool())
+    })
     .await
     .unwrap();
+    let invalid: i64 = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT count(*) FROM password_reset_tokens WHERE invalidated_at IS NOT NULL",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
     assert_eq!(invalid, 2);
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn mail_request_budget_applies_before_human_verification() {
-    let f = Fixture::new(true).await;
+async fn mail_request_budget_applies_before_human_verification(sqlite: bool) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     for _ in 0..30 {
         let rejected = f
             .request(
@@ -4304,17 +4635,21 @@ async fn mail_request_budget_applies_before_human_verification() {
         .await;
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(limited.headers.contains_key("retry-after"));
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_deliveries")
-        .fetch_one(f.state.database.pool())
+    let count: i64 = f
+        .state
+        .database
+        .query(Statement::common("SELECT count(*) FROM mail_deliveries"))
+        .scalar_one()
         .await
         .unwrap();
     assert_eq!(count, 0);
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn mail_recipient_and_ip_budgets_cannot_be_bypassed_by_switching_purpose() {
-    let f = Fixture::new(true).await;
+async fn mail_recipient_and_ip_budgets_cannot_be_bypassed_by_switching_purpose(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let (port, mut messages, task) = smtp_sink().await;
     configure_test_mail(&f, port).await;
     {
@@ -4360,12 +4695,13 @@ async fn mail_recipient_and_ip_budgets_cannot_be_bypassed_by_switching_purpose()
         StatusCode::TOO_MANY_REQUESTS
     );
     task.abort();
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn registration_precheck_preserves_code_until_account_creation_commits() {
-    let f = Fixture::new(true).await;
+async fn registration_precheck_preserves_code_until_account_creation_commits(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let (port, mut messages, task) = smtp_sink().await;
     configure_test_mail(&f, port).await;
     f.state
@@ -4397,13 +4733,16 @@ async fn registration_precheck_preserves_code_until_account_creation_commits() {
         .unwrap()
         .parse::<Uuid>()
         .unwrap();
-    let fresh: bool = sqlx::query_scalar(
-        "SELECT consumed_at IS NULL AND attempts=0 FROM email_verification_tokens WHERE id=$1",
-    )
-    .bind(id)
-    .fetch_one(f.state.database.pool())
-    .await
-    .unwrap();
+    let fresh: bool = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT consumed_at IS NULL AND attempts=0 FROM email_verification_tokens WHERE id=$1",
+        ))
+        .bind(id)
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(fresh);
     f.state
         .database
@@ -4422,12 +4761,16 @@ async fn registration_precheck_preserves_code_until_account_creation_commits() {
         .request("POST", "/api/v1/auth/register", None, register.clone())
         .await;
     assert_eq!(conflict.status, StatusCode::CONFLICT, "{}", conflict.body);
-    let unused: bool =
-        sqlx::query_scalar("SELECT consumed_at IS NULL FROM email_verification_tokens WHERE id=$1")
-            .bind(id)
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let unused: bool = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT consumed_at IS NULL FROM email_verification_tokens WHERE id=$1",
+        ))
+        .bind(id)
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(unused, "username conflict must roll back proof consumption");
     register["username"] = json!("staged_member");
     // The email challenge already required human verification; final submission needs no second CAPTCHA.
@@ -4435,13 +4778,16 @@ async fn registration_precheck_preserves_code_until_account_creation_commits() {
         .request("POST", "/api/v1/auth/register", None, register.clone())
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-    let consumed: bool = sqlx::query_scalar(
-        "SELECT consumed_at IS NOT NULL FROM email_verification_tokens WHERE id=$1",
-    )
-    .bind(id)
-    .fetch_one(f.state.database.pool())
-    .await
-    .unwrap();
+    let consumed: bool = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT consumed_at IS NOT NULL FROM email_verification_tokens WHERE id=$1",
+        ))
+        .bind(id)
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(consumed);
     let replay = f
         .request(
@@ -4458,12 +4804,13 @@ async fn registration_precheck_preserves_code_until_account_creation_commits() {
         .await;
     assert_eq!(replay.body["code"], "registration_email_invalid");
     task.abort();
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn registration_precheck_binds_email_expires_and_shares_failure_budget() {
-    let f = Fixture::new(true).await;
+async fn registration_precheck_binds_email_expires_and_shares_failure_budget(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let (port, mut messages, task) = smtp_sink().await;
     configure_test_mail(&f, port).await;
     {
@@ -4506,13 +4853,16 @@ async fn registration_precheck_binds_email_expires_and_shares_failure_budget() {
         .unwrap()
         .parse::<Uuid>()
         .unwrap();
-    sqlx::query(
-        "UPDATE email_verification_tokens SET expires_at=now()-interval '1 second' WHERE id=$1",
-    )
-    .bind(expired_id)
-    .execute(f.state.database.pool())
-    .await
-    .unwrap();
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE email_verification_tokens SET expires_at=$2 WHERE id=$1",
+        ))
+        .bind(expired_id)
+        .bind(Utc::now() - chrono::Duration::seconds(1))
+        .execute()
+        .await
+        .unwrap();
     let rejected = f
         .request(
             "POST",
@@ -4523,12 +4873,13 @@ async fn registration_precheck_binds_email_expires_and_shares_failure_budget() {
         .await;
     assert_eq!(rejected.body["code"], "registration_email_invalid");
     task.abort();
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn registration_precheck_is_rate_limited_origin_checked_and_feature_gated() {
-    let f = Fixture::new(true).await;
+async fn registration_precheck_is_rate_limited_origin_checked_and_feature_gated(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let input =
         json!({"email":"missing@security.test","challenge_id":Uuid::new_v4(),"code":"123456"});
     let disabled = f
@@ -4595,12 +4946,13 @@ async fn registration_precheck_is_rate_limited_origin_checked_and_feature_gated(
         StatusCode::FORBIDDEN
     );
     task.abort();
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn registration_resend_invalidates_prechecked_code_and_concurrent_creation_is_single_use() {
-    let f = Fixture::new(true).await;
+async fn registration_resend_invalidates_prechecked_code_and_concurrent_creation_is_single_use(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let (port, mut messages, task) = smtp_sink().await;
     configure_test_mail(&f, port).await;
     f.state
@@ -4670,20 +5022,25 @@ async fn registration_resend_invalidates_prechecked_code_and_concurrent_creation
     let mut statuses = [a.status.as_u16(), b.status.as_u16()];
     statuses.sort();
     assert_eq!(statuses, [201, 400]);
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE email=$1")
+    let count: i64 = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT count(*) FROM users WHERE email=$1",
+        ))
         .bind(email)
-        .fetch_one(f.state.database.pool())
+        .scalar_one()
         .await
         .unwrap();
     assert_eq!(count, 1);
     task.abort();
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn development_registration_codes_allow_admin_testing_without_smtp_and_keep_public_proofs_hashed()
- {
-    let f = Fixture::new(true).await;
+async fn development_registration_codes_allow_admin_testing_without_smtp_and_keep_public_proofs_hashed(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     assert!(!f.state.config.read().await.security.dev_registration_codes);
     let unconfigured = request_test_mail(&f, "preview@security.test", true).await;
     assert_eq!(unconfigured.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -4745,12 +5102,16 @@ async fn development_registration_codes_allow_admin_testing_without_smtp_and_kee
         .unwrap()
         .parse::<Uuid>()
         .unwrap();
-    let stored: String =
-        sqlx::query_scalar("SELECT code_hash FROM email_verification_tokens WHERE id=$1")
-            .bind(id)
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let stored: String = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT code_hash FROM email_verification_tokens WHERE id=$1",
+        ))
+        .bind(id)
+        .scalar_one()
+        .await
+        .unwrap();
     assert_eq!(stored, crypto::proof_hash("email:register", id, code));
     let verified = f
         .request(
@@ -4789,12 +5150,13 @@ async fn development_registration_codes_allow_admin_testing_without_smtp_and_kee
         )
         .await;
     assert!(consumed.body[0].get("development_code").is_none());
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn development_registration_previews_follow_resend_expiry_disabling_and_restart() {
-    let f = Fixture::new(true).await;
+async fn development_registration_previews_follow_resend_expiry_disabling_and_restart(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     {
         let mut config = f.state.config.write().await;
         config.security.dev_registration_codes = true;
@@ -4877,13 +5239,16 @@ async fn development_registration_previews_follow_resend_expiry_disabling_and_re
         .unwrap()
         .parse::<Uuid>()
         .unwrap();
-    sqlx::query(
-        "UPDATE email_verification_tokens SET expires_at=now()-interval '1 second' WHERE id=$1",
-    )
-    .bind(second_id)
-    .execute(f.state.database.pool())
-    .await
-    .unwrap();
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE email_verification_tokens SET expires_at=$2 WHERE id=$1",
+        ))
+        .bind(second_id)
+        .bind(Utc::now() - chrono::Duration::seconds(1))
+        .execute()
+        .await
+        .unwrap();
     let expired = f
         .request(
             "GET",
@@ -4900,12 +5265,13 @@ async fn development_registration_previews_follow_resend_expiry_disabling_and_re
             .iter()
             .all(|row| row.get("development_code").is_none())
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn captcha_configuration_test_is_admin_only_action_bound_single_use_and_rate_limited() {
-    let f = Fixture::new(true).await;
+async fn captcha_configuration_test_is_admin_only_action_bound_single_use_and_rate_limited(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let path = "/api/v1/admin/account-settings/captcha";
     let verify = "/api/v1/admin/account-settings/captcha/verify";
     assert_eq!(
@@ -4934,14 +5300,18 @@ async fn captcha_configuration_test_is_admin_only_action_bound_single_use_and_ra
         .unwrap()
         .parse::<Uuid>()
         .unwrap();
-    sqlx::query("UPDATE security_challenges SET secret_hash=$2 WHERE id=$1")
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE security_challenges SET secret_hash=$2 WHERE id=$1",
+        ))
         .bind(id)
         .bind(crypto::proof_hash(
             "captcha:configuration_test",
             id,
             "AB29Q",
         ))
-        .execute(f.state.database.pool())
+        .execute()
         .await
         .unwrap();
     let proof = json!({"captcha_id":id,"captcha_code":"ab29q"});
@@ -4967,14 +5337,18 @@ async fn captcha_configuration_test_is_admin_only_action_bound_single_use_and_ra
     );
     let wrong = f.request("GET", path, Some(&cookies), Value::Null).await;
     let id = wrong.body["id"].as_str().unwrap().parse::<Uuid>().unwrap();
-    sqlx::query("UPDATE security_challenges SET secret_hash=$2 WHERE id=$1")
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE security_challenges SET secret_hash=$2 WHERE id=$1",
+        ))
         .bind(id)
         .bind(crypto::proof_hash(
             "captcha:configuration_test",
             id,
             "AB29Q",
         ))
-        .execute(f.state.database.pool())
+        .execute()
         .await
         .unwrap();
     let logged_in = f.request("POST", "/api/v1/auth/login", None, json!({"email":"admin@security.test","password":"security-admin-password-123","verification":{"captcha_id":id,"captcha_code":"AB29Q"}})).await;
@@ -4990,13 +5364,13 @@ async fn captcha_configuration_test_is_admin_only_action_bound_single_use_and_ra
     let limited = f.request("GET", path, Some(&cookies), Value::Null).await;
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(limited.headers.contains_key("retry-after"));
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn captcha_provider_and_key_rotation_invalidate_outstanding_challenges_before_cloudflare_calls()
- {
-    let f = Fixture::new(true).await;
+async fn captcha_provider_and_key_rotation_invalidate_outstanding_challenges_before_cloudflare_calls(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let image = f.proof("login").await;
     {
         let mut config = f.state.config.write().await;
@@ -5028,27 +5402,38 @@ async fn captcha_provider_and_key_rotation_invalidate_outstanding_challenges_bef
         .unwrap()
         .parse::<Uuid>()
         .unwrap();
-    let payload: Value = sqlx::query_scalar("SELECT payload FROM security_challenges WHERE id=$1")
+    let payload: Value = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT payload FROM security_challenges WHERE id=$1",
+        ))
         .bind(id)
-        .fetch_one(f.state.database.pool())
+        .scalar_one()
         .await
         .unwrap();
     assert!(!payload.to_string().contains("private-secret-key"));
     f.state.config.write().await.security.turnstile_secret = Some("rotated-secret-key".into());
     let rotated = f.request("POST", "/api/v1/auth/login", None, json!({"email":"admin@security.test","password":"security-admin-password-123","verification":{"captcha_id":id,"captcha_code":"opaque-token"}})).await;
     assert_eq!(rotated.body["code"], "captcha_invalid");
-    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM security_challenges WHERE id=$1")
+    let remaining: i64 = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT count(*) FROM security_challenges WHERE id=$1",
+        ))
         .bind(id)
-        .fetch_one(f.state.database.pool())
+        .scalar_one()
         .await
         .unwrap();
     assert_eq!(remaining, 0);
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn malformed_captcha_answers_consume_the_proof_and_cannot_be_retried() {
-    let f = Fixture::new(true).await;
+async fn malformed_captcha_answers_consume_the_proof_and_cannot_be_retried(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     for answer in [String::new(), "x".repeat(2049)] {
         let mut proof = f.proof("login").await;
         let id = proof["captcha_id"]
@@ -5059,21 +5444,25 @@ async fn malformed_captcha_answers_consume_the_proof_and_cannot_be_retried() {
         proof["captcha_code"] = json!(answer);
         let rejected = f.request("POST", "/api/v1/auth/login", None, json!({"email":"admin@security.test","password":"security-admin-password-123","verification":proof})).await;
         assert_eq!(rejected.body["code"], "captcha_invalid");
-        let remaining: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM security_challenges WHERE id=$1")
-                .bind(id)
-                .fetch_one(f.state.database.pool())
-                .await
-                .unwrap();
+        let remaining: i64 = f
+            .state
+            .database
+            .query(Statement::common(
+                "SELECT count(*) FROM security_challenges WHERE id=$1",
+            ))
+            .bind(id)
+            .scalar_one()
+            .await
+            .unwrap();
         assert_eq!(remaining, 0);
     }
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn runtime_credentials_are_write_only_and_debug_policy_is_persistent_without_environment_overrides()
- {
-    let f = Fixture::new(true).await;
+async fn runtime_credentials_are_write_only_and_debug_policy_is_persistent_without_environment_overrides(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let admin = f.login(true).await;
     let cookies = test_security::cookie_header(&admin.headers);
     let endpoint = "/api/v1/admin/account-settings";
@@ -5219,12 +5608,13 @@ async fn runtime_credentials_are_write_only_and_debug_policy_is_persistent_witho
         .await
         .unwrap();
     assert!(!audit.join(" ").contains("private-mailjet"));
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn old_account_settings_are_rejected_without_importing_or_rewriting_them() {
-    let f = Fixture::new(true).await;
+async fn old_account_settings_are_rejected_without_importing_or_rewriting_them(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let canonical: Value = f
         .state
         .database
@@ -5258,12 +5648,13 @@ async fn old_account_settings_are_rejected_without_importing_or_rewriting_them()
             record
         );
     }
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn audit_retention_runtime_settings_persist_across_restart_and_validate_before_mutation() {
-    let f = Fixture::new(true).await;
+async fn audit_retention_runtime_settings_persist_across_restart_and_validate_before_mutation(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let admin = f.login(true).await;
     let cookies = test_security::cookie_header(&admin.headers);
     let endpoint = "/api/v1/admin/server-config";
@@ -5318,12 +5709,13 @@ async fn audit_retention_runtime_settings_persist_across_restart_and_validate_be
     .await
     .unwrap();
     assert_eq!(restarted.config.read().await.audit.retention_days, Some(30));
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn account_settings_snapshot_keeps_revision_and_values_together() {
-    let f = Fixture::new(true).await;
+async fn account_settings_snapshot_keeps_revision_and_values_together(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let mut config = f.state.config.write().await;
     let state = f.state.clone();
     let mut reader = tokio::spawn(async move {
@@ -5356,12 +5748,13 @@ async fn account_settings_snapshot_keeps_revision_and_values_together() {
     let snapshot = reader.await.unwrap();
     assert_eq!(snapshot["revision"], 2);
     assert_eq!(snapshot["settings"]["login_max_failures"], 3);
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn changing_mail_provider_never_reuses_the_previous_provider_credentials() {
-    let f = Fixture::new(true).await;
+async fn changing_mail_provider_never_reuses_the_previous_provider_credentials(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let login = f.login(true).await;
     let cookies = test_security::cookie_header(&login.headers);
     let endpoint = "/api/v1/admin/account-settings";
@@ -5440,13 +5833,14 @@ async fn changing_mail_provider_never_reuses_the_previous_provider_credentials()
         current.security.credentials().username.is_none()
             && current.security.credentials().password.is_none()
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn mail_profiles_keep_independent_encrypted_credentials_across_switches_and_restart() {
+async fn mail_profiles_keep_independent_encrypted_credentials_across_switches_and_restart(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     use ostool_server::security::config::MailProvider;
-    let f = Fixture::new(true).await;
+    let f = Fixture::new(true, sqlite).await;
     let login = f.login(true).await;
     let cookies = test_security::cookie_header(&login.headers);
     let endpoint = "/api/v1/admin/account-settings";
@@ -5523,12 +5917,13 @@ async fn mail_profiles_keep_independent_encrypted_credentials_across_switches_an
             .await
             .is_err()
     );
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn mail_connection_tests_use_unsaved_drafts_without_sending_saving_or_bypassing_limits() {
-    let f = Fixture::new(true).await;
+async fn mail_connection_tests_use_unsaved_drafts_without_sending_saving_or_bypassing_limits(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let login = f.login(true).await;
     let cookies = test_security::cookie_header(&login.headers);
     let endpoint = "/api/v1/admin/account-settings/mail/test";
@@ -5590,7 +5985,7 @@ async fn mail_connection_tests_use_unsaved_drafts_without_sending_saving_or_bypa
             .status,
         StatusCode::CONFLICT
     );
-    let local = Fixture::new(false).await;
+    let local = Fixture::new(false, sqlite).await;
     assert_eq!(
         local
             .request("POST", endpoint, None, json!({}))
@@ -5599,12 +5994,13 @@ async fn mail_connection_tests_use_unsaved_drafts_without_sending_saving_or_bypa
         StatusCode::NOT_FOUND
     );
     task.abort();
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn mail_connection_tests_authenticate_draft_username_with_saved_provider_password() {
-    let f = Fixture::new(true).await;
+async fn mail_connection_tests_authenticate_draft_username_with_saved_provider_password(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let login = f.login(true).await;
     let cookies = test_security::cookie_header(&login.headers);
     let (port, mut messages, task) = smtp_sink_with_auth(Some((
@@ -5677,12 +6073,13 @@ async fn mail_connection_tests_authenticate_draft_username_with_saved_provider_p
     assert_eq!(failed.status, StatusCode::BAD_REQUEST);
     assert!(!failed.body.to_string().contains("password"));
     task.abort();
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn registration_reports_used_emails_without_issuing_challenges_or_mail() {
-    let f = Fixture::new(true).await;
+async fn registration_reports_used_emails_without_issuing_challenges_or_mail(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let disabled = f
         .state
         .database
@@ -5695,9 +6092,13 @@ async fn registration_reports_used_emails_without_issuing_challenges_or_mail() {
         )
         .await
         .unwrap();
-    sqlx::query("UPDATE users SET disabled=true WHERE id=$1")
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE users SET disabled=true WHERE id=$1",
+        ))
         .bind(disabled.id)
-        .execute(f.state.database.pool())
+        .execute()
         .await
         .unwrap();
     let role_user = f
@@ -5712,10 +6113,23 @@ async fn registration_reports_used_emails_without_issuing_challenges_or_mail() {
         )
         .await
         .unwrap();
-    sqlx::query("INSERT INTO roles(id,code,name,enabled,permissions) VALUES('disabled_registration_role','disabled_registration_role','Disabled',false,ARRAY['board.use'])").execute(f.state.database.pool()).await.unwrap();
-    sqlx::query("UPDATE users SET role_id='disabled_registration_role' WHERE id=$1")
+    f.state
+        .database
+        .query(Statement::common(
+            "INSERT INTO roles(id,code,name,enabled,permissions)
+             VALUES('disabled_registration_role','disabled_registration_role','Disabled',false,$1)",
+        ))
+        .bind_strings(vec!["board.use"])
+        .execute()
+        .await
+        .unwrap();
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE users SET role_id='disabled_registration_role' WHERE id=$1",
+        ))
         .bind(role_user.id)
-        .execute(f.state.database.pool())
+        .execute()
         .await
         .unwrap();
     // This must work even before a sender is configured, and include disabled accounts.
@@ -5736,8 +6150,11 @@ async fn registration_reports_used_emails_without_issuing_challenges_or_mail() {
         assert!(used.body.get("challenge_id").is_none());
     }
     for table in ["email_verification_tokens", "mail_deliveries"] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-            .fetch_one(f.state.database.pool())
+        let count: i64 = f
+            .state
+            .database
+            .query(Statement::common(&format!("SELECT count(*) FROM {table}")))
+            .scalar_one()
             .await
             .unwrap();
         assert_eq!(count, 0, "{table}");
@@ -5752,12 +6169,13 @@ async fn registration_reports_used_emails_without_issuing_challenges_or_mail() {
         )
         .await;
     assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn password_reset_links_are_private_single_use_expiring_and_not_consumed_by_page_visits() {
-    let f = Fixture::new(true).await;
+async fn password_reset_links_are_private_single_use_expiring_and_not_consumed_by_page_visits(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let (port, mut messages, task) = smtp_sink().await;
     configure_test_mail(&f, port).await;
     let login = f.login(true).await;
@@ -5797,12 +6215,16 @@ async fn password_reset_links_are_private_single_use_expiring_and_not_consumed_b
     assert_eq!(code.len(), 43);
     assert!(!issued.body.to_string().contains(code));
     let id = fields["challenge_id"].parse::<Uuid>().unwrap();
-    let stored: String =
-        sqlx::query_scalar("SELECT code_hash FROM password_reset_tokens WHERE id=$1")
-            .bind(id)
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let stored: String = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT code_hash FROM password_reset_tokens WHERE id=$1",
+        ))
+        .bind(id)
+        .scalar_one()
+        .await
+        .unwrap();
     assert_eq!(stored, crypto::proof_hash("email:reset", id, code));
     assert_ne!(&stored, code);
     assert_eq!(
@@ -5811,12 +6233,16 @@ async fn password_reset_links_are_private_single_use_expiring_and_not_consumed_b
             .status,
         StatusCode::OK
     );
-    let consumed: bool =
-        sqlx::query_scalar("SELECT consumed_at IS NOT NULL FROM password_reset_tokens WHERE id=$1")
-            .bind(id)
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let consumed: bool = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT consumed_at IS NOT NULL FROM password_reset_tokens WHERE id=$1",
+        ))
+        .bind(id)
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(
         !consumed,
         "mail scanners/page visits cannot consume reset links"
@@ -5841,28 +6267,35 @@ async fn password_reset_links_are_private_single_use_expiring_and_not_consumed_b
         );
     }
     let reset = json!({"challenge_id":id,"code":code,"new_password":"replacement-password-456"});
-    sqlx::raw_sql("CREATE FUNCTION reject_reset_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.password_hash IS DISTINCT FROM OLD.password_hash THEN RAISE EXCEPTION 'test password write failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_reset_write BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION reject_reset_write();")
-        .execute(f.state.database.pool()).await.unwrap();
+    let db = &f.state.database;
+    test_database::reject_write(
+        db,
+        "UPDATE",
+        "users",
+        "NEW.password_hash IS DISTINCT FROM OLD.password_hash",
+    )
+    .await?;
     assert_eq!(
         f.request("POST", "/api/v1/auth/password-reset", None, reset.clone())
             .await
             .status,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let consumed: bool =
-        sqlx::query_scalar("SELECT consumed_at IS NOT NULL FROM password_reset_tokens WHERE id=$1")
-            .bind(id)
-            .fetch_one(f.state.database.pool())
-            .await
-            .unwrap();
+    let consumed: bool = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT consumed_at IS NOT NULL FROM password_reset_tokens WHERE id=$1",
+        ))
+        .bind(id)
+        .scalar_one()
+        .await
+        .unwrap();
     assert!(
         !consumed,
         "a failed password write must not consume the link"
     );
-    sqlx::query("DROP TRIGGER reject_reset_write ON users")
-        .execute(f.state.database.pool())
-        .await
-        .unwrap();
+    test_database::restore_writes(db, "users").await?;
     assert_eq!(
         f.request("POST", "/api/v1/auth/password-reset", None, reset.clone())
             .await
@@ -5908,13 +6341,16 @@ async fn password_reset_links_are_private_single_use_expiring_and_not_consumed_b
         .unwrap()
         .parse::<Uuid>()
         .unwrap();
-    sqlx::query(
-        "UPDATE password_reset_tokens SET expires_at=now()-interval '1 second' WHERE id=$1",
-    )
-    .bind(expired_id)
-    .execute(f.state.database.pool())
-    .await
-    .unwrap();
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE password_reset_tokens SET expires_at=$2 WHERE id=$1",
+        ))
+        .bind(expired_id)
+        .bind(Utc::now() - chrono::Duration::seconds(1))
+        .execute()
+        .await
+        .unwrap();
     assert_eq!(f.request("POST", "/api/v1/auth/password-reset", None, json!({"challenge_id":expired_id,"code":expired_code,"new_password":"expired-password-456"})).await.status, StatusCode::BAD_REQUEST);
     assert!(
         f.state
@@ -5925,11 +6361,11 @@ async fn password_reset_links_are_private_single_use_expiring_and_not_consumed_b
             .is_none()
     );
     task.abort();
+    Ok(())
 }
 
-#[tokio::test]
-async fn sqlite_public_credentials_and_mfa() -> anyhow::Result<()> {
-    let f = Fixture::backend(true, true).await;
+async fn personal_access_token_revocation(sqlite: bool) -> anyhow::Result<()> {
+    let f = Fixture::new(true, sqlite).await;
     let db = &f.state.database;
     let user = db.find_user("admin@security.test").await?.unwrap();
     let pat = db
@@ -5938,14 +6374,12 @@ async fn sqlite_public_credentials_and_mfa() -> anyhow::Result<()> {
     assert!(db.authenticate_token(&pat.token).await?.is_some());
     assert!(db.revoke_personal_access_token(user.id, pat.id).await?);
     assert!(db.authenticate_token(&pat.token).await?.is_none());
-    revocation(f).await?;
-    mfa(Fixture::backend(true, true).await).await;
+
     Ok(())
 }
 
-#[tokio::test]
-async fn sqlite_public_rentals_and_paging() -> anyhow::Result<()> {
-    let f = ApplicationFixture::backend(1, true).await?;
+async fn public_rentals_and_paging(sqlite: bool) -> anyhow::Result<()> {
+    let f = ApplicationFixture::new(1, sqlite).await?;
     let start = tomorrow();
     let end = start + chrono::Duration::hours(1);
     let reserve = || f.admin_rental(f.normal.user.id, "shared-3", start, end);
@@ -5967,12 +6401,13 @@ async fn sqlite_public_rentals_and_paging() -> anyhow::Result<()> {
         let page = f.f.request("GET", path, Some(&f.cookie), Value::Null).await;
         assert_eq!(page.status, StatusCode::OK, "{path} {}", page.body);
     }
-    rental_calendar(f).await
+    Ok(())
 }
 
-#[tokio::test]
-async fn force_delete_rolls_back_rental_cancellation_on_failure() -> anyhow::Result<()> {
-    let f = ApplicationFixture::backend(1, true).await?;
+async fn force_delete_rolls_back_rental_cancellation_on_failure(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = ApplicationFixture::new(1, sqlite).await?;
     let start = tomorrow();
     let reply = f
         .admin_rental(
@@ -5984,15 +6419,13 @@ async fn force_delete_rolls_back_rental_cancellation_on_failure() -> anyhow::Res
         .await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     let db = &f.f.state.database;
-    db.query(Statement::common("CREATE TRIGGER fail_delete BEFORE DELETE ON board_records BEGIN SELECT RAISE(ABORT, 'forced failure'); END")).execute().await?;
+    test_database::reject_write(db, "DELETE", "board_records", "true").await?;
     let delete = |path| f.f.request("DELETE", path, Some(&f.cookie), Value::Null);
     let forced = "/api/v1/admin/boards/shared-3?force=true";
     let normal = "/api/v1/admin/boards/shared-3";
     let failed = delete(forced).await;
     assert!(failed.status.is_server_error(), "{}", failed.body);
-    db.query(Statement::common("DROP TRIGGER fail_delete"))
-        .execute()
-        .await?;
+    test_database::restore_writes(db, "board_records").await?;
     assert_eq!(delete(normal).await.status, StatusCode::CONFLICT);
     assert_eq!(delete(forced).await.status, StatusCode::NO_CONTENT);
     assert_eq!(delete(normal).await.status, StatusCode::NOT_FOUND);

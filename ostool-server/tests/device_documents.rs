@@ -10,10 +10,13 @@ use ostool_server::{config::Edition, tftp::service::build_tftp_manager, *};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle() -> anyhow::Result<()>
-{
+test_database::contracts! {
+    authored_documents_are_public_revisioned_and_follow_board_lifecycle,
+}
+
+async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let mut config = ServerConfig {
         runtime: ostool_service::RuntimeConfig {
@@ -26,7 +29,8 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle() -
     config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
         root.path().join("cache"),
     ));
-    let db = test_database::prepare_postgres(&root.path().join("server.env"), &mut config).await?;
+    let db = test_database::prepare_backend(sqlite, &root.path().join("server.env"), &mut config)
+        .await?;
     let admin = db
         .create_user(
             "doc_admin",
@@ -181,7 +185,7 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle() -
     assert!(!text.contains("PRIVATE"));
     assert!(!text.contains("power_management"));
     drop(stream);
-    let reconnected = persistence::Database::connect(&config.database).await?;
+    let reconnected = persistence::Database::open(&config.database, &config.data_dir).await?;
     let original = reconnected.device_document("doc-board").await?;
     assert_eq!(original.document.title, "Public detail");
     assert_eq!(
