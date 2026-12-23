@@ -697,6 +697,7 @@ export interface DashboardInfo {
   };
   operations: {
     boards: number;
+    board_count_available: number | null;
     board_states: Record<string, number>;
     sessions: number;
     devices: number;

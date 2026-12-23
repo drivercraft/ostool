@@ -619,8 +619,39 @@ mod tests {
         let status = state.board_runtime_status("board").await.unwrap();
         assert_eq!(status.lease_state, BoardLeaseState::Idle);
         assert!(status.persistence_pending);
+        let reserve = |duration| {
+            crate::runtime::admit(
+                &state,
+                "demo",
+                None,
+                &[],
+                None,
+                None,
+                Some(tokio::time::Instant::now() + duration),
+            )
+        };
+        let short = Duration::from_millis(50);
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            reserve(short).await,
+            Err(crate::board_pool::BoardAllocationWithIdStatus::NoAvailableBoard)
+        ));
+        assert!(started.elapsed() >= short);
+        let mut busy = sample_board("busy");
+        busy.power_management = PowerManagementConfig::Manual;
+        let _reservation = state
+            .scheduler
+            .maintenance(crate::serial::ports::BoardPorts::default().board_resources(&busy))
+            .await
+            .unwrap();
+        state.boards.write().await.insert(busy.id.clone(), busy);
+        let waiting = reserve(Duration::from_secs(5));
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
         lock.rollback().await.unwrap();
-        wait_for_pending(&state, "board", false).await;
+        let next = waiting.await.unwrap();
+        assert_eq!(next.board_id, "board");
+        state.remove_session(&next.id).await.unwrap();
     }
 
     #[cfg(unix)]

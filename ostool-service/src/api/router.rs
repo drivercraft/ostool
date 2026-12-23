@@ -494,13 +494,10 @@ pub trait BoardHost: UploadHost {
     }
     fn board_deleted(&self) {}
     type Actor: Clone + Send + Sync + 'static;
-    async fn delete_board_record(
-        &self,
-        board_id: &str,
-        force: bool,
-        active: Option<&str>,
-        actor: Option<Self::Actor>,
-    ) -> Result<(), ApiError>;
+    async fn authorize_force_delete(&self, _actor: Option<Self::Actor>) -> Result<(), ApiError> {
+        Err(ApiError::bad_request("force delete is unavailable locally"))
+    }
+    async fn delete_board_record(&self, board_id: &str, force: bool) -> Result<(), ApiError>;
     const REQUIRE_DISCOVERY: bool = false;
     async fn validate_edit(
         &self,
@@ -660,16 +657,7 @@ impl BoardHost for AppState {
         *config = next;
         Ok(())
     }
-    async fn delete_board_record(
-        &self,
-        board_id: &str,
-        force: bool,
-        _active: Option<&str>,
-        _actor: Option<Self::Actor>,
-    ) -> Result<(), ApiError> {
-        if force {
-            return Err(ApiError::bad_request("force delete is unavailable locally"));
-        }
+    async fn delete_board_record(&self, board_id: &str, _force: bool) -> Result<(), ApiError> {
         self.board_store.delete_board(board_id).await?;
         Ok(())
     }
@@ -1415,6 +1403,31 @@ async fn delete_board<T: BoardHost>(
     axum::extract::Query(options): axum::extract::Query<ForceDelete>,
     actor: Option<axum::Extension<T::Actor>>,
 ) -> Result<StatusCode, ApiError> {
+    // Authorize before disabling anything. A slow release must never retain
+    // the admission or inventory gates. Recheck ownership under both gates below.
+    let mut expected = None;
+    if options.force {
+        state.authorize_force_delete(actor.map(|v| v.0)).await?;
+        if let Some(id) = state
+            .board_runtime_status(&board_id)
+            .await
+            .and_then(|s| s.active_session_id)
+        {
+            let mut board = state
+                .boards
+                .read()
+                .await
+                .get(&board_id)
+                .cloned()
+                .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
+            if state.admin_power.is_busy(&board.power_management) {
+                return Err(ApiError::conflict("power resource has a running action"));
+            }
+            state.force_end(&id).await?;
+            board.disabled = true;
+            expected = Some(board);
+        }
+    }
     let rentals = state.admission_gate.clone().lock_owned().await;
     let guard = state.board_inventory_gate.clone().lock_owned().await;
     commit_inventory(guard, async move {
@@ -1434,20 +1447,18 @@ async fn delete_board<T: BoardHost>(
         // Removing an abandoned entry leaves its recovery marker intact.
         let abandoned =
             runtime.lease_state == BoardLeaseState::Error && runtime.active_session_id.is_none();
-        if !options.force && runtime.lease_state != BoardLeaseState::Idle && !abandoned {
+        if let Some(board) = expected
+            && (!abandoned || state.boards.read().await.get(&board_id) != Some(&board))
+        {
+            return Err(ApiError::conflict("board changed during forced release"));
+        }
+        if runtime.lease_state != BoardLeaseState::Idle && !abandoned {
             return Err(ApiError::conflict(format!(
                 "board `{board_id}` is not idle"
             )));
         }
 
-        state
-            .delete_board_record(
-                &board_id,
-                options.force,
-                runtime.active_session_id.as_deref(),
-                actor.map(|v| v.0),
-            )
-            .await?;
+        state.delete_board_record(&board_id, options.force).await?;
         state.boards.write().await.remove(&board_id);
         state.refresh_serial_exclusions().await?;
         state.admin_events.boards_changed(&[&board_id]);
@@ -1490,7 +1501,6 @@ async fn delete_admin_session<T: BoardHost>(
     axum::extract::Query(options): axum::extract::Query<ForceDelete>,
 ) -> Result<StatusCode, ApiError> {
     if options.force {
-        let _inventory = state.board_inventory_gate.lock().await;
         state.force_end(&session_id).await?;
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -2522,7 +2532,7 @@ pub(crate) fn http_boot_public_base_url(config: &RuntimeConfig) -> Result<Url, A
     )
 }
 
-async fn summarize_board_types(
+pub async fn summarize_board_types(
     state: &crate::runtime::Runtime,
     boards: Vec<BoardConfig>,
 ) -> Result<Vec<BoardTypeSummary>, ApiError> {

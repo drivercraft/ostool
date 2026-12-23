@@ -1,5 +1,4 @@
 //! Server-owned runtime sampling. Browsers consume the shared SSE projection.
-use crate::persistence::sql;
 use crate::{AppState, BoardLeaseState};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -181,11 +180,7 @@ impl Monitor {
                 let database_ok = {
                     let db = &state.database;
                     matches!(
-                        tokio::time::timeout(
-                            Duration::from_secs(2),
-                            db.query(sql::audit::HEALTH).execute()
-                        )
-                        .await,
+                        tokio::time::timeout(Duration::from_secs(2), db.check_health()).await,
                         Ok(Ok(_))
                     )
                 };
@@ -332,8 +327,10 @@ fn sample_host(path: &std::path::Path, interface: &str) -> Raw {
 }
 
 pub async fn projection(state: &AppState) -> Value {
-    let boards = state.boards.read().await;
-    let runtimes = state.scheduler.board_states(boards.keys().cloned());
+    let boards: Vec<_> = state.boards.read().await.values().cloned().collect();
+    let runtimes = state
+        .scheduler
+        .board_states(boards.iter().map(|b| b.id.clone()));
     let mut counts = BTreeMap::<&str, usize>::from([
         ("idle", 0),
         ("using", 0),
@@ -341,7 +338,7 @@ pub async fn projection(state: &AppState) -> Value {
         ("error", 0),
         ("disabled", 0),
     ]);
-    for board in boards.values() {
+    for board in &boards {
         let key = if board.disabled {
             "disabled"
         } else {
@@ -360,12 +357,21 @@ pub async fn projection(state: &AppState) -> Value {
     }
     let total = boards.len();
     drop(runtimes);
-    drop(boards);
+    // Idle hardware may still be excluded by a pending completion, DTB or shared resource.
+    let available = tokio::time::timeout(
+        Duration::from_secs(2),
+        ostool_service::api::router::summarize_board_types(state, boards),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map(|types| types.iter().map(|kind| kind.available).sum::<usize>());
     let public = state.config.read().await.edition.is_public();
     let devices = state.loader_registry.snapshots().await;
     let sessions = state.sessions.read().await.len();
     let mut operations = json!({
         "boards": total,
+        "board_count_available": available,
         "board_states": counts,
         "sessions": sessions,
         "devices": devices.len(),
@@ -375,27 +381,15 @@ pub async fn projection(state: &AppState) -> Value {
         "public": public,
     });
     // Aggregate each table once. The public-only scans are gated by the edition.
-    let counts = state
-        .database
-        .query(sql::audit::DASHBOARD)
-        .bind(public)
-        .fetch_one();
-    if let Ok(Ok(row)) = tokio::time::timeout(Duration::from_secs(2), counts).await {
+    if let Ok(Ok(counts)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.database.dashboard_counts(public),
+    )
+    .await
+    {
         operations["database_available"] = json!(true);
-        for key in ["dtbs", "recent_audits", "recent_failures"] {
-            operations[key] = json!(row.try_get::<i64, _>(key).ok());
-        }
-        if public {
-            for key in [
-                "users",
-                "enabled_users",
-                "active_rentals",
-                "scheduled_rentals",
-                "cancelled_rentals",
-                "pending_requests",
-            ] {
-                operations[key] = json!(row.try_get::<i64, _>(key).ok());
-            }
+        for (key, count) in counts {
+            operations[key] = json!(count);
         }
     } else {
         operations["database_available"] = json!(false);

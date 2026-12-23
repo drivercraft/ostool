@@ -238,7 +238,7 @@ export default function Overview({
         <div className="dashboard-footer">
           <span>
             {data
-              ? `${data.operations.boards} 台开发板 · ${data.operations.board_states.idle ?? 0} 台可用 · ${data.operations.sessions} 个会话`
+              ? `${data.operations.boards} 台开发板 · ${data.operations.board_count_available ?? "—"} 台可用 · ${data.operations.sessions} 个会话`
               : "正在同步…"}
           </span>
           <div className="dashboard-footer-status">
@@ -532,7 +532,7 @@ function Operations({
         summary={[
           [
             "可用开发板",
-            `${operations.board_states.idle ?? 0} / ${operations.boards}`,
+            `${operations.board_count_available ?? "—"} / ${operations.boards}`,
           ],
           ["活跃会话", operations.sessions],
         ]}
@@ -547,10 +547,10 @@ function Operations({
         />
         <Metric
           label="可用开发板"
-          value={operations.board_states.idle ?? 0}
+          value={operations.board_count_available ?? "—"}
           detail={`${operations.board_states.using ?? 0} 台使用中`}
           icon={<Activity />}
-          href="/boards?status=idle"
+          href="/boards"
           tone="green"
         />
         <Metric

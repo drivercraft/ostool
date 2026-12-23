@@ -512,6 +512,8 @@ GET /api/v1/admin/boards/{board_id}/runtime-status
 
 `persistence_pending` 表示会话收尾记录尚未持久化完成。若本机恢复凭据无法写入，服务会保留租约并通过 `persistence_error` 提示检查存储。凭据保存后，即使数据库暂时无法补写，已清理的设备也能退出释放流程。此时硬件可为 `idle`，该板仍不计入可用数量，按板型申请会选择其他可用板。补写成功后状态自动刷新。硬件故障由 `last_release_error` 单独报告。
 
+管理后台通过 `GET /api/v1/admin/dashboard` 或 `dashboard` 事件读取 `operations.board_count_available`。此值与管理概览按相同规则计算，统计暂时不可用时返回 `null`。`operations.board_states.idle` 仅表示未禁用且租约空闲的数量。
+
 硬件发现接口读取服务器当前可见的串口和网络接口：
 
 ```http
@@ -671,13 +673,13 @@ DELETE /api/v1/admin/sessions/{session_id}
 
 管理员可显式使用 `DELETE /api/v1/admin/sessions/{session_id}?force=true` 强制结束
 失联、释放中或释放失败的会话，返回 `204 No Content`，重复请求同样返回 `204`。
-这会停止旧释放任务、关闭终端并在有界等待后移除活动会话，不依赖设备恢复；
+服务先禁用开发板，再停止旧释放任务、关闭终端并等待会话清理。若本机无法写入恢复凭据，该板会保留租约并重试，其他开发板仍可编辑和申请。
 历史以 `admin_forced` 结束并保留清理错误，开发板持久化为禁用，断电和恢复不视为已确认。
 需要 `sessions.manage`；普通客户端 DELETE 的行为保持不变。
 
 `DELETE /api/v1/admin/boards/{board_id}?force=true` 可强制结束开发板现有会话、
 取消未结束租赁后删除设备清单，历史记录保留；除 `devices.manage` 外，公网版还要求
-`sessions.manage` 和 `rentals.manage`。未带 `force` 的删除仍要求设备空闲且无未结束租赁。
+`sessions.manage` 和 `rentals.manage`。强制释放后会再次核对设备和租约，若期间设备发生变更则返回 `409`。未带 `force` 的删除仍要求设备空闲且无未结束租赁。
 
 
 ### 硬件会话历史
@@ -866,7 +868,7 @@ GET /api/v1/board-types
 ]
 ```
 
-每个 `board_type` 仅有一个聚合条目：`total` 是该类型未禁用开发板的数量，`available` 是其中租约状态为 idle 的数量，`tags` 是该类型所有未禁用开发板标签的去重并集。该接口不返回 `board_id`；创建会话时由服务端自动选择实际开发板，并在成功响应中返回 `board_id`。
+每个 `board_type` 仅有一个聚合条目。`total` 是该类型未禁用的开发板数量，`tags` 是这些开发板的标签并集。`available` 只统计当前可分配的板，排除资源占用、电源操作未完成、预置 DTB 已禁用和会话记录待补写等情况。创建会话成功后返回实际分配的 `board_id`。
 
 ### 创建会话
 
@@ -905,7 +907,7 @@ Content-Type: application/json
 
 当前 `ostool-server` 的会话 TTL 为 10 秒，CLI 建立会话后每秒发送一次心跳。本地会话及管理员会话按心跳续租；公网普通用户的到期时间取“当前时间加 10 秒”和正式租赁结束时间的较早者，不能用心跳延长正式租赁。
 
-指定类型不存在时返回 `404`；类型存在但没有符合条件的空闲开发板时返回 `409`。未指定 `board_id` 时，只有结构化错误中的 `code` 恰好为 `conflict`，且 `message` 与服务端生成的 `no available board for type …` 完全匹配，客户端才会每秒重试。指定 `board_id` 且该板卡忙时，服务端返回与 `board <BOARD_ID> is not available` 对应的结构化错误，客户端同样每秒重试；其他错误直接返回给调用者。
+指定类型不存在时返回 `404`。可选的 `wait_timeout_ms` 指定等待资源的毫秒数，CLI 默认等待 60 秒。若所有符合条件的板都在等待历史补写，服务端会在同一期限内等待，补写完成后重新核对候选设备和授权。等待超时返回 `408` 和 `wait_timeout`。省略或传入 `0` 时不排队，资源忙返回 `409`，仅因待补写而无法分配时返回 `503`。
 
 `board_id` 是向后兼容的可选 JSON 字段。旧客户端不发送该字段，仍按类型自动分配。新客户端连接会忽略未知 JSON 字段但仍按类型分配的旧服务端时，会通过成功响应中的 `board_id` 检测到服务端未执行指定分配，尽力释放该会话并报错；因此不会因为旧服务端静默忽略字段而连接到另一块真实设备。若旧服务端拒绝未知字段，则直接返回其错误。
 

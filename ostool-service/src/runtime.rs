@@ -154,8 +154,17 @@ impl Runtime {
         &self,
         boards: &[BoardConfig],
     ) -> Result<BTreeSet<String>, sqlx::Error> {
+        let mut blocked = self.blocked_by_dtb(boards).await?;
+        blocked.extend(self.completions.blocked_boards());
+        Ok(blocked)
+    }
+
+    async fn blocked_by_dtb(
+        &self,
+        boards: &[BoardConfig],
+    ) -> Result<BTreeSet<String>, sqlx::Error> {
         let names: Vec<_> = boards.iter().filter_map(board_preset_dtb_name).collect();
-        let mut blocked = self.completions.blocked_boards();
+        let mut blocked = BTreeSet::new();
         if names.is_empty() {
             return Ok(blocked);
         }
@@ -171,21 +180,11 @@ impl Runtime {
         Ok(blocked)
     }
 
-    async fn filter_available(
-        &self,
-        choices: &mut Vec<BoardConfig>,
-    ) -> Result<(), AllocationError> {
-        let blocked = self.blocked_boards(choices).await.map_err(|error| {
+    async fn filter_dtbs(&self, choices: &mut Vec<BoardConfig>) -> Result<(), AllocationError> {
+        let blocked = self.blocked_by_dtb(choices).await.map_err(|error| {
             log::error!("failed to read DTB availability: {error:#}");
             AllocationError::DatabaseUnavailable
         })?;
-        if choices.iter().all(|board| blocked.contains(&board.id))
-            && choices
-                .iter()
-                .any(|board| self.completions.pending(&board.id))
-        {
-            return Err(AllocationError::DatabaseUnavailable);
-        }
         choices.retain(|board| !blocked.contains(&board.id));
         Ok(())
     }
@@ -762,7 +761,15 @@ pub async fn admit(
                 return Err(AllocationError::AccessDenied);
             }
         }
-        host.filter_available(&mut choices).await?;
+        host.filter_dtbs(&mut choices).await?;
+        if choices.is_empty() {
+            return Err(NoAvailableBoard);
+        }
+        let pending = host.completions.blocked_boards();
+        let waiting: BTreeSet<_> = choices
+            .extract_if(.., |board| pending.contains(&board.id))
+            .map(|board| board.id)
+            .collect();
         let policy = host.clone();
         let (mut choices, sets) = tokio::task::spawn_blocking(move || {
             let ports = BoardPorts::default();
@@ -780,18 +787,28 @@ pub async fn admit(
         .await
         .map_err(|_| NoAvailableBoard)?;
         if choices.is_empty() {
-            return Err(NoAvailableBoard);
+            if waiting.is_empty() {
+                return Err(NoAvailableBoard);
+            }
+            let end = deadline.ok_or(AllocationError::DatabaseUnavailable)?;
+            tokio::time::timeout_at(end, host.completions.wait_for_any(&waiting))
+                .await
+                .map_err(|_| NoAvailableBoard)?;
+            continue;
         }
-        let (index, lease) = host
-            .scheduler
-            .acquire(id.clone(), sets, deadline)
-            .await
-            .map_err(|error| {
-                if matches!(error, ostool_core::scheduler::AcquireError::Unavailable) {
-                    log::error!("failed to reserve hardware: {error}");
-                }
-                NoAvailableBoard
-            })?;
+        // A pending board can become available before a busy alternative.
+        let reservation = tokio::select! {
+            biased;
+            result = host.scheduler.acquire(id.clone(), sets, deadline) => result,
+            _ = host.completions.wait_for_any(&waiting),
+                if !waiting.is_empty() && deadline.is_some() => continue,
+        };
+        let (index, lease) = reservation.map_err(|error| {
+            if matches!(error, ostool_core::scheduler::AcquireError::Unavailable) {
+                log::error!("failed to reserve hardware: {error}");
+            }
+            NoAvailableBoard
+        })?;
         let board = choices.swap_remove(index);
         // Waiting for a busy device must never prevent inventory changes.
         let admission = if access.is_some() {
@@ -807,7 +824,7 @@ pub async fn admit(
         let unchanged = host.boards.read().await.get(&board.id) == Some(&board);
         if unchanged {
             let mut selected = vec![board];
-            host.filter_available(&mut selected).await?;
+            host.filter_dtbs(&mut selected).await?;
             if let Some(board) = selected.pop() {
                 let power = host.admin_power.clone();
                 let reserved = lease.resources();

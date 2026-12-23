@@ -43,6 +43,10 @@ impl From<Database> for Backend {
 }
 
 impl Database {
+    pub(crate) async fn check_health(&self) -> Result<(), sqlx::Error> {
+        self.query(sql::audit::HEALTH).execute().await?;
+        Ok(())
+    }
     pub fn backend_name(&self) -> &'static str {
         match self.0 {
             Backend::Sqlite(_) => "SQLite",

@@ -186,9 +186,8 @@ impl Runtime {
         let manager = self.tftp_manager.read().await.clone();
         manager.remove_session_dir(id).await
     }
-    /// The caller holds board_inventory_gate so a new owner cannot be admitted
-    /// while the previous release worker is being cancelled.
-    pub async fn force_end_session_locked(&self, id: &str) -> anyhow::Result<Option<Session>> {
+    pub async fn force_end_session(&self, id: &str) -> anyhow::Result<Option<Session>> {
+        let inventory = self.board_inventory_gate.clone().lock_owned().await;
         let Some(session) = self.sessions.read().await.get(id).cloned() else {
             return Ok(None);
         };
@@ -203,13 +202,16 @@ impl Runtime {
         // Hardware cleanup was bypassed. Keep the device out of allocation until
         // an administrator verifies it or explicitly deletes it.
         board.disabled = true;
-        self.save_board_locked(&board, Some(&board.id)).await?;
-        // Persist the disable before cancelling retries. A failed write must
-        // leave the original release worker intact.
-        // A disconnected administrator must not leave force_end set without
-        // a worker to quarantine the device and close the history record.
+        // Finish the inventory commit and quarantine even if the caller disconnects.
         let runtime = self.clone();
-        tokio::spawn(async move { runtime.force_release(session, snapshot).await }).await?
+        tokio::spawn(async move {
+            runtime.save_board_locked(&board, Some(&board.id)).await?;
+            // The durable disable and per-session lease now exclude new owners.
+            drop(inventory);
+            runtime.admin_events.boards_changed(&[&board.id]);
+            runtime.force_release(session, snapshot).await
+        })
+        .await?
     }
 
     async fn force_release(
@@ -317,7 +319,10 @@ where
 
 use crate::{admin_events::AdminEvents, persistence::leases::LeaseStore};
 use ostool_core::scheduler::Completion;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 use tokio::sync::watch;
 
 // A missing path means the marker write is still retrying under the hardware lease.
@@ -412,12 +417,27 @@ impl Completions {
         }
     }
 
-    pub(crate) fn blocked_boards(&self) -> std::collections::BTreeSet<String> {
+    pub(crate) fn blocked_boards(&self) -> BTreeSet<String> {
         self.0
             .borrow()
             .values()
             .map(|(_, record)| record.board_id.clone())
             .collect()
+    }
+
+    pub(crate) async fn wait_for_any(&self, boards: &BTreeSet<String>) {
+        // Check the current value after subscribing. Only a newly eligible board
+        // should make a waiting request give up its place in the scheduler.
+        let mut changes = self.0.subscribe();
+        let _ = changes
+            .wait_for(|entries| {
+                let pending: BTreeSet<_> = entries
+                    .values()
+                    .map(|(_, record)| &record.board_id)
+                    .collect();
+                boards.iter().any(|id| !pending.contains(id))
+            })
+            .await;
     }
 
     pub(crate) fn pending(&self, board: &str) -> bool {

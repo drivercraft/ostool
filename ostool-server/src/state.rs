@@ -621,6 +621,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forced_release_storage_failure_does_not_block_other_boards() {
+        let temp = tempdir().unwrap();
+        let state = test_state(temp.path()).await;
+        for id in ["a", "b"] {
+            let mut board = sample_board(id);
+            board.power_management = PowerManagementConfig::Manual;
+            board.serial = None;
+            state.board_store.write_board(&board).await.unwrap();
+            state.boards.write().await.insert(id.into(), board);
+        }
+        let kind = state.boards.read().await["a"].board_type.clone();
+        let a = state
+            .create_session_with_board_id(&kind, "a", &[], None)
+            .await
+            .unwrap();
+        let root = state.data_dir.join("recovery");
+        fs::write(&root, "not a directory").unwrap();
+        let other = state.clone();
+        let force = tokio::spawn(async move { other.force_end_session(&a.id).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !state
+                .board_runtime_status("a")
+                .await
+                .unwrap()
+                .persistence_pending
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(state.boards.read().await["a"].disabled);
+        let b = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.create_session_with_board_id(&kind, "b", &[], None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        fs::remove_file(root).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), force)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.board_runtime_status("a").await.unwrap().lease_state,
+            BoardLeaseState::Error
+        );
+        state.remove_session(&b.id).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn create_session_reserves_board_in_scheduler() {
         let temp = tempdir().unwrap();
         let root = temp.path().to_path_buf();
@@ -689,16 +742,13 @@ mod tests {
         })
         .await
         .unwrap();
-        {
-            let _inventory = state.board_inventory_gate.lock().await;
-            assert!(
-                state
-                    .force_end_session_locked(&snapshot.id)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-        }
+        assert!(
+            state
+                .force_end_session(&snapshot.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
         assert!(*shutdown.borrow());
         assert!(state.get_session(&snapshot.id).await.is_none());
         let disabled = state.board_store.load_all().await.unwrap();
@@ -783,11 +833,7 @@ mod tests {
                 .as_deref(),
             Some(replacement.id.as_str())
         );
-        let _inventory = state.board_inventory_gate.lock().await;
-        state
-            .force_end_session_locked(&replacement.id)
-            .await
-            .unwrap();
+        state.force_end_session(&replacement.id).await.unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -822,14 +868,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let _inventory = state.board_inventory_gate.lock().await;
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            state.force_end_session_locked(&session.id),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), state.force_end_session(&session.id))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(state.get_session(&session.id).await.is_none());
     }
 }

@@ -5,6 +5,34 @@ use serde_json::Value;
 use uuid::Uuid;
 
 impl Database {
+    pub(crate) async fn dashboard_counts(
+        &self,
+        public: bool,
+    ) -> Result<Vec<(&'static str, i64)>, sqlx::Error> {
+        let row = self
+            .query(sql::audit::DASHBOARD)
+            .bind(public)
+            .fetch_one()
+            .await?;
+        let mut counts = Vec::new();
+        for key in ["dtbs", "recent_audits", "recent_failures"] {
+            counts.push((key, row.try_get(key)?));
+        }
+        if public {
+            for key in [
+                "users",
+                "enabled_users",
+                "active_rentals",
+                "scheduled_rentals",
+                "cancelled_rentals",
+                "pending_requests",
+            ] {
+                counts.push((key, row.try_get(key)?));
+            }
+        }
+        Ok(counts)
+    }
+
     pub(crate) async fn audit_facets(
         &self,
     ) -> Result<(Vec<(String, String)>, Vec<String>), sqlx::Error> {

@@ -255,7 +255,7 @@ impl ostool_service::api::router::BoardHost for AppState {
         .await
     }
     async fn force_end(&self, id: &str) -> Result<(), ApiError> {
-        if let Some(snapshot) = self.force_end_session_locked(id).await? {
+        if let Some(snapshot) = self.force_end_session(id).await? {
             self.rental_changed.notify_one();
             crate::audit::system_event(
                 self,
@@ -279,15 +279,8 @@ impl ostool_service::api::router::BoardHost for AppState {
     fn board_deleted(&self) {
         self.rental_changed.notify_one();
     }
-    async fn delete_board_record(
-        &self,
-        board_id: &str,
-        force: bool,
-        active: Option<&str>,
-        actor: Option<Self::Actor>,
-    ) -> Result<(), ApiError> {
-        let public = self.config.read().await.edition.is_public();
-        if force && public {
+    async fn authorize_force_delete(&self, actor: Option<Self::Actor>) -> Result<(), ApiError> {
+        if self.config.read().await.edition.is_public() {
             let super::auth::CurrentUser(user) =
                 actor.ok_or_else(|| ApiError::unauthorized("请先登录管理后台"))?;
             let access = crate::security::permissions::access(&self.database, &user).await?;
@@ -297,10 +290,10 @@ impl ostool_service::api::router::BoardHost for AppState {
                 ));
             }
         }
-        if force && let Some(id) = active {
-            // Hardware cleanup cannot be rolled back if the database later fails.
-            self.force_end(id).await?;
-        }
+        Ok(())
+    }
+    async fn delete_board_record(&self, board_id: &str, force: bool) -> Result<(), ApiError> {
+        let public = self.config.read().await.edition.is_public();
         self.database
             .delete_board_record(board_id, force, public)
             .await
@@ -858,6 +851,8 @@ mod tests {
             .unwrap();
         assert_eq!(overview.board_types[0].available, 0);
         assert_eq!(overview.board_count_available, 0);
+        let dashboard = crate::dashboard::projection(&state).await;
+        assert_eq!(dashboard["operations"]["board_count_available"], 0);
         let mut retry = action.clone();
         retry["request_id"] = json!("unsafe-retry");
         assert_eq!(post_power(&app, retry).await.status(), StatusCode::CONFLICT);
@@ -1580,7 +1575,7 @@ mod tests {
 
     #[tokio::test]
     async fn board_list_keeps_in_memory_status_when_timestamps_are_unavailable() {
-        let (_, state) = test_router_and_state_with_config(|_| {}).await;
+        let (_router, state) = test_router_and_state_with_config(|_| {}).await;
         let mut board = sample_board("offline");
         board.disabled = true;
         state.boards.write().await.insert(board.id.clone(), board);
@@ -1775,7 +1770,7 @@ mod tests {
 
     #[tokio::test]
     async fn onboarding_public_httpboot_stays_disabled_until_credentials_are_provisioned() {
-        let (_, state) = test_router_and_state_with_config(|_| {}).await;
+        let (_router, state) = test_router_and_state_with_config(|_| {}).await;
         state.config.write().await.edition = crate::config::Edition::Public;
         let board = sample_httpboot_board("public-draft");
         let (_, _, Json(mut saved)) = ostool_service::api::router::create_board(
@@ -2494,7 +2489,7 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_counts_dtbs_and_only_exposes_account_metrics_in_public_edition() {
-        let (_, state) = test_router_and_state_with_config(|_| {}).await;
+        let (_router, state) = test_router_and_state_with_config(|_| {}).await;
         state.dtb_store.write("first.dtb", b"one").await.unwrap();
         state.dtb_store.write("second.dtb", b"two").await.unwrap();
         state
