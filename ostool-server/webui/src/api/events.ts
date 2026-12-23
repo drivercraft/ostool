@@ -472,7 +472,8 @@ export class AdminStore {
     this.close();
   };
   private resubscribe() {
-    if (!this.source && !this.stream) return this.syncQueries();
+    if (!this.source && !this.stream && !this.retryTimer)
+      return this.syncQueries();
     this.close();
     // Retained queries may have missed updates while the old stream was down.
     if (this.connection === "reconnecting") this.queries.sync([]);
@@ -482,7 +483,7 @@ export class AdminStore {
     }
     this.open();
   }
-  private open() {
+  private open(cursor = "") {
     if (!this.active || this.suspended || this.source || this.stream) return;
     this.syncQueries();
     const parameters = new URLSearchParams();
@@ -506,23 +507,25 @@ export class AdminStore {
       (parameters.size ? "?" + parameters : "");
     if (isStudio) {
       const stream = (this.stream = new AbortController());
-      void studioEvents(
-        url,
-        stream.signal,
-        (data) => {
-          if (!stream.signal.aborted) this.apply(JSON.parse(data));
-        },
-        (expired) => {
-          if (stream.signal.aborted) return;
-          if (expired) {
-            this.disconnect();
-            this.queries.clearPrivate();
-            this.data = {};
-          }
-          this.connection = expired ? "expired" : "reconnecting";
-          this.emit();
-        },
-      );
+      void studioEvents(url, stream.signal, cursor, (data, id) => {
+        // Request a fresh snapshot if parsing or applying an event fails.
+        cursor = "";
+        this.apply(JSON.parse(data));
+        cursor = id;
+      }).then((connection) => {
+        if (stream.signal.aborted) return;
+        if (connection === "expired") {
+          this.disconnect();
+          this.queries.clearPrivate();
+          this.data = {};
+          this.errors = {};
+        } else {
+          this.close();
+          this.retry(cursor);
+        }
+        this.connection = connection;
+        this.emit();
+      });
       return;
     }
 
@@ -569,11 +572,11 @@ export class AdminStore {
       }
     };
   }
-  private retry() {
+  private retry(cursor = "") {
     const generation = this.generation;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
-      if (generation === this.generation) this.open();
+      if (generation === this.generation) this.open(cursor);
     }, this.retryDelay);
     this.retryDelay = Math.min(this.retryDelay * 2, 30000);
   }

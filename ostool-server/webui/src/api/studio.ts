@@ -18,23 +18,19 @@ export function studioHeaders(headers = new Headers()) {
 export async function studioEvents(
   url: string,
   signal: AbortSignal,
-  receive: (data: string) => void,
-  disconnected: (expired: boolean) => void,
-) {
-  let cursor = "";
-  while (!signal.aborted) {
+  cursor: string,
+  receive: (data: string, cursor: string) => void,
+): Promise<"expired" | "reconnecting"> {
+  try {
+    const headers = studioHeaders();
+    if (cursor) headers.set("last-event-id", cursor);
+    const response = await fetch(url, { headers, signal });
+    if (response.status === 401 || response.status === 403) return "expired";
+    if (!response.ok || !response.body) return "reconnecting";
+    const reader = response.body
+      .pipeThrough(new TextDecoderStream())
+      .getReader();
     try {
-      const headers = studioHeaders();
-      if (cursor) headers.set("last-event-id", cursor);
-      const response = await fetch(url, { headers, signal });
-      if (response.status === 401 || response.status === 403) {
-        disconnected(true);
-        return;
-      }
-      if (!response.ok || !response.body) throw new Error("无法订阅服务事件");
-      const reader = response.body
-        .pipeThrough(new TextDecoderStream())
-        .getReader();
       let buffer = "";
       while (!signal.aborted) {
         const chunk = await reader.read();
@@ -44,24 +40,33 @@ export async function studioEvents(
         buffer = events.pop() ?? "";
         for (const event of events) {
           const lines = event.split(/\r?\n/);
+          if (
+            lines.some(
+              (line) =>
+                line.startsWith("event:") &&
+                line.slice(6).trim() === "auth-expired",
+            )
+          )
+            return "expired";
           const data = lines
             .filter((line) => line.startsWith("data:"))
             .map((line) => line.slice(5))
             .join("\n");
           if (!data) continue;
-          receive(data);
+          if (signal.aborted) break;
           cursor =
             lines
               .find((line) => line.startsWith("id:"))
               ?.slice(3)
-              .trim() ?? "";
+              .trim() ?? cursor;
+          receive(data, cursor);
         }
       }
-    } catch {
-      if (signal.aborted) return;
+    } finally {
+      await reader.cancel();
     }
-    if (signal.aborted) return;
-    disconnected(false);
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+  } catch {
+    // The store owns retry timing and ignores aborted subscriptions.
   }
+  return "reconnecting";
 }

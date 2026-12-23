@@ -544,56 +544,126 @@ describe("DTB mutation responses", () => {
   });
 });
 
-it("sends Studio filters and bearer credentials, aborts old streams and stops on expired credentials", async () => {
+async function studioStore() {
   const meta = document.createElement("meta");
   meta.name = "ostool-studio";
   document.head.appendChild(meta);
   vi.resetModules();
   try {
-    const streams: { url: string; signal: AbortSignal; headers: Headers }[] =
-      [];
-    vi.stubGlobal("sessionStorage", { getItem: () => "tab-proof" });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string, options: RequestInit) => {
-        if (url.includes("/admin/events")) {
-          streams.push({
-            url,
-            signal: options.signal!,
-            headers: new Headers(options.headers),
-          });
-          if (streams.length === 2)
-            return Promise.resolve(new Response(null, { status: 401 }));
-        }
-        return new Promise<Response>(() => {});
-      }),
-    );
-    const { admin } = await import("./events");
-    admin.setScope("admin");
-    admin.setTopics(["boards"], "first");
-    admin.connect();
-    try {
-      expect(streams[0].headers.get("authorization")).toBe("Bearer tab-proof");
-      expect(streams[0].url).toBe(
-        "/api/v1/admin/events?topics=board_editor%2Cboards&board_editor_id=first",
-      );
-      admin.apply({
-        epoch: "local",
-        revision: 1,
-        kind: "snapshot",
-        data: { boards: [] },
-      });
-      admin.setTopics(["boards"], "second");
-      expect(streams[0].signal.aborted).toBe(true);
-      expect(streams[1].url).toContain("board_editor_id=second");
-      await vi.waitFor(() => expect(admin.getConnection()).toBe("expired"));
-      expect(streams[1].signal.aborted).toBe(true);
-      expect(admin.get("boards")).toBeUndefined();
-    } finally {
-      admin.disconnect();
-    }
+    const { AdminStore } = await import("./events");
+    return new AdminStore("admin", {});
   } finally {
     meta.remove();
     vi.resetModules();
+  }
+}
+
+it("backs off Studio retries, resumes the last event and stops on expiry", async () => {
+  vi.useFakeTimers();
+
+  const snapshot = {
+    kind: "snapshot",
+    epoch: "e",
+    revision: 1,
+    data: { boards: [] },
+  };
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(
+      new Response(`id: e:1\r\ndata: ${JSON.stringify(snapshot)}\r\n\r\n`),
+    )
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce(new Response(null, { status: 401 }));
+  vi.stubGlobal("fetch", fetch);
+  const store = await studioStore();
+  try {
+    store.connect();
+    await vi.advanceTimersByTimeAsync(999);
+    expect(store.get("boards")).toEqual([]);
+    expect(store.getConnection()).toBe("reconnecting");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(30001);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    for (const [, options] of fetch.mock.calls.slice(1))
+      expect(new Headers(options?.headers).get("last-event-id")).toBe("e:1");
+    expect(store.getConnection()).toBe("expired");
+    expect(store.get("boards")).toBeUndefined();
+  } finally {
+    store.disconnect();
+  }
+});
+
+it("drops a pending Studio cursor when filters change and handles in-stream expiry", async () => {
+  vi.useFakeTimers();
+  const store = await studioStore();
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(
+      new Response(
+        'id: e:1\ndata: {"kind":"snapshot","epoch":"e","revision":1,"data":{}}\n\n',
+      ),
+    )
+    .mockResolvedValueOnce(
+      new Response("event: auth-expired\ndata: reauthenticate\n\n"),
+    );
+  vi.stubGlobal("fetch", fetch);
+  try {
+    store.connect();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(store.getConnection()).toBe("reconnecting");
+    store.setTopics([]);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(
+      new Headers(fetch.mock.calls[1][1]?.headers).has("last-event-id"),
+    ).toBe(false);
+    expect(store.getConnection()).toBe("expired");
+  } finally {
+    store.disconnect();
+  }
+});
+
+it("sends Studio filters and bearer credentials, aborts old streams and stops on expired credentials", async () => {
+  const streams: { url: string; signal: AbortSignal; headers: Headers }[] = [];
+  vi.stubGlobal("sessionStorage", { getItem: () => "tab-proof" });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string, options: RequestInit) => {
+      if (url.includes("/admin/events")) {
+        streams.push({
+          url,
+          signal: options.signal!,
+          headers: new Headers(options.headers),
+        });
+        if (streams.length === 2)
+          return Promise.resolve(new Response(null, { status: 401 }));
+      }
+      return new Promise<Response>(() => {});
+    }),
+  );
+  const admin = await studioStore();
+  admin.setTopics(["boards"], "first");
+  admin.connect();
+  try {
+    expect(streams[0].headers.get("authorization")).toBe("Bearer tab-proof");
+    expect(streams[0].url).toBe(
+      "/api/v1/admin/events?topics=board_editor%2Cboards&board_editor_id=first",
+    );
+    admin.apply({
+      epoch: "local",
+      revision: 1,
+      kind: "snapshot",
+      data: { boards: [] },
+    });
+    admin.setTopics(["boards"], "second");
+    expect(streams[0].signal.aborted).toBe(true);
+    expect(streams[1].url).toContain("board_editor_id=second");
+    await vi.waitFor(() => expect(admin.getConnection()).toBe("expired"));
+    expect(streams[1].signal.aborted).toBe(true);
+    expect(admin.get("boards")).toBeUndefined();
+  } finally {
+    admin.disconnect();
   }
 });
