@@ -294,6 +294,9 @@ export type Capabilities = {
   force_delete: boolean;
   force_end: boolean;
   board_recovery: boolean;
+  rentals: boolean;
+  http_boot_requires_connection: boolean;
+  trusted_permissions: string[];
   power_off_on_release: boolean;
 };
 export type AuthConfig = {

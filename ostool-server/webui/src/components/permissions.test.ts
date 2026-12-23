@@ -11,20 +11,16 @@ const administrator: AuthUser = {
 };
 
 describe("edition capabilities", () => {
-  it("keeps anonymous device, session, audit and server management in local edition", () => {
-    for (const code of [
-      "console.access",
-      "dashboard.read",
-      "devices.manage",
-      "devices.power",
-      "dtbs.manage",
-      "ota.manage",
-      "sessions.manage",
-      "audits.manage",
-      "site.manage",
-      "server.manage",
-    ])
-      expect(hasPermission(undefined, true, code), code).toBe(true);
+  const grants = [
+    "console.access",
+    "dashboard.read",
+    "sessions.manage",
+    "devices.read",
+  ];
+  it("uses only the grants advertised by the trusted host", () => {
+    expect(hasPermission(undefined, grants, "devices.read")).toBe(true);
+    expect(hasPermission(undefined, grants, "devices.manage")).toBe(false);
+    expect(hasPermission(administrator, [], "devices.read")).toBe(false);
   });
   it("disables identity, registration security and rental capabilities even for a stored administrator", () => {
     for (const code of [
@@ -38,7 +34,7 @@ describe("edition capabilities", () => {
       "security.manage",
       "system.admin",
     ])
-      expect(hasPermission(administrator, true, code), code).toBe(false);
+      expect(hasPermission(administrator, grants, code), code).toBe(false);
     for (const path of [
       "/users",
       "/users/roles/new",
@@ -46,10 +42,10 @@ describe("edition capabilities", () => {
       "/rentals/new",
       "/rental-requests",
     ])
-      expect(hasPermission(undefined, true, pagePermission(path)), path).toBe(
+      expect(hasPermission(undefined, grants, pagePermission(path)), path).toBe(
         false,
       );
-    expect(firstPage((code) => hasPermission(undefined, true, code))).toBe(
+    expect(firstPage((code) => hasPermission(undefined, grants, code))).toBe(
       "/overview",
     );
   });
@@ -57,24 +53,26 @@ describe("edition capabilities", () => {
     for (const path of ["/runtime-jobs", "/runtime-jobs/demo"]) {
       expect(pagePermission(path)).toBe("system.admin");
       expect(
-        hasPermission(undefined, true, pagePermission(path, false, true)),
+        hasPermission(undefined, grants, pagePermission(path, false, true)),
       ).toBe(true);
     }
   });
   it("preserves public edition role permissions and administrator access", () => {
-    expect(hasPermission(undefined, false, "devices.read")).toBe(false);
+    expect(hasPermission(undefined, undefined, "devices.read")).toBe(false);
     const member = {
       ...administrator,
       is_admin: false,
       permissions: ["devices.read"],
     };
-    expect(hasPermission(member, false, "devices.read")).toBe(true);
-    expect(hasPermission(member, false, "users.manage")).toBe(false);
-    expect(hasPermission(administrator, false, "security.manage")).toBe(true);
+    expect(hasPermission(member, undefined, "devices.read")).toBe(true);
+    expect(hasPermission(member, undefined, "users.manage")).toBe(false);
+    expect(hasPermission(administrator, undefined, "security.manage")).toBe(
+      true,
+    );
     expect(
       hasPermission(
         { ...member, permissions: ["system.admin"] },
-        false,
+        undefined,
         "roles.manage",
       ),
     ).toBe(true);

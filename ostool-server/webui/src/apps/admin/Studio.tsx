@@ -51,7 +51,7 @@ export default function Studio() {
     return admin.disconnect;
   }, []);
   return (
-    <PermissionsProvider local>
+    <PermissionsProvider local trusted={admin.capabilities.trusted_permissions}>
       <BrowserRouter basename="/admin">
         <StudioQueries />
         <main className="mx-auto flex min-h-screen max-w-screen-2xl flex-col gap-4 p-5">

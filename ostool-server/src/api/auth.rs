@@ -864,7 +864,7 @@ pub(crate) fn public_config(config: &crate::ServerConfig) -> serde_json::Value {
     serde_json::json!({
         "edition":config.edition,
         "enabled":public,
-        "capabilities":ostool_service::policy::Deployment::Lab.capabilities(),
+        "capabilities":config.capabilities(),
         "allow_registration":public && config.auth.allow_registration,
         "database_available":true,
         "captcha_required":public,

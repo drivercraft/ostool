@@ -1,6 +1,6 @@
 # `ostool` 后端服务 API
 
-Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先通过 `GET /api/v1/capabilities` 查询 `mode`、`jobs`、`host_qemu`、`site`、`device_connections`、`device_documents`、`force_delete`、`force_end`、`board_recovery`、`power_off_on_release`。页面按服务能力与当前用户权限共同决定可用操作，服务端仍会逐项鉴权。本机默认地址 `local://service/` 由客户端发现，端口动态分配，HTTP 和 WebSocket 都要求当前用户凭证。远端支持受信局域网和 OAuth 网关。下文关于免认证的说明只适用于显式配置的局域网 HTTP 服务。参见[部署与升级](runtime.md)。
+Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先通过 `GET /api/v1/capabilities` 查询 `mode`、`jobs`、`host_qemu`、`site`、`device_connections`、`device_documents`、`force_delete`、`force_end`、`board_recovery`、`power_off_on_release`、`rentals`、`http_boot_requires_connection` 和 `trusted_permissions`。受信部署和本机从 `trusted_permissions` 读取授权，公网用户登录后获取个人权限。只有 `http_boot_requires_connection` 为真时，新建 HTTP Boot 板卡才需要先禁用保存并配置设备地址。页面按服务能力与当前用户权限共同决定可用操作，服务端仍会逐项鉴权。本机默认地址 `local://service/` 由客户端发现，端口动态分配，HTTP 和 WebSocket 都要求当前用户凭证。远端支持受信局域网和 OAuth 网关。下文关于免认证的说明只适用于显式配置的局域网 HTTP 服务。参见[部署与升级](runtime.md)。
 
 | 方法和路径 | 用途 |
 | --- | --- |

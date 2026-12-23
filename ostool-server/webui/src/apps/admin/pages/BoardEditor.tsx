@@ -12,7 +12,6 @@ import {
 } from "@/components/ui/dialog";
 import { MessageToast } from "@/components/message-toast";
 import { toast } from "sonner";
-import { usePermissions } from "@/components/permissions";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { useEffect, useId, useMemo, useState } from "react";
 import {
@@ -88,7 +87,8 @@ export default function BoardEditor() {
   return <Editor key={boardId ?? "new"} board={board} />;
 }
 function Editor({ board }: { board?: BoardConfig }) {
-  const { local } = usePermissions();
+  const { http_boot_requires_connection: requiresConnection, rentals } =
+    admin.capabilities;
   const formId = useId();
   const [query, setQuery] = useSearchParams();
   const boards = useList("boards");
@@ -110,7 +110,8 @@ function Editor({ board }: { board?: BoardConfig }) {
       f.boot_kind = "httpboot";
       f.network_mac = query.get("mac")!;
     }
-    if (!board && !local && f.boot_kind === "httpboot") f.disabled = true;
+    if (!board && requiresConnection && f.boot_kind === "httpboot")
+      f.disabled = true;
     return f;
   });
   useEffect(() => {
@@ -124,11 +125,12 @@ function Editor({ board }: { board?: BoardConfig }) {
     const next = boardToFormState(source.board);
     next.id = "";
     if (query.get("mac")) next.network_mac = query.get("mac")!;
-    if (!local && next.boot_kind === "httpboot") next.disabled = true;
+    if (requiresConnection && next.boot_kind === "httpboot")
+      next.disabled = true;
     setForm(next);
     setCopiedId(pendingCopy);
     toast.success("已复制开发板配置，请确认设备绑定后保存");
-  }, [pendingCopy, source, sourceError, local, query]);
+  }, [pendingCopy, source, sourceError, requiresConnection, query]);
   const [baseline, setBaseline] = useState(() =>
     JSON.stringify(board ? boardToFormState(board) : null),
   );
@@ -522,7 +524,7 @@ function Editor({ board }: { board?: BoardConfig }) {
               onValue={(v) => set("notes", v)}
             />
           </FormGrid>
-          {!local && (
+          {rentals && (
             <CheckField
               label="允许自动审批"
               checked={form.allow_instant_use}
@@ -544,7 +546,7 @@ function Editor({ board }: { board?: BoardConfig }) {
           <SelectField
             label="启动方式"
             hint={
-              !local
+              requiresConnection
                 ? "新增公网 HTTPboot 开发板会先禁用保存。保存后配置设备认证，再取消禁用并保存以开放分配。"
                 : "启动方式决定下方配置是否可编辑。"
             }
@@ -554,7 +556,9 @@ function Editor({ board }: { board?: BoardConfig }) {
                 ...f,
                 boot_kind: v as BoardEditorFormState["boot_kind"],
                 disabled:
-                  !board && !local && v === "httpboot" ? true : f.disabled,
+                  !board && requiresConnection && v === "httpboot"
+                    ? true
+                    : f.disabled,
               }))
             }
             options={[

@@ -20,6 +20,13 @@ impl Deployment {
         let local = matches!(self, Self::Local);
         serde_json::json!({
             "mode":if local {"local"} else {"lab"},
+            "trusted_permissions": if local { &[
+                "console.access", "dashboard.read", "devices.read", "devices.manage", "devices.power",
+                "dtbs.read", "dtbs.manage", "sessions.read", "sessions.manage", "ota.read", "ota.manage",
+                "server.read", "server.manage",
+            ][..] } else { &[] },
+            "http_boot_requires_connection":false,
+            "rentals":false,
             "jobs":true,
             "host_qemu":local,
             "site": !local,

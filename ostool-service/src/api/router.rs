@@ -66,9 +66,7 @@ pub fn shared_routes<T: BoardHost + FileHost + SerialHost + crate::admin_power::
         .merge(crate::jobs::routes::<T>())
         .route(
             "/api/v1/capabilities",
-            get(|State(state): State<T>| async move {
-                axum::Json(state.policy.deployment.capabilities())
-            }),
+            get(|State(state): State<T>| async move { axum::Json(state.capabilities().await) }),
         )
         .route("/api/v1/board-types", get(list_board_types::<T>))
         .route("/api/v1/sessions", post(create_session::<T>))
@@ -432,6 +430,9 @@ pub async fn set_dtb_disabled<T: crate::runtime::SessionHost>(
 }
 #[async_trait::async_trait]
 pub trait BoardHost: UploadHost {
+    async fn capabilities(&self) -> serde_json::Value {
+        self.policy.deployment.capabilities()
+    }
     async fn network_interface(&self) -> String;
     fn security_changed(&self) {}
     async fn visible_jobs(

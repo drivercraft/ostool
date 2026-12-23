@@ -121,6 +121,9 @@ pub fn build_router(state: AppState) -> Router {
 
 #[async_trait::async_trait]
 impl ostool_service::api::router::BoardHost for AppState {
+    async fn capabilities(&self) -> serde_json::Value {
+        self.config.read().await.capabilities()
+    }
     type Actor = super::auth::CurrentUser;
     async fn visible_jobs(
         &self,
@@ -313,13 +316,9 @@ impl ostool_service::api::router::BoardHost for AppState {
                 "启用 U-Boot 开发板前必须配置串口；未完成配置可先禁用保存",
             ));
         }
-        let requires_fixed_endpoint = {
-            let config = self.config.read().await;
-            config.edition.is_public() && !config.loader_network.enabled
-        };
         if !board.disabled
             && matches!(board.boot, BootConfig::UefiHttp(_))
-            && requires_fixed_endpoint
+            && self.config.read().await.http_boot_requires_connection()
         {
             // A rename changes the encryption context; credentials must be provisioned
             // for the new ID before enabling it.

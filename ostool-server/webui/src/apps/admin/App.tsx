@@ -177,7 +177,11 @@ function AdminEntry() {
     );
   return (
     // Keep the console mounted across authentication so open menus and focus survive.
-    <PermissionsProvider user={currentUser} local={!config.enabled}>
+    <PermissionsProvider
+      user={currentUser}
+      local={!config.enabled}
+      trusted={config.capabilities?.trusted_permissions}
+    >
       <AdminConsole user={currentUser} pending={gate === "checking"} />
     </PermissionsProvider>
   );
