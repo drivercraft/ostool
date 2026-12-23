@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1](https://github.com/drivercraft/ostool/compare/ostool-server-v0.11.0...ostool-server-v0.11.1) - 2026-12-23
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.11.0](https://github.com/drivercraft/ostool/compare/ostool-server-v0.10.1...ostool-server-v0.11.0) - 2026-12-15
 
 ### Other

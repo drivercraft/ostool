@@ -2769,7 +2769,7 @@ dependencies = [
 
 [[package]]
 name = "ostool"
-version = "0.33.1"
+version = "0.33.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2856,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "ostool-server"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "axum",
