@@ -504,6 +504,8 @@ mod tests {
         ));
         let snapshots = state.runtime_snapshots(None).await.unwrap();
         assert_eq!(snapshots["b"].lease_state, BoardLeaseState::Using);
+        assert!(!snapshots["a"].shared_resource_busy);
+        assert!(snapshots["b"].shared_resource_busy);
         assert!(snapshots["b"].active_session_id.is_none());
         let detail = crate::api::router::get_board_runtime_status(
             axum::extract::Path("b".to_owned()),
@@ -513,6 +515,7 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(detail.lease_state, snapshots["b"].lease_state);
+        assert!(detail.shared_resource_busy);
         assert!(detail.active_session_id.is_none());
         assert_eq!(snapshots["c"].lease_state, BoardLeaseState::Idle);
         let c = state.create_session("demo", &[], None).await.unwrap();

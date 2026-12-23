@@ -144,6 +144,7 @@ function Editor({ board }: { board?: BoardConfig }) {
     tftp = useResource("tftp_status"),
     actions = useList("power_actions"),
     sessions = useList("sessions"),
+    runtimes = useResource("runtimes"),
     serialManager = useResource("serial_manager");
   const storageKey = `ostool-power:${board?.id ?? "new"}`;
   const [actionId, setActionId] = useState(() => readPowerActionId(storageKey));
@@ -397,6 +398,7 @@ function Editor({ board }: { board?: BoardConfig }) {
           {board && (
             <DeleteBoardAction
               id={board.id}
+              runtime={runtimes?.[board.id]}
               onDeleted={() => navigate("/boards")}
             />
           )}

@@ -456,6 +456,7 @@ GET /api/v1/admin/boards/{board_id}/runtime-status
   "lease_state": "idle",
   "active_session_id": null,
   "last_release_error": null,
+  "shared_resource_busy": false,
   "persistence_pending": false,
   "persistence_error": null,
   "updated_at": "2026-07-30T06:00:00Z"
@@ -463,6 +464,8 @@ GET /api/v1/admin/boards/{board_id}/runtime-status
 ```
 
 当前 `ostool-server` 只用该接口确认开发板是否存在，尚未维护可查询的实时电源状态，因此对存在的开发板固定返回 `available: false`，其余三个字段为 `null`。响应模型为后续电源状态后端预留了 `powered`、`last_action` 和 `updated_at`；实现这些字段后，`last_action` 可为 `power_on` 或 `power_off`。`lease_state` 可为 `idle`、`using`、`releasing` 或 `error`。
+
+`runtime-status` 接口和 `runtimes` 事件使用相同的状态字段。当其他开发板或操作占用了本板所需的共享串口、电源通道等资源时，`shared_resource_busy` 为 `true`，`lease_state` 反映占用方的状态，`active_session_id` 为 `null`。客户端在收到运行状态前应显示状态未知，避免误报空闲。
 
 `persistence_pending` 表示会话收尾记录尚未持久化完成。若本机恢复凭据无法写入，服务会保留租约并通过 `persistence_error` 提示检查存储。凭据保存后，即使数据库暂时无法补写，已清理的设备也能退出释放流程。此时硬件可为 `idle`，该板仍不计入可用数量，按板型申请会选择其他可用板。补写成功后状态自动刷新。硬件故障由 `last_release_error` 单独报告。
 

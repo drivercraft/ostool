@@ -613,12 +613,15 @@ function Operations({
       <div className="dashboard-columns">
         <section className="dashboard-card">
           <header>
-            <h2>开发板状态分布</h2>
+            <h2>开发板租约分布</h2>
             <Link to="/boards">查看开发板 →</Link>
           </header>
+          <p className="text-sm text-muted-foreground">
+            无租约的开发板仍可能受共享资源占用、DTB 禁用或会话记录待同步影响。
+          </p>
           <div className="dashboard-breakdown">
             {[
-              ["idle", "空闲"],
+              ["idle", "无租约"],
               ["using", "使用中"],
               ["releasing", "释放中"],
               ["error", "释放失败"],

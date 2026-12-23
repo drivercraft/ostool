@@ -62,6 +62,8 @@ pub struct BoardRuntimeState {
     pub lease_state: BoardLeaseState,
     pub active_session_id: Option<String>,
     pub last_release_error: Option<String>,
+    /// Another board or operation holds one of this board's resources.
+    pub shared_resource_busy: bool,
     pub persistence_pending: bool,
     pub persistence_error: Option<&'static str>,
     pub updated_at: DateTime<Utc>,
@@ -73,6 +75,7 @@ impl Default for BoardRuntimeState {
             lease_state: BoardLeaseState::Idle,
             active_session_id: None,
             last_release_error: None,
+            shared_resource_busy: false,
             persistence_pending: false,
             persistence_error: None,
             updated_at: Utc::now(),

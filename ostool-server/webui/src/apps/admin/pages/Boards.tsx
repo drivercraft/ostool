@@ -19,7 +19,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft, Radar, Monitor, PlusIcon } from "lucide-react";
 import { api, ApiRequestError } from "@/api/client";
-import { admin, useList, useResource } from "@/api/events";
+import { admin, type Runtime, useList, useResource } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
@@ -33,15 +33,7 @@ import {
   TextField,
   useAction,
 } from "@/components/forms";
-const boardLabels: Record<string, string> = {
-  idle: "空闲",
-  using: "使用中",
-  releasing: "释放中",
-  error: "恢复或释放失败",
-  disabled: "已禁用",
-  dtb_disabled: "DTB 已禁用",
-  dtb_unknown: "DTB 状态未知",
-};
+import { boardLabels, boardStatus } from "../board-status";
 export default function Boards() {
   const { can } = usePermissions();
   const navigate = useNavigate();
@@ -97,13 +89,6 @@ export default function Boards() {
         .includes(virtualSearch.toLowerCase()),
     ) ?? [];
   const task = useAction();
-  function boardStatus(b: (typeof boards)[number]) {
-    if (b.disabled) return "disabled";
-    const state = runtimes[b.id]?.lease_state ?? "idle";
-    if (state !== "idle") return state;
-    if (b.dtb_disabled === null) return "dtb_unknown";
-    return b.dtb_disabled ? "dtb_disabled" : "idle";
-  }
   const filtered = boards.filter(
     (b) =>
       (!search ||
@@ -112,7 +97,7 @@ export default function Boards() {
           .includes(search.toLowerCase())) &&
       (!type || b.board_type === type) &&
       (!tag || b.tags.some((t) => t.includes(tag))) &&
-      (!status || boardStatus(b) === status),
+      (!status || boardStatus(b, runtimes[b.id]) === status),
   );
   const boardPage = useListPage(
     filtered,
@@ -275,19 +260,10 @@ export default function Boards() {
                     </small>
                   </Cell>
                   <Cell>
-                    <BoardStatus status={boardStatus(b)} />
-                    {runtimes[b.id]?.persistence_error ? (
-                      <small className="text-destructive">
-                        {runtimes[b.id].persistence_error}
-                      </small>
-                    ) : runtimes[b.id]?.persistence_pending ? (
-                      <div className="text-amber-700">会话记录待同步</div>
-                    ) : null}
-                    {runtimes[b.id]?.last_release_error && (
-                      <small className="text-destructive">
-                        {runtimes[b.id].last_release_error}
-                      </small>
-                    )}
+                    <BoardStatus
+                      status={boardStatus(b, runtimes[b.id])}
+                      runtime={runtimes[b.id]}
+                    />
                   </Cell>
                   <Cell className="mono">
                     {b.boot.kind === "httpboot" ? (
@@ -358,10 +334,7 @@ export default function Boards() {
                               navigate(`/boards/${encodeURIComponent(b.id)}`);
                           }}
                           permission="devices.manage"
-                          disabled={
-                            !!runtimes[b.id] &&
-                            runtimes[b.id].lease_state !== "idle"
-                          }
+                          disabled={runtimes[b.id]?.lease_state !== "idle"}
                           action={(enabled) =>
                             api.setBoardDisabled(b.id, !enabled)
                           }
@@ -401,10 +374,7 @@ export default function Boards() {
                       <DeleteBoardAction
                         icon={ActionDelete}
                         id={b.id}
-                        busy={
-                          !!runtimes[b.id] &&
-                          runtimes[b.id].lease_state !== "idle"
-                        }
+                        runtime={runtimes[b.id]}
                       />
                       {admin.capabilities.force_end &&
                         runtimes[b.id]?.active_session_id && (
@@ -647,14 +617,32 @@ export default function Boards() {
   );
 }
 
-function BoardStatus({ status }: { status: string }) {
+function BoardStatus({
+  status,
+  runtime,
+}: {
+  status: keyof typeof boardLabels;
+  runtime?: Runtime;
+}) {
   const variant =
     status === "idle"
       ? "success"
-      : status === "using"
+      : status === "using" || status === "shared"
         ? "info"
-        : status === "releasing"
+        : status === "releasing" || status === "pending" || status === "unknown"
           ? "warning"
           : "destructive";
-  return <Badge variant={variant}>{boardLabels[status]}</Badge>;
+  return (
+    <>
+      <Badge variant={variant}>{boardLabels[status]}</Badge>
+      {runtime?.persistence_error ? (
+        <small className="text-destructive">{runtime.persistence_error}</small>
+      ) : runtime?.persistence_pending && status !== "pending" ? (
+        <div className="text-amber-700">{boardLabels.pending}</div>
+      ) : null}
+      {runtime?.last_release_error && (
+        <small className="text-destructive">{runtime.last_release_error}</small>
+      )}
+    </>
+  );
 }

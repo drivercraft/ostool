@@ -43,6 +43,7 @@ export interface Runtime {
   lease_state: "idle" | "using" | "releasing" | "error";
   active_session_id: string | null;
   last_release_error: string | null;
+  shared_resource_busy?: boolean;
   persistence_pending?: boolean;
   persistence_error?: string | null;
 }

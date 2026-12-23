@@ -235,6 +235,7 @@ impl ResourceScheduler {
                         let mut snapshot = hold.runtime.clone();
                         if !hold.resources.contains(&key) {
                             snapshot.active_session_id = None;
+                            snapshot.shared_resource_busy = true;
                         }
                         snapshot
                     })
@@ -730,6 +731,38 @@ mod tests {
             .map(|id| ResourceId::Board(id.to_string()))
             .collect()
     }
+
+    #[tokio::test]
+    async fn shared_resource_contention_does_not_grant_ownership() {
+        let scheduler = ResourceScheduler::default();
+        let mut owner = keys(&["a"]);
+        let mut peer = keys(&["b"]);
+        let shared = ResourceId::UnidentifiedCustomPower;
+        owner.insert(shared.clone());
+        peer.insert(shared);
+        let (_, mut lease) = scheduler
+            .acquire("session-a".into(), vec![owner.clone()], None)
+            .await
+            .unwrap();
+        lease.activate();
+        let inventory = || {
+            scheduler.inventory_states(vec![
+                ("a".into(), owner.clone()),
+                ("b".into(), peer.clone()),
+            ])
+        };
+        let states = inventory();
+        assert!(!states["a"].shared_resource_busy);
+        assert_eq!(states["a"].active_session_id.as_deref(), Some("session-a"));
+        assert!(states["b"].shared_resource_busy);
+        assert_eq!(states["b"].lease_state, BoardLeaseState::Using);
+        assert!(states["b"].active_session_id.is_none());
+        lease.cleaned();
+        let states = inventory();
+        assert!(!states["b"].shared_resource_busy);
+        assert_eq!(states["b"].lease_state, BoardLeaseState::Idle);
+    }
+
     #[tokio::test]
     async fn contention_is_fifo_and_cancel_drops_only_the_waiter() {
         let scheduler = ResourceScheduler::default();

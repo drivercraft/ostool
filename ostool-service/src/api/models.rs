@@ -257,6 +257,8 @@ pub struct BoardRuntimeStatusResponse {
     pub active_session_id: Option<String>,
     pub last_release_error: Option<String>,
     #[serde(default)]
+    pub shared_resource_busy: bool,
+    #[serde(default)]
     pub persistence_pending: bool,
     pub persistence_error: Option<String>,
     pub updated_at: DateTime<Utc>,
@@ -267,6 +269,7 @@ impl From<BoardRuntimeState> for BoardRuntimeStatusResponse {
         Self {
             lease_state: state.lease_state,
             active_session_id: state.active_session_id,
+            shared_resource_busy: state.shared_resource_busy,
             persistence_pending: state.persistence_pending,
             persistence_error: state.persistence_error.map(str::to_owned),
             last_release_error: state
