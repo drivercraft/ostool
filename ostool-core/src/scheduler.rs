@@ -275,6 +275,51 @@ impl ResourceScheduler {
         choices: Vec<Resources>,
         until: Option<Instant>,
     ) -> Result<(usize, ResourceLease), AcquireError> {
+        self.acquire_inner(Some(owner), choices, until).await
+    }
+
+    /// Reserve hardware without exposing a maintenance operation as a user session.
+    pub async fn maintenance(&self, resources: Resources) -> Result<ResourceLease, AcquireError> {
+        self.acquire_inner(None, vec![resources], None)
+            .await
+            .map(|(_, lease)| lease)
+    }
+
+    /// Startup could not establish a safe baseline. Block local admission for
+    /// this process without changing the administrator's saved configuration.
+    pub fn block_board(&self, board: String, reason: String) {
+        let key = ResourceId::Board(board);
+        let mut state = self.state.lock().unwrap();
+        if state
+            .held
+            .values()
+            .any(|held| held.resources.contains(&key))
+        {
+            return;
+        }
+        state.next += 1;
+        let id = state.next;
+        state.held.insert(
+            id,
+            Held {
+                resources: Resources::from([key]),
+                _locks: Vec::new(),
+                runtime: BoardRuntimeState {
+                    lease_state: BoardLeaseState::Error,
+                    last_release_error: Some(reason),
+                    ..Default::default()
+                },
+            },
+        );
+        self.changes.send_replace(());
+    }
+
+    async fn acquire_inner(
+        &self,
+        owner: Option<String>,
+        choices: Vec<Resources>,
+        until: Option<Instant>,
+    ) -> Result<(usize, ResourceLease), AcquireError> {
         if choices.is_empty() || choices.iter().any(Resources::is_empty) {
             return Err(AcquireError::Empty);
         }
@@ -359,7 +404,7 @@ impl ResourceScheduler {
                         _locks: locks,
                         resources: keys.clone(),
                         runtime: BoardRuntimeState {
-                            active_session_id: Some(owner),
+                            active_session_id: owner,
                             lease_state: BoardLeaseState::Using,
                             ..Default::default()
                         },

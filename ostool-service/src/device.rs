@@ -46,6 +46,18 @@ impl DeviceConnection {
     }
 }
 
+struct OtaReservation<'a> {
+    lease: Option<ostool_core::scheduler::ResourceLease>,
+    events: &'a crate::admin_events::AdminEvents,
+}
+
+impl Drop for OtaReservation<'_> {
+    fn drop(&mut self) {
+        drop(self.lease.take());
+        self.events.invalidate(&["runtimes"]);
+    }
+}
+
 pub async fn reconcile_connected(
     state: Runtime,
     announcement: LoaderAnnouncement,
@@ -112,8 +124,59 @@ pub async fn reconcile_connected(
         )
         .await?;
     state.admin_events.invalidate(&["ota"]);
+    // An idle snapshot can go stale during decide(). Hold all physical
+    // resources until delivery (including uncertain-response recovery) ends.
+    // An existing session can confirm its own trial under the boot gate.
+    let _maintenance;
+    let mut operation = None;
+    if matches!(decision, Decision::Update(_) | Decision::Confirm(_)) {
+        if let Some((session, generation, _)) = &handoff {
+            let Ok(guard) = session.boot_operation.try_lock() else {
+                return Ok(());
+            };
+            if !matches!(decision, Decision::Confirm(_))
+                || generation.has_changed().unwrap_or(true)
+                || session.is_stop_requested()
+                || session.is_releasing()
+            {
+                return Ok(());
+            }
+            operation = Some(guard);
+        } else {
+            let _inventory = state.board_inventory_gate.lock().await;
+            let Some(board) = state.boards.read().await.get(&board_id).cloned() else {
+                return Ok(());
+            };
+            if board.disabled
+                || !matches!(board.boot, BootConfig::UefiHttp(_))
+                || board.network_identity.as_ref().map(|n| n.mac_address)
+                    != Some(observed.mac_address)
+            {
+                return Ok(());
+            }
+            let Some((_, resources)) = state.maintenance_resources(board).await? else {
+                return Ok(());
+            };
+            _maintenance = match state.scheduler.maintenance(resources).await {
+                Ok(lease) => {
+                    state.admin_events.invalidate(&["runtimes"]);
+                    OtaReservation {
+                        lease: Some(lease),
+                        events: &state.admin_events,
+                    }
+                }
+                Err(ostool_core::scheduler::AcquireError::Busy) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+        }
+    }
     match decision {
         Decision::Update(job) => {
+            if state.ota.job(&board_id).await.is_none_or(|current| {
+                current.update_id != job.update_id || current.phase != Phase::Downloading
+            }) {
+                return Ok(());
+            }
             if let Err(failure) = push_ota_image(&state, &client, &endpoint, &observed, &job).await
             {
                 let message = failure.to_string();
@@ -171,6 +234,11 @@ pub async fn reconcile_connected(
             return Ok(());
         }
         Decision::Confirm(update_id) => {
+            if state.ota.job(&board_id).await.is_none_or(|current| {
+                current.update_id != update_id || current.phase != Phase::Confirming
+            }) {
+                return Ok(());
+            }
             let response = device_request(client.post(format!("{endpoint}/api/v1/ota/confirm")))
                 .header("X-Boot-Epoch", &observed.boot_epoch)
                 .header("X-Update-Source", "server")
@@ -213,7 +281,7 @@ pub async fn reconcile_connected(
             return Ok(());
         }
         Decision::Wait => return Ok(()),
-        Decision::Idle => {}
+        Decision::Idle => drop(operation),
     }
     if runtime.lease_state != BoardLeaseState::Using {
         return Ok(());
@@ -2250,6 +2318,15 @@ mod tests {
         let announcement = fake_announcement(mac, "epoch-1", port);
         let peer = "127.0.0.1:40100".parse().unwrap();
 
+        let shared_power = ostool_core::resource::power_resources(
+            &state.boards.read().await["board-1"].power_management,
+        );
+        let other = state.scheduler.maintenance(shared_power).await.unwrap();
+        reconcile(state.clone(), announcement.clone(), peer)
+            .await
+            .unwrap();
+        assert_eq!(fake.lock().await.put_attempts, 0);
+        drop(other);
         reconcile(state.clone(), announcement.clone(), peer)
             .await
             .unwrap();

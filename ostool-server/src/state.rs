@@ -352,7 +352,7 @@ mod tests {
             resolved_usb_path: None,
         });
         assert_eq!(
-            crate::serial::ports::BoardPorts::default().board_resources(&board),
+            ostool_service::serial::ports::BoardPorts::default().board_resources(&board),
             ostool_core::resource::board_resources(&board)
         );
     }

@@ -140,10 +140,17 @@ async fn queue_job<T: crate::runtime::SessionHost>(
     State(state): State<T>,
     Json(request): Json<QueueRequest>,
 ) -> Result<(StatusCode, Json<Job>), ApiError> {
-    let boards = state.boards.read().await;
-    let board = boards
+    let _inventory = state.board_inventory_gate.lock().await;
+    let board = state
+        .boards
+        .read()
+        .await
         .get(&board_id)
+        .cloned()
         .ok_or_else(|| ApiError::not_found("board not found"))?;
+    if board.disabled {
+        return Err(ApiError::conflict("board is disabled"));
+    }
     if !matches!(&board.boot, BootConfig::UefiHttp(_)) {
         return Err(ApiError::conflict("loader OTA requires a UEFI HTTP board"));
     }
@@ -181,7 +188,6 @@ async fn queue_job<T: crate::runtime::SessionHost>(
                 "当前设备或任务状态不允许此操作",
             )
         })?;
-    drop(boards);
     state.admin_events.invalidate(&["ota"]);
     Ok((StatusCode::CREATED, Json(job.management_view())))
 }

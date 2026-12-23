@@ -3,6 +3,7 @@
 use super::{Database, accounts::User, auto_approval, sql};
 use crate::{BoardConfig, api::error::ApiError, security::permissions::Access};
 use chrono::{DateTime, Utc};
+use ostool_service::persistence::{boards::BoardStore, query::Query};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -255,9 +256,12 @@ impl Database {
     }
 
     pub(crate) async fn protect_rented_board(&self, board: &str) -> Result<(), ApiError> {
-        let reserved: bool = self
-            .query(sql::rentals::HAS_FUTURE)
-            .bind(board)
+        Self::check_reservations(self.query(sql::rentals::HAS_FUTURE), board).await
+    }
+
+    async fn check_reservations(query: Query<'_>, board: &str) -> Result<(), ApiError> {
+        let reserved: bool = query
+            .bind(board.to_owned())
             .scalar_one()
             .await
             .map_err(db_error)?;
@@ -446,13 +450,25 @@ impl Database {
             .map_err(db_error)
     }
 
-    pub(crate) async fn cancel_future_rentals(&self, board: &str) -> Result<(), ApiError> {
-        self.query(sql::rentals::CANCEL_FUTURE)
-            .bind(board)
-            .execute()
-            .await
-            .map_err(db_error)?;
-        Ok(())
+    pub(crate) async fn delete_board_record(
+        &self,
+        board: &str,
+        force: bool,
+        public: bool,
+    ) -> Result<(), ApiError> {
+        let mut tx = self.begin().await.map_err(db_error)?;
+        tx.lock_board(board).await.map_err(db_error)?;
+        if force {
+            tx.query(sql::rentals::CANCEL_FUTURE)
+                .bind(board)
+                .execute()
+                .await
+                .map_err(db_error)?;
+        } else if public {
+            Self::check_reservations(tx.query(sql::rentals::HAS_FUTURE), board).await?;
+        }
+        BoardStore::delete_in(&mut tx, board).await?;
+        tx.commit().await.map_err(db_error)
     }
 
     pub(crate) async fn attach_session_owners(

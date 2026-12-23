@@ -250,7 +250,23 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
     assert_eq!(list.status, StatusCode::OK);
     assert_eq!(list.body.as_array().unwrap().len(), 2);
     for board in list.body.as_array().unwrap() {
-        assert_eq!(board.as_object().unwrap().len(), 11);
+        let allowed = [
+            "id",
+            "board_type",
+            "tags",
+            "created_at",
+            "updated_at",
+            "allow_instant_use",
+            "disabled",
+            "dtb_disabled",
+            "serial",
+            "network_identity",
+            "boot",
+            "power_management",
+        ];
+        assert_eq!(board.as_object().unwrap().len(), allowed.len());
+        assert!(allowed.iter().all(|name| board.get(*name).is_some()));
+        assert_eq!(board["dtb_disabled"], false);
         for key in ["created_at", "updated_at"] {
             chrono::DateTime::parse_from_rfc3339(board[key].as_str().unwrap())?;
         }

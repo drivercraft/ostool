@@ -1,6 +1,11 @@
 //! State owned by one hardware controller. Each deployment supplies its own
 //! authentication, persistence and cleanup policy to the shared session actor.
-use std::{collections::BTreeMap, ops::Deref, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Deref,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use ostool_core::{
@@ -123,24 +128,33 @@ pub trait SessionHost: Clone + Deref<Target = Runtime> + Send + Sync + 'static {
 }
 
 impl Runtime {
+    pub(crate) async fn dtb_blocked(
+        &self,
+        boards: &[BoardConfig],
+    ) -> Result<BTreeSet<String>, sqlx::Error> {
+        let names: Vec<_> = boards.iter().filter_map(board_preset_dtb_name).collect();
+        if names.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let disabled = self.dtb_store.disabled_names(&names).await?;
+        Ok(boards
+            .iter()
+            .filter(|board| {
+                board_preset_dtb_name(board).is_some_and(|name| disabled.contains(name))
+            })
+            .map(|board| board.id.clone())
+            .collect())
+    }
+
     async fn filter_available(
         &self,
         choices: &mut Vec<BoardConfig>,
     ) -> Result<(), AllocationError> {
-        let names: Vec<_> = choices.iter().filter_map(board_preset_dtb_name).collect();
-        if !names.is_empty() {
-            let disabled = self
-                .dtb_store
-                .disabled_names(&names)
-                .await
-                .map_err(|error| {
-                    log::error!("failed to read DTB availability: {error:#}");
-                    AllocationError::DatabaseUnavailable
-                })?;
-            choices.retain(|board| {
-                board_preset_dtb_name(board).is_none_or(|name| !disabled.contains(name))
-            });
-        }
+        let blocked = self.dtb_blocked(choices).await.map_err(|error| {
+            log::error!("failed to read DTB availability: {error:#}");
+            AllocationError::DatabaseUnavailable
+        })?;
+        choices.retain(|board| !blocked.contains(&board.id));
         Ok(())
     }
 
@@ -287,12 +301,6 @@ impl Runtime {
         }
         boards.insert(board.id.clone(), board.clone());
         Ok(())
-    }
-
-    pub async fn delete_board_locked(&self, id: &str) -> anyhow::Result<()> {
-        self.board_store.delete_board(id).await?;
-        self.boards.write().await.remove(id);
-        self.refresh_serial_exclusions().await
     }
 
     pub async fn dtb_in_use(&self, name: &str) -> bool {
@@ -460,6 +468,13 @@ impl Runtime {
         .await?)
     }
 
+    pub async fn shutdown(&self) {
+        if let Err(error) = self.shutdown_sessions().await {
+            log::error!("service shutdown failed: {error:#}");
+        }
+        self.virtual_boards.shutdown().await;
+    }
+
     pub async fn shutdown_sessions(&self) -> anyhow::Result<()> {
         self.scheduler.stop();
         self.jobs.cancel_all();
@@ -479,52 +494,48 @@ impl Runtime {
         .context("shutdown timed out waiting for hardware cleanup")?
     }
 
-    pub async fn power_off_all_boards_on_startup(&self) -> Vec<(String, String)> {
-        self.admin_power.release_interrupted_contacts(self).await;
-        self.recover_inventory(|power| self.admin_power.is_busy(power))
-            .await
+    /// Resolve aliases and check relay holds against the same discovery snapshot.
+    pub(crate) async fn maintenance_resources(
+        &self,
+        board: BoardConfig,
+    ) -> anyhow::Result<Option<(BoardConfig, ostool_core::scheduler::Resources)>> {
+        let power = self.admin_power.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            let ports = BoardPorts::default();
+            if power.is_busy_with_ports(&board.power_management, &ports) {
+                return None;
+            }
+            let resources = ports.board_resources(&board);
+            Some((board, resources))
+        })
+        .await?)
     }
 
-    pub async fn recover_inventory(
-        &self,
-        busy: impl Fn(&PowerManagementConfig) -> bool,
-    ) -> Vec<(String, String)> {
+    pub async fn power_off_all_boards_on_startup(&self) -> Vec<(String, String)> {
+        self.admin_power.release_interrupted_contacts(self).await;
         if self.policy.startup == crate::policy::PowerPolicy::Preserve {
             return Vec::new();
         }
-        let boards = self
-            .boards
-            .read()
-            .await
-            .values()
-            .cloned()
-            .collect::<Vec<BoardConfig>>();
+        let boards: Vec<_> = self.boards.read().await.values().cloned().collect();
         let mut failures = Vec::new();
-
         for board in boards {
-            if busy(&board.power_management) {
-                // Do not run a board's baseline command while the relay is
-                // quarantined. Keep the board disabled until baseline recovery.
-                if board.reset_command.is_some() {
-                    if let Some(stored) = self.boards.write().await.get_mut(&board.id) {
-                        stored.disabled = true;
-                    }
-                    failures.push((
-                        board.id,
-                        "board restore skipped while relay awaits recovery".into(),
-                    ));
-                }
+            let reset = board.reset_command.is_some();
+            let managed = !matches!(board.power_management, PowerManagementConfig::Manual);
+            if !reset && !managed {
                 continue;
             }
+            let id = board.id.clone();
             let result = async {
-                let resources = ostool_core::resource::board_resources(&board);
-                let (_, mut lease) = self
-                    .scheduler
-                    .acquire(board.id.clone(), vec![resources], None)
-                    .await?;
+                let Some((board, resources)) = self.maintenance_resources(board).await? else {
+                    // The relay hold already prevents admission. A skipped reset
+                    // must also block the board after that contact is released.
+                    anyhow::ensure!(!reset, "board restore skipped while relay awaits recovery");
+                    return Ok(());
+                };
+                let mut lease = self.scheduler.maintenance(resources).await?;
                 lease.activate();
                 let outcome = async {
-                    if !matches!(board.power_management, PowerManagementConfig::Manual) {
+                    if managed {
                         self.recover_board_power(&board).await?;
                     }
                     self.restore_board(&board).await
@@ -539,13 +550,10 @@ impl Runtime {
             }
             .await;
             if let Err(err) = result {
-                failures.push((board.id.clone(), err.to_string()));
-                if let Some(stored) = self.boards.write().await.get_mut(&board.id) {
-                    stored.disabled = true;
-                }
+                self.scheduler.block_board(id.clone(), err.to_string());
+                failures.push((id, err.to_string()));
             }
         }
-
         failures
     }
 
@@ -561,30 +569,33 @@ impl Runtime {
         &self,
     ) -> anyhow::Result<Vec<crate::api::models::AdminBoardSummary>> {
         use crate::api::models::AdminBoardSummary;
-        // Startup recovery can disable a board for this process only. Optional
-        // timestamps must not block access to the in-memory inventory during an outage.
-        let timestamps = match tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.board_store.timestamps(),
-        )
-        .await
-        {
-            Ok(Ok(times)) => times,
-            Ok(Err(error)) => {
-                log::warn!("failed to load board timestamps: {error}");
-                Default::default()
-            }
-            Err(_) => {
-                log::warn!("timed out loading board timestamps");
-                Default::default()
-            }
-        };
-        let mut boards = self
+        let inventory = self
             .boards
             .read()
             .await
             .values()
-            .map(|board| AdminBoardSummary::from_board(board, timestamps.get(&board.id).copied()))
+            .cloned()
+            .collect::<Vec<_>>();
+        // Keep inventory visible if the metadata query times out.
+        let metadata = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(self.board_store.timestamps(), self.dtb_blocked(&inventory))
+        })
+        .await;
+        let (timestamps, blocked) = match metadata {
+            Ok(Ok(metadata)) => metadata,
+            error => {
+                log::warn!("failed to load inventory metadata: {error:?}");
+                Default::default()
+            }
+        };
+        let mut boards = inventory
+            .iter()
+            .map(|board| {
+                let mut summary =
+                    AdminBoardSummary::from_board(board, timestamps.get(&board.id).copied());
+                summary.dtb_disabled = blocked.contains(&board.id);
+                summary
+            })
             .collect::<Vec<_>>();
         let boards = tokio::task::spawn_blocking(move || {
             BoardPorts::default().resolve_list(&mut boards);

@@ -33,11 +33,13 @@ import {
   TextField,
   useAction,
 } from "@/components/forms";
-export const leaseLabels: Record<string, string> = {
+const boardLabels: Record<string, string> = {
   idle: "空闲",
   using: "使用中",
   releasing: "释放中",
-  error: "释放失败",
+  error: "恢复或释放失败",
+  disabled: "已禁用",
+  dtb_disabled: "DTB 已禁用",
 };
 export default function Boards() {
   const { can } = usePermissions();
@@ -62,7 +64,7 @@ export default function Boards() {
     setQuery({ view: view === "boards" ? "" : view, status: "" });
   const status =
     view === "boards"
-      ? queryFilter(query, "status", [...Object.keys(leaseLabels), "disabled"])
+      ? queryFilter(query, "status", Object.keys(boardLabels))
       : "";
   const discoveryStatus =
     view === "discovery"
@@ -94,6 +96,11 @@ export default function Boards() {
         .includes(virtualSearch.toLowerCase()),
     ) ?? [];
   const task = useAction();
+  function boardStatus(b: (typeof boards)[number]) {
+    if (b.disabled) return "disabled";
+    const state = runtimes[b.id]?.lease_state ?? "idle";
+    return state === "idle" && b.dtb_disabled ? "dtb_disabled" : state;
+  }
   const filtered = boards.filter(
     (b) =>
       (!search ||
@@ -102,9 +109,7 @@ export default function Boards() {
           .includes(search.toLowerCase())) &&
       (!type || b.board_type === type) &&
       (!tag || b.tags.some((t) => t.includes(tag))) &&
-      (!status ||
-        (b.disabled ? "disabled" : (runtimes[b.id]?.lease_state ?? "idle")) ===
-          status),
+      (!status || boardStatus(b) === status),
   );
   const boardPage = useListPage(
     filtered,
@@ -190,10 +195,10 @@ export default function Boards() {
                   onValue={setStatus}
                   options={[
                     { value: "", label: "全部状态" },
-                    ...Object.entries({
-                      ...leaseLabels,
-                      disabled: "已禁用",
-                    }).map(([value, label]) => ({ value, label })),
+                    ...Object.entries(boardLabels).map(([value, label]) => ({
+                      value,
+                      label,
+                    })),
                   ]}
                 />
                 {(search || type || tag || status) && (
@@ -267,23 +272,7 @@ export default function Boards() {
                     </small>
                   </Cell>
                   <Cell>
-                    <Badge
-                      variant={
-                        b.disabled
-                          ? "destructive"
-                          : runtimes[b.id]?.lease_state === "error"
-                            ? "destructive"
-                            : runtimes[b.id]?.lease_state === "using"
-                              ? "info"
-                              : runtimes[b.id]?.lease_state === "releasing"
-                                ? "warning"
-                                : "success"
-                      }
-                    >
-                      {b.disabled
-                        ? "已禁用"
-                        : leaseLabels[runtimes[b.id]?.lease_state ?? "idle"]}
-                    </Badge>
+                    <BoardStatus status={boardStatus(b)} />
                     {runtimes[b.id]?.last_release_error && (
                       <small className="text-destructive">
                         {runtimes[b.id].last_release_error}
@@ -646,4 +635,16 @@ export default function Boards() {
       </Tabs>
     </>
   );
+}
+
+function BoardStatus({ status }: { status: string }) {
+  const variant =
+    status === "idle"
+      ? "success"
+      : status === "using"
+        ? "info"
+        : status === "releasing"
+          ? "warning"
+          : "destructive";
+  return <Badge variant={variant}>{boardLabels[status]}</Badge>;
 }

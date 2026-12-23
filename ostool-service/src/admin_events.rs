@@ -163,6 +163,9 @@ impl AdminEvents {
                 "tftp_status" => {
                     dirty.insert("overview");
                 }
+                "dtbs" => {
+                    dirty.extend(["boards", "overview"]);
+                }
                 "serial" => {
                     dirty.insert("boards");
                 }

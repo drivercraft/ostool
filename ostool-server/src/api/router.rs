@@ -17,11 +17,7 @@ use crate::{
             CreateSessionRequest, SharedSessionFileResponse, UpdateServerConfigRequest,
         },
     },
-    config::{
-        BoardConfig, BootConfig, PowerManagementConfig, SerialPortKey, ServerConfig, TftpConfig,
-        UbootNetworkMode,
-    },
-    serial::ports::BoardPorts,
+    config::{BoardConfig, BootConfig, ServerConfig, TftpConfig, UbootNetworkMode},
     state::AppState,
     static_assets::{serve_admin_asset, serve_page},
     tftp::{
@@ -31,7 +27,8 @@ use crate::{
 };
 
 use ostool_service::api::router::{
-    DTB_UPLOAD_MAX_MIB, get_tftp_status, notify_admin_changes, resolved_board_network,
+    DTB_UPLOAD_MAX_MIB, ensure_unique_serial_ports, get_tftp_status, notify_admin_changes,
+    resolved_board_network,
 };
 pub(crate) use ostool_service::api::router::{append_url_path, board_id_for_mac};
 
@@ -274,14 +271,15 @@ impl ostool_service::api::router::BoardHost for AppState {
     fn board_deleted(&self) {
         self.rental_changed.notify_one();
     }
-    async fn check_delete(
+    async fn delete_board_record(
         &self,
         board_id: &str,
         force: bool,
         active: Option<&str>,
         actor: Option<Self::Actor>,
     ) -> Result<(), ApiError> {
-        if force && self.config.read().await.edition.is_public() {
+        let public = self.config.read().await.edition.is_public();
+        if force && public {
             let super::auth::CurrentUser(user) =
                 actor.ok_or_else(|| ApiError::unauthorized("请先登录管理后台"))?;
             let access = crate::security::permissions::access(&self.database, &user).await?;
@@ -291,13 +289,13 @@ impl ostool_service::api::router::BoardHost for AppState {
                 ));
             }
         }
-        if force {
-            if let Some(id) = active {
-                self.force_end(id).await?;
-            }
-            self.database.cancel_future_rentals(board_id).await?;
+        if force && let Some(id) = active {
+            // Hardware cleanup cannot be rolled back if the database later fails.
+            self.force_end(id).await?;
         }
-        super::rentals::protect_board(self, board_id).await
+        self.database
+            .delete_board_record(board_id, force, public)
+            .await
     }
 
     async fn validate_edit(
@@ -363,67 +361,6 @@ impl ostool_service::api::router::BoardHost for AppState {
         ensure_unique_serial_ports(boards, candidate, previous)
     }
 }
-fn ensure_unique_serial_ports(
-    boards: &BTreeMap<String, BoardConfig>,
-    candidate: &BoardConfig,
-    replaced_board_id: Option<&str>,
-) -> Result<(), ApiError> {
-    fn ports(board: &BoardConfig) -> Vec<&SerialPortKey> {
-        let mut keys = Vec::new();
-        if !matches!(board.boot, BootConfig::UefiHttp(_))
-            && let Some(serial) = &board.serial
-        {
-            keys.push(&serial.key);
-        }
-        if let PowerManagementConfig::ZhongshengRelay(relay) = &board.power_management {
-            keys.push(&relay.key);
-        }
-        keys
-    }
-    if candidate.disabled {
-        return Ok(());
-    }
-    let keys = ports(candidate);
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let devices = BoardPorts::default();
-    let path = |key: &SerialPortKey| devices.resolve(key).map(|port| port.current_device_path);
-    let mut paths = BTreeMap::new();
-    let mut same = |a: &SerialPortKey, b: &SerialPortKey| {
-        if a == b {
-            return true;
-        }
-        let Some(device) = paths.entry(a.clone()).or_insert_with(|| path(a)) else {
-            return false;
-        };
-        path(b).as_ref() == Some(device)
-    };
-    if keys.len() == 2 && same(keys[0], keys[1]) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "serial_port_conflict",
-            "通信端口和控制端口不能使用同一串口",
-        ));
-    }
-    for (id, board) in boards {
-        if board.disabled || Some(id.as_str()) == replaced_board_id {
-            continue;
-        }
-        let other_ports = ports(board);
-        for key in &keys {
-            if other_ports.iter().any(|other| same(key, other)) {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "serial_port_conflict",
-                    format!("串口 {} 已被开发板 `{id}` 占用，请修改端口配置", key.value),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn list_session_history(
     State(state): State<AppState>,
     axum::extract::Query(filters): axum::extract::Query<crate::persistence::leases::LeaseFilters>,
@@ -1020,6 +957,7 @@ mod tests {
         );
         let mut restarted = state.clone();
         restarted.runtime.admin_power = restored;
+        restarted.runtime.scheduler = Default::default();
         let mut board_with_reset = board.clone();
         board_with_reset.reset_command = Some("false".into());
         restarted.runtime.boards = Arc::new(tokio::sync::RwLock::new(BTreeMap::from([(
@@ -1029,11 +967,17 @@ mod tests {
         let startup_failures = restarted.power_off_all_boards_on_startup().await;
         assert_eq!(startup_failures.len(), 1);
         assert!(startup_failures[0].1.contains("board restore skipped"));
-        assert!(restarted.boards.read().await[&board.id].disabled);
+        assert!(!restarted.boards.read().await[&board.id].disabled);
+        let blocked = restarted.board_runtime_status(&board.id).await.unwrap();
+        assert_eq!(
+            blocked.lease_state,
+            ostool_core::resource::BoardLeaseState::Error
+        );
+        assert!(blocked.active_session_id.is_none());
         let Json(list) = ostool_service::api::router::list_boards(State(restarted.clone()))
             .await
             .unwrap();
-        assert!(list[0].disabled);
+        assert!(!list[0].disabled);
         assert!(list[0].created_at.is_some());
         // A path-only relay is not touched automatically after process restart.
         assert!(writes.try_recv().is_err());
@@ -1804,7 +1748,7 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        let ports = super::BoardPorts {
+        let ports = ostool_service::serial::ports::BoardPorts {
             devices: Some(devices).into(),
         };
         let mut board = sample_board("board");

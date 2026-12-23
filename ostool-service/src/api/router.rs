@@ -37,7 +37,7 @@ use crate::{
     board_pool::BoardAllocationWithIdStatus,
     config::{BoardConfig, BootConfig, PowerManagementConfig, ServerConfig, UbootNetworkMode},
     http_boot::publish::{KernelPublishInput, publish_kernel},
-    persistence::dtbs::normalize_dtb_name,
+    persistence::dtbs::{board_preset_dtb_name, normalize_dtb_name},
     power::{PowerAction, PowerActionError},
     serial::{
         discovery::list_serial_ports as discover_serial_ports,
@@ -381,17 +381,21 @@ pub async fn create_dtb<T: crate::runtime::SessionHost>(
     if body.is_empty() {
         return Err(ApiError::bad_request("DTB upload body must not be empty"));
     }
-    let _inventory = state.board_inventory_gate.lock().await;
-    let file = state
-        .dtb_store
-        .create(&dtb_name, &body)
-        .await?
-        .ok_or_else(|| ApiError::conflict(format!("DTB `{dtb_name}` already exists")))?;
-    Ok((
-        StatusCode::CREATED,
-        axum::extract::Extension(crate::api::Target(dtb_name)),
-        axum::Json(DtbFileResponse::from_dtb(file)),
-    ))
+    let guard = state.board_inventory_gate.clone().lock_owned().await;
+    commit_inventory(guard, async move {
+        let file = state
+            .dtb_store
+            .create(&dtb_name, &body)
+            .await?
+            .ok_or_else(|| ApiError::conflict(format!("DTB `{dtb_name}` already exists")))?;
+        state.admin_events.invalidate(&["dtbs"]);
+        Ok((
+            StatusCode::CREATED,
+            axum::extract::Extension(crate::api::Target(dtb_name)),
+            axum::Json(DtbFileResponse::from_dtb(file)),
+        ))
+    })
+    .await
 }
 
 fn serial_exclusion_error(error: anyhow::Error) -> ApiError {
@@ -411,23 +415,20 @@ pub async fn set_dtb_disabled<T: crate::runtime::SessionHost>(
     axum::Json(request): axum::Json<super::models::SetDisabledRequest>,
 ) -> Result<axum::Json<DtbFileResponse>, ApiError> {
     let name = normalize_dtb_name(&dtb_name).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let _inventory = state.board_inventory_gate.lock().await;
-    if request.disabled
-        && state
-            .sessions
-            .read()
-            .await
-            .values()
-            .any(|s| board_preset_dtb_name(s.board()) == Some(name.as_str()))
-    {
-        return Err(ApiError::conflict("DTB 正在被活动会话使用，请先释放会话"));
-    }
-    let file = state
-        .dtb_store
-        .set_disabled(&name, request.disabled)
-        .await?
-        .ok_or_else(|| ApiError::not_found("DTB 不存在"))?;
-    Ok(axum::Json(DtbFileResponse::from_dtb(file)))
+    let guard = state.board_inventory_gate.clone().lock_owned().await;
+    commit_inventory(guard, async move {
+        if request.disabled && state.dtb_in_use(&name).await {
+            return Err(ApiError::conflict("DTB 正在被活动会话使用，请先释放会话"));
+        }
+        let file = state
+            .dtb_store
+            .set_disabled(&name, request.disabled)
+            .await?
+            .ok_or_else(|| ApiError::not_found("DTB 不存在"))?;
+        state.admin_events.invalidate(&["dtbs"]);
+        Ok(axum::Json(DtbFileResponse::from_dtb(file)))
+    })
+    .await
 }
 #[async_trait::async_trait]
 pub trait BoardHost: UploadHost {
@@ -469,7 +470,7 @@ pub trait BoardHost: UploadHost {
     }
     fn board_deleted(&self) {}
     type Actor: Clone + Send + Sync + 'static;
-    async fn check_delete(
+    async fn delete_board_record(
         &self,
         board_id: &str,
         force: bool,
@@ -486,12 +487,77 @@ pub trait BoardHost: UploadHost {
     }
     fn validate_ports(
         _boards: &BTreeMap<String, BoardConfig>,
-        _candidate: &BoardConfig,
+        candidate: &BoardConfig,
         _previous: Option<&str>,
     ) -> Result<(), ApiError> {
-        Ok(())
+        // Local boards can share a scheduled resource, but one board cannot
+        // use the same physical port for communication and power control.
+        ensure_unique_serial_ports(&BTreeMap::new(), candidate, None)
     }
 }
+
+pub fn ensure_unique_serial_ports(
+    boards: &BTreeMap<String, BoardConfig>,
+    candidate: &BoardConfig,
+    replaced_board_id: Option<&str>,
+) -> Result<(), ApiError> {
+    use crate::{config::SerialPortKey, serial::ports::BoardPorts};
+    fn ports(board: &BoardConfig) -> Vec<&SerialPortKey> {
+        let mut keys = Vec::new();
+        if !matches!(board.boot, BootConfig::UefiHttp(_))
+            && let Some(serial) = &board.serial
+        {
+            keys.push(&serial.key);
+        }
+        if let PowerManagementConfig::ZhongshengRelay(relay) = &board.power_management {
+            keys.push(&relay.key);
+        }
+        keys
+    }
+    if candidate.disabled {
+        return Ok(());
+    }
+    let keys = ports(candidate);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let devices = BoardPorts::default();
+    let path = |key: &SerialPortKey| devices.resolve(key).map(|port| port.current_device_path);
+    let mut paths = BTreeMap::new();
+    let mut same = |a: &SerialPortKey, b: &SerialPortKey| {
+        if a == b {
+            return true;
+        }
+        let Some(device) = paths.entry(a.clone()).or_insert_with(|| path(a)) else {
+            return false;
+        };
+        path(b).as_ref() == Some(device)
+    };
+    if keys.len() == 2 && same(keys[0], keys[1]) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "serial_port_conflict",
+            "通信端口和控制端口不能使用同一串口",
+        ));
+    }
+    for (id, board) in boards {
+        if board.disabled || Some(id.as_str()) == replaced_board_id {
+            continue;
+        }
+        let other_ports = ports(board);
+        for key in &keys {
+            if other_ports.iter().any(|other| same(key, other)) {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "serial_port_conflict",
+                    format!("串口 {} 已被开发板 `{id}` 占用，请修改端口配置", key.value),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl BoardHost for AppState {
     async fn network_interface(&self) -> String {
@@ -554,9 +620,9 @@ impl BoardHost for AppState {
         let config = self.config.read().await;
         Ok((readonly_server_config(&config), status))
     }
-    async fn check_delete(
+    async fn delete_board_record(
         &self,
-        _board_id: &str,
+        board_id: &str,
         force: bool,
         _active: Option<&str>,
         _actor: Option<Self::Actor>,
@@ -564,6 +630,7 @@ impl BoardHost for AppState {
         if force {
             return Err(ApiError::bad_request("force delete is unavailable locally"));
         }
+        self.board_store.delete_board(board_id).await?;
         Ok(())
     }
     const REQUIRE_DISCOVERY: bool = true;
@@ -586,6 +653,20 @@ async fn validate_board_dtb(
     Ok(())
 }
 
+// Once a write starts, a disconnected caller must not interrupt publication
+// of committed state. The task retains the inventory lock until both finish.
+async fn commit_inventory<R: Send + 'static>(
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    write: impl std::future::Future<Output = Result<R, ApiError>> + Send + 'static,
+) -> Result<R, ApiError> {
+    tokio::spawn(async move {
+        let _inventory = guard;
+        write.await
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+}
+
 pub async fn create_board<T: BoardHost>(
     State(state): State<T>,
     axum::Json(request): axum::Json<AdminBoardUpsertRequest>,
@@ -597,7 +678,7 @@ pub async fn create_board<T: BoardHost>(
     ),
     ApiError,
 > {
-    let _inventory_guard = state.board_inventory_gate.lock().await;
+    let guard = state.board_inventory_gate.clone().lock_owned().await;
     let mut board = build_board_config_for_create(&state, request).await?;
     state.validate_edit(&mut board, None).await?;
     validate_board_config(&board)?;
@@ -619,16 +700,19 @@ pub async fn create_board<T: BoardHost>(
         T::validate_ports(&boards, &board, None)?;
     }
 
-    state
-        .save_board_locked(&board, None)
-        .await
-        .map_err(serial_exclusion_error)?;
-    state.admin_events.boards_changed(&[&board.id]);
-    Ok((
-        StatusCode::CREATED,
-        axum::extract::Extension(crate::api::Target(board.id.clone())),
-        axum::Json(board),
-    ))
+    commit_inventory(guard, async move {
+        state
+            .save_board_locked(&board, None)
+            .await
+            .map_err(serial_exclusion_error)?;
+        state.admin_events.boards_changed(&[&board.id]);
+        Ok((
+            StatusCode::CREATED,
+            axum::extract::Extension(crate::api::Target(board.id.clone())),
+            axum::Json(board),
+        ))
+    })
+    .await
 }
 
 pub async fn update_board<T: BoardHost>(
@@ -636,8 +720,8 @@ pub async fn update_board<T: BoardHost>(
     State(state): State<T>,
     axum::Json(request): axum::Json<AdminBoardUpsertRequest>,
 ) -> Result<axum::Json<BoardConfig>, ApiError> {
-    let _inventory_guard = state.board_inventory_gate.lock().await;
-    update_board_locked(&state, board_id, request).await
+    let guard = state.board_inventory_gate.clone().lock_owned().await;
+    update_board_locked(state, guard, board_id, request).await
 }
 
 pub async fn set_board_disabled<T: BoardHost>(
@@ -645,7 +729,7 @@ pub async fn set_board_disabled<T: BoardHost>(
     State(state): State<T>,
     axum::Json(request): axum::Json<super::models::SetDisabledRequest>,
 ) -> Result<axum::Json<BoardConfig>, ApiError> {
-    let _inventory_guard = state.board_inventory_gate.lock().await;
+    let guard = state.board_inventory_gate.clone().lock_owned().await;
     let board = state
         .boards
         .read()
@@ -666,23 +750,24 @@ pub async fn set_board_disabled<T: BoardHost>(
         allow_instant_use: board.allow_instant_use,
         reset_command: board.reset_command,
     };
-    update_board_locked(&state, board_id, request).await
+    update_board_locked(state, guard, board_id, request).await
 }
 
 // Both full edits and status-only edits hold board_inventory_gate.
 async fn update_board_locked<T: BoardHost>(
-    state: &T,
+    state: T,
+    guard: tokio::sync::OwnedMutexGuard<()>,
     board_id: String,
     request: AdminBoardUpsertRequest,
 ) -> Result<axum::Json<BoardConfig>, ApiError> {
-    let mut board = build_board_config_for_update(state, &board_id, request).await?;
+    let mut board = build_board_config_for_update(&state, &board_id, request).await?;
     state.validate_edit(&mut board, Some(&board_id)).await?;
     validate_board_config(&board)?;
     if state.admin_power.is_busy(&board.power_management) {
         return Err(ApiError::conflict("power resource has a running action"));
     }
     let existing_board = state.boards.read().await.get(&board_id).cloned();
-    validate_board_dtb(state, &board, existing_board.as_ref()).await?;
+    validate_board_dtb(&state, &board, existing_board.as_ref()).await?;
     if existing_board
         .as_ref()
         .is_some_and(|b| state.admin_power.is_busy(&b.power_management))
@@ -692,7 +777,7 @@ async fn update_board_locked<T: BoardHost>(
     let changes = existing_board
         .as_ref()
         .is_none_or(|old| virtual_binding(old) != virtual_binding(&board));
-    validate_virtual_binding(state, &board, T::REQUIRE_DISCOVERY && changes).await?;
+    validate_virtual_binding(&state, &board, T::REQUIRE_DISCOVERY && changes).await?;
 
     {
         let boards = state.boards.read().await;
@@ -719,13 +804,16 @@ async fn update_board_locked<T: BoardHost>(
         )));
     }
 
-    state
-        .save_board_locked(&board, Some(&board_id))
-        .await
-        .map_err(serial_exclusion_error)?;
-    state.admin_events.boards_changed(&[&board_id, &board.id]);
+    commit_inventory(guard, async move {
+        state
+            .save_board_locked(&board, Some(&board_id))
+            .await
+            .map_err(serial_exclusion_error)?;
+        state.admin_events.boards_changed(&[&board_id, &board.id]);
 
-    Ok(axum::Json(board))
+        Ok(axum::Json(board))
+    })
+    .await
 }
 
 fn ensure_unique_network_identity(
@@ -1195,50 +1283,54 @@ pub async fn update_dtb<T: crate::runtime::SessionHost>(
             "DTB update requires a new name or replacement file body",
         ));
     }
-    let _inventory = state.board_inventory_gate.lock().await;
-    let missing = || ApiError::not_found(format!("DTB `{current_name}` not found"));
-    let file = if let Some(new_name) = requested_name.as_deref()
-        && new_name != current_name
-    {
-        if state.dtb_in_use(&current_name).await {
-            return Err(ApiError::conflict(
-                "DTB 正在被活动会话使用，请先释放会话再重命名",
-            ));
-        }
-        let (file, changed) = state
-            .rename_dtb_locked(
-                &current_name,
-                new_name,
-                (!body.is_empty()).then_some(body.as_ref()),
-            )
-            .await
-            .map_err(|err| {
-                if err
-                    .downcast_ref::<sqlx::Error>()
-                    .and_then(sqlx::Error::as_database_error)
-                    .is_some_and(|e| e.is_unique_violation())
-                {
-                    ApiError::conflict(format!("DTB `{new_name}` already exists"))
-                } else {
-                    ApiError::from(err)
-                }
-            })?
-            .ok_or_else(missing)?;
-        if !changed.is_empty() {
-            let ids = changed.iter().map(String::as_str).collect::<Vec<_>>();
-            state.admin_events.boards_changed(&ids);
-        }
-        file
-    } else if body.is_empty() {
-        state
-            .dtb_store
-            .get(&current_name)
-            .await?
-            .ok_or_else(missing)?
-    } else {
-        state.dtb_store.write(&current_name, &body).await?
-    };
-    Ok(axum::Json(DtbFileResponse::from_dtb(file)))
+    let guard = state.board_inventory_gate.clone().lock_owned().await;
+    commit_inventory(guard, async move {
+        let missing = || ApiError::not_found(format!("DTB `{current_name}` not found"));
+        let file = if let Some(new_name) = requested_name.as_deref()
+            && new_name != current_name
+        {
+            if state.dtb_in_use(&current_name).await {
+                return Err(ApiError::conflict(
+                    "DTB 正在被活动会话使用，请先释放会话再重命名",
+                ));
+            }
+            let (file, changed) = state
+                .rename_dtb_locked(
+                    &current_name,
+                    new_name,
+                    (!body.is_empty()).then_some(body.as_ref()),
+                )
+                .await
+                .map_err(|err| {
+                    if err
+                        .downcast_ref::<sqlx::Error>()
+                        .and_then(sqlx::Error::as_database_error)
+                        .is_some_and(|e| e.is_unique_violation())
+                    {
+                        ApiError::conflict(format!("DTB `{new_name}` already exists"))
+                    } else {
+                        ApiError::from(err)
+                    }
+                })?
+                .ok_or_else(missing)?;
+            if !changed.is_empty() {
+                let ids = changed.iter().map(String::as_str).collect::<Vec<_>>();
+                state.admin_events.boards_changed(&ids);
+            }
+            file
+        } else if body.is_empty() {
+            state
+                .dtb_store
+                .get(&current_name)
+                .await?
+                .ok_or_else(missing)?
+        } else {
+            state.dtb_store.write(&current_name, &body).await?
+        };
+        state.admin_events.invalidate(&["dtbs"]);
+        Ok(axum::Json(DtbFileResponse::from_dtb(file)))
+    })
+    .await
 }
 
 pub async fn delete_dtb<T: crate::runtime::SessionHost>(
@@ -1247,20 +1339,24 @@ pub async fn delete_dtb<T: crate::runtime::SessionHost>(
 ) -> Result<StatusCode, ApiError> {
     let dtb_name =
         normalize_dtb_name(&dtb_name).map_err(|err| ApiError::bad_request(err.to_string()))?;
-    let _inventory = state.board_inventory_gate.lock().await;
-    let boards = state.boards.read().await;
-    let referenced_by = boards_referencing_dtb(&boards, &dtb_name);
-    drop(boards);
-    if !referenced_by.is_empty() {
-        return Err(ApiError::conflict(format!(
-            "DTB `{dtb_name}` is referenced by boards: {}",
-            referenced_by.join(", ")
-        )));
-    }
-    if !state.dtb_store.delete_if_present(&dtb_name).await? {
-        return Err(ApiError::not_found(format!("DTB `{dtb_name}` not found")));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    let guard = state.board_inventory_gate.clone().lock_owned().await;
+    commit_inventory(guard, async move {
+        let boards = state.boards.read().await;
+        let referenced_by = boards_referencing_dtb(&boards, &dtb_name);
+        drop(boards);
+        if !referenced_by.is_empty() {
+            return Err(ApiError::conflict(format!(
+                "DTB `{dtb_name}` is referenced by boards: {}",
+                referenced_by.join(", ")
+            )));
+        }
+        if !state.dtb_store.delete_if_present(&dtb_name).await? {
+            return Err(ApiError::not_found(format!("DTB `{dtb_name}` not found")));
+        }
+        state.admin_events.invalidate(&["dtbs"]);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1276,42 +1372,49 @@ async fn delete_board<T: BoardHost>(
     axum::extract::Query(options): axum::extract::Query<ForceDelete>,
     actor: Option<axum::Extension<T::Actor>>,
 ) -> Result<StatusCode, ApiError> {
-    let _rentals = state.rental_gate.lock().await;
-    let _inventory_guard = state.board_inventory_gate.lock().await;
-    if let Some(board) = state.boards.read().await.get(&board_id)
-        && state.admin_power.is_busy(&board.power_management)
-    {
-        return Err(ApiError::conflict("power resource has a running action"));
-    }
-    let runtime = state
-        .board_runtime_status(&board_id)
-        .await
-        .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
-    if !options.force && runtime.lease_state != BoardLeaseState::Idle
-        // Deleting the inventory entry does not clear an abandoned lease or
-        // its recovery marker. A live owner still requires explicit force.
-        && !(runtime.lease_state == BoardLeaseState::Error && runtime.active_session_id.is_none())
-    {
-        return Err(ApiError::conflict(format!(
-            "board `{board_id}` is not idle"
-        )));
-    }
+    let rentals = state.rental_gate.clone().lock_owned().await;
+    let guard = state.board_inventory_gate.clone().lock_owned().await;
+    commit_inventory(guard, async move {
+        let _rentals = rentals;
+        if let Some(board) = state.boards.read().await.get(&board_id)
+            && state.admin_power.is_busy(&board.power_management)
+        {
+            return Err(ApiError::conflict("power resource has a running action"));
+        }
+        let runtime = state
+            .board_runtime_status(&board_id)
+            .await
+            .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
+        if runtime.lease_state == BoardLeaseState::Using && runtime.active_session_id.is_none() {
+            return Err(ApiError::conflict("board is undergoing maintenance"));
+        }
+        // Removing an abandoned entry leaves its recovery marker intact.
+        let abandoned =
+            runtime.lease_state == BoardLeaseState::Error && runtime.active_session_id.is_none();
+        if !options.force && runtime.lease_state != BoardLeaseState::Idle && !abandoned {
+            return Err(ApiError::conflict(format!(
+                "board `{board_id}` is not idle"
+            )));
+        }
 
-    state
-        .check_delete(
-            &board_id,
-            options.force,
-            runtime.active_session_id.as_deref(),
-            actor.map(|v| v.0),
-        )
-        .await?;
-    state.delete_board_locked(&board_id).await?;
-    state.admin_events.boards_changed(&[&board_id]);
-    state
-        .admin_events
-        .invalidate(&["sessions", "runtimes", "rentals", "session_history"]);
-    state.board_deleted();
-    Ok(StatusCode::NO_CONTENT)
+        state
+            .delete_board_record(
+                &board_id,
+                options.force,
+                runtime.active_session_id.as_deref(),
+                actor.map(|v| v.0),
+            )
+            .await?;
+        state.boards.write().await.remove(&board_id);
+        state.refresh_serial_exclusions().await?;
+        state.admin_events.boards_changed(&[&board_id]);
+        state
+            .admin_events
+            .invalidate(&["sessions", "runtimes", "rentals", "session_history"]);
+        state.board_deleted();
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 pub async fn list_admin_sessions<T: BoardHost>(
@@ -2380,6 +2483,7 @@ async fn summarize_board_types(
     state: &crate::runtime::Runtime,
     boards: Vec<BoardConfig>,
 ) -> Result<Vec<BoardTypeSummary>, ApiError> {
+    let blocked = state.dtb_blocked(&boards).await?;
     // Relay discovery can scan USB devices. Release inventory locks before offloading it.
     let power = state.admin_power.clone();
     let scheduler = state.scheduler.clone();
@@ -2387,7 +2491,8 @@ async fn summarize_board_types(
         let ports = crate::serial::ports::BoardPorts::default();
         let mut aggregate = BTreeMap::<String, (BTreeSet<String>, usize, usize)>::new();
         for board in boards.into_iter().filter(|board| !board.disabled) {
-            let available = !scheduler.busy(&ports.board_resources(&board))
+            let available = !blocked.contains(&board.id)
+                && !scheduler.busy(&ports.board_resources(&board))
                 && !power.is_busy_with_ports(&board.power_management, &ports);
             let entry = aggregate.entry(board.board_type).or_default();
             entry.0.extend(board.tags);
@@ -2651,13 +2756,6 @@ fn dtb_name_header(headers: &HeaderMap, name: &str) -> Result<String, ApiError> 
     normalize_dtb_name(value).map_err(|err| ApiError::bad_request(err.to_string()))
 }
 
-fn board_preset_dtb_name(board: &BoardConfig) -> Option<&str> {
-    let BootConfig::Uboot(profile) = &board.boot else {
-        return None;
-    };
-    profile.dtb_name.as_deref()
-}
-
 pub fn session_dtb_file_path(dtb_name: &str) -> String {
     format!("boot/dtb/{dtb_name}")
 }
@@ -2736,8 +2834,6 @@ pub async fn notify_admin_changes<T: BoardHost>(
         &["sessions", "virtual"]
     } else if path.contains("/virtual-devices") {
         &["virtual", "serial"]
-    } else if path.contains("/dtbs") {
-        &["dtbs"]
     } else if path.contains("/tftp") {
         &["tftp"]
     } else if path.contains("/server-config") {
@@ -3698,6 +3794,61 @@ mod tests {
             }
             BootConfig::Pxe(_) => panic!("expected uboot"),
             BootConfig::UefiHttp(_) => panic!("expected uboot"),
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_writer_finishes_inventory_publication_before_unlocking() {
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = gate.clone().lock_owned().await;
+        let (finish, pending) = tokio::sync::oneshot::channel();
+        let (published, result) = tokio::sync::oneshot::channel();
+        {
+            let mut request = std::pin::pin!(super::commit_inventory(guard, async move {
+                pending.await.unwrap();
+                published.send(()).unwrap();
+                Ok(())
+            }));
+            assert!(futures::poll!(&mut request).is_pending());
+        }
+        assert!(gate.try_lock().is_err());
+        finish.send(()).unwrap();
+        let _guard = gate.lock().await;
+        result.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_dtb_blocks_availability_without_disabling_the_board() {
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        assert!(upload_dtb(&app, "case.dtb", "dtb").await.is_success());
+        assert!(
+            create_board(
+                &app,
+                json!({
+                    "id":"audit1", "board_type":"audit",
+                    "power_management":{"kind":"manual"},
+                    "boot":{"kind":"uboot","dtb_name":"case.dtb"}
+                })
+            )
+            .await
+            .is_success()
+        );
+        for disabled in [false, true, false] {
+            state
+                .dtb_store
+                .set_disabled("case.dtb", disabled)
+                .await
+                .unwrap();
+            let overview = super::get_admin_overview(axum::extract::State(state.clone()))
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(overview.board_count_total, 1);
+            assert_eq!(overview.board_count_available, usize::from(!disabled));
+            assert_eq!(overview.board_types[0].available, usize::from(!disabled));
+            let boards = state.board_summaries().await.unwrap();
+            assert_eq!(boards[0].dtb_disabled, disabled);
+            assert!(!boards[0].disabled);
         }
     }
 

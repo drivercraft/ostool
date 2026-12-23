@@ -1,5 +1,8 @@
 //! Shared development-board repository.
-use super::{Database, query::Statement};
+use super::{
+    Database,
+    query::{Statement, Transaction},
+};
 use crate::config::BoardConfig;
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
@@ -130,11 +133,19 @@ impl BoardStore {
     }
 
     pub async fn delete_board(&self, id: &str) -> anyhow::Result<()> {
-        self.database
+        let mut tx = self.database.begin().await?;
+        Self::delete_in(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn delete_in(tx: &mut Transaction, id: &str) -> anyhow::Result<()> {
+        let deleted = tx
             .query(Statement::common("DELETE FROM board_records WHERE id=$1"))
             .bind(id)
             .execute()
             .await?;
+        anyhow::ensure!(deleted.rows_affected() == 1, "board not found: {id}");
         Ok(())
     }
 }

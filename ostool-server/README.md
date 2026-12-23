@@ -497,7 +497,11 @@ quarantined across restarts. Stop the controller, verify the physical wiring,
 power and pending operations, then archive only the verified records from
 `<data_dir>/recovery/` before restarting. Re-enabling a board alone cannot
 release shared resources. Force-deleting a board also cancels
-unfinished rentals, and requires device, session and rental management permissions.
+unfinished rentals and requires device, session and rental management permissions
+in public mode. The rental cancellation and board deletion commit together.
+A failed database transaction leaves a force-ended session stopped and its
+hardware quarantined. Startup recovery reserves hardware through the same scheduler
+and keeps administrator enablement separate from recovery failures.
 
 Operation results and loading errors use the same top-center popup notifications
 on both surfaces, including login pages and dialogs. They support manual dismissal;

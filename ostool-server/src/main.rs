@@ -107,7 +107,7 @@ async fn main() -> anyhow::Result<()> {
     state.monitor.start(state.clone());
     for (board_id, err) in state.power_off_all_boards_on_startup().await {
         log::warn!(
-            "failed to power off board `{board_id}` during server startup; marking it disabled for this process: {err}"
+            "failed to power off board `{board_id}` during server startup; blocking allocation for this process: {err}"
         );
     }
     let discovery_task = ostool_server::loader::start_udp_discovery(state.clone()).await?;
@@ -205,9 +205,7 @@ async fn main() -> anyhow::Result<()> {
         },
     };
     shutdown_tx.send_replace(true);
-    if let Err(error) = state.shutdown_sessions().await {
-        log::warn!("session cleanup incomplete during shutdown: {error:#}");
-    }
+    state.shutdown().await;
     // axum's graceful shutdown waits for in-flight connections, but SSE and
     // WebSocket streams held by open admin consoles never complete on their
     // own. Bound the drain window; remaining streams are disconnected when
@@ -238,7 +236,6 @@ async fn main() -> anyhow::Result<()> {
         task.abort();
         let _ = task.await;
     }
-    state.virtual_boards.shutdown().await;
     serve_result
 }
 

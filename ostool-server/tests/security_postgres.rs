@@ -5887,3 +5887,33 @@ async fn sqlite_public_rentals_and_paging() -> anyhow::Result<()> {
     }
     rental_calendar(f).await
 }
+
+#[tokio::test]
+#[ignore = "requires disposable Redis"]
+async fn force_delete_rolls_back_rental_cancellation_on_failure() -> anyhow::Result<()> {
+    let f = ApplicationFixture::backend(1, true).await?;
+    let start = tomorrow();
+    let reply = f
+        .admin_rental(
+            f.normal.user.id,
+            "shared-3",
+            start,
+            start + chrono::Duration::hours(1),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let db = &f.f.state.database;
+    db.query(Statement::common("CREATE TRIGGER fail_delete BEFORE DELETE ON board_records BEGIN SELECT RAISE(ABORT, 'forced failure'); END")).execute().await?;
+    let delete = |path| f.f.request("DELETE", path, Some(&f.cookie), Value::Null);
+    let forced = "/api/v1/admin/boards/shared-3?force=true";
+    let normal = "/api/v1/admin/boards/shared-3";
+    let failed = delete(forced).await;
+    assert!(failed.status.is_server_error(), "{}", failed.body);
+    db.query(Statement::common("DROP TRIGGER fail_delete"))
+        .execute()
+        .await?;
+    assert_eq!(delete(normal).await.status, StatusCode::CONFLICT);
+    assert_eq!(delete(forced).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(delete(normal).await.status, StatusCode::NOT_FOUND);
+    Ok(())
+}

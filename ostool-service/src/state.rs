@@ -144,13 +144,6 @@ impl SessionHost for AppState {
 }
 
 impl AppState {
-    pub async fn shutdown(&self) {
-        if let Err(error) = self.shutdown_sessions().await {
-            log::error!("service shutdown failed: {error:#}");
-        }
-        self.virtual_boards.shutdown().await;
-    }
-
     pub async fn ensure_data_dirs(&self) -> anyhow::Result<()> {
         let config = self.config.read().await.clone();
         tokio::fs::create_dir_all(&config.data_dir).await?;
