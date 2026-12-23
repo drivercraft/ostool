@@ -71,7 +71,7 @@ async fn wait_file(path: &Path) -> Result<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (mut serial_master, mut serial_slave) = serialport::TTYPort::pair()?;
@@ -81,12 +81,15 @@ async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}/", listener.local_addr()?);
     let mut config = ServerConfig {
+        runtime: ostool_service::RuntimeConfig {
+            data_dir: root.path().join("data"),
+            tftp: TftpConfig::Builtin(BuiltinTftpConfig {
+                enabled: false,
+                ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
+            }),
+            ..Default::default()
+        },
         edition: Edition::Public,
-        data_dir: root.path().join("data"),
-        tftp: TftpConfig::Builtin(BuiltinTftpConfig {
-            enabled: false,
-            ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
-        }),
         ..Default::default()
     };
     config.listen_addr = listener.local_addr()?;
@@ -95,7 +98,8 @@ async fn website_rentals_authorize_real_ostool_clients() -> Result<()> {
     // The loopback client represents an Internet user in this fixture. Hardware-only
     // anonymous traffic is tested separately; it must not mask missing CLI credentials.
     config.http_boot.root_dir = root.path().join("http-boot");
-    let database = test_database::prepare(&root.path().join("config.toml"), &mut config).await?;
+    let database =
+        test_database::prepare_postgres(&root.path().join("config.toml"), &mut config).await?;
     let board = BoardConfig {
         allow_instant_use: false,
         reset_command: Some("true # private-restore-credential".into()),

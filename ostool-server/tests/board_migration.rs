@@ -17,12 +17,16 @@ impl Fixture {
     async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config = ServerConfig {
-            data_dir: root.path().join("data"),
+            runtime: ostool_service::RuntimeConfig {
+                data_dir: root.path().join("data"),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        let database = test_database::prepare(&root.path().join("server.toml"), &mut config)
-            .await
-            .unwrap();
+        let database =
+            test_database::prepare_postgres(&root.path().join("server.toml"), &mut config)
+                .await
+                .unwrap();
         std::fs::create_dir(root.path().join("boards")).unwrap();
         std::fs::create_dir(root.path().join("dtbs")).unwrap();
         std::fs::write(root.path().join("empty.env"), "").unwrap();
@@ -540,6 +544,14 @@ async fn sqlite_import_recognizes_initialized_lab_schema() {
         success(&cmd.output().unwrap());
     }
     let lab = Database::open(&config, root.path()).await.unwrap();
+    let imports: i64 = lab
+        .query(ostool_service::persistence::query::Statement::common(
+            "SELECT count(*) FROM audit_events WHERE action='board.import'",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
+    assert_eq!(imports, 1);
     let records = ostool_service::persistence::boards::BoardStore::new(lab)
         .load_all()
         .await

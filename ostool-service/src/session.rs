@@ -261,6 +261,20 @@ impl SessionState {
             // Dropping an active lease keeps its resources quarantined across restarts.
         }
     }
+    pub(crate) fn record_completion(
+        &self,
+        root: &std::path::Path,
+        mut record: ostool_core::scheduler::Completion,
+    ) -> anyhow::Result<(std::path::PathBuf, ostool_core::scheduler::Completion)> {
+        let mut slot = self.lease.lock().unwrap();
+        let lease = slot
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("lease already released"))?;
+        record.generation = lease.generation();
+        let path = lease.record_completion(root, &record)?;
+        Ok((path, record))
+    }
+
     pub fn finish_release(&self) -> anyhow::Result<()> {
         self.lease
             .lock()

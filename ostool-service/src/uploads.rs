@@ -232,7 +232,7 @@ impl<T: UploadHost> PendingUpload<T> {
             _upload,
         } = self;
         let _commit = state.uploads.commits.lock().await;
-        let _rental = state.rental_gate.lock().await;
+        let _rental = state.admission_gate.lock().await;
         let _files = session.file_gate.lock().await;
         let snapshot = session.snapshot().await;
         if session.is_stop_requested()

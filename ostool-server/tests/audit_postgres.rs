@@ -3,10 +3,6 @@
 mod test_database;
 #[path = "support/security.rs"]
 mod test_security;
-use test_database::PostgresFixture as _;
-use test_security::{access_cookie, refresh_cookie};
-static TEST_DATABASE: std::sync::OnceLock<ostool_server::persistence::Database> =
-    std::sync::OnceLock::new();
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -15,14 +11,17 @@ use axum::{
 };
 use futures_util::StreamExt;
 use ostool_server::{
-    AuthConfig, BuiltinTftpConfig, DatabaseConfig, ServerConfig, TftpConfig, build_app_state,
-    build_router, config::Edition, tftp::service::build_tftp_manager,
+    AuthConfig, BuiltinTftpConfig, ServerConfig, TftpConfig, build_app_state, build_router,
+    config::Edition, persistence::Database, tftp::service::build_tftp_manager,
 };
+use ostool_service::persistence::query::Statement;
 use serde_json::{Value, json};
+use test_security::{access_cookie, refresh_cookie};
 use tower::ServiceExt;
 use uuid::Uuid;
 async fn call(
     app: &Router,
+    database: &Database,
     method: &str,
     path: &str,
     token: Option<&str>,
@@ -62,8 +61,7 @@ async fn call(
         if path.ends_with("/register") {
             body["legal"] = json!({"accepted":true,"terms_version":1,"privacy_version":1});
         }
-        body["verification"] =
-            test_security::proof(app, TEST_DATABASE.get().unwrap(), action, &client).await;
+        body["verification"] = test_security::proof(app, database, action, &client).await;
     }
     let mut request = Request::builder()
         .method(method)
@@ -95,43 +93,40 @@ fn board(id: &str) -> Value {
 #[tokio::test]
 #[ignore = "requires OSTOOL_TEST_DATABASE_URL and disposable PostgreSQL"]
 async fn complete_audit_contract_with_real_postgres() {
-    let database_url = std::env::var("OSTOOL_TEST_DATABASE_URL").unwrap();
-    let root = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let schema = format!("ostool_audit_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(&root)
-        .await
-        .unwrap();
-    let mut url = url::Url::parse(&database_url).unwrap();
-    url.query_pairs_mut()
-        .append_pair("options", &format!("-c search_path={schema},public"));
+    audit_contract(false).await;
+}
+#[tokio::test]
+async fn complete_audit_contract_with_sqlite() {
+    audit_contract(true).await;
+}
+async fn audit_contract(sqlite: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut config = ServerConfig {
-        edition: Edition::Public,
-        data_dir: dir.path().join("data"),
+        runtime: ostool_service::RuntimeConfig {
+            data_dir: dir.path().join("data"),
 
-        database: DatabaseConfig {
-            url: Some(url.to_string()),
+            tftp: TftpConfig::Builtin(BuiltinTftpConfig {
+                enabled: false,
+                ..BuiltinTftpConfig::default_with_root(dir.path().join("tftp"))
+            }),
+            network: ostool_server::TftpNetworkConfig {
+                interface: "lo".into(),
+            },
             ..Default::default()
         },
+        edition: Edition::Public,
         auth: AuthConfig {
             public_base_url: Some("http://127.0.0.1:2999".into()),
             bootstrap_admin_email: Some("admin@audit.test".into()),
             bootstrap_admin_password: Some("audit-admin-password-NEVER_COPY_PASSWORD".into()),
             ..Default::default()
         },
-        tftp: TftpConfig::Builtin(BuiltinTftpConfig {
-            enabled: false,
-            ..BuiltinTftpConfig::default_with_root(dir.path().join("tftp"))
-        }),
-        network: ostool_server::TftpNetworkConfig {
-            interface: "lo".into(),
-        },
         ..Default::default()
     };
     config.audit.trusted_proxies = vec!["127.0.0.1".parse().unwrap(), "10.0.0.1".parse().unwrap()];
-    config.security.redis_url =
-        Some(std::env::var("OSTOOL_TEST_REDIS_URL").expect("disposable Redis required"));
+    test_database::prepare_backend(sqlite, &dir.path().join("config.toml"), &mut config)
+        .await
+        .unwrap();
     let state = build_app_state(
         dir.path().join("config.toml"),
         config.clone(),
@@ -139,12 +134,12 @@ async fn complete_audit_contract_with_real_postgres() {
     )
     .await
     .unwrap();
-    TEST_DATABASE.set(state.database.clone()).unwrap();
     let app = build_router(state.clone());
-    let pool = state.database.pool();
+    let db = &state.database;
     assert_eq!(
         call(
             &app,
+            db,
             "POST",
             "/api/v1/auth/login",
             None,
@@ -156,6 +151,7 @@ async fn complete_audit_contract_with_real_postgres() {
     );
     let (status, _grant, _grant_headers) = call(
         &app,
+        db,
         "POST",
         "/api/v1/auth/login",
         None,
@@ -166,6 +162,7 @@ async fn complete_audit_contract_with_real_postgres() {
     let admin = access_cookie(&_grant_headers);
     let (status, _member, _member_headers) = call(
         &app,
+        db,
         "POST",
         "/api/v1/auth/register",
         None,
@@ -177,6 +174,7 @@ async fn complete_audit_contract_with_real_postgres() {
     assert_eq!(
         call(
             &app,
+            db,
             "POST",
             "/api/v1/admin/auth/login",
             None,
@@ -188,6 +186,7 @@ async fn complete_audit_contract_with_real_postgres() {
     );
     let (status, _backend_grant, _backend_grant_headers) = call(
         &app,
+        db,
         "POST",
         "/api/v1/admin/auth/login",
         None,
@@ -200,10 +199,10 @@ async fn complete_audit_contract_with_real_postgres() {
         access_cookie(&_grant_headers)
     );
     assert_eq!(
-        sqlx::query_scalar::<_, i64>(
+        db.query(Statement::common(
             "SELECT count(*) FROM oauth_sessions WHERE client_id='admin-web'"
-        )
-        .fetch_one(pool)
+        ))
+        .scalar_one::<i64>()
         .await
         .unwrap(),
         1
@@ -226,7 +225,7 @@ async fn complete_audit_contract_with_real_postgres() {
         .unwrap();
     assert_eq!(logout.status(), StatusCode::NO_CONTENT);
     assert_eq!(
-        call(&app, "GET", "/api/v1/auth/me", Some(admin), Value::Null)
+        call(&app, db, "GET", "/api/v1/auth/me", Some(admin), Value::Null)
             .await
             .0,
         StatusCode::OK
@@ -241,6 +240,7 @@ async fn complete_audit_contract_with_real_postgres() {
     );
     let (status, active_admin, active_admin_headers) = call(
         &app,
+        db,
         "POST",
         "/api/v1/admin/auth/login",
         None,
@@ -253,6 +253,7 @@ async fn complete_audit_contract_with_real_postgres() {
     assert_eq!(
         call(
             &app,
+            db,
             "GET",
             "/api/v1/admin/audits",
             Some(member),
@@ -265,6 +266,7 @@ async fn complete_audit_contract_with_real_postgres() {
     assert_eq!(
         call(
             &app,
+            db,
             "POST",
             "/api/v1/admin/boards",
             Some(member),
@@ -278,6 +280,7 @@ async fn complete_audit_contract_with_real_postgres() {
     assert_eq!(
         call(
             &app,
+            db,
             "POST",
             "/api/v1/admin/boards",
             Some(admin),
@@ -290,6 +293,7 @@ async fn complete_audit_contract_with_real_postgres() {
     let previous_revision = state.audit.revision();
     let (status, logs, _logs_headers) = call(
         &app,
+        db,
         "GET",
         "/api/v1/admin/audits?action=board.create&page_size=1",
         Some(admin),
@@ -307,6 +311,7 @@ async fn complete_audit_contract_with_real_postgres() {
     let first_id = item["id"].as_str().unwrap();
     let (_, detail, _detail_headers) = call(
         &app,
+        db,
         "GET",
         &format!("/api/v1/admin/audits/{first_id}"),
         Some(admin),
@@ -323,6 +328,7 @@ async fn complete_audit_contract_with_real_postgres() {
     );
     let (_, lease, _lease_headers) = call(
         &app,
+        db,
         "POST",
         "/api/v1/sessions",
         Some(admin),
@@ -333,6 +339,7 @@ async fn complete_audit_contract_with_real_postgres() {
     assert_eq!(
         call(
             &app,
+            db,
             "DELETE",
             &format!("/api/v1/sessions/{session_id}"),
             Some(admin),
@@ -342,13 +349,14 @@ async fn complete_audit_contract_with_real_postgres() {
         .0,
         StatusCode::ACCEPTED
     );
-    tokio::time::timeout(std::time::Duration::from_secs(5),async{loop{let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_events WHERE action='session.released' AND target_id=$1 AND result='success')").bind(session_id).fetch_one(pool).await.unwrap();if exists{break;}tokio::time::sleep(std::time::Duration::from_millis(20)).await;}}).await.unwrap();
-    let created_target:String=sqlx::query_scalar("SELECT target_id FROM audit_events WHERE action='session.create' AND result='success' LIMIT 1").fetch_one(pool).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5),async{loop{let exists:bool=db.query(Statement::common("SELECT EXISTS(SELECT 1 FROM audit_events WHERE action='session.released' AND target_id=$1 AND result='success')")).bind(session_id).scalar_one().await.unwrap();if exists{break;}tokio::time::sleep(std::time::Duration::from_millis(20)).await;}}).await.unwrap();
+    let created_target:String=db.query(Statement::common("SELECT target_id FROM audit_events WHERE action='session.create' AND result='success' LIMIT 1")).scalar_one().await.unwrap();
     assert_eq!(created_target, session_id);
     // Generated identities are correlated without parsing token-bearing response bodies.
     assert_eq!(
         call(
             &app,
+            db,
             "PUT",
             "/api/v1/account/profile",
             Some(admin),
@@ -361,6 +369,7 @@ async fn complete_audit_contract_with_real_postgres() {
     assert_eq!(
         call(
             &app,
+            db,
             "POST",
             "/api/v1/admin/boards",
             Some(admin),
@@ -396,6 +405,7 @@ async fn complete_audit_contract_with_real_postgres() {
     assert_eq!(
         call(
             &app,
+            db,
             "GET",
             "/api/v1/admin/audits?from=2026-10-22T00:00:00Z&to=2026-10-21T00:00:00Z",
             Some(admin),
@@ -474,18 +484,19 @@ async fn complete_audit_contract_with_real_postgres() {
         .cancel("audit-board", &job.update_id)
         .await
         .unwrap();
-    let transitions: Vec<Value> = sqlx::query_scalar(
-        "SELECT details FROM audit_events WHERE resource='ota' ORDER BY created_at,id",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap();
+    let transitions: Vec<Value> = db
+        .query(Statement::common(
+            "SELECT details FROM audit_events WHERE resource='ota' ORDER BY created_at,id",
+        ))
+        .scalar_all()
+        .await
+        .unwrap();
     assert_eq!(transitions.len(), 3);
     assert_eq!(transitions.last().unwrap()["phase"], "cancelled");
-    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM audit_events WHERE action='ota.delivery_failed' AND result='failed')").fetch_one(pool).await.unwrap());
+    assert!(db.query(Statement::common("SELECT EXISTS(SELECT 1 FROM audit_events WHERE action='ota.delivery_failed' AND result='failed')")).scalar_one::<bool>().await.unwrap());
     let records: Value = serde_json::to_value(
-        sqlx::query_as::<_, ostool_server::audit::Event>("SELECT * FROM audit_events")
-            .fetch_all(pool)
+        db.query(Statement::common("SELECT * FROM audit_events"))
+            .typed_all::<ostool_server::audit::Event>()
             .await
             .unwrap(),
     )
@@ -516,13 +527,16 @@ async fn complete_audit_contract_with_real_postgres() {
             .any(|item| item["action"] == "auth.login" && item["result"] == "denied")
     );
     // Audit writes must be available before business mutations are executed.
-    sqlx::query("ALTER TABLE audit_events RENAME TO audit_events_unavailable")
-        .execute(pool)
-        .await
-        .unwrap();
+    db.query(Statement::common(
+        "ALTER TABLE audit_events RENAME TO audit_events_unavailable",
+    ))
+    .execute()
+    .await
+    .unwrap();
     assert_eq!(
         call(
             &app,
+            db,
             "POST",
             "/api/v1/admin/boards",
             Some(admin),
@@ -533,19 +547,26 @@ async fn complete_audit_contract_with_real_postgres() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(!state.boards.read().await.contains_key("must-not-exist"));
-    sqlx::query("ALTER TABLE audit_events_unavailable RENAME TO audit_events")
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE audit_events SET created_at=now()-interval '500 days' WHERE id=$1")
-        .bind(first_id.parse::<Uuid>().unwrap())
-        .execute(pool)
-        .await
-        .unwrap();
+    db.query(Statement::common(
+        "ALTER TABLE audit_events_unavailable RENAME TO audit_events",
+    ))
+    .execute()
+    .await
+    .unwrap();
+    let old = chrono::Utc::now() - chrono::Duration::days(500);
+    db.query(Statement::common(
+        "UPDATE audit_events SET created_at=$2 WHERE id=$1",
+    ))
+    .bind(first_id.parse::<Uuid>().unwrap())
+    .bind(old)
+    .execute()
+    .await
+    .unwrap();
     let pending = Uuid::new_v4();
-    sqlx::query("INSERT INTO audit_events(id,request_id,created_at,actor_name,actor_kind,source,action,summary,resource,result) VALUES ($1,$1,now()-interval '500 days','system','system','system','pending.fixture','Pending fixture','system','pending')").bind(pending).execute(pool).await.unwrap();
+    db.query(Statement::common("INSERT INTO audit_events(id,request_id,created_at,actor_name,actor_kind,source,action,summary,resource,result) VALUES ($1,$1,$2,'system','system','system','pending.fixture','Pending fixture','system','pending')")).bind(pending).bind(old).execute().await.unwrap();
     let (status, cleaned, _cleaned_headers) = call(
         &app,
+        db,
         "POST",
         "/api/v1/admin/audits/cleanup",
         Some(admin),
@@ -555,13 +576,15 @@ async fn complete_audit_contract_with_real_postgres() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cleaned["deleted"], 1);
     assert!(
-        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM audit_events WHERE id=$1)")
-            .bind(pending)
-            .fetch_one(pool)
-            .await
-            .unwrap()
+        db.query(Statement::common(
+            "SELECT EXISTS(SELECT 1 FROM audit_events WHERE id=$1)"
+        ))
+        .bind(pending)
+        .scalar_one::<bool>()
+        .await
+        .unwrap()
     );
-    let cleanup_detail:Value=sqlx::query_scalar("SELECT details FROM audit_events WHERE action='audit.cleanup' AND result='success' ORDER BY created_at DESC LIMIT 1").fetch_one(pool).await.unwrap();
+    let cleanup_detail:Value=db.query(Statement::common("SELECT details FROM audit_events WHERE action='audit.cleanup' AND result='success' ORDER BY created_at DESC LIMIT 1")).scalar_one().await.unwrap();
     assert_eq!(cleanup_detail["deleted"], 1);
     assert_eq!(
         ostool_server::audit::run_retention(&state, 90)
@@ -569,7 +592,7 @@ async fn complete_audit_contract_with_real_postgres() {
             .unwrap(),
         0
     );
-    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM audit_events WHERE action='audit.retention' AND result='success' AND details->>'deleted'='0')").fetch_one(pool).await.unwrap());
+    assert_eq!(db.query(Statement::common("SELECT details FROM audit_events WHERE action='audit.retention' AND result='success' ORDER BY created_at DESC LIMIT 1")).scalar_one::<Value>().await.unwrap()["deleted"],0);
     config.edition = Edition::Local;
     let local = build_app_state(
         dir.path().join("local.toml"),
@@ -580,15 +603,17 @@ async fn complete_audit_contract_with_real_postgres() {
     .unwrap();
     let local_app = build_router(local.clone());
     assert_eq!(
-        call(&local_app, "GET", "/api/v1/admin/audits", None, Value::Null)
-            .await
-            .0,
+        call(
+            &local_app,
+            &local.database,
+            "GET",
+            "/api/v1/admin/audits",
+            None,
+            Value::Null
+        )
+        .await
+        .0,
         StatusCode::OK
     );
-    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM audit_events WHERE actor_kind='local' AND action='audit.view')").fetch_one(pool).await.unwrap());
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&root)
-        .await
-        .unwrap();
-    root.close().await;
+    assert!(db.query(Statement::common("SELECT EXISTS(SELECT 1 FROM audit_events WHERE actor_kind='local' AND action='audit.view')")).scalar_one::<bool>().await.unwrap());
 }

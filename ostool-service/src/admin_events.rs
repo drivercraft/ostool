@@ -93,7 +93,6 @@ struct Projection {
 
 #[derive(Clone, Debug)]
 pub struct AdminEvents {
-    started: Arc<std::sync::Once>,
     projection: Arc<Mutex<Projection>>,
     dirty: Arc<Mutex<BTreeSet<&'static str>>>,
     wake: Arc<Notify>,
@@ -103,7 +102,6 @@ pub struct AdminEvents {
 impl Default for AdminEvents {
     fn default() -> Self {
         Self {
-            started: Arc::new(std::sync::Once::new()),
             projection: Arc::new(Mutex::new(Projection {
                 epoch: uuid::Uuid::new_v4().to_string(),
                 revision: 0,
@@ -290,15 +288,11 @@ impl AdminEvents {
         }
     }
 
-    pub fn start<T: EventSource>(&self, state: T) {
-        self.started.call_once(|| self.run(state));
-    }
-
-    fn run<T: EventSource>(&self, state: T) {
+    pub(crate) fn start<T: EventSource>(&self, state: T, workers: &mut tokio::task::JoinSet<()>) {
         let events = self.clone();
         let mut jobs = state.jobs.subscribe();
         let updates = self.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             while jobs.changed().await.is_ok() {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 updates.invalidate(&["jobs"]);
@@ -307,7 +301,7 @@ impl AdminEvents {
         let studio = state.policy.is_local();
         events.dirty.lock().unwrap().extend(LIVE_TOPICS);
         events.wake.notify_one();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             loop {
                 events.wake.notified().await;
                 // Merge bursts of mutations into one projection pass.
@@ -356,6 +350,10 @@ fn studio_topic(topic: &str) -> bool {
             | "serial"
             | "serial_manager"
             | "power_actions"
+            | "session_history"
+            | "network"
+            | "server"
+            | "tftp_status"
             | "dtbs"
     )
 }
@@ -397,7 +395,6 @@ pub async fn live(
     State(state): State<AppState>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<axum::Json<Payload>, ApiError> {
-    state.admin_events.start(state.clone());
     state
         .admin_events
         .snapshot(&query, |key| !state.policy.is_local() || studio_topic(key))
@@ -533,7 +530,6 @@ pub async fn subscribe(
     headers: HeaderMap,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let events = state.admin_events.clone();
-    events.start(state.clone());
     events.subscribe(
         headers,
         LocalSubscription {

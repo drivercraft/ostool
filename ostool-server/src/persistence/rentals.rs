@@ -7,6 +7,11 @@ use ostool_service::persistence::{boards::BoardStore, query::Query};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
+
+// Preserve the lock identities used by existing PostgreSQL installations.
+const BOARD_LOCK: i64 = 2999;
+const USER_LOCK: i64 = 3000;
+
 #[derive(Debug, Deserialize)]
 pub struct RentalInput {
     pub board_id: String,
@@ -93,7 +98,9 @@ impl Database {
                 return Err(ApiError::conflict("申请已处理或已撤回，请检查最新状态"));
             }
         }
-        tx.lock_board(&input.board_id).await.map_err(db_error)?;
+        tx.advisory_lock(&input.board_id, BOARD_LOCK)
+            .await
+            .map_err(db_error)?;
         if let Some(id) = id {
             let existing = tx
                 .query(sql::rentals::RENTAL_FOR_UPDATE)
@@ -280,10 +287,12 @@ impl Database {
     ) -> Result<ApplicationResult, ApiError> {
         let mut tx = self.begin().await.map_err(db_error)?;
         // Serialize same-user concurrency and same-board overlap checks with durable locks.
-        tx.lock_user_rentals(&user.id.to_string())
+        tx.advisory_lock(&user.id.to_string(), USER_LOCK)
             .await
             .map_err(db_error)?;
-        tx.lock_board(&input.board_id).await.map_err(db_error)?;
+        tx.advisory_lock(&input.board_id, BOARD_LOCK)
+            .await
+            .map_err(db_error)?;
         // Match the role-update lock order, then verify the authenticated version.
         let role_enabled: Option<bool> = tx
             .query(sql::accounts::LOCK_ROLE)
@@ -457,7 +466,9 @@ impl Database {
         public: bool,
     ) -> Result<(), ApiError> {
         let mut tx = self.begin().await.map_err(db_error)?;
-        tx.lock_board(board).await.map_err(db_error)?;
+        tx.advisory_lock(board, BOARD_LOCK)
+            .await
+            .map_err(db_error)?;
         if force {
             tx.query(sql::rentals::CANCEL_FUTURE)
                 .bind(board)

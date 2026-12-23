@@ -14,11 +14,6 @@ services:
       - server-data:/var/lib/ostool-server
     # 与 systemd 部署使用相同的回环 API 和主机网络，不需要代理 IP 推断。
     network_mode: host
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
     healthcheck:
       test: [CMD-SHELL, 'curl --fail --silent "http://$$OSTOOL_LISTEN_ADDR/api/v1/auth/config"']
       interval: 5s
@@ -32,37 +27,6 @@ services:
       - /tmp
     security_opt:
       - no-new-privileges:true
-
-  postgres:
-    image: postgres:16
-    environment:
-      POSTGRES_USER: ostool
-      POSTGRES_PASSWORD: ${OSTOOL_POSTGRES_PASSWORD:?请在 .env 中设置数据库密码}
-      POSTGRES_DB: ostool
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-    ports:
-      - "127.0.0.1:${OSTOOL_POSTGRES_PORT:-54329}:5432"
-    healthcheck:
-      test: [CMD-SHELL, 'pg_isready -U ostool -d ostool']
-      interval: 3s
-      timeout: 3s
-      retries: 20
-    restart: unless-stopped
-
-  redis:
-    image: redis:7-alpine
-    command: [redis-server, --appendonly, 'yes', --maxmemory, 64mb, --maxmemory-policy, noeviction]
-    volumes:
-      - redis-data:/data
-    ports:
-      - "127.0.0.1:${OSTOOL_REDIS_PORT:-56380}:6379"
-    healthcheck:
-      test: [CMD, redis-cli, ping]
-      interval: 3s
-      timeout: 3s
-      retries: 20
-    restart: unless-stopped
 
   # 仅 dev.sh 显式选择此 profile；正式部署继续使用已有的共享 Caddy。
   caddy:
@@ -83,7 +47,5 @@ services:
 
 volumes:
   server-data:
-  postgres-data:
-  redis-data:
   caddy-data:
   caddy-config:

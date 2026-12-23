@@ -1120,7 +1120,7 @@ mod tests {
     };
     use crate::{
         BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
-        PowerManagementConfig, ServerConfig, TftpConfig, UefiHttpProfile, build_app_state,
+        PowerManagementConfig, RuntimeConfig, TftpConfig, UefiHttpProfile, build_lab_fixture,
         session::SessionBootCommand, tftp::service::build_tftp_manager,
     };
 
@@ -1364,15 +1364,13 @@ mod tests {
         u16,
     ) {
         let config_path = root.join("ostool-server.toml");
-        let mut config = ServerConfig::default_for_path(&config_path);
+        let mut config = RuntimeConfig::default_for_path(&config_path);
         config.data_dir = root.join("data");
-        config.board_dir = root.join("boards");
-        config.dtb_dir = root.join("dtbs");
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp")));
         config.http_boot.root_dir = root.join("http-boot");
         config.virtual_qemu.runtime_dir = root.join("qemu");
         let manager = build_tftp_manager(&config.tftp);
-        let state = build_app_state(config_path, config, manager).await.unwrap();
+        let state = build_lab_fixture(config, manager).await.unwrap();
         let board = BoardConfig {
             allow_instant_use: false,
             reset_command: None,
@@ -1661,15 +1659,13 @@ mod tests {
         mac: httpboot_protocol::MacAddress,
     ) -> crate::AppState {
         let config_path = root.join("ostool-server.toml");
-        let mut config = ServerConfig::default_for_path(&config_path);
+        let mut config = RuntimeConfig::default_for_path(&config_path);
         config.data_dir = root.join("data");
-        config.board_dir = root.join("boards");
-        config.dtb_dir = root.join("dtbs");
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp")));
         config.http_boot.root_dir = root.join("http-boot");
         config.virtual_qemu.runtime_dir = root.join("qemu");
         let manager = build_tftp_manager(&config.tftp);
-        let state = build_app_state(config_path, config, manager).await.unwrap();
+        let state = build_lab_fixture(config, manager).await.unwrap();
         state.boards.write().await.insert(
             "board-1".into(),
             BoardConfig {

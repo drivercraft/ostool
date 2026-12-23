@@ -1,9 +1,9 @@
 use super::crypto;
 use crate::api::error::ApiError;
 use crate::persistence::Database;
-use crate::persistence::sql;
+use crate::persistence::sessions::Challenge;
 use axum::http::HeaderMap;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -29,25 +29,24 @@ impl ClientContext {
         crypto::hash(&serde_json::to_string(&(&self.ip, &self.user_agent)).expect("string tuple"))
     }
 }
-/// Redis scripts atomically set and increment TTL-bound distributed limits.
 pub async fn limit(
-    cache: &Option<super::cache::SecurityCache>,
-    scope: &str,
+    limiter: &Option<std::sync::Arc<super::rate_limit::RateLimiter>>,
+    scope: super::rate_limit::Scope,
     identity: &str,
     max: i32,
     seconds: i64,
 ) -> Result<(), ApiError> {
-    let cache = cache
+    let limiter = limiter
         .as_ref()
         .ok_or_else(|| ApiError::service_unavailable("验证服务未配置"))?;
-    cache.limit(scope, identity, max, seconds).await
+    limiter.limit(scope, identity, max, seconds).await
 }
 pub async fn clear_limit(
-    cache: &Option<super::cache::SecurityCache>,
-    scope: &str,
+    limiter: &Option<std::sync::Arc<super::rate_limit::RateLimiter>>,
+    scope: super::rate_limit::Scope,
     identity: &str,
 ) -> Result<(), ApiError> {
-    cache
+    limiter
         .as_ref()
         .ok_or_else(|| ApiError::service_unavailable("验证服务未配置"))?
         .clear(scope, identity)
@@ -63,28 +62,16 @@ pub async fn challenge(
     ttl: i64,
 ) -> Result<Uuid, ApiError> {
     let id = Uuid::new_v4();
-    let mut tx = pool.begin().await?;
-    tx.lock_challenges().await?;
-    tx.query(sql::sessions::PRUNE_CHALLENGES).execute().await?;
-    // Security state is bounded; capacity exhaustion fails closed, never evicts active proofs.
-    let count: i64 = tx
-        .query(sql::sessions::CHALLENGE_COUNT)
-        .scalar_one()
-        .await?;
-    if count >= 10000 {
-        return Err(ApiError::service_unavailable("验证服务繁忙，请稍后重试"));
-    }
-    tx.query(sql::sessions::ADD_CHALLENGE)
-        .bind(id)
-        .bind(purpose)
-        .bind(subject)
-        .bind(crypto::proof_hash(purpose, id, code))
-        .bind(user)
-        .bind(payload)
-        .bind(ttl as f64)
-        .execute()
-        .await?;
-    tx.commit().await?;
+    pool.issue_challenge(Challenge {
+        id,
+        purpose: purpose.into(),
+        subject: subject.into(),
+        hash: crypto::proof_hash(purpose, id, code),
+        payload,
+        user,
+        ttl,
+    })
+    .await?;
     Ok(id)
 }
 /// Every CAPTCHA attempt consumes its proof, including wrong action/IP/answer.
@@ -95,23 +82,12 @@ pub async fn consume(
     subject: &str,
     code: &str,
 ) -> Result<Option<Value>, ApiError> {
-    let row = pool
-        .query(sql::sessions::CONSUME_CHALLENGE)
-        .bind(id)
-        .fetch_optional()
-        .await?;
-    let Some(row) = row else { return Ok(None) };
-    let expires: DateTime<Utc> = row.try_get("expires_at")?;
+    let Some((action, binding, hash, expires, payload)) = pool.take_challenge(id).await? else {
+        return Ok(None);
+    };
     let valid = expires > Utc::now()
-        && row.try_get::<String, _>("purpose")? == purpose
-        && row.try_get::<String, _>("subject")? == subject
-        && crypto::equal(
-            &row.try_get::<String, _>("secret_hash")?,
-            &crypto::proof_hash(purpose, id, code),
-        );
-    if valid {
-        Ok(Some(row.try_get("payload")?))
-    } else {
-        Ok(None)
-    }
+        && action == purpose
+        && binding == subject
+        && crypto::equal(&hash, &crypto::proof_hash(purpose, id, code));
+    Ok(valid.then_some(payload))
 }

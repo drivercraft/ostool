@@ -24,18 +24,19 @@ use crate::{
         error::ApiError,
         models::{
             ActionResponse, AdminBoardSummary, AdminBoardUpsertRequest, AdminOverviewResponse,
-            AdminServerConfigReadonly, AdminSessionsResponse, AdminTftpStatusResponse,
-            BoardPowerAction, BoardPowerStatusResponse, BoardRuntimeStatusResponse,
-            BoardTypeSummary, BootProfileResponse, CreateSessionRequestWithBoardId,
-            CreateVirtualDeviceRequest, DtbFileResponse, HeartbeatResponse, HttpBootFileResponse,
-            KernelPublishResponse, LoaderDeviceSummary, NetworkInterfaceSummary, SerialPortSummary,
-            SerialStatusResponse, SessionCreatedResponse, SessionDetailResponse,
-            SessionDtbResponse, SharedSessionFileResponse, TftpSessionResponse,
+            AdminServerConfigEditable, AdminServerConfigReadonly, AdminServerConfigResponse,
+            AdminSessionsResponse, AdminTftpStatusResponse, BoardPowerAction,
+            BoardPowerStatusResponse, BoardRuntimeStatusResponse, BoardTypeSummary,
+            BootProfileResponse, CreateSessionRequestWithBoardId, CreateVirtualDeviceRequest,
+            DtbFileResponse, HeartbeatResponse, HttpBootFileResponse, KernelPublishResponse,
+            LoaderDeviceSummary, NetworkInterfaceSummary, SerialPortSummary, SerialStatusResponse,
+            SessionCreatedResponse, SessionDetailResponse, SessionDtbResponse,
+            SharedSessionFileResponse, TftpSessionResponse, UpdateServerConfigRequest,
             VirtualDeviceSummary, VirtualDevicesResponse,
         },
     },
     board_pool::BoardAllocationWithIdStatus,
-    config::{BoardConfig, BootConfig, PowerManagementConfig, ServerConfig, UbootNetworkMode},
+    config::{BoardConfig, BootConfig, PowerManagementConfig, RuntimeConfig, UbootNetworkMode},
     http_boot::publish::{KernelPublishInput, publish_kernel},
     persistence::dtbs::{board_preset_dtb_name, normalize_dtb_name},
     power::{PowerAction, PowerActionError},
@@ -64,6 +65,19 @@ pub fn shared_routes<T: BoardHost + FileHost + SerialHost + crate::admin_power::
 -> Router<T> {
     Router::new()
         .merge(crate::jobs::routes::<T>())
+        .route(
+            "/api/v1/admin/session-history",
+            get(list_session_history::<T>),
+        )
+        .route(
+            "/api/v1/admin/session-history/{session_id}",
+            delete(delete_session_history::<T>),
+        )
+        .route("/api/v1/admin/tftp/status", get(get_tftp_status::<T>))
+        .route(
+            "/api/v1/admin/server-config",
+            get(get_server_config::<T>).put(update_server_config::<T>),
+        )
         .route(
             "/api/v1/capabilities",
             get(|State(state): State<T>| async move { axum::Json(state.capabilities().await) }),
@@ -454,9 +468,18 @@ pub trait BoardHost: UploadHost {
         &self,
         board: &BoardConfig,
     ) -> Result<(Option<String>, Option<String>), ApiError>;
+    async fn server_config(&self) -> AdminServerConfigResponse;
+    async fn save_settings(
+        &self,
+        request: UpdateServerConfigRequest,
+        actor: Option<Self::Actor>,
+    ) -> Result<(), ApiError>;
     async fn overview_config(
         &self,
-    ) -> Result<(AdminServerConfigReadonly, crate::tftp::status::TftpStatus), ApiError>;
+    ) -> Result<(AdminServerConfigReadonly, crate::tftp::status::TftpStatus), ApiError> {
+        let status = get_tftp_status(State(self.clone())).await?.0.status;
+        Ok((self.server_config().await.readonly, status))
+    }
 
     async fn force_end(&self, _id: &str) -> Result<(), ApiError> {
         Err(ApiError::bad_request(
@@ -614,12 +637,28 @@ impl BoardHost for AppState {
             network.and_then(|n| n.netmask),
         ))
     }
-    async fn overview_config(
+    async fn server_config(&self) -> AdminServerConfigResponse {
+        server_config_response(&*self.config.read().await, None)
+    }
+    async fn save_settings(
         &self,
-    ) -> Result<(AdminServerConfigReadonly, crate::tftp::status::TftpStatus), ApiError> {
-        let status = get_tftp_status(State(self.clone())).await?.0.status;
-        let config = self.config.read().await;
-        Ok((readonly_server_config(&config), status))
+        request: UpdateServerConfigRequest,
+        _actor: Option<Self::Actor>,
+    ) -> Result<(), ApiError> {
+        let mut config = self.config.write().await;
+        if request.audit_retention_days.is_some()
+            || request.upload_limits.user_max_concurrent_uploads
+                != config.upload_limits.user_max_concurrent_uploads
+            || request.upload_limits.user_total_max_mib != config.upload_limits.user_total_max_mib
+        {
+            return Err(ApiError::bad_request("本机服务不支持审计或账号配置"));
+        }
+        let mut next = config.clone();
+        next.network = request.network;
+        next.upload_limits = request.upload_limits;
+        self.persist_settings(&next, None, false).await?;
+        *config = next;
+        Ok(())
     }
     async fn delete_board_record(
         &self,
@@ -643,9 +682,12 @@ async fn validate_board_dtb(
 ) -> Result<(), ApiError> {
     if let Some(name) = board_preset_dtb_name(board) {
         let changed = previous.and_then(board_preset_dtb_name) != Some(name);
-        if (changed || !board.disabled)
-            && state.dtb_store.get(name).await?.is_some_and(|d| d.disabled)
-        {
+        let dtb = state
+            .dtb_store
+            .get(name)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("DTB `{name}` 不存在")))?;
+        if (changed || !board.disabled) && dtb.disabled {
             return Err(ApiError::conflict(format!(
                 "DTB `{name}` 已禁用，请选择其他 DTB"
             )));
@@ -1373,7 +1415,7 @@ async fn delete_board<T: BoardHost>(
     axum::extract::Query(options): axum::extract::Query<ForceDelete>,
     actor: Option<axum::Extension<T::Actor>>,
 ) -> Result<StatusCode, ApiError> {
-    let rentals = state.rental_gate.clone().lock_owned().await;
+    let rentals = state.admission_gate.clone().lock_owned().await;
     let guard = state.board_inventory_gate.clone().lock_owned().await;
     commit_inventory(guard, async move {
         let _rentals = rentals;
@@ -2460,7 +2502,7 @@ pub fn http_boot_url(mut url: Url, session_id: &str, relative_path: &str) -> Res
     Ok(url)
 }
 
-pub(crate) fn http_boot_public_base_url(config: &ServerConfig) -> Result<Url, ApiError> {
+pub(crate) fn http_boot_public_base_url(config: &RuntimeConfig) -> Result<Url, ApiError> {
     if let Some(public_base_url) = config.http_boot.public_base_url.as_deref()
         && !public_base_url.trim().is_empty()
     {
@@ -2484,7 +2526,7 @@ async fn summarize_board_types(
     state: &crate::runtime::Runtime,
     boards: Vec<BoardConfig>,
 ) -> Result<Vec<BoardTypeSummary>, ApiError> {
-    let blocked = state.dtb_blocked(&boards).await?;
+    let blocked = state.blocked_boards(&boards).await?;
     // Relay discovery can scan USB devices. Release inventory locks before offloading it.
     let power = state.admin_power.clone();
     let scheduler = state.scheduler.clone();
@@ -2543,7 +2585,64 @@ fn boards_referencing_dtb(boards: &BTreeMap<String, BoardConfig>, dtb_name: &str
         .collect()
 }
 
-fn readonly_server_config(config: &crate::config::ServerConfig) -> AdminServerConfigReadonly {
+async fn list_session_history<T: BoardHost>(
+    State(state): State<T>,
+    axum::extract::Query(filters): axum::extract::Query<crate::persistence::leases::LeaseFilters>,
+) -> Result<axum::Json<crate::persistence::leases::LeasePage>, ApiError> {
+    filters
+        .validate()
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    state
+        .history
+        .lease_page(&filters)
+        .await
+        .map(axum::Json)
+        .map_err(ApiError::from)
+}
+
+async fn delete_session_history<T: BoardHost>(
+    Path(session_id): Path<String>,
+    State(state): State<T>,
+) -> Result<StatusCode, ApiError> {
+    use crate::persistence::leases::LeaseDeletion;
+    match state.history.delete_ended_lease(&session_id).await? {
+        LeaseDeletion::Deleted => {
+            state.admin_events.invalidate(&["session_history"]);
+            Ok(StatusCode::NO_CONTENT)
+        }
+        LeaseDeletion::NotFound => Err(ApiError::not_found("会话历史不存在或已被删除")),
+        LeaseDeletion::Active => Err(ApiError::conflict("会话尚未结束，不能删除历史记录")),
+    }
+}
+
+async fn get_server_config<T: BoardHost>(
+    State(state): State<T>,
+) -> axum::Json<AdminServerConfigResponse> {
+    axum::Json(state.server_config().await)
+}
+async fn update_server_config<T: BoardHost>(
+    State(state): State<T>,
+    actor: Option<axum::Extension<T::Actor>>,
+    axum::Json(request): axum::Json<UpdateServerConfigRequest>,
+) -> Result<axum::Json<AdminServerConfigResponse>, ApiError> {
+    state.save_settings(request, actor.map(|e| e.0)).await?;
+    state.invalidate(&["server", "network"]);
+    Ok(axum::Json(state.server_config().await))
+}
+pub fn server_config_response(
+    config: &crate::RuntimeConfig,
+    audit_retention_days: Option<u32>,
+) -> AdminServerConfigResponse {
+    AdminServerConfigResponse {
+        readonly: readonly_server_config(config),
+        editable: AdminServerConfigEditable {
+            audit_retention_days,
+            network: config.network.clone(),
+            upload_limits: config.upload_limits.clone(),
+        },
+    }
+}
+fn readonly_server_config(config: &crate::config::RuntimeConfig) -> AdminServerConfigReadonly {
     AdminServerConfigReadonly {
         listen_addr: config.listen_addr.to_string(),
         data_dir: config.data_dir.display().to_string(),
@@ -2856,7 +2955,6 @@ impl crate::admin_events::EventSource for AppState {}
 #[cfg(test)]
 mod tests {
     use crate::runtime::SessionHost as _;
-    use std::future;
     use std::sync::Arc;
 
     use axum::{
@@ -2864,18 +2962,11 @@ mod tests {
         body::{Body, to_bytes},
         http::{Request, StatusCode, header},
     };
-    use httpboot_protocol::{DEVICE_PROTOCOL_VERSION, DEVICE_PROTOCOL_VERSION_HEADER};
+    #[cfg(unix)]
+    use ostool_core::relay_test::spawn_relay_test_server;
     use serde::Serialize;
     use serde_json::json;
-    #[cfg(unix)]
-    use serialport::{SerialPort, TTYPort};
     use tempfile::tempdir;
-    use tokio::sync::{mpsc, oneshot};
-    #[cfg(unix)]
-    use tokio_modbus::{
-        ExceptionCode, Request as ModbusRequest, Response as ModbusResponse, SlaveRequest,
-        server::{Service, rtu::Server},
-    };
     use tower::util::ServiceExt;
 
     use super::{
@@ -2884,43 +2975,25 @@ mod tests {
     };
     use crate::{
         api::models::{
-            AdminBoardUpsertRequest, BoardRuntimeStatusResponse, BootProfileResponse,
-            CreateSessionRequest, SessionCreatedResponse, SessionDetailResponse,
-            SharedSessionFileResponse,
+            AdminBoardUpsertRequest, BoardRuntimeStatusResponse, CreateSessionRequest,
+            SessionCreatedResponse, SessionDetailResponse,
         },
-        build_app_state,
+        build_lab_fixture,
         config::{
             BoardConfig, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
-            PowerManagementConfig, SerialConfig, SerialPortKey, SerialPortKeyKind, ServerConfig,
-            TftpConfig, UbootNetworkMode, UefiHttpProfile, UploadLimitsConfig,
-            ZhongshengRelayPowerManagement,
+            PowerManagementConfig, RuntimeConfig, SerialConfig, SerialPortKey, SerialPortKeyKind,
+            TftpConfig, UbootNetworkMode, UploadLimitsConfig, ZhongshengRelayPowerManagement,
         },
         session::SessionLifecycleState,
         state::BoardLeaseState,
         tftp::service::{TftpManager, build_tftp_manager},
     };
 
-    #[cfg(unix)]
-    type RelayServerHandle =
-        tokio::task::JoinHandle<std::io::Result<tokio_modbus::server::Terminated>>;
-    #[cfg(unix)]
-    type RelayRequestRx = mpsc::UnboundedReceiver<(u8, u16, bool)>;
-    #[cfg(unix)]
-    type RelayTestServer = (
-        String,
-        TTYPort,
-        RelayServerHandle,
-        RelayRequestRx,
-        oneshot::Sender<()>,
-    );
-
-    fn test_server_config(root: &std::path::Path) -> ServerConfig {
-        ServerConfig {
+    fn test_server_config(root: &std::path::Path) -> RuntimeConfig {
+        RuntimeConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             network_test: crate::config::NetworkTestConfig::default(),
             data_dir: root.join("data"),
-            board_dir: root.join("boards"),
-            dtb_dir: root.join("dtbs"),
             tftp: TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp"))),
             http_boot: crate::config::HttpBootConfig::default_with_root(root.join("http-boot")),
             loader_network: crate::config::LoaderNetworkConfig::default(),
@@ -2938,24 +3011,25 @@ mod tests {
         test_router_with_config(|_| {}).await
     }
 
-    async fn test_router_with_config(update: impl FnOnce(&mut ServerConfig)) -> Router {
+    async fn test_router_with_config(update: impl FnOnce(&mut RuntimeConfig)) -> Router {
         let (router, _) = test_router_and_state_with_config(update).await;
         router
     }
 
     async fn test_router_and_state_with_config(
-        update: impl FnOnce(&mut ServerConfig),
+        update: impl FnOnce(&mut RuntimeConfig),
     ) -> (Router, crate::AppState) {
         let temp = tempdir().unwrap();
         let root = temp.path().to_path_buf();
-        std::mem::forget(temp);
-        let config_path = root.join(".ostool-server.toml");
         let mut config = test_server_config(&root);
         update(&mut config);
         let manager: Arc<dyn TftpManager> = build_tftp_manager(&config.tftp);
-        let state = build_app_state(config_path, config, manager).await.unwrap();
+        let state = build_lab_fixture(config, manager).await.unwrap();
         state.ensure_data_dirs().await.unwrap();
-        (build_router(state.clone()), state)
+        (
+            build_router(state.clone()).layer(axum::Extension(Arc::new(temp))),
+            state,
+        )
     }
 
     #[tokio::test]
@@ -3075,71 +3149,9 @@ mod tests {
         }
     }
 
-    fn sample_httpboot_board(board_id: &str) -> BoardConfig {
-        let mut board = sample_board(board_id);
-        board.board_type = "x86_64-uefi-http".into();
-        board.tags = vec!["uefi-http".into()];
-        board.boot = BootConfig::UefiHttp(UefiHttpProfile {
-            serial_parameters: None,
-        });
-        board.network_identity = Some(crate::config::BoardNetworkIdentity {
-            mac_address: "02:00:00:00:00:01".parse().unwrap(),
-        });
-        board
-    }
-
-    #[cfg(unix)]
-    #[derive(Clone)]
-    struct RecordingRelayService {
-        requests: mpsc::UnboundedSender<(u8, u16, bool)>,
-    }
-
-    #[cfg(unix)]
-    impl Service for RecordingRelayService {
-        type Request = SlaveRequest<'static>;
-        type Response = ModbusResponse;
-        type Exception = ExceptionCode;
-        type Future = future::Ready<std::result::Result<Self::Response, Self::Exception>>;
-
-        fn call(&self, req: Self::Request) -> Self::Future {
-            match req.request {
-                ModbusRequest::WriteSingleCoil(address, coil) => {
-                    self.requests.send((req.slave, address, coil)).unwrap();
-                    future::ready(Ok(ModbusResponse::WriteSingleCoil(address, coil)))
-                }
-                _ => future::ready(Err(ExceptionCode::IllegalFunction)),
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    fn spawn_relay_test_server() -> RelayTestServer {
-        let (master, mut slave) = TTYPort::pair().unwrap();
-        slave.set_exclusive(false).unwrap();
-        let slave_path = slave.name().unwrap();
-
-        let server_stream = tokio_serial::SerialStream::try_from(master).unwrap();
-        let (request_tx, request_rx) = mpsc::unbounded_channel();
-        let (stop_tx, stop_rx) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            Server::new(server_stream)
-                .serve_until(
-                    RecordingRelayService {
-                        requests: request_tx,
-                    },
-                    async move {
-                        let _ = stop_rx.await;
-                    },
-                )
-                .await
-        });
-
-        (slave_path, slave, task, request_rx, stop_tx)
-    }
-
     #[test]
     fn resolve_server_network_uses_configured_interface() {
-        let mut config = ServerConfig::default();
+        let mut config = RuntimeConfig::default();
         config.network.interface = "lo".into();
 
         let resolved = resolve_server_network(&config.network.interface)
@@ -3152,9 +3164,9 @@ mod tests {
 
     #[test]
     fn http_boot_url_uses_configured_public_base_url_first() {
-        let mut config = ServerConfig {
+        let mut config = RuntimeConfig {
             listen_addr: "0.0.0.0:2999".parse().unwrap(),
-            ..ServerConfig::default()
+            ..RuntimeConfig::default()
         };
         config.network.interface = "lo".into();
         config.http_boot.public_base_url = Some("http://10.3.10.192:2999/".into());
@@ -3173,9 +3185,9 @@ mod tests {
 
     #[test]
     fn http_boot_url_defaults_to_resolved_server_ip() {
-        let mut config = ServerConfig {
+        let mut config = RuntimeConfig {
             listen_addr: "0.0.0.0:2999".parse().unwrap(),
-            ..ServerConfig::default()
+            ..RuntimeConfig::default()
         };
         config.network.interface = "lo".into();
         config.http_boot.public_base_url = None;
@@ -3422,81 +3434,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn renaming_dtb_updates_board_references_and_referenced_dtb_cannot_be_deleted() {
-        let app = test_router().await;
-        assert_eq!(
-            upload_dtb(&app, "board.dtb", "dtb").await,
-            StatusCode::CREATED
-        );
-        assert_eq!(
-            create_board(
-                &app,
-                json!({
-                    "id": "rk3568-dtb",
-                    "board_type": "rk3568",
-                    "tags": [],
-                    "serial": null,
-                    "power_management": { "kind": "custom", "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
-                    "boot": { "kind": "uboot", "use_tftp": true, "dtb_name": "board.dtb" },
-                    "notes": null,
-                    "disabled": false
-                }),
-            )
-            .await,
-            StatusCode::CREATED
-        );
-
-        let delete_referenced = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri("/api/v1/admin/dtbs/board.dtb")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(delete_referenced.status(), StatusCode::CONFLICT);
-
-        let rename_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/api/v1/admin/dtbs/board.dtb")
-                    .header("X-Dtb-Name", "board-renamed.dtb")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(rename_response.status(), StatusCode::OK);
-
-        let board_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/admin/boards/rk3568-dtb")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let board_body = to_bytes(board_response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let board: BoardConfig = serde_json::from_slice(&board_body).unwrap();
-        match board.boot {
-            BootConfig::Uboot(profile) => {
-                assert_eq!(profile.dtb_name.as_deref(), Some("board-renamed.dtb"))
-            }
-            BootConfig::Pxe(_) => panic!("expected uboot"),
-            BootConfig::UefiHttp(_) => panic!("expected uboot"),
-        }
-    }
-
-    #[tokio::test]
     async fn disconnected_writer_finishes_inventory_publication_before_unlocking() {
         let gate = Arc::new(tokio::sync::Mutex::new(()));
         let guard = gate.clone().lock_owned().await;
@@ -3562,188 +3499,84 @@ mod tests {
 
     #[tokio::test]
     async fn board_types_endpoint_returns_aggregated_counts() {
-        let app = test_router().await;
-        let board_a = json!({
-            "id": "rk3568-01",
-            "board_type": "rk3568",
-            "tags": ["lab-a", "usbboot"],
-            "serial": {
-                "key": {
-                    "kind": "usb_path",
-                    "value": "/dev/serial/by-path/pci-0000:00:14.0-usb-0:10.4:1.0-port0"
+        for (channel_a, channel_b, remaining) in [(None, None, 0), (Some("a"), Some("b"), 1)] {
+            let app = test_router().await;
+            let board_a = json!({
+                "id": "rk3568-01",
+                "board_type": "rk3568",
+                "tags": ["lab-a", "usbboot"],
+                "serial": {
+                    "key": {
+                        "kind": "usb_path",
+                        "value": "/dev/serial/by-path/pci-0000:00:14.0-usb-0:10.4:1.0-port0"
+                    },
+                    "baud_rate": 115200
                 },
-                "baud_rate": 115200
-            },
-            "power_management": { "kind": "custom", "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
-            "boot": { "kind": "uboot", "use_tftp": false },
-            "notes": null,
-            "disabled": false
-        });
-        let board_b = json!({
-            "id": "rk3568-02",
-            "board_type": "rk3568",
-            "tags": ["lab-b"],
-            "serial": {
-                "key": {
-                    "kind": "serial_number",
-                    "value": "BG02M9TR"
+                "power_management": { "kind": "custom", "resource_id": channel_a, "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
+                "boot": { "kind": "uboot", "use_tftp": false },
+                "notes": null,
+                "disabled": false
+            });
+            let board_b = json!({
+                "id": "rk3568-02",
+                "board_type": "rk3568",
+                "tags": ["lab-b"],
+                "serial": {
+                    "key": {
+                        "kind": "serial_number",
+                        "value": "BG02M9TR"
+                    },
+                    "baud_rate": 115200
                 },
-                "baud_rate": 115200
-            },
-            "power_management": { "kind": "custom", "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
-            "boot": { "kind": "uboot", "use_tftp": false },
-            "notes": null,
-            "disabled": false
-        });
+                "power_management": { "kind": "custom", "resource_id": channel_b, "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
+                "boot": { "kind": "uboot", "use_tftp": false },
+                "notes": null,
+                "disabled": false
+            });
 
-        assert_eq!(create_board(&app, board_a).await, StatusCode::CREATED);
-        assert_eq!(create_board(&app, board_b).await, StatusCode::CREATED);
+            assert_eq!(create_board(&app, board_a).await, StatusCode::CREATED);
+            assert_eq!(create_board(&app, board_b).await, StatusCode::CREATED);
 
-        let session_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/sessions")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({
-                            "board_type": "rk3568",
-                            "required_tags": [],
-                            "client_name": "test",
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(session_response.status(), StatusCode::CREATED);
+            let session_response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sessions")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "board_type": "rk3568",
+                                "required_tags": [],
+                                "client_name": "test",
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(session_response.status(), StatusCode::CREATED);
 
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/board-types")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/board-types")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value[0]["board_type"], "rk3568");
-        assert_eq!(value[0]["total"], 2);
-        // Both boards refer to the same legacy power channel.
-        assert_eq!(value[0]["available"], 0);
-        assert_eq!(value[0]["tags"], json!(["lab-a", "lab-b", "usbboot"]));
-    }
-
-    #[tokio::test]
-    async fn http_boot_upload_file_and_public_download_use_session_file_path() {
-        let app = test_router().await;
-        assert_eq!(
-            create_board(
-                &app,
-                serde_json::to_value(sample_httpboot_board("uefi-http-01")).unwrap()
-            )
-            .await,
-            StatusCode::CREATED
-        );
-        let session_id = create_session(&app, "x86_64-uefi-http").await;
-
-        let upload = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/v1/sessions/{session_id}/http-boot/files"))
-                    .header(
-                        DEVICE_PROTOCOL_VERSION_HEADER,
-                        DEVICE_PROTOCOL_VERSION.to_string(),
-                    )
-                    .header("X-File-Path", "kernel.bin")
-                    .body(Body::from("kernel-image"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(upload.status(), StatusCode::CREATED);
-        let upload_body = to_bytes(upload.into_body(), usize::MAX).await.unwrap();
-        let uploaded: serde_json::Value = serde_json::from_slice(&upload_body).unwrap();
-        assert_eq!(uploaded["filename"], "kernel.bin");
-        assert_eq!(
-            uploaded["relative_path"],
-            format!("ostool/sessions/{session_id}/kernel.bin")
-        );
-        assert_eq!(
-            uploaded["http_url"],
-            format!("http://127.0.0.1:0/boot/sessions/{session_id}/kernel.bin")
-        );
-
-        let download_kernel = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/boot/sessions/{session_id}/kernel.bin"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(download_kernel.status(), StatusCode::OK);
-        assert_eq!(download_kernel.headers()[header::CONTENT_LENGTH], "12");
-        let kernel_body = to_bytes(download_kernel.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(kernel_body.as_ref(), b"kernel-image");
-
-        let range_kernel = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/boot/sessions/{session_id}/kernel.bin"))
-                    .header(header::RANGE, "bytes=0-5")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(range_kernel.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(
-            range_kernel.headers()[header::CONTENT_RANGE],
-            "bytes 0-5/12"
-        );
-        let range_body = to_bytes(range_kernel.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(range_body.as_ref(), b"kernel");
-
-        let delete_session = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/api/v1/sessions/{session_id}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(delete_session.status(), StatusCode::ACCEPTED);
-
-        let download_after_release = app
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/boot/sessions/{session_id}/kernel.bin"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(download_after_release.status(), StatusCode::CONFLICT);
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value[0]["board_type"], "rk3568");
+            assert_eq!(value[0]["total"], 2);
+            assert_eq!(value[0]["available"], remaining);
+            assert_eq!(value[0]["tags"], json!(["lab-a", "lab-b", "usbboot"]));
+        }
     }
 
     #[tokio::test]
@@ -3771,279 +3604,6 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
         }
-    }
-
-    #[tokio::test]
-    async fn session_file_endpoints_support_nested_paths() {
-        let app = test_router().await;
-        assert_eq!(
-            create_board(
-                &app,
-                serde_json::to_value(sample_board("nested-files")).unwrap()
-            )
-            .await,
-            StatusCode::CREATED
-        );
-        let session_id = create_session(&app, "rk3568").await;
-
-        let upload = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/v1/sessions/{session_id}/files"))
-                    .header("X-File-Path", "boot/Image")
-                    .body(Body::from("kernel-image"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(upload.status(), StatusCode::CREATED);
-        let upload_body = to_bytes(upload.into_body(), usize::MAX).await.unwrap();
-        let uploaded: serde_json::Value = serde_json::from_slice(&upload_body).unwrap();
-        assert_eq!(uploaded["filename"], "Image");
-        assert_eq!(
-            uploaded["relative_path"],
-            format!("ostool/sessions/{session_id}/boot/Image")
-        );
-        assert_eq!(
-            uploaded["tftp_url"],
-            format!("tftp://127.0.0.1/ostool/sessions/{session_id}/boot/Image")
-        );
-
-        let get_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/v1/sessions/{session_id}/files/boot/Image"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(get_response.status(), StatusCode::OK);
-
-        let delete_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/api/v1/sessions/{session_id}/files/boot/Image"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(delete_response.status(), StatusCode::NO_CONTENT);
-
-        let missing_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/v1/sessions/{session_id}/files/boot/Image"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(missing_response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn shared_session_http_works_without_tftp_and_expires_with_session() {
-        let app = test_router_with_config(|config| {
-            let TftpConfig::Builtin(tftp) = &mut config.tftp else {
-                panic!("expected builtin TFTP test configuration");
-            };
-            tftp.enabled = false;
-        })
-        .await;
-        let mut board = sample_board("shared-http");
-        let BootConfig::Uboot(profile) = &mut board.boot else {
-            panic!("expected U-Boot board");
-        };
-        profile.use_tftp = false;
-        assert_eq!(create_board(&app, board).await, StatusCode::CREATED);
-        let session_id = create_session(&app, "rk3568").await;
-
-        let profile_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/v1/sessions/{session_id}/boot-profile"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(profile_response.status(), StatusCode::OK);
-        let profile_body = to_bytes(profile_response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let profile: BootProfileResponse = serde_json::from_slice(&profile_body).unwrap();
-        assert_eq!(profile.server_ip.as_deref(), Some("127.0.0.1"));
-        assert_eq!(
-            profile.http_base_url.unwrap().as_str(),
-            "http://127.0.0.1:0/"
-        );
-
-        let relative_path = "tools/network/probe script.sh";
-        let upload = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/v1/sessions/{session_id}/files"))
-                    .header("X-File-Path", relative_path)
-                    .body(Body::from("0123456789"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(upload.status(), StatusCode::CREATED);
-        let upload_body = to_bytes(upload.into_body(), usize::MAX).await.unwrap();
-        let uploaded: SharedSessionFileResponse = serde_json::from_slice(&upload_body).unwrap();
-        assert_eq!(uploaded.filename, "probe script.sh");
-        assert_eq!(
-            uploaded.relative_path,
-            format!("ostool/sessions/{session_id}/{relative_path}")
-        );
-        assert_eq!(uploaded.tftp_url, None);
-        let http_url = uploaded.http_url.unwrap();
-        assert_eq!(
-            http_url.as_str(),
-            format!(
-                "http://127.0.0.1:0/share/sessions/{session_id}/tools/network/probe%20script.sh"
-            )
-        );
-
-        let download_path = format!("/share/sessions/{session_id}/tools/network/probe%20script.sh");
-        let download = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(&download_path)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(download.status(), StatusCode::OK);
-        let body = to_bytes(download.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(body.as_ref(), b"0123456789");
-
-        let range = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(&download_path)
-                    .header(header::RANGE, "bytes=2-5")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(range.headers()[header::CONTENT_RANGE], "bytes 2-5/10");
-        let body = to_bytes(range.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(body.as_ref(), b"2345");
-
-        let escape = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/v1/sessions/{session_id}/files"))
-                    .header("X-File-Path", "../escape.sh")
-                    .body(Body::from("escape"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(escape.status(), StatusCode::BAD_REQUEST);
-
-        let release = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/api/v1/sessions/{session_id}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(release.status(), StatusCode::ACCEPTED);
-
-        let expired = app
-            .oneshot(
-                Request::builder()
-                    .uri(download_path)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(expired.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn boot_profile_returns_static_uboot_network_with_resolved_fallbacks() {
-        let app = test_router().await;
-        assert_eq!(
-            create_board(
-                &app,
-                json!({
-                    "id": "static-profile",
-                    "board_type": "rk3568",
-                    "tags": [],
-                    "serial": null,
-                    "power_management": { "kind": "custom", "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
-                    "boot": {
-                        "kind": "uboot",
-                        "use_tftp": true,
-                        "network_mode": "static_ip",
-                        "board_ip": "192.168.10.20",
-                        "server_ip": "192.168.10.2",
-                        "netmask": "255.255.255.0",
-                        "gatewayip": "192.168.10.1"
-                    },
-                    "notes": null,
-                    "disabled": false
-                }),
-            )
-            .await,
-            StatusCode::CREATED
-        );
-        let session_id = create_session(&app, "rk3568").await;
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/v1/sessions/{session_id}/boot-profile"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "response body: {}",
-            String::from_utf8_lossy(&body)
-        );
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-        assert_eq!(value["boot"]["network_mode"], "static_ip");
-        assert_eq!(value["boot"]["board_ip"], "192.168.10.20");
-        assert_eq!(value["boot"]["server_ip"], "192.168.10.2");
-        assert_eq!(value["boot"]["netmask"], "255.255.255.0");
-        assert_eq!(value["boot"]["gatewayip"], "192.168.10.1");
-        assert_eq!(value["server_ip"], "192.168.10.2");
-        assert_eq!(value["netmask"], "255.255.255.0");
     }
 
     #[test]

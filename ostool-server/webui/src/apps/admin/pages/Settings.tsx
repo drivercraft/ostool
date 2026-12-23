@@ -289,6 +289,7 @@ export function Server() {
 }
 function ServerForm({ source }: { source: AdminServerConfigResponse }) {
   const { can, local } = usePermissions();
+  const permission = can("runtime.manage") ? "runtime.manage" : "server.manage";
   const formId = useId();
   const [config, setConfig] = useState(source.editable),
     [baseline, setBaseline] = useState(JSON.stringify(source.editable));
@@ -325,7 +326,7 @@ function ServerForm({ source }: { source: AdminServerConfigResponse }) {
             取消
           </Button>
           <Button
-            permission="server.manage"
+            permission={permission}
             type="submit"
             form={formId}
             disabled={task.pending || conflict}
@@ -339,7 +340,7 @@ function ServerForm({ source }: { source: AdminServerConfigResponse }) {
         id={formId}
         onSubmit={(e) => {
           e.preventDefault();
-          if (!conflict)
+          if (can(permission) && !conflict)
             void task.run(async () => {
               if (
                 Object.values(config.upload_limits).some(
@@ -364,26 +365,28 @@ function ServerForm({ source }: { source: AdminServerConfigResponse }) {
             服务器配置发生变化，草稿已保留。
           </ReloadNotice>
         )}
-        <fieldset disabled={!can("server.manage")}>
-          <Section title="审计日志保留">
-            <TextField
-              label="保留天数"
-              type="number"
-              min={0}
-              max={3650}
-              step={1}
-              required
-              value={config.audit_retention_days}
-              disabled={!can("audits.manage")}
-              hint="0 表示永久保留；1–3650 天。每小时清理任务会读取最新策略。"
-              onValue={(value) =>
-                setConfig((current) => ({
-                  ...current,
-                  audit_retention_days: Number(value),
-                }))
-              }
-            />
-          </Section>
+        <fieldset disabled={!can(permission)}>
+          {config.audit_retention_days != null && (
+            <Section title="审计日志保留">
+              <TextField
+                label="保留天数"
+                type="number"
+                min={0}
+                max={3650}
+                step={1}
+                required
+                value={config.audit_retention_days}
+                disabled={!can("audits.manage")}
+                hint="0 表示永久保留；1–3650 天。每小时清理任务会读取最新策略。"
+                onValue={(value) =>
+                  setConfig((current) => ({
+                    ...current,
+                    audit_retention_days: Number(value),
+                  }))
+                }
+              />
+            </Section>
+          )}
           <Section title="网络与上传">
             <SelectField
               label="网络接口"

@@ -5,20 +5,24 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub async fn prepare(config_path: &Path, config: &mut ServerConfig) -> anyhow::Result<Database> {
-    {
-        config.security.redis_url = Some(
-            std::env::var("OSTOOL_TEST_REDIS_URL")
-                .map_err(|_| anyhow::anyhow!("public tests require OSTOOL_TEST_REDIS_URL"))?,
-        );
-    }
+pub async fn prepare_postgres(
+    config_path: &Path,
+    config: &mut ServerConfig,
+) -> anyhow::Result<Database> {
+    prepare_backend(false, config_path, config).await
+}
+pub async fn prepare_backend(
+    sqlite: bool,
+    config_path: &Path,
+    config: &mut ServerConfig,
+) -> anyhow::Result<Database> {
     if config.auth.public_base_url.is_none() {
         config.auth.public_base_url = Some("http://127.0.0.1:2999".into());
     }
     if config.network.interface.is_empty() {
         config.network.interface = "lo".into();
     }
-    if config.database.url.is_none() {
+    if !sqlite && config.database.url.is_none() {
         config.database.url = Some(std::env::var("OSTOOL_TEST_DATABASE_URL").map_err(|_| {
             anyhow::anyhow!("tests require disposable PostgreSQL: set OSTOOL_TEST_DATABASE_URL")
         })?);
@@ -27,21 +31,25 @@ pub async fn prepare(config_path: &Path, config: &mut ServerConfig) -> anyhow::R
         config.database.schema = Some(format!("ostool_test_{}", &digest[..32]));
         config.database.max_connections = 4;
     }
-    Database::connect(&config.database).await
+    Database::open(&config.database, &config.data_dir).await
 }
 pub async fn database(path: &Path) -> anyhow::Result<Database> {
     let mut config = ServerConfig {
-        data_dir: path.to_path_buf(),
+        runtime: ostool_service::RuntimeConfig {
+            data_dir: path.to_path_buf(),
+
+            ..Default::default()
+        },
         ..Default::default()
     };
-    prepare(path, &mut config).await
+    prepare_backend(true, path, &mut config).await
 }
 pub async fn build_test_app_state(
     path: PathBuf,
     mut config: ServerConfig,
     manager: Arc<dyn TftpManager>,
 ) -> anyhow::Result<AppState> {
-    prepare(&path, &mut config).await?;
+    prepare_backend(true, &path, &mut config).await?;
     ostool_server::build_app_state(path, config, manager).await
 }
 

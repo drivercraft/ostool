@@ -362,3 +362,42 @@ it.each([
     expect(store.get("board_editor")).toBeUndefined();
   },
 );
+
+it.each([false, true])(
+  "refreshes only the current history page after deletion and replay gaps (site=%s)",
+  async (site) => {
+    const store = setup();
+    store.capabilities = { site, session_history: true };
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+      requests.push(path);
+      if (init.method === "DELETE") return new Response(null, { status: 204 });
+      return Response.json({ page: 2, items: [] });
+    });
+    store.setTopics(["session_history", "dtbs"]);
+    store.setLeaseFilters({ page: 2, board: "test board" });
+    store.connect();
+    store.apply({ kind: "snapshot", epoch: "test", revision: 1, data: {} });
+    await vi.advanceTimersByTimeAsync(10);
+    const current = requests.find((path) =>
+      path.includes("/session-history?"),
+    )!;
+    expect(current).toContain("page=2");
+    expect(current).toContain("board=test+board");
+    requests.length = 0;
+    await api.deleteSessionHistory("ended");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests).toEqual(["/api/v1/admin/session-history/ended", current]);
+    requests.length = 0;
+    store.apply({
+      kind: "snapshot",
+      epoch: "test",
+      revision: 5,
+      data: {},
+      invalidated: ["session_history"],
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests).toEqual([current]);
+    expect(store.get("session_history")?.page).toBe(2);
+  },
+);

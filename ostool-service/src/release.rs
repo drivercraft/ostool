@@ -9,6 +9,7 @@ use crate::{
 use anyhow::Context;
 use std::{sync::Arc, time::Duration};
 pub const RELEASE_RETRY_ATTEMPTS: usize = 3;
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_millis(250);
 const RELEASE_RETRY_DELAY: Duration = Duration::from_millis(200);
 pub const RELEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const RELEASE_COMPLETION_TIMEOUT: Duration = Duration::from_secs(20);
@@ -35,11 +36,24 @@ pub async fn release(host: &impl SessionHost, job: ReleaseJob) {
     {
         return;
     }
+    let reason = job.reason.as_str();
     tokio::select! {
         biased;
-        _ = forced.wait_for(|forced| *forced) => {},
+        _ = forced.wait_for(|forced| *forced) => return,
         _ = process_release_job_inner(host, job) => {},
     }
+    // Once cleanup is confirmed, forced cancellation must not race publication.
+    let snapshot = session.snapshot().await;
+    host.persist_completion(&session, &snapshot, reason, None)
+        .await;
+    if let Err(error) = host
+        .complete_session_release(&snapshot.board_id, &snapshot.id)
+        .await
+    {
+        log::error!("could not retire cleaned lease: {error:#}");
+        return;
+    }
+    host.released(&snapshot);
 }
 
 async fn process_release_job_inner<H: SessionHost>(host: &H, job: ReleaseJob) {
@@ -132,17 +146,6 @@ async fn process_release_job_inner<H: SessionHost>(host: &H, job: ReleaseJob) {
             }
         }
 
-        let checkpoint = async {
-            host.history
-                .stopping_lease(&snapshot.id, job.reason.as_str())
-                .await?;
-            host.history.touch_lease(&session.snapshot().await).await
-        }
-        .await;
-        if let Err(error) = checkpoint {
-            errors.push(format!("failed to checkpoint lease: {error:#}"));
-        }
-        host.invalidate(&["session_history"]);
         if errors.is_empty()
             && session_tasks_stopped
             && board_powered_off
@@ -150,34 +153,19 @@ async fn process_release_job_inner<H: SessionHost>(host: &H, job: ReleaseJob) {
             && release_settled
             && tftp_cleaned
         {
-            let completion = async {
-                host.history
-                    .finish_lease(&snapshot.id, job.reason.as_str())
-                    .await?;
-                host.complete_session_release(&snapshot.board_id, &snapshot.id)
-                    .await
-            }
-            .await;
-            match completion {
-                Ok(()) => {
-                    host.released(&snapshot);
-                    return;
-                }
-                Err(err) => errors.push(format!("failed to mark board idle: {err:#}")),
-            }
+            return;
         }
-
         let message = errors.join("; ");
-        // Readers can query the failure history as soon as the lease enters Error.
-        if let Err(error) = host
-            .history
-            .lease_release_failed(&snapshot.id, &message)
-            .await
-        {
-            log::warn!("failed to record lease release error: {error:#}");
-        }
         session.quarantine(message.clone());
-        host.invalidate(&["runtimes", "session_history"]);
+        host.invalidate(&["runtimes"]);
+        let retry_at = tokio::time::Instant::now() + H::RETRY_DELAY;
+        let checkpoint =
+            host.history
+                .lease_release_failed(&snapshot.id, job.reason.as_str(), &message);
+        match tokio::time::timeout(H::RETRY_DELAY.min(CHECKPOINT_TIMEOUT), checkpoint).await {
+            Ok(Ok(())) => host.invalidate(&["session_history"]),
+            error => log::warn!("failed to record lease release error: {error:?}"),
+        }
         if !failure_audited {
             host.release_failed(&snapshot);
             failure_audited = true;
@@ -188,7 +176,7 @@ async fn process_release_job_inner<H: SessionHost>(host: &H, job: ReleaseJob) {
             H::RETRY_DELAY,
             message
         );
-        tokio::time::sleep(H::RETRY_DELAY).await;
+        tokio::time::sleep_until(retry_at).await;
     }
 }
 
@@ -265,27 +253,13 @@ impl Runtime {
             Err(_) => errors.push("file cleanup timed out".into()),
         }
         let message = errors.join("; ");
+        self.persist_completion(&session, &snapshot, "admin_forced", Some(message.clone()))
+            .await;
         session.abandon_lease(message.clone());
         self.sessions.write().await.remove(id);
         self.admin_events.boards_changed(&[&snapshot.board_id]);
         self.admin_events
             .invalidate(&["sessions", "runtimes", "session_history", "rentals"]);
-        // Never undo a hardware quarantine when persistence is unavailable.
-        // Persist the failure and final state independently of client lifetime.
-        if let Err(error) = self.history.finish_forced(id, &message).await {
-            log::warn!("failed to finish forced session {id}: {error:#}");
-            let runtime = self.clone();
-            let id = id.to_owned();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    if runtime.history.finish_forced(&id, &message).await.is_ok() {
-                        runtime.invalidate(&["session_history", "rentals"]);
-                        break;
-                    }
-                }
-            });
-        }
         Ok(Some(snapshot))
     }
 
@@ -339,4 +313,179 @@ where
     }
 
     Err(last_error.unwrap_or_else(|| "release step failed".to_string()))
+}
+
+use crate::{admin_events::AdminEvents, persistence::leases::LeaseStore};
+use ostool_core::scheduler::Completion;
+use std::{collections::BTreeMap, path::PathBuf};
+use tokio::sync::watch;
+
+// A missing path means the marker write is still retrying under the hardware lease.
+type Backlog = BTreeMap<String, (Option<PathBuf>, Completion)>;
+
+/// One outstanding completion per board. The durable marker survives cancellation
+/// and the receiver exits when the last runtime handle is dropped.
+#[derive(Clone)]
+pub(crate) struct Completions(Arc<watch::Sender<Backlog>>);
+
+async fn reconcile(
+    history: &LeaseStore,
+    path: &std::path::Path,
+    record: &Completion,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(timeout, history.reconcile(record)).await??;
+    if let Err(error) = tokio::fs::remove_file(path).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+impl Completions {
+    pub(crate) async fn start(
+        history: LeaseStore,
+        events: AdminEvents,
+        root: PathBuf,
+    ) -> anyhow::Result<Self> {
+        let mut backlog = Backlog::new();
+        let saved = tokio::task::spawn_blocking(move || Completion::pending(&root)).await??;
+        for (path, record) in saved {
+            if let Err(error) = reconcile(&history, &path, &record, CHECKPOINT_TIMEOUT).await {
+                log::warn!("session {} recovery pending: {error:#}", record.session_id);
+                backlog.insert(record.session_id.clone(), (Some(path), record));
+            }
+        }
+        // Never reclassify a confirmed cleanup as an interrupted lease.
+        let pending = backlog.keys().cloned().collect::<Vec<_>>();
+        history.recover_interrupted_leases(&pending).await?;
+        let (sender, mut receiver) = watch::channel(backlog);
+        let sender = Arc::new(sender);
+        let weak = Arc::downgrade(&sender);
+        tokio::spawn(async move {
+            loop {
+                if receiver.borrow().is_empty() && receiver.changed().await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if receiver.has_changed().is_err() {
+                    return;
+                }
+                let work = receiver.borrow_and_update().clone();
+                for (id, (path, record)) in work {
+                    let Some(path) = path else { continue };
+                    if weak.upgrade().is_none() {
+                        return;
+                    }
+                    match reconcile(&history, &path, &record, Duration::from_secs(5)).await {
+                        Ok(()) => {
+                            let Some(sender) = weak.upgrade() else { return };
+                            sender.send_modify(|entries| {
+                                entries.remove(&id);
+                            });
+                            events.invalidate(&["session_history", "runtimes", "rentals"]);
+                        }
+                        Err(error) => log::warn!(
+                            "session {} persistence pending: {error:#}",
+                            record.session_id
+                        ),
+                    }
+                }
+            }
+        });
+        Ok(Self(sender))
+    }
+
+    pub(crate) fn annotate(
+        &self,
+        states: &mut BTreeMap<String, ostool_core::resource::BoardRuntimeState>,
+    ) {
+        for (path, record) in self.0.borrow().values() {
+            if let Some(state) = states.get_mut(&record.board_id) {
+                state.persistence_pending = true;
+                if path.is_none() {
+                    state.persistence_error =
+                        Some("释放凭据写入失败，已保留设备，请检查服务器存储");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn blocked_boards(&self) -> std::collections::BTreeSet<String> {
+        self.0
+            .borrow()
+            .values()
+            .map(|(_, record)| record.board_id.clone())
+            .collect()
+    }
+
+    pub(crate) fn pending(&self, board: &str) -> bool {
+        self.0
+            .borrow()
+            .values()
+            .any(|(_, record)| record.board_id == board)
+    }
+}
+impl Runtime {
+    async fn persist_completion(
+        &self,
+        session: &Arc<SessionState>,
+        snapshot: &Session,
+        reason: &str,
+        failure: Option<String>,
+    ) {
+        let record = Completion {
+            session_id: snapshot.id.clone(),
+            board_id: snapshot.board_id.clone(),
+            generation: 0,
+            reason: reason.to_owned(),
+            ended_at: chrono::Utc::now(),
+            heartbeat: snapshot.last_heartbeat_at,
+            expires_at: snapshot.expires_at,
+            failure,
+        };
+        let mut writing_failed = false;
+        let (path, record) = loop {
+            let root = self.data_dir.join("recovery");
+            let current = session.clone();
+            let attempt = record.clone();
+            match tokio::task::spawn_blocking(move || current.record_completion(&root, attempt))
+                .await
+            {
+                Ok(Ok(saved)) => break saved,
+                error => {
+                    log::error!(
+                        "cannot persist completion for {}, retaining lease: {error:?}",
+                        snapshot.id
+                    );
+                    if !writing_failed {
+                        writing_failed = true;
+                        self.completions.0.send_modify(|pending| {
+                            pending.insert(snapshot.id.clone(), (None, record.clone()));
+                        });
+                        self.invalidate(&["runtimes"]);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        // A slow database must not indefinitely hold the scheduler reservation.
+        match reconcile(&self.history, &path, &record, CHECKPOINT_TIMEOUT).await {
+            Ok(()) => {
+                if writing_failed {
+                    self.completions.0.send_modify(|pending| {
+                        pending.remove(&snapshot.id);
+                    });
+                }
+                self.invalidate(&["session_history", "rentals"]);
+            }
+            Err(error) => {
+                log::warn!("session {} persistence pending: {error:#}", snapshot.id);
+                self.completions.0.send_modify(|pending| {
+                    pending.insert(record.session_id.clone(), (Some(path), record));
+                });
+            }
+        }
+    }
 }

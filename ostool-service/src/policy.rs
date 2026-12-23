@@ -23,10 +23,14 @@ impl Deployment {
             "trusted_permissions": if local { &[
                 "console.access", "devices.read", "devices.manage", "devices.power",
                 "dtbs.read", "dtbs.manage", "sessions.read", "sessions.manage",
+                "runtime.read", "runtime.manage",
             ][..] } else { &[] },
             "http_boot_requires_connection":false,
             "rentals":false,
             "jobs":true,
+            "session_history":true,
+            "runtime_settings":true,
+            "tftp_management":!local,
             "host_qemu":local,
             "site": !local,
             "device_connections": !local,
@@ -78,9 +82,14 @@ mod tests {
         let caps = Deployment::Local.capabilities();
         let grants = caps["trusted_permissions"].as_array().unwrap();
         assert!(grants.iter().any(|code| code == "devices.manage"));
+        assert!(grants.iter().any(|code| code == "runtime.manage"));
+        assert_eq!(caps["tftp_management"], false);
         for code in [
-            "ota.manage",
             "server.manage",
+            "server.read",
+            "security.read",
+            "system.admin",
+            "ota.manage",
             "site.manage",
             "rentals.manage",
             "audits.read",

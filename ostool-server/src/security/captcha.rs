@@ -3,6 +3,7 @@ use super::{
     crypto,
     store::{self, ClientContext},
 };
+use crate::security::rate_limit::Scope;
 use crate::{AppState, api::error::ApiError};
 use axum::{
     Json, Router,
@@ -103,8 +104,8 @@ async fn create_configuration(
     Extension(client): Extension<ClientContext>,
 ) -> Result<Json<Challenge>, ApiError> {
     store::limit(
-        &state.security_cache,
-        "captcha-configuration",
+        &state.rate_limiter,
+        Scope::CaptchaConfiguration,
         &client.ip,
         5,
         60,
@@ -118,8 +119,8 @@ async fn verify_configuration(
     Json(proof): Json<HumanProof>,
 ) -> Result<Json<Value>, ApiError> {
     store::limit(
-        &state.security_cache,
-        "captcha-configuration-verify",
+        &state.rate_limiter,
+        Scope::CaptchaConfigurationVerify,
         &client.ip,
         5,
         60,
@@ -134,10 +135,10 @@ async fn issue(
     action: HumanAction,
 ) -> Result<Json<Challenge>, ApiError> {
     let config = state.config.read().await.security.clone();
-    store::limit(&state.security_cache, "captcha-total", &client.ip, 60, 60).await?;
+    store::limit(&state.rate_limiter, Scope::CaptchaTotal, &client.ip, 60, 60).await?;
     store::limit(
-        &state.security_cache,
-        "captcha",
+        &state.rate_limiter,
+        Scope::Captcha,
         &format!("{}:{}", client.ip, action.name()),
         20,
         60,
@@ -186,7 +187,14 @@ pub async fn verify(
     action: HumanAction,
     proof: &HumanProof,
 ) -> Result<(), ApiError> {
-    store::limit(&state.security_cache, "captcha-verify", &client.ip, 60, 60).await?;
+    store::limit(
+        &state.rate_limiter,
+        Scope::CaptchaVerify,
+        &client.ip,
+        60,
+        60,
+    )
+    .await?;
     let id = proof.captcha_id.ok_or_else(invalid)?;
     let code = proof.captcha_code.as_deref().unwrap_or_default();
     let well_formed = !code.is_empty() && code.len() <= 2048;

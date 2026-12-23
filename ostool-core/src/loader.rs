@@ -157,40 +157,37 @@ impl LoaderRegistry {
         self.deadline_changed.notify_one();
     }
 
-    pub fn start_deadlines(&self) {
-        let registry = self.clone();
-        tokio::spawn(async move {
-            loop {
-                let now = Utc::now();
-                let next = {
-                    let state = registry.state.lock().await;
-                    state
-                        .devices
-                        .values()
-                        .flat_map(|device| {
-                            [
-                                device.last_seen_at + ONLINE_TTL,
-                                device.last_seen_at + RECORD_RETENTION,
-                            ]
-                        })
-                        .filter(|deadline| *deadline >= now)
-                        .min()
-                };
-                match next {
-                    Some(deadline) => {
-                        let wait = (deadline - now).to_std().unwrap_or_default()
-                            + std::time::Duration::from_millis(1);
-                        tokio::select! {
-                            _ = registry.deadline_changed.notified() => {},
-                            _ = tokio::time::sleep(wait) => {
-                                (registry.changed)();
-                            }
+    pub async fn run_deadlines(self) {
+        loop {
+            let now = Utc::now();
+            let next = {
+                let state = self.state.lock().await;
+                state
+                    .devices
+                    .values()
+                    .flat_map(|device| {
+                        [
+                            device.last_seen_at + ONLINE_TTL,
+                            device.last_seen_at + RECORD_RETENTION,
+                        ]
+                    })
+                    .filter(|deadline| *deadline >= now)
+                    .min()
+            };
+            match next {
+                Some(deadline) => {
+                    let wait = (deadline - now).to_std().unwrap_or_default()
+                        + std::time::Duration::from_millis(1);
+                    tokio::select! {
+                        _ = self.deadline_changed.notified() => {},
+                        _ = tokio::time::sleep(wait) => {
+                            (self.changed)();
                         }
                     }
-                    None => registry.deadline_changed.notified().await,
                 }
+                None => self.deadline_changed.notified().await,
             }
-        });
+        }
     }
 
     pub async fn snapshots(&self) -> Vec<LoaderDeviceSnapshot> {

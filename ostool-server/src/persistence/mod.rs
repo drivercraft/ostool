@@ -9,14 +9,20 @@ use crate::config::DatabaseConfig;
 
 pub mod accounts;
 mod admission;
+mod audit;
 pub(crate) mod auto_approval;
+mod devices;
+pub(crate) mod mail;
+mod mfa;
 mod pages;
 pub(crate) mod rentals;
+mod risk;
 pub(crate) mod roles;
+pub(crate) mod sessions;
 pub(crate) mod site;
 pub(crate) mod sql;
 
-pub(crate) use admission::SessionAccess;
+pub(crate) use admission::{LabLeases, SessionAccess};
 pub use boards::BoardStore;
 pub use dtbs::{DtbFile, DtbStore};
 pub use ostool_service::persistence::{boards, documents, dtbs, files, leases};
@@ -48,10 +54,7 @@ impl Database {
         if config.url.is_some() {
             return Self::connect(config).await;
         }
-        anyhow::ensure!(
-            config.schema.is_none(),
-            "a PostgreSQL schema requires a database URL"
-        );
+        config.validate()?;
         tokio::fs::create_dir_all(root).await?;
         Self::sqlite(
             sqlx::sqlite::SqliteConnectOptions::new().filename(root.join("ostool.sqlite3")),
@@ -79,11 +82,8 @@ impl Database {
     }
 
     pub async fn connect(config: &DatabaseConfig) -> anyhow::Result<Self> {
+        config.validate()?;
         if let Some(url) = config.url.as_deref().filter(|s| s.starts_with("sqlite:")) {
-            anyhow::ensure!(
-                config.schema.is_none(),
-                "PostgreSQL schema cannot be used with SQLite"
-            );
             let options = url.parse::<sqlx::sqlite::SqliteConnectOptions>()?;
             return Self::sqlite(options, config).await;
         }
@@ -99,10 +99,6 @@ impl Database {
         {
             bail!("database schema must contain 1..63 ASCII letters, digits or underscores");
         }
-        anyhow::ensure!(
-            config.max_connections > 0,
-            "database.max_connections must be greater than 0"
-        );
         let schema = config.schema.clone();
         let migrate = config.migrate;
         let pool = PgPoolOptions::new()
@@ -135,5 +131,21 @@ impl Database {
                 .context("failed to run PostgreSQL migrations")?;
         }
         Ok(Self(Backend::Postgres(pool)))
+    }
+}
+
+impl Database {
+    pub async fn audit_import(
+        tx: &mut ostool_service::persistence::query::Transaction,
+        counts: &ostool_service::persistence::import::Counts,
+    ) -> anyhow::Result<()> {
+        tx.query(ostool_service::persistence::query::Statement::common(
+            "INSERT INTO audit_events(id,request_id,finished_at,actor_name,actor_kind,source,
+             action,summary,resource,result,details)
+             VALUES($1,$1,$2,'迁移工具','system','cli','board.import','导入开发板及关联 DTB','boards','success',$3)"
+        )).bind(uuid::Uuid::new_v4()).bind(chrono::Utc::now()).bind(serde_json::json!({
+            "boards":counts.boards,"dtbs":counts.dtbs
+        })).execute().await?;
+        Ok(())
     }
 }

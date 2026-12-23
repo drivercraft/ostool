@@ -152,7 +152,11 @@ impl ResourceScheduler {
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            let resources: Resources = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let RecoveryRecord::Active(resources) = serde_json::from_slice(&std::fs::read(&path)?)?
+            else {
+                // Durable history work owns no physical resources.
+                continue;
+            };
             // Re-establish machine ownership before advertising recovery. A
             // different service may have acquired the device during downtime.
             let locks = match &self.lock_root {
@@ -433,6 +437,45 @@ impl ResourceScheduler {
     }
 }
 
+/// A completed lease has no hardware claims. Forced termination leaves the
+/// original active marker intact until the operator verifies the hardware.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Completion {
+    pub session_id: String,
+    pub board_id: String,
+    pub generation: u64,
+    pub reason: String,
+    pub ended_at: chrono::DateTime<Utc>,
+    pub heartbeat: chrono::DateTime<Utc>,
+    pub expires_at: chrono::DateTime<Utc>,
+    pub failure: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RecoveryRecord {
+    Active(Resources),
+    Completed(Completion),
+}
+
+impl Completion {
+    pub fn pending(root: &std::path::Path) -> anyhow::Result<Vec<(std::path::PathBuf, Self)>> {
+        let mut pending = Vec::new();
+        if root.try_exists()? {
+            for entry in std::fs::read_dir(root)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "json")
+                    && let RecoveryRecord::Completed(record) =
+                        serde_json::from_slice(&std::fs::read(&path)?)?
+                {
+                    pending.push((path, record));
+                }
+            }
+        }
+        Ok(pending)
+    }
+}
+
 #[derive(Debug)]
 struct Recovery {
     path: std::path::PathBuf,
@@ -440,19 +483,32 @@ struct Recovery {
 }
 impl Recovery {
     fn publish(path: std::path::PathBuf, keys: &Resources) -> std::io::Result<Self> {
-        if let Some(root) = path.parent() {
-            std::fs::create_dir_all(root)?;
-        }
-        let temp = path.with_extension("tmp");
-        let file = std::fs::File::create_new(&temp)?;
-        serde_json::to_writer(&file, keys)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(temp, &path)?;
+        Self::write(&path, keys)?;
         Ok(Self {
             path,
             preserve: false,
         })
+    }
+
+    fn write(path: &std::path::Path, record: &impl serde::Serialize) -> std::io::Result<()> {
+        if let Some(root) = path.parent() {
+            std::fs::create_dir_all(root)?;
+        }
+        let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let file = std::fs::File::create_new(&temp)?;
+        let pending = Self {
+            path: temp,
+            preserve: false,
+        };
+        serde_json::to_writer(&file, record)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&pending.path, path)?;
+        #[cfg(unix)]
+        if let Some(root) = path.parent() {
+            std::fs::File::open(root)?.sync_all()?;
+        }
+        Ok(())
     }
 }
 impl Drop for Recovery {
@@ -502,6 +558,27 @@ impl ResourceLease {
             self.scheduler.changes.send_replace(());
         }
     }
+    /// Atomically replace this generation's active marker only after physical cleanup.
+    pub fn record_completion(
+        &mut self,
+        root: &std::path::Path,
+        record: &Completion,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        anyhow::ensure!(
+            self.active && record.generation == self.id,
+            "stale lease completion"
+        );
+        if record.failure.is_none()
+            && let Some(marker) = self.marker.as_mut()
+        {
+            Recovery::write(&marker.path, record)?;
+            marker.preserve = true;
+            return Ok(marker.path.clone());
+        }
+        let path = root.join(format!("{}.json", uuid::Uuid::new_v4()));
+        Recovery::write(&path, record)?;
+        Ok(path)
+    }
     pub fn cleaned(mut self) {
         self.active = false;
     }
@@ -550,12 +627,29 @@ mod tests {
             .await
             .unwrap();
         done.activate();
+        let now = Utc::now();
+        let mut record = Completion {
+            session_id: "y".into(),
+            board_id: "b".into(),
+            generation: done.id + 1,
+            reason: "client_released".into(),
+            ended_at: now,
+            heartbeat: now,
+            expires_at: now,
+            failure: None,
+        };
+        assert!(done.record_completion(dir.path(), &record).is_err());
+        record.generation = done.id;
+        done.record_completion(dir.path(), &record).unwrap();
         done.cleaned();
         drop(held);
         drop(s);
         let s = restart();
         assert!(s.busy(&keys(&["a"])));
         assert!(!s.busy(&keys(&["b"])));
+        let backlog = Completion::pending(dir.path()).unwrap();
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(backlog[0].1.session_id, "y");
     }
 
     #[tokio::test]

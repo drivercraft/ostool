@@ -1,3 +1,4 @@
+use crate::security::rate_limit::Scope;
 use axum::{
     Json, Router,
     extract::{Extension, Form, Path, State},
@@ -583,7 +584,7 @@ async fn register(
     if !config.allow_registration {
         return Err(ApiError::forbidden("注册暂未开放"));
     }
-    crate::security::store::limit(&state.security_cache, "register-ip", &client.ip, 6, 3600)
+    crate::security::store::limit(&state.rate_limiter, Scope::RegisterIp, &client.ip, 6, 3600)
         .await?;
     crate::security::crypto::validate_password(&request.password)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
@@ -645,16 +646,20 @@ async fn password_login(
     let account = database.login_subject(&request.email).await?;
     let identity = format!("{account}:{}", client.ip);
     store::limit(
-        &state.security_cache,
-        if admin { "admin-login" } else { "web-login" },
+        &state.rate_limiter,
+        if admin {
+            Scope::AdminLogin
+        } else {
+            Scope::WebLogin
+        },
         &identity,
         config.login_max_failures as i32,
         config.login_lock_secs as i64,
     )
     .await?;
     store::limit(
-        &state.security_cache,
-        "login-account",
+        &state.rate_limiter,
+        Scope::LoginAccount,
         &account,
         config.login_max_failures as i32 * 3,
         config.login_lock_secs as i64,
@@ -686,12 +691,16 @@ async fn password_login(
         return Err(ApiError::unauthorized("用户名、邮箱或密码不正确"));
     }
     store::clear_limit(
-        &state.security_cache,
-        if admin { "admin-login" } else { "web-login" },
+        &state.rate_limiter,
+        if admin {
+            Scope::AdminLogin
+        } else {
+            Scope::WebLogin
+        },
         &identity,
     )
     .await?;
-    store::clear_limit(&state.security_cache, "login-account", &account).await?;
+    store::clear_limit(&state.rate_limiter, Scope::LoginAccount, &account).await?;
     crate::security::mfa::begin_login(
         state,
         user,

@@ -22,23 +22,28 @@ struct Fixture {
     _root: tempfile::TempDir,
 }
 impl Fixture {
-    async fn new(public: bool) -> Self {
+    async fn new(public: bool, sqlite: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config = ServerConfig {
+            runtime: ostool_service::RuntimeConfig {
+                data_dir: root.path().join("data"),
+                tftp: TftpConfig::Builtin(BuiltinTftpConfig {
+                    enabled: false,
+                    ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
+                }),
+                ..Default::default()
+            },
             edition: if public {
                 Edition::Public
             } else {
                 Edition::Local
             },
-            data_dir: root.path().join("data"),
-            tftp: TftpConfig::Builtin(BuiltinTftpConfig {
-                enabled: false,
-                ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
-            }),
             ..Default::default()
         };
         let path = root.path().join("config.toml");
-        test_database::prepare(&path, &mut config).await.unwrap();
+        test_database::prepare_backend(sqlite, &path, &mut config)
+            .await
+            .unwrap();
         let state = build_app_state(path, config.clone(), build_tftp_manager(&config.tftp))
             .await
             .unwrap();
@@ -123,9 +128,18 @@ fn board() -> BoardConfig {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn disabled_dtbs_cannot_be_selected_allocated_or_read_and_status_survives_replacement() {
-    let f = Fixture::new(false).await;
+    dtb_selection_and_replacement(false).await;
+}
+#[tokio::test]
+async fn sqlite_dtb_selection_and_replacement() {
+    dtb_selection_and_replacement(true).await;
+}
+async fn dtb_selection_and_replacement(sqlite: bool) {
+    let f = Fixture::new(false, sqlite).await;
+    let (status,_)=f.call("POST","/api/v1/admin/boards",None,json!({"id":"missing","board_type":"test","disabled":true,"boot":{"kind":"uboot","dtb_name":"missing.dtb"},"power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let path = "/api/v1/admin/dtbs/board.dtb";
     let (status, file) = f.call("PATCH", path, None, json!({"disabled":true})).await;
     assert_eq!(status, StatusCode::OK, "{file}");
@@ -203,9 +217,16 @@ async fn disabled_dtbs_cannot_be_selected_allocated_or_read_and_status_survives_
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn active_sessions_protect_dtbs_and_cached_downloads_still_check_status() {
-    let f = Fixture::new(false).await;
+    dtb_session_and_download_protection(false).await;
+}
+#[tokio::test]
+async fn sqlite_dtb_session_and_download_protection() {
+    dtb_session_and_download_protection(true).await;
+}
+async fn dtb_session_and_download_protection(sqlite: bool) {
+    let f = Fixture::new(false, sqlite).await;
     let id = f.create(None).await;
     let path = format!("/api/v1/sessions/{id}/dtb");
     assert_eq!(
@@ -281,9 +302,9 @@ async fn active_sessions_protect_dtbs_and_cached_downloads_still_check_status() 
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn dtb_status_changes_require_management_permission() {
-    let f = Fixture::new(true).await;
+    let f = Fixture::new(true, false).await;
     let path = "/api/v1/admin/dtbs/board.dtb";
     assert_eq!(
         f.call("PATCH", path, None, json!({"disabled":true}))

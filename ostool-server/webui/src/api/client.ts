@@ -287,6 +287,9 @@ export function readResource<T>(path: string, signal: AbortSignal) {
 export type Capabilities = {
   mode: "local" | "lab";
   jobs: boolean;
+  session_history: boolean;
+  runtime_settings: boolean;
+  tftp_management: boolean;
   host_qemu: boolean;
   site: boolean;
   device_connections: boolean;

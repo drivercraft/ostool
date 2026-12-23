@@ -373,14 +373,8 @@ impl Database {
             }
         }
         if verified {
-            crate::security::mail::consume_registration(
-                &mut tx,
-                email,
-                challenge,
-                code,
-                max_attempts,
-            )
-            .await?;
+            super::mail::consume_registration(&mut tx, email, challenge, code, max_attempts)
+                .await?;
         }
         let user: Uuid = tx
             .query(sql::site::REGISTER_USER)

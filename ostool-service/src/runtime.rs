@@ -33,14 +33,20 @@ use crate::{
 
 pub enum Storage {
     Local(Database),
-    Lab(Database),
+    Lab(
+        Database,
+        Arc<dyn crate::persistence::leases::LeaseLifecycle>,
+    ),
 }
 
 #[derive(Clone)]
 pub struct Runtime {
+    /// Attach after cloning state for the workers, so they cannot own the
+    /// handles that cancel them when the last external runtime is dropped.
+    pub workers: Arc<tokio::task::JoinSet<()>>,
     pub database: Database,
     pub uploads: crate::uploads::Uploads,
-    pub rental_gate: Arc<Mutex<()>>,
+    pub admission_gate: Arc<Mutex<()>>,
     pub session_files: crate::persistence::files::SessionFileStore,
     pub ota: crate::ota::OtaStore,
     pub policy: SessionPolicy,
@@ -50,6 +56,7 @@ pub struct Runtime {
     pub serial_manager: ostool_serial::SerialManager,
     pub tftp_manager: Arc<RwLock<Arc<dyn crate::tftp::service::TftpManager>>>,
     pub virtual_boards: VirtualBoardManager,
+    pub(crate) completions: crate::release::Completions,
     pub history: crate::persistence::leases::LeaseStore,
     pub board_store: BoardStore,
     pub dtb_store: DtbStore,
@@ -74,7 +81,11 @@ pub struct ReleaseJob {
 
 #[async_trait::async_trait]
 pub trait SessionHost: Clone + Deref<Target = Runtime> + Send + Sync + 'static {
-    const RETRY_DELAY: Duration;
+    const RETRY_DELAY: Duration = if cfg!(test) {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(5)
+    };
 
     async fn create_session(
         &self,
@@ -128,32 +139,53 @@ pub trait SessionHost: Clone + Deref<Target = Runtime> + Send + Sync + 'static {
 }
 
 impl Runtime {
-    pub(crate) async fn dtb_blocked(
+    pub fn background_tasks<T: crate::admin_events::EventSource>(
+        state: T,
+    ) -> tokio::task::JoinSet<()> {
+        let mut tasks = tokio::task::JoinSet::new();
+        if !state.policy.is_local() {
+            tasks.spawn(state.loader_registry.clone().run_deadlines());
+        }
+        state.admin_events.clone().start(state, &mut tasks);
+        tasks
+    }
+
+    pub(crate) async fn blocked_boards(
         &self,
         boards: &[BoardConfig],
     ) -> Result<BTreeSet<String>, sqlx::Error> {
         let names: Vec<_> = boards.iter().filter_map(board_preset_dtb_name).collect();
+        let mut blocked = self.completions.blocked_boards();
         if names.is_empty() {
-            return Ok(BTreeSet::new());
+            return Ok(blocked);
         }
         let disabled = self.dtb_store.disabled_names(&names).await?;
-        Ok(boards
-            .iter()
-            .filter(|board| {
-                board_preset_dtb_name(board).is_some_and(|name| disabled.contains(name))
-            })
-            .map(|board| board.id.clone())
-            .collect())
+        blocked.extend(
+            boards
+                .iter()
+                .filter(|board| {
+                    board_preset_dtb_name(board).is_some_and(|name| disabled.contains(name))
+                })
+                .map(|board| board.id.clone()),
+        );
+        Ok(blocked)
     }
 
     async fn filter_available(
         &self,
         choices: &mut Vec<BoardConfig>,
     ) -> Result<(), AllocationError> {
-        let blocked = self.dtb_blocked(choices).await.map_err(|error| {
+        let blocked = self.blocked_boards(choices).await.map_err(|error| {
             log::error!("failed to read DTB availability: {error:#}");
             AllocationError::DatabaseUnavailable
         })?;
+        if choices.iter().all(|board| blocked.contains(&board.id))
+            && choices
+                .iter()
+                .any(|board| self.completions.pending(&board.id))
+        {
+            return Err(AllocationError::DatabaseUnavailable);
+        }
         choices.retain(|board| !blocked.contains(&board.id));
         Ok(())
     }
@@ -170,21 +202,26 @@ impl Runtime {
             policy.heartbeat_ttl > chrono::Duration::zero(),
             "heartbeat TTL must be positive"
         );
-        let (database, lab) = match storage {
-            Storage::Local(db) => (db, false),
-            Storage::Lab(db) => (db, true),
+        let (database, lifecycle) = match storage {
+            Storage::Local(db) => (db, None),
+            Storage::Lab(db, hooks) => (db, Some(hooks)),
         };
-        let history = crate::persistence::leases::LeaseStore::new(database.clone(), lab);
-        let ota = crate::ota::OtaStore::open(database.clone(), lab).await?;
+        let ota = crate::ota::OtaStore::open(database.clone(), lifecycle.is_some()).await?;
+        let history = crate::persistence::leases::LeaseStore::new(database.clone(), lifecycle);
         let session_files = crate::persistence::files::SessionFileStore::new(database.clone());
         let tftp_manager: Arc<dyn crate::tftp::service::TftpManager> = Arc::new(
             crate::tftp::service::DatabaseTftpManager::new(tftp_manager, session_files.clone()),
         );
-        history.recover_interrupted_leases().await?;
+        let events = crate::admin_events::AdminEvents::default();
+        let completions = crate::release::Completions::start(
+            history.clone(),
+            events.clone(),
+            data_dir.join("recovery"),
+        )
+        .await?;
         let board_store = BoardStore::new(database.clone());
         let dtb_store = DtbStore::new(database.clone());
         let boards = board_store.load_all().await?;
-        let events = crate::admin_events::AdminEvents::default();
         let admin_power = crate::admin_power::AdminPower::load(&database).await?;
         virtual_boards.set_events(events.clone());
         if virtual_boards.enabled() {
@@ -222,10 +259,11 @@ impl Runtime {
             loader_events.invalidate(&["loaders"])
         });
         Ok(Self {
+            workers: Arc::default(),
             database,
             ota,
             uploads: Default::default(),
-            rental_gate: Default::default(),
+            admission_gate: Default::default(),
             session_files,
             tftp_manager: Arc::new(RwLock::new(tftp_manager)),
             loader_registry,
@@ -233,6 +271,7 @@ impl Runtime {
             scheduler,
             serial_manager,
             virtual_boards,
+            completions,
             history,
             board_store,
             dtb_store,
@@ -274,9 +313,11 @@ impl Runtime {
         if !self.boards.read().await.contains_key(board_id) {
             return None;
         }
-        self.scheduler
-            .board_states(std::iter::once(board_id.to_owned()))
-            .remove(board_id)
+        let mut states = self
+            .scheduler
+            .board_states(std::iter::once(board_id.to_owned()));
+        self.completions.annotate(&mut states);
+        states.remove(board_id)
     }
 
     /// The caller holds the inventory gate across validation and publication.
@@ -403,21 +444,9 @@ impl Runtime {
             checkpoints.push(snapshot);
         }
 
-        match self.history.touch_leases(&checkpoints).await {
-            Ok(changed) => {
-                if changed > 0 {
-                    self.admin_events
-                        .invalidate(&["sessions", "session_history"]);
-                }
-            }
-            Err(error) => {
-                if matches!(self.policy.deployment, crate::policy::Deployment::Lab) {
-                    for session in sessions {
-                        session.request_stop(SessionStopReason::AuthorizationUnavailable);
-                    }
-                }
-                return Err(error);
-            }
+        if self.history.touch_leases(&checkpoints).await? > 0 {
+            self.admin_events
+                .invalidate(&["sessions", "session_history"]);
         }
         Ok(expired_ids)
     }
@@ -454,7 +483,7 @@ impl Runtime {
             }
         };
         let scheduler = self.scheduler.clone();
-        Ok(tokio::task::spawn_blocking(move || {
+        let mut states = tokio::task::spawn_blocking(move || {
             let ports = BoardPorts::default();
             let inventory = boards
                 .into_iter()
@@ -465,7 +494,9 @@ impl Runtime {
                 .collect();
             scheduler.inventory_states(inventory)
         })
-        .await?)
+        .await?;
+        self.completions.annotate(&mut states);
+        Ok(states)
     }
 
     pub async fn shutdown(&self) {
@@ -649,10 +680,6 @@ impl Runtime {
         }
         if let Err(error) = self.history.touch_lease(&snapshot).await {
             log::warn!("failed to persist lease heartbeat: {error:#}");
-            if matches!(self.policy.deployment, crate::policy::Deployment::Lab) {
-                session.request_stop(SessionStopReason::AuthorizationUnavailable);
-                return Err(TouchSessionError::Releasing);
-            }
         }
         Ok(snapshot)
     }
@@ -768,11 +795,15 @@ pub async fn admit(
         let board = choices.swap_remove(index);
         // Waiting for a busy device must never prevent inventory changes.
         let admission = if access.is_some() {
-            Some(host.rental_gate.clone().lock_owned().await)
+            Some(host.admission_gate.clone().lock_owned().await)
         } else {
             None
         };
         let inventory = host.board_inventory_gate.clone().lock_owned().await;
+        if host.completions.pending(&board.id) {
+            // A cleanup completed while we were queued. Rebuild the candidate set.
+            continue;
+        }
         let unchanged = host.boards.read().await.get(&board.id) == Some(&board);
         if unchanged {
             let mut selected = vec![board];

@@ -131,11 +131,11 @@ async fn sqlite_inventory(
     options: sqlx::sqlite::SqliteConnectOptions,
     dry_run: bool,
     config: &DatabaseConfig,
-) -> anyhow::Result<Inventory> {
+) -> anyhow::Result<(Inventory, bool)> {
     if options.get_filename().try_exists()? {
         let pool = sqlx::SqlitePool::connect_with(options.clone().read_only(true)).await?;
         if dry_run {
-            return Ok(Inventory::Sqlite(pool));
+            return Ok((Inventory::Sqlite(pool), false));
         }
         let lab: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='users')",
@@ -144,19 +144,22 @@ async fn sqlite_inventory(
         .await?;
         pool.close().await;
         if lab {
-            return Ok(Database::sqlite(options, config).await?.into());
+            return Ok((Database::sqlite(options, config).await?.into(), true));
         }
     } else if dry_run {
-        return Inventory::sqlite(Path::new(":memory:")).await;
+        return Ok((Inventory::sqlite(Path::new(":memory:")).await?, false));
     }
-    Inventory::open_sqlite(
-        options,
-        1,
-        config
-            .migrate
-            .then_some(&ostool_service::persistence::sqlite_migrations()),
-    )
-    .await
+    Ok((
+        Inventory::open_sqlite(
+            options,
+            1,
+            config
+                .migrate
+                .then_some(&ostool_service::persistence::sqlite_migrations()),
+        )
+        .await?,
+        false,
+    ))
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
@@ -175,7 +178,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .transpose()?
     };
     let _lock;
-    let inventory = if let Some(options) = sqlite {
+    let (inventory, lab) = if let Some(options) = sqlite {
         ensure!(
             database_config.schema.is_none(),
             "PostgreSQL schema cannot be used with SQLite"
@@ -224,9 +227,22 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 "dry-run requires the target schema to be initialized by the new server"
             );
         }
-        database.into()
+        (database.into(), true)
     };
-    let counts = inventory.import(&input, args.dry_run).await?;
+    let mut tx = if args.dry_run {
+        inventory.read_snapshot().await?
+    } else {
+        inventory.begin().await?
+    };
+    let counts = tx.import(&input, args.dry_run).await?;
+    if args.dry_run {
+        tx.rollback().await?;
+    } else {
+        if lab && counts.boards + counts.dtbs > 0 {
+            Database::audit_import(&mut tx, &counts).await?;
+        }
+        tx.commit().await?;
+    }
     let skipped_boards = counts.skipped_boards;
     let skipped_dtbs = counts.skipped_dtbs;
     if args.dry_run {

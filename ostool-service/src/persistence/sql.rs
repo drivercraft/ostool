@@ -122,13 +122,9 @@ pub(crate) mod leases {
         "INSERT INTO session_history(session_id,board_id,board_type,client_name,created_at,last_heartbeat_at,expires_at)
          VALUES($1,$2,$3,$4,$5,$6,$7)",
     );
-    pub(crate) const STOP: Statement<'static> = Statement::common(
-        "UPDATE session_history SET stop_requested_at=COALESCE(stop_requested_at,$3),
-             stop_reason=COALESCE(stop_reason,$2)
-         WHERE session_id=$1 AND ended_at IS NULL",
-    );
     pub(crate) const RELEASE_FAILED: Statement<'static> = Statement::common(
-        "UPDATE session_history SET release_failures=release_failures+1,last_release_error=$2
+        "UPDATE session_history SET stop_requested_at=COALESCE(stop_requested_at,$3),
+             stop_reason=COALESCE(stop_reason,$2),release_failures=release_failures+1,last_release_error=$4
          WHERE session_id=$1 AND ended_at IS NULL",
     );
     pub(crate) const FINISH: Statement<'static> = Statement::common(
@@ -136,28 +132,10 @@ pub(crate) mod leases {
              stop_requested_at=COALESCE(stop_requested_at,$3),stop_reason=COALESCE(stop_reason,$2),end_reason=$2
          WHERE session_id=$1 AND ended_at IS NULL",
     );
-    pub(crate) const INTERRUPT: Statement<'static> = Statement::common(
-        "UPDATE session_history SET ended_at=CASE WHEN created_at>$1 THEN created_at ELSE $1 END,
-             end_reason='server_interrupted' WHERE ended_at IS NULL",
+    pub(crate) const INTERRUPT: Statement<'static> = Statement::dialect(
+        "UPDATE session_history SET ended_at=GREATEST(created_at,$1),end_reason='server_interrupted'
+         WHERE ended_at IS NULL AND session_id <> ALL($2::text[])",
+        "UPDATE session_history SET ended_at=max(created_at,$1),end_reason='server_interrupted'
+         WHERE ended_at IS NULL AND session_id NOT IN (SELECT value FROM json_each($2))",
     );
-
-    // Keep the minimum rental duration identical for normal release and crash recovery.
-    macro_rules! release_instant {
-        ($condition:literal) => {
-            Statement::dialect(
-                concat!("UPDATE board_rentals SET released_at=now(),
-                    ends_at=LEAST(ends_at,GREATEST(now(),starts_at+interval '1 millisecond'))
-                    WHERE source='instant' AND ", $condition),
-                concat!("UPDATE board_rentals SET released_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),
-                    ends_at=min(ends_at,max(strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),
-                        strftime('%Y-%m-%dT%H:%M:%f+00:00',starts_at,'+0.001 seconds')))
-                    WHERE source='instant' AND ", $condition),
-            )
-        };
-    }
-
-    pub(crate) const RELEASE_INSTANT: Statement<'static> =
-        release_instant!("id=(SELECT rental_id FROM session_owners WHERE session_id=$1)");
-    pub(crate) const RELEASE_INTERRUPTED: Statement<'static> =
-        release_instant!("released_at IS NULL");
 }

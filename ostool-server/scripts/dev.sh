@@ -27,7 +27,7 @@ dev_usage() {
   build                     仅构建 release 镜像
   check                     检查 Compose 与访问配置，不启动容器
   status                    显示容器状态
-  logs [服务]               查看最近日志，可指定 server、postgres、redis、caddy、demo-devices
+  logs [服务]               查看最近日志，可指定 server、postgres、caddy、demo-devices
   seed                      独立导入预置业务数据，然后重启后端
   demo                      启动本机设备模拟器，导入可申请的演示设备并重启后端
   cert                      导出 public 模式内部 CA 根证书
@@ -75,7 +75,7 @@ dev_parse_args() {
         esac
     done
     if [[ -n $LOG_SERVICE ]]; then
-        case $LOG_SERVICE in server|postgres|redis|caddy|demo-devices) ;; *) printf '[错误] 未知服务：%s\n' "$LOG_SERVICE" >&2; exit 2;; esac
+        case $LOG_SERVICE in server|postgres|caddy|demo-devices) ;; *) printf '[错误] 未知服务：%s\n' "$LOG_SERVICE" >&2; exit 2;; esac
     fi
 }
 
@@ -146,17 +146,16 @@ dev_run() {
         status) "${ALL_COMPOSE[@]}" ps -a;;
         logs) "${ALL_COMPOSE[@]}" logs --tail 100 ${LOG_SERVICE:+"$LOG_SERVICE"};;
         seed)
-            "${COMPOSE[@]}" up -d --wait postgres redis
             "${COMPOSE[@]}" stop server
-            "${COMPOSE[@]}" run --build --rm --no-deps --entrypoint ostool-server-seed-demo server --env-file /dev/null
+            "${COMPOSE[@]}" run --build --rm --entrypoint ostool-server-seed-demo server --env-file /dev/null
             "${COMPOSE[@]}" up -d --wait
             printf '[完成] 预置业务数据已导入，已有记录保留。\n';;
         demo)
             if [[ $EDITION == local ]]; then "${ALL_COMPOSE[@]}" stop caddy; fi
             "${COMPOSE[@]}" build server
-            "${COMPOSE[@]}" up -d --wait postgres redis demo-devices
+            "${COMPOSE[@]}" up -d --wait demo-devices
             "${COMPOSE[@]}" stop server
-            "${COMPOSE[@]}" run --rm --no-deps --entrypoint ostool-server-seed-demo server --env-file /dev/null --simulate-devices
+            "${COMPOSE[@]}" run --rm --entrypoint ostool-server-seed-demo server --env-file /dev/null --simulate-devices
             "${COMPOSE[@]}" up -d --wait --force-recreate server
             "${COMPOSE[@]}" up -d --wait
             printf '[完成] 演示设备已连接本机模拟器；支持真实租赁流程与模拟电源，不执行内核、串口或 OTA。\n';;

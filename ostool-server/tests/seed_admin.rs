@@ -10,7 +10,7 @@ async fn public_import_creates_configured_admin_and_preserves_changed_passwords(
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let mut config = ServerConfig::default();
-    let db = test_database::prepare(&root.path().join("seed.env"), &mut config).await?;
+    let db = test_database::prepare_postgres(&root.path().join("seed.env"), &mut config).await?;
     for password in [
         "initial-admin-password-123",
         "different-bootstrap-password-123",
@@ -71,7 +71,7 @@ async fn simulated_import_upgrades_only_untouched_drafts_and_keeps_real_connecti
     use tower::ServiceExt;
     let root = tempfile::tempdir()?;
     let mut config = ServerConfig::default();
-    let db = test_database::prepare(&root.path().join("seed.env"), &mut config).await?;
+    let db = test_database::prepare_postgres(&root.path().join("seed.env"), &mut config).await?;
     let import = |simulate| {
         let mut command =
             tokio::process::Command::new(env!("CARGO_BIN_EXE_ostool-server-seed-demo"));

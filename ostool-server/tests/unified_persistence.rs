@@ -17,7 +17,10 @@ use tower::ServiceExt;
 async fn local_defaults_to_sqlite_and_never_falls_back_from_invalid_urls() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = ServerConfig {
-        data_dir: dir.path().join("data"),
+        runtime: ostool_service::RuntimeConfig {
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        },
         ..Default::default()
     };
     config.network.interface = "lo".into();
@@ -85,7 +88,6 @@ async fn postgres_survives_restart_and_edition_switch_without_file_storage() {
     restart(false).await;
 }
 #[tokio::test]
-#[ignore = "requires disposable Redis"]
 async fn sqlite_survives_restart_and_edition_switch() {
     restart(true).await;
 }
@@ -93,13 +95,16 @@ async fn restart(sqlite: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let mut config = ServerConfig {
-        data_dir: dir.path().join("data"),
-        tftp: TftpConfig::Builtin(BuiltinTftpConfig {
-            enabled: false,
-            ..BuiltinTftpConfig::default_with_root(dir.path().join("tftp"))
-        }),
-        network: ostool_server::TftpNetworkConfig {
-            interface: "lo".into(),
+        runtime: ostool_service::RuntimeConfig {
+            data_dir: dir.path().join("data"),
+            tftp: TftpConfig::Builtin(BuiltinTftpConfig {
+                enabled: false,
+                ..BuiltinTftpConfig::default_with_root(dir.path().join("tftp"))
+            }),
+            network: ostool_server::TftpNetworkConfig {
+                interface: "lo".into(),
+            },
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -109,7 +114,9 @@ async fn restart(sqlite: bool) {
             dir.path().join("inventory.db").display()
         ));
     } else {
-        test_database::prepare(&path, &mut config).await.unwrap();
+        test_database::prepare_postgres(&path, &mut config)
+            .await
+            .unwrap();
     }
     // Leftover old data is never discovered or imported by the running service.
     let old_boards = config.data_dir.join("boards");
@@ -147,17 +154,15 @@ async fn restart(sqlite: bool) {
         )
         .await
         .unwrap();
+    let mut limits = config.upload_limits.clone();
+    limits.session_file_max_mib = 17;
     state
-        .config
-        .write()
+        .update_runtime_settings(config.network.clone(), limits, None, false)
         .await
-        .upload_limits
-        .session_file_max_mib = 17;
-    state.save_config().await.unwrap();
+        .unwrap();
     assert!(!path.exists());
     std::fs::remove_dir_all(&config.data_dir).unwrap();
     config.edition = Edition::Public;
-    config.security.redis_url = Some(std::env::var("OSTOOL_TEST_REDIS_URL").unwrap());
     config.auth.public_base_url = Some("http://127.0.0.1:2999".into());
     config.auth.bootstrap_admin_email = Some("storage-admin@test.local".into());
     config.auth.bootstrap_admin_password = Some("storage-password-123".into());

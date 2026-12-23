@@ -99,7 +99,7 @@ server = [
 serde_json.workspace = true
 nix = {version="0.30", features=["term"]}
 tempfile = "3"
-tokio-modbus = {version = "0.17.0", default-features = false, features = ["rtu", "rtu-server"]}
+ostool-core = {workspace = true, features = ["test-support"]}
 tokio-tungstenite = "0.28"
 tower = {version = "0.5", features = ["util"]}
 

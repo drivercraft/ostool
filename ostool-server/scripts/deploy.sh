@@ -20,8 +20,8 @@ deploy_usage() {
   ostool-server/scripts/deploy.sh <部署方式> <命令> [选项]
 
 部署方式：
-  docker                    使用 release 容器和内置 PostgreSQL、Redis
-  systemd                   安装本机服务，使用已配置的 PostgreSQL、Redis
+  docker                    使用 release 容器，默认 SQLite
+  systemd                   安装本机服务，默认 SQLite
 
 命令：
   up                        构建并部署；再次执行用于更新，保留配置备份与数据
@@ -185,7 +185,6 @@ deploy_systemd() {
         exit 0
     fi
     if [[ $ACTION == check ]]; then
-        [[ -n $(deploy_setting OSTOOL_DATABASE_URL) ]] || { echo '缺少 OSTOOL_DATABASE_URL' >&2; exit 1; }
         check_startup_settings
         echo "配置检查通过：systemd / $EDITION（未安装服务）"; exit 0
     fi

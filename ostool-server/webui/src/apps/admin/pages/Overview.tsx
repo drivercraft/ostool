@@ -297,8 +297,7 @@ function Runtime({
   const { runtime, audit } = data,
     sample = runtime.sample;
   const synchronized = connection === "connected" && !error;
-  const healthy =
-    synchronized && sample.database_ok && sample.redis_ok !== false;
+  const healthy = synchronized && sample.database_ok;
   const status =
     connection === "connecting"
       ? "正在连接服务器"
@@ -455,26 +454,6 @@ function Runtime({
                       : "未连接 / 采样中"}
                 </span>,
               ],
-              ...(sample.redis_ok != null
-                ? [
-                    [
-                      "Redis",
-                      <span
-                        className={
-                          synchronized && sample.redis_ok
-                            ? "status-good"
-                            : "status-bad"
-                        }
-                      >
-                        {!synchronized
-                          ? "待重新确认"
-                          : sample.redis_ok
-                            ? "连接正常"
-                            : "连接异常"}
-                      </span>,
-                    ] as [string, React.ReactNode],
-                  ]
-                : []),
               [
                 "数据库响应",
                 synchronized && sample.database_ok

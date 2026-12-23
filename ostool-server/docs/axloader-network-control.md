@@ -7,7 +7,7 @@
 设备控制唯一使用协议 v7。公网用户 HTTPS 与服务器到设备的内网通信独立。
 axloader 原生使用内网 HTTP，无需 HTTPS 或 Bearer。管理员先创建板卡并绑定 MAC，
 可在“设备认证”中配置固定 `http://设备内网IP:端口`，也可启用
-`OSTOOL_LOADER_NETWORK_ENABLED=true` 接收 UDP 2998 上的发现报文。
+`OSTOOL_LOADER_NETWORK_ENABLED=true` 并设置 `OSTOOL_LOADER_BIND_ADDR`（例如 `192.168.10.2:2998`），在设备内网接收发现报文。
 发现使用报文来源内网 IP 和上报端口，核对实际设备 MAC 与启动代次；旧 poll/status 回调不恢复。
 支持 HTTPS 的设备仍可配置证书与可选加密凭据，接口不返回 token。
 设备 `/status` 必须报告协议 v7；boot、serial 和 OTA 写请求携带
@@ -171,7 +171,7 @@ axloader 的设备端 OTA 实现（如 `ota::OtaContext`）和 A/B 启动器负�
 改写设备状态，已进入待试槽但未确认的设备按自身 A/B 规则回滚。
 
 管理端可删除没有被非终态任务引用的镜像；终态任务保留自身的摘要、版本和长度，
-因此删除镜像不破坏历史任务记录。镜像字节、元数据和任务持久化到 PostgreSQL；
+因此删除镜像不破坏历史任务记录。镜像字节、元数据和任务持久化到所选数据库；
 镜像上传和删除通过同一门闩串行，元数据在成功持久化后更新内存投影，
 避免并发上传、删除或指派留下悬空任务。
 

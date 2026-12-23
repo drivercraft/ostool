@@ -90,7 +90,7 @@ async fn login(State(studio): State<Studio>, Form(form): Form<Login>) -> Respons
         format!("Bearer {token}"),
         Instant::now() + Duration::from_secs(8 * 3600),
     ));
-    ([(header::CACHE_CONTROL,"no-store"),(header::X_FRAME_OPTIONS,"DENY")],Html(format!(r#"<!doctype html><script>sessionStorage.setItem("ostool.studio","{token}");location.replace("/admin/jobs")</script>"#))).into_response()
+    ([(header::CACHE_CONTROL,"no-store"),(header::X_FRAME_OPTIONS,"DENY")],Html(format!(r#"<!doctype html><script>sessionStorage.setItem("ostool.studio","{token}");location.replace("/admin/runtime-jobs")</script>"#))).into_response()
 }
 async fn index() -> Response {
     // The shared Vite bundle has separate public portal and admin entry points.

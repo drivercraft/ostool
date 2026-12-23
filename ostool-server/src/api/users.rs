@@ -174,7 +174,7 @@ async fn update_role(
     validate_role(&input)?;
     input.allocation_policy = input.allocation_policy.normalized()?;
     let permissions = crate::security::permissions::expand(&input.permissions)?;
-    let _gate = state.rental_gate.lock().await;
+    let _gate = state.admission_gate.lock().await;
     state
         .database
         .update_role(actor.id, id, input, permissions)
@@ -197,10 +197,6 @@ async fn delete_role(
 }
 pub async fn deployment(State(state): State<AppState>) -> Json<serde_json::Value> {
     let config = state.config.read().await;
-    let redis_connected = match &state.security_cache {
-        Some(cache) => cache.ping().await.is_ok(),
-        None => false,
-    };
     let security = {
         serde_json::json!({
             "图形验证方式":config.security.captcha_provider,
@@ -221,6 +217,6 @@ pub async fn deployment(State(state): State<AppState>) -> Json<serde_json::Value
         "artifacts":format!("{persistent} 分块存储（磁盘仅为可重建缓存）")
     });
     Json(
-        serde_json::json!({"edition":config.edition,"database_connected":true,"redis_connected":redis_connected,"security":security,"auth_enabled":config.edition.is_public(),"allow_registration":config.edition.is_public() && config.auth.allow_registration,"public_base_url":config.auth.public_base_url,"access_token_ttl_secs":config.auth.access_token_ttl_secs,"storage":storage}),
+        serde_json::json!({"edition":config.edition,"database_connected":true,"security":security,"auth_enabled":config.edition.is_public(),"allow_registration":config.edition.is_public() && config.auth.allow_registration,"public_base_url":config.auth.public_base_url,"access_token_ttl_secs":config.auth.access_token_ttl_secs,"storage":storage}),
     )
 }

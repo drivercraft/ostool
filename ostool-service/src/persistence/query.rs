@@ -287,29 +287,27 @@ impl<'q> Query<'q> {
 
 // SQLite already holds the writer reservation from BEGIN IMMEDIATE.
 impl Transaction {
-    pub async fn lock_user_rentals(&mut self, key: &str) -> Result<(), Error> {
+    pub async fn postgres_only(&mut self, statement: &'static str) -> Result<(), Error> {
         #[cfg(feature = "postgres")]
         if let Self::Postgres(tx) = self {
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,3000))")
-                .bind(key)
-                .execute(&mut **tx)
-                .await?;
+            sqlx::query(statement).execute(&mut **tx).await?;
         }
         #[cfg(not(feature = "postgres"))]
-        let _ = key;
+        let _ = statement;
         Ok(())
     }
 
-    pub async fn lock_board(&mut self, key: &str) -> Result<(), Error> {
+    pub async fn advisory_lock(&mut self, key: &str, namespace: i64) -> Result<(), Error> {
         #[cfg(feature = "postgres")]
         if let Self::Postgres(tx) = self {
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,2999))")
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,$2))")
                 .bind(key)
+                .bind(namespace)
                 .execute(&mut **tx)
                 .await?;
         }
         #[cfg(not(feature = "postgres"))]
-        let _ = key;
+        let _ = (key, namespace);
         Ok(())
     }
 
@@ -317,17 +315,6 @@ impl Transaction {
         #[cfg(feature = "postgres")]
         if let Self::Postgres(tx) = self {
             sqlx::query("SET LOCAL statement_timeout='5s'")
-                .execute(&mut **tx)
-                .await?;
-        }
-
-        Ok(())
-    }
-
-    pub async fn lock_users(&mut self) -> Result<(), Error> {
-        #[cfg(feature = "postgres")]
-        if let Self::Postgres(tx) = self {
-            sqlx::query("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
                 .execute(&mut **tx)
                 .await?;
         }
@@ -351,28 +338,6 @@ impl Transaction {
         }
         #[cfg(not(feature = "postgres"))]
         let _ = key;
-        Ok(())
-    }
-
-    pub async fn lock_proofs(&mut self) -> Result<(), Error> {
-        #[cfg(feature = "postgres")]
-        if let Self::Postgres(tx) = self {
-            sqlx::query("SELECT pg_advisory_xact_lock(29992027)")
-                .execute(&mut **tx)
-                .await?;
-        }
-
-        Ok(())
-    }
-
-    pub async fn lock_challenges(&mut self) -> Result<(), Error> {
-        #[cfg(feature = "postgres")]
-        if let Self::Postgres(tx) = self {
-            sqlx::query("SELECT pg_advisory_xact_lock(29992026)")
-                .execute(&mut **tx)
-                .await?;
-        }
-
         Ok(())
     }
 }

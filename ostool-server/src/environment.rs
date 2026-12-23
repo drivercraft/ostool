@@ -14,8 +14,7 @@ pub fn load(file: Option<&Path>) -> anyhow::Result<ServerConfig> {
     config.loader_network.enabled = false;
     config.http_boot.enabled = false;
     config.network_test.enabled = false;
-    config.network.interface = crate::serial::network::default_non_loopback_interface_name()
-        .unwrap_or_else(|| "lo".into());
+    config.sync_network_defaults();
     apply(&mut config, file)?;
     config.normalize_paths(file.unwrap_or_else(|| Path::new(".env")))?;
     Ok(config)
@@ -56,8 +55,8 @@ pub(crate) fn apply_values(
         config.data_dir = path.into();
         config.http_boot.root_dir = config.data_dir.join("http-boot");
         config.virtual_qemu.runtime_dir = config.data_dir.join("qemu");
-        if let crate::TftpConfig::Builtin(tftp) = &mut config.tftp {
-            tftp.root_dir = config.data_dir.join("tftp");
+        if let crate::TftpConfig::Builtin(tftp) = &mut config.runtime.tftp {
+            tftp.root_dir = config.runtime.data_dir.join("tftp");
         }
     }
     parsed(
@@ -90,10 +89,22 @@ pub(crate) fn apply_values(
         &mut config.virtual_qemu.enabled,
     )?;
     for (key, target) in [
-        ("OSTOOL_QEMU_BINARY", &mut config.virtual_qemu.qemu_binary),
-        ("OSTOOL_OVMF_CODE", &mut config.virtual_qemu.ovmf_code),
-        ("OSTOOL_OVMF_VARS", &mut config.virtual_qemu.ovmf_vars),
-        ("OSTOOL_AXLOADER_EFI", &mut config.virtual_qemu.axloader_efi),
+        (
+            "OSTOOL_QEMU_BINARY",
+            &mut config.runtime.virtual_qemu.qemu_binary,
+        ),
+        (
+            "OSTOOL_OVMF_CODE",
+            &mut config.runtime.virtual_qemu.ovmf_code,
+        ),
+        (
+            "OSTOOL_OVMF_VARS",
+            &mut config.runtime.virtual_qemu.ovmf_vars,
+        ),
+        (
+            "OSTOOL_AXLOADER_EFI",
+            &mut config.runtime.virtual_qemu.axloader_efi,
+        ),
     ] {
         if let Some(value) = values.get(key) {
             *target = value.into();
@@ -102,9 +113,12 @@ pub(crate) fn apply_values(
     for (key, target) in [
         (
             "OSTOOL_QEMU_NAMESPACE",
-            &mut config.virtual_qemu.network_namespace,
+            &mut config.runtime.virtual_qemu.network_namespace,
         ),
-        ("OSTOOL_QEMU_BRIDGE", &mut config.virtual_qemu.bridge),
+        (
+            "OSTOOL_QEMU_BRIDGE",
+            &mut config.runtime.virtual_qemu.bridge,
+        ),
     ] {
         if let Some(value) = values.get(key) {
             *target = value.clone();
@@ -227,17 +241,12 @@ fn apply_security_values(
     config: &mut crate::security::config::SecurityConfig,
     values: &BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
-    for (key, target) in [
-        ("OSTOOL_REDIS_URL", &mut config.redis_url),
-        ("OSTOOL_MFA_ENCRYPTION_KEY", &mut config.mfa_encryption_key),
-    ] {
-        if let Some(value) = values.get(key) {
-            anyhow::ensure!(!value.trim().is_empty(), "{key} must not be empty");
-            *target = Some(value.clone());
-        }
-    }
-    if let Some(value) = values.get("OSTOOL_REDIS_PREFIX") {
-        config.redis_prefix = value.clone();
+    if let Some(value) = values.get("OSTOOL_MFA_ENCRYPTION_KEY") {
+        anyhow::ensure!(
+            !value.trim().is_empty(),
+            "OSTOOL_MFA_ENCRYPTION_KEY must not be empty"
+        );
+        config.mfa_encryption_key = Some(value.clone());
     }
     Ok(())
 }
@@ -320,6 +329,17 @@ mod tests {
         assert!(!config.http_boot.enabled);
         assert_eq!(config.virtual_qemu.memory_mib, 1024);
         assert_eq!(config.virtual_qemu.tap_pool, vec!["tap-one", "tap-two"]);
+    }
+
+    #[test]
+    fn discovery_requires_an_explicit_trusted_listener() {
+        let mut config = ServerConfig::default();
+        config.network.interface = "lo".into();
+        let mut values = BTreeMap::from([("OSTOOL_LOADER_NETWORK_ENABLED".into(), "true".into())]);
+        assert!(apply_values(&mut config, &values).is_err());
+        values.insert("OSTOOL_LOADER_BIND_ADDR".into(), "192.168.1.10:2998".into());
+        apply_values(&mut config, &values).unwrap();
+        assert!(config.loader_network.enabled);
     }
 
     #[test]

@@ -1,0 +1,28 @@
+# Explicitly select this override only for a bundled PostgreSQL instance.
+services:
+  server:
+    environment:
+      OSTOOL_DATABASE_URL: ${OSTOOL_DATABASE_URL:?Set the PostgreSQL URL for this deployment}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ostool
+      POSTGRES_PASSWORD: ${OSTOOL_POSTGRES_PASSWORD:?请在 .env 中设置数据库密码}
+      POSTGRES_DB: ostool
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${OSTOOL_POSTGRES_PORT:-54329}:5432"
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U ostool -d ostool']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  postgres-data:

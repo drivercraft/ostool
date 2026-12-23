@@ -3,6 +3,7 @@ use super::{
     store::{self, ClientContext},
 };
 use crate::persistence::sql;
+use crate::security::rate_limit::Scope;
 use crate::{
     AppState,
     api::{auth::CurrentUser, error::ApiError},
@@ -382,7 +383,8 @@ pub async fn gate(
         || path.starts_with("/api/v1/admin/auth/")
         || path.starts_with("/oauth/"))
         && !matches!(*request.method(), Method::GET | Method::HEAD)
-        && let Err(error) = store::limit(&state.security_cache, "auth-ip", &client.ip, 90, 60).await
+        && let Err(error) =
+            store::limit(&state.rate_limiter, Scope::AuthIp, &client.ip, 90, 60).await
     {
         return error.into_response();
     }

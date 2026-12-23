@@ -6,6 +6,7 @@ use ostool_server::{
     BoardConfig, BoardNetworkIdentity, BoardStore, BootConfig, CustomPowerManagement, DtbStore,
     PowerManagementConfig, UbootProfile, UefiHttpProfile, persistence::Database,
 };
+use ostool_service::persistence::query::Statement;
 use rand::RngCore;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -148,13 +149,23 @@ async fn main() -> anyhow::Result<()> {
         return demo_devices::serve().await;
     }
     let config = ostool_server::environment::load(cli.env_file.as_deref())?;
-    let db = Database::connect(&config.database).await?;
-    let ostool_service::persistence::Database::Postgres(pool) = &*db else {
-        anyhow::bail!("the PostgreSQL demo seed requires a disposable PostgreSQL database")
-    };
+    let db = Database::open(&config.database, &config.data_dir).await?;
     let boards = BoardStore::new(db.clone());
     let dtbs = DtbStore::new(db.clone());
     let existing = boards.load_all().await?;
+    for index in 0..DTB_COUNT {
+        let name = dtb_name(index);
+        if dtbs.get(&name).await?.is_none() {
+            dtbs.write(&name, &device_tree(index)).await?;
+            db.query(Statement::common(
+                "UPDATE dtb_records SET updated_at=$2 WHERE name=$1",
+            ))
+            .bind(&name)
+            .bind(Utc::now() - Duration::days((index % 18 + 1) as i64))
+            .execute()
+            .await?;
+        }
+    }
     for index in 0..BOARD_COUNT {
         let original = prepared_board(index, &config);
         let item = if cli.simulate_devices {
@@ -169,44 +180,37 @@ async fn main() -> anyhow::Result<()> {
             false
         };
         let endpoint = demo_devices::endpoint(index);
-        let connection: Option<String> =
-            sqlx::query_scalar("SELECT endpoint FROM device_connections WHERE board_id=$1")
-                .bind(&item.id)
-                .fetch_optional(pool)
-                .await?;
+        let connection: Option<String> = db
+            .query(Statement::common(
+                "SELECT endpoint FROM device_connections WHERE board_id=$1",
+            ))
+            .bind(&item.id)
+            .scalar_optional()
+            .await?;
         let replace_draft = cli.simulate_devices
             && untouched
             && connection.as_ref().is_none_or(|value| value == &endpoint);
         if !existing.contains_key(&item.id) || replace_draft {
             boards.write_board(&item).await?;
             if cli.simulate_devices {
-                sqlx::query("INSERT INTO device_connections(board_id,endpoint) VALUES($1,$2) ON CONFLICT DO NOTHING")
-                    .bind(&item.id).bind(&endpoint).execute(pool).await?;
+                db.query(Statement::common("INSERT INTO device_connections(board_id,endpoint) VALUES($1,$2) ON CONFLICT DO NOTHING"))
+                    .bind(&item.id).bind(&endpoint).execute().await?;
             }
         }
         if !existing.contains_key(&item.id) {
-            sqlx::query("UPDATE board_records SET created_at=$2,updated_at=$3 WHERE id=$1")
-                .bind(&item.id)
-                .bind(Utc::now() - Duration::days(365 - index as i64))
-                .bind(Utc::now() - Duration::days((index % 14) as i64))
-                .execute(pool)
-                .await?;
-        }
-    }
-    for index in 0..DTB_COUNT {
-        let name = dtb_name(index);
-        if dtbs.get(&name).await?.is_none() {
-            dtbs.write(&name, &device_tree(index)).await?;
-            sqlx::query("UPDATE dtb_records SET updated_at=$2 WHERE name=$1")
-                .bind(&name)
-                .bind(Utc::now() - Duration::days((index % 18 + 1) as i64))
-                .execute(pool)
-                .await?;
+            db.query(Statement::common(
+                "UPDATE board_records SET created_at=$2,updated_at=$3 WHERE id=$1",
+            ))
+            .bind(&item.id)
+            .bind(Utc::now() - Duration::days(365 - index as i64))
+            .bind(Utc::now() - Duration::days((index % 14) as i64))
+            .execute()
+            .await?;
         }
     }
     if config.auth.enabled {
         db.bootstrap_admin(&config.auth).await?;
-        seed_identity(pool, cli.simulate_devices).await?;
+        seed_identity(&db, cli.simulate_devices).await?;
     }
     println!("设备、人员、租赁及使用记录已导入；已有记录保持不变。");
     println!("管理员登录信息保持不变。预置人员使用独立随机密码，可在用户管理中设置登录密码。");
@@ -338,7 +342,7 @@ fn password_hash() -> anyhow::Result<String> {
         .to_string())
 }
 
-async fn seed_identity(pool: &sqlx::PgPool, simulate_devices: bool) -> anyhow::Result<()> {
+async fn seed_identity(db: &Database, simulate_devices: bool) -> anyhow::Result<()> {
     let now = Utc::now();
     // 北京时间 09:00，日历中的预约从工作日常用时段开始。
     let day = (now + Duration::hours(8))
@@ -346,15 +350,15 @@ async fn seed_identity(pool: &sqlx::PgPool, simulate_devices: bool) -> anyhow::R
         .and_hms_opt(1, 0, 0)
         .unwrap()
         .and_utc();
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     for (index, (id, name, description)) in ROLES.iter().enumerate() {
-        sqlx::query("INSERT INTO roles(id,code,name,description,administrator,permissions,created_at,updated_at) VALUES($1,$1,$2,$3,$4,CASE WHEN $4 THEN ARRAY['system.admin'] ELSE ARRAY['board.use','rental.request'] END,now()-interval '200 days',now()-interval '30 days') ON CONFLICT DO NOTHING")
-            .bind(id).bind(name).bind(description).bind(index == 0).execute(&mut *tx).await?;
+        tx.query(Statement::dialect("INSERT INTO roles(id,code,name,description,administrator,permissions,created_at,updated_at) VALUES($1,$1,$2,$3,$4,CASE WHEN $4 THEN ARRAY['system.admin'] ELSE ARRAY['board.use','rental.request'] END,now()-interval '200 days',now()-interval '30 days') ON CONFLICT DO NOTHING","INSERT INTO roles(id,code,name,description,administrator,permissions,created_at,updated_at) VALUES($1,$1,$2,$3,$4,CASE WHEN $4 THEN json_array('system.admin') ELSE json_array('board.use','rental.request') END,strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-200 days'),strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-30 days')) ON CONFLICT DO NOTHING"))
+            .bind(id).bind(name).bind(description).bind(index == 0).execute().await?;
     }
     if simulate_devices {
         // Give one example role automatic approval; preserve edited permission sets.
-        sqlx::query("UPDATE roles SET permissions=ARRAY['board.instant','board.use','rental.request'] WHERE id='kernel-engineer' AND permissions=ARRAY['board.use','rental.request']")
-            .execute(&mut *tx).await?;
+        tx.query(Statement::dialect("UPDATE roles SET permissions=ARRAY['board.instant','board.use','rental.request'] WHERE id='kernel-engineer' AND permissions=ARRAY['board.use','rental.request']","UPDATE roles SET permissions=json_array('board.instant','board.use','rental.request') WHERE id='kernel-engineer' AND permissions=json_array('board.use','rental.request')"))
+            .execute().await?;
     }
     for (index, (username, name)) in PEOPLE.iter().enumerate() {
         let age = if (30..34).contains(&index) {
@@ -369,12 +373,12 @@ async fn seed_identity(pool: &sqlx::PgPool, simulate_devices: bool) -> anyhow::R
             index * 7 + 1
         };
         let last_login = (index < 32).then_some(now - Duration::hours(login_age as i64));
-        sqlx::query("INSERT INTO users(id,username,email,password_hash,display_name,is_admin,disabled,role_id,created_at,updated_at,password_changed_at,email_verified_at,last_login_at,last_login_ip) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$9,$11,$12,$13) ON CONFLICT DO NOTHING")
+        tx.query(Statement::common("INSERT INTO users(id,username,email,password_hash,display_name,is_admin,disabled,role_id,created_at,updated_at,password_changed_at,email_verified_at,last_login_at,last_login_ip) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$9,$11,$12,$13) ON CONFLICT DO NOTHING"))
             .bind(record_id(1,index)).bind(username).bind(format!("{username}@ostool.internal")).bind(password_hash()?)
             .bind(name).bind(role(index)==0).bind(index>=34).bind(ROLES[role(index)].0)
             .bind(created).bind(last_login.unwrap_or(created)).bind((index<32).then_some(created+Duration::minutes(30)))
             .bind(last_login).bind(last_login.map(|_|format!("10.20.{}.{}",index/20+1,index%20+21)))
-            .execute(&mut *tx).await?;
+            .execute().await?;
     }
     for index in 0..72 {
         let item = board(index % 24 + 12);
@@ -384,9 +388,9 @@ async fn seed_identity(pool: &sqlx::PgPool, simulate_devices: bool) -> anyhow::R
         let created = (start - Duration::days(3))
             .min(now - Duration::hours(12) - Duration::minutes(index as i64 * 17));
         let cancelled = (index % 9 == 0).then_some(created + Duration::hours(2));
-        sqlx::query("INSERT INTO board_rentals(id,board_id,user_id,starts_at,ends_at,notes,cancelled_at,created_at) SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE EXISTS(SELECT 1 FROM users WHERE id=$3) AND ($7::timestamptz IS NOT NULL OR NOT EXISTS(SELECT 1 FROM board_rentals WHERE board_id=$2 AND cancelled_at IS NULL AND starts_at<$5 AND ends_at>$4)) ON CONFLICT DO NOTHING")
+        tx.query(Statement::dialect("INSERT INTO board_rentals(id,board_id,user_id,starts_at,ends_at,notes,cancelled_at,created_at) SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE EXISTS(SELECT 1 FROM users WHERE id=$3) AND ($7::timestamptz IS NOT NULL OR NOT EXISTS(SELECT 1 FROM board_rentals WHERE board_id=$2 AND cancelled_at IS NULL AND starts_at<$5 AND ends_at>$4)) ON CONFLICT DO NOTHING","INSERT INTO board_rentals(id,board_id,user_id,starts_at,ends_at,notes,cancelled_at,created_at) SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE EXISTS(SELECT 1 FROM users WHERE id=$3) AND ($7 IS NOT NULL OR NOT EXISTS(SELECT 1 FROM board_rentals WHERE board_id=$2 AND cancelled_at IS NULL AND starts_at<$5 AND ends_at>$4)) ON CONFLICT DO NOTHING"))
             .bind(record_id(2,index)).bind(&item.id).bind(record_id(1,index%28+2)).bind(start).bind(end)
-            .bind(PURPOSES[index%PURPOSES.len()]).bind(cancelled).bind(created).execute(&mut *tx).await?;
+            .bind(PURPOSES[index%PURPOSES.len()]).bind(cancelled).bind(created).execute().await?;
     }
     for index in 0..48 {
         let status = ["pending", "approved", "rejected", "cancelled"][index % 4];
@@ -399,10 +403,10 @@ async fn seed_identity(pool: &sqlx::PgPool, simulate_devices: bool) -> anyhow::R
             "rejected" => "该设备正在安排维护，请调整使用时间或选择同类型设备。",
             _ => "",
         };
-        sqlx::query("INSERT INTO rental_requests(id,user_id,board_id,starts_at,ends_at,notes,status,decision_note,reviewed_at,reviewed_by,rental_id,created_at) SELECT $1,user_id,CASE WHEN $2='approved' THEN board_id ELSE $3 END,CASE WHEN $2='approved' THEN starts_at ELSE $4 END,CASE WHEN $2='approved' THEN ends_at ELSE $5 END,$6,$2,$7,CASE WHEN $2='approved' THEN created_at WHEN $2='rejected' THEN $8 ELSE NULL END,CASE WHEN $2 IN ('approved','rejected') THEN $9 ELSE NULL END,CASE WHEN $2='approved' THEN id ELSE NULL END,CASE WHEN $2='approved' THEN created_at-interval '1 hour' ELSE $10 END FROM board_rentals WHERE id=$11 ON CONFLICT DO NOTHING")
+        tx.query(Statement::dialect("INSERT INTO rental_requests(id,user_id,board_id,starts_at,ends_at,notes,status,decision_note,reviewed_at,reviewed_by,rental_id,created_at) SELECT $1,user_id,CASE WHEN $2='approved' THEN board_id ELSE $3 END,CASE WHEN $2='approved' THEN starts_at ELSE $4 END,CASE WHEN $2='approved' THEN ends_at ELSE $5 END,$6,$2,$7,CASE WHEN $2='approved' THEN created_at WHEN $2='rejected' THEN $8 ELSE NULL END,CASE WHEN $2 IN ('approved','rejected') THEN $9 ELSE NULL END,CASE WHEN $2='approved' THEN id ELSE NULL END,CASE WHEN $2='approved' THEN created_at-interval '1 hour' ELSE $10 END FROM board_rentals WHERE id=$11 ON CONFLICT DO NOTHING","INSERT INTO rental_requests(id,user_id,board_id,starts_at,ends_at,notes,status,decision_note,reviewed_at,reviewed_by,rental_id,created_at) SELECT $1,user_id,CASE WHEN $2='approved' THEN board_id ELSE $3 END,CASE WHEN $2='approved' THEN starts_at ELSE $4 END,CASE WHEN $2='approved' THEN ends_at ELSE $5 END,$6,$2,$7,CASE WHEN $2='approved' THEN created_at WHEN $2='rejected' THEN $8 ELSE NULL END,CASE WHEN $2 IN ('approved','rejected') THEN $9 ELSE NULL END,CASE WHEN $2='approved' THEN id ELSE NULL END,CASE WHEN $2='approved' THEN strftime('%Y-%m-%dT%H:%M:%f+00:00',created_at,'-1 hour') ELSE $10 END FROM board_rentals WHERE id=$11 ON CONFLICT DO NOTHING"))
             .bind(record_id(3,index)).bind(status).bind(item.id).bind(start).bind(start+Duration::hours(4))
             .bind(PURPOSES[index%8]).bind(decision).bind(created+Duration::hours(4)).bind(record_id(1,index%2))
-            .bind(created).bind(record_id(2,index)).execute(&mut *tx).await?;
+            .bind(created).bind(record_id(2,index)).execute().await?;
     }
     for index in 0..60 {
         let booking = [
@@ -420,11 +424,11 @@ async fn seed_identity(pool: &sqlx::PgPool, simulate_devices: bool) -> anyhow::R
             "lease_expired",
             "client_released",
         ][index % 4];
-        sqlx::query("INSERT INTO session_history(session_id,board_id,board_type,user_id,username,client_name,created_at,last_heartbeat_at,expires_at,stop_requested_at,ended_at,stop_reason,end_reason,rental_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11,$11,$12) ON CONFLICT DO NOTHING")
+        tx.query(Statement::common("INSERT INTO session_history(session_id,board_id,board_type,user_id,username,client_name,created_at,last_heartbeat_at,expires_at,stop_requested_at,ended_at,stop_reason,end_reason,rental_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11,$11,$12) ON CONFLICT DO NOTHING"))
             .bind(record_id(4,index).to_string()).bind(item.id).bind(item.board_type).bind(record_id(1,person)).bind(PEOPLE[person].0)
             .bind(["ostool / Linux", "ostool / Windows", "cargo-osrun / Linux"][index%3])
             .bind(start).bind(ended-Duration::seconds(if reason=="lease_expired" {10}else{2})).bind(ended+Duration::seconds(if reason=="lease_expired" {0}else{8}))
-            .bind(ended).bind(reason).bind(record_id(2,booking)).execute(&mut *tx).await?;
+            .bind(ended).bind(reason).bind(record_id(2,booking)).execute().await?;
     }
     for index in 0..156 {
         let (query, target, action, summary, resource, method, route) = if index < 48 {
@@ -439,7 +443,7 @@ async fn seed_identity(pool: &sqlx::PgPool, simulate_devices: bool) -> anyhow::R
             )
         } else if index < 84 {
             (
-                "SELECT created_at AS at FROM users WHERE id::text=$1",
+                "SELECT created_at AS at FROM users WHERE id=$1",
                 record_id(1, index - 48).to_string(),
                 "user.create",
                 "创建用户账号",
@@ -449,7 +453,7 @@ async fn seed_identity(pool: &sqlx::PgPool, simulate_devices: bool) -> anyhow::R
             )
         } else if index < 96 {
             (
-                "SELECT reviewed_at AS at FROM rental_requests WHERE id::text=$1",
+                "SELECT reviewed_at AS at FROM rental_requests WHERE id=$1",
                 record_id(3, (index - 84) * 4 + 1).to_string(),
                 "rental_request.approve",
                 "批准租赁申请",
@@ -468,18 +472,24 @@ async fn seed_identity(pool: &sqlx::PgPool, simulate_devices: bool) -> anyhow::R
                 "/api/v1/admin/sessions",
             )
         };
-        let at: chrono::DateTime<Utc> = sqlx::query_scalar(query)
-            .bind(&target)
-            .fetch_one(&mut *tx)
-            .await?;
+        let at: chrono::DateTime<Utc> = {
+            let lookup = tx.query(Statement::common(query));
+            if (48..96).contains(&index) {
+                lookup.bind(Uuid::parse_str(&target)?)
+            } else {
+                lookup.bind(&target)
+            }
+            .scalar_one()
+            .await?
+        };
         let system = index >= 96 || index == 48 || index == 49;
-        sqlx::query("INSERT INTO audit_events(id,request_id,created_at,finished_at,actor_id,actor_name,actor_kind,source,action,summary,resource,target_id,method,route,ip,user_agent,result,status_code,duration_ms,details) VALUES($1,$2,$3,$3+interval '80 milliseconds',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'Mozilla/5.0','success',200,$15,'{}') ON CONFLICT DO NOTHING")
+        tx.query(Statement::dialect("INSERT INTO audit_events(id,request_id,created_at,finished_at,actor_id,actor_name,actor_kind,source,action,summary,resource,target_id,method,route,ip,user_agent,result,status_code,duration_ms,details) VALUES($1,$2,$3,$3+interval '80 milliseconds',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'Mozilla/5.0','success',200,$15,'{}') ON CONFLICT DO NOTHING","INSERT INTO audit_events(id,request_id,created_at,finished_at,actor_id,actor_name,actor_kind,source,action,summary,resource,target_id,method,route,ip,user_agent,result,status_code,duration_ms,details) VALUES($1,$2,$3,strftime('%Y-%m-%dT%H:%M:%f+00:00',$3,'+0.080 seconds'),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'Mozilla/5.0','success',200,$15,'{}') ON CONFLICT DO NOTHING"))
             .bind(record_id(5,index)).bind(record_id(6,index)).bind(at)
             .bind((!system).then_some(record_id(1,index%2))).bind(if system {"系统"} else {PEOPLE[index%2].1})
             .bind(if system {"system"}else{"admin"}).bind(if system {"system"}else{"admin"})
             .bind(action).bind(summary).bind(resource).bind(target).bind(method).bind(route)
             .bind((!system).then(||format!("10.20.1.{}",index%2+11))).bind((index%41+12) as i64)
-            .execute(&mut *tx).await?;
+            .execute().await?;
     }
     tx.commit().await?;
     Ok(())

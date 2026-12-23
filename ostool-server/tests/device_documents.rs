@@ -11,19 +11,22 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle() -> anyhow::Result<()>
 {
     let root = tempfile::tempdir()?;
     let mut config = ServerConfig {
+        runtime: ostool_service::RuntimeConfig {
+            data_dir: root.path().join("data"),
+            ..Default::default()
+        },
         edition: Edition::Public,
-        data_dir: root.path().join("data"),
         ..Default::default()
     };
     config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
         root.path().join("cache"),
     ));
-    let db = test_database::prepare(&root.path().join("server.env"), &mut config).await?;
+    let db = test_database::prepare_postgres(&root.path().join("server.env"), &mut config).await?;
     let admin = db
         .create_user(
             "doc_admin",

@@ -33,7 +33,7 @@ struct Fixture {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn anonymous_missing_pages_return_html_404_without_bypassing_api_authentication() {
     let fixture = Fixture::new(true).await;
     for (path, status, content_type) in [
@@ -86,22 +86,25 @@ impl Fixture {
     async fn backend(public: bool, sqlite: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config = ServerConfig {
+            runtime: ostool_service::RuntimeConfig {
+                data_dir: root.path().join("data"),
+                tftp: TftpConfig::Builtin(BuiltinTftpConfig {
+                    enabled: false,
+                    ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
+                }),
+                ..Default::default()
+            },
             edition: if public {
                 Edition::Public
             } else {
                 Edition::Local
             },
-            data_dir: root.path().join("data"),
             auth: AuthConfig {
                 public_base_url: Some("http://127.0.0.1:4190".into()),
                 bootstrap_admin_email: Some("admin@security.test".into()),
                 bootstrap_admin_password: Some("security-admin-password-123".into()),
                 ..Default::default()
             },
-            tftp: TftpConfig::Builtin(BuiltinTftpConfig {
-                enabled: false,
-                ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
-            }),
             ..Default::default()
         };
         if sqlite {
@@ -111,7 +114,7 @@ impl Fixture {
             ));
         }
         config.security.mfa_encryption_key = Some(STANDARD.encode([7u8; 32]));
-        test_database::prepare(&root.path().join("config.toml"), &mut config)
+        test_database::prepare_backend(sqlite, &root.path().join("config.toml"), &mut config)
             .await
             .unwrap();
         let state = build_app_state(
@@ -488,7 +491,7 @@ async fn failed_logins_are_bounded_and_forwarded_ip_cannot_bypass_limits() {
     assert!(!locked.body.to_string().contains("password_hash"));
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn logout_and_refresh_leave_no_active_session_in_the_revoked_family() -> anyhow::Result<()> {
     revocation(Fixture::new(true).await).await
 }
@@ -866,10 +869,13 @@ async fn optional_smtp_verification_and_password_recovery_revoke_old_credentials
         "email_challenge_id":sent.body["challenge_id"],"email_code":code})).await;
     assert_eq!(reused.status, StatusCode::BAD_REQUEST);
     f.state
-        .security_cache
+        .rate_limiter
         .as_ref()
         .unwrap()
-        .clear("mail-recipient-cooldown", email)
+        .clear(
+            ostool_server::security::rate_limit::Scope::MailRecipientCooldown,
+            email,
+        )
         .await
         .unwrap();
     let reset = f.request("POST", "/api/v1/auth/email-code", None,
@@ -1041,7 +1047,7 @@ async fn administrator_enrollment_is_restricted_and_session_revocation_is_owner_
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn legal_publication_consent_and_configuration_are_atomic_and_versioned() {
     let f = Fixture::new(true).await;
     let logged = f.login(true).await;
@@ -1129,7 +1135,7 @@ async fn legal_publication_consent_and_configuration_are_atomic_and_versioned() 
     assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn public_site_stream_cannot_expose_management_or_identity_data() {
     use futures_util::StreamExt;
     let f = Fixture::new(true).await;
@@ -1214,52 +1220,115 @@ async fn public_site_stream_cannot_expose_management_or_identity_data() {
     assert!(!text.contains("admin@security.test"));
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
-async fn redis_windows_are_shared_atomic_expiring_and_fail_closed() {
-    let f = Fixture::new(true).await;
-    let first = f.state.security_cache.as_ref().unwrap().clone();
-    let second =
-        ostool_server::security::cache::SecurityCache::connect(&*f.state.config.read().await)
-            .await
-            .unwrap();
-    let key = Uuid::new_v4().to_string();
-    let mut operations = Vec::new();
-    for n in 0..30 {
-        let cache = if n % 2 == 0 {
-            first.clone()
-        } else {
-            second.clone()
-        };
-        let key = key.clone();
-        operations.push(tokio::spawn(async move {
-            cache.limit("parallel-test", &key, 5, 1).await.is_ok()
-        }));
+#[ignore = "requires disposable PostgreSQL"]
+async fn shared_fixed_windows_are_atomic() {
+    window_contract(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_fixed_windows_are_atomic() {
+    window_contract(true).await;
+}
+
+async fn window_contract(sqlite: bool) {
+    use ostool_server::security::rate_limit::{RateLimiter, Scope};
+    let f = Fixture::backend(true, sqlite).await;
+    for scope in [Scope::AuthIp, Scope::LoginAccount] {
+        let mut tasks = Vec::new();
+        for _ in 0..30 {
+            let state = f.state.clone();
+            tasks.push(tokio::spawn(async move {
+                let limiter = state.rate_limiter.as_ref().unwrap();
+                limiter.limit(scope, "parallel", 5, 60).await
+            }));
+        }
+        let mut allowed = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(()) => allowed += 1,
+                Err(error) => {
+                    assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
+                    assert!(error.retry_after.is_some());
+                }
+            }
+        }
+        assert_eq!(allowed, 5);
     }
-    let mut allowed = 0;
-    for operation in operations {
-        allowed += usize::from(operation.await.unwrap());
+    let prior = f.state.rate_limiter.as_ref().unwrap();
+    let scopes = [Scope::AdminLogin, Scope::MfaUser, Scope::MailGlobal];
+    for s in scopes {
+        prior.limit(s, "restart", 1, 60).await.unwrap();
     }
-    assert_eq!(allowed, 5);
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    assert!(second.limit("parallel-test", &key, 5, 1).await.is_ok());
+    let config = f.state.config.read().await.clone();
+    f.state.database.close().await;
     assert_eq!(
-        ostool_server::security::store::limit(&None, "failure", "test", 1, 60)
+        prior
+            .limit(Scope::MfaUser, "offline", 1, 60)
             .await
             .unwrap_err()
             .status,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let mut config = f.state.config.read().await.clone();
-    config.security.redis_url = None;
-    assert!(
-        ostool_server::security::cache::SecurityCache::connect(&config)
+    prior.limit(Scope::AuthIp, "offline", 1, 60).await.unwrap();
+    let previous = std::sync::Arc::downgrade(prior);
+    let _root = f._root;
+    drop(f.app);
+    drop(f.state);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while previous.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background workers kept the old limiter alive");
+    let db = ostool_server::persistence::Database::open(&config.database, &config.data_dir)
+        .await
+        .unwrap();
+    let next = RateLimiter::new(db.clone());
+    next.limit(Scope::AuthIp, "offline", 1, 60).await.unwrap();
+    for s in scopes {
+        assert_eq!(
+            next.limit(s, "restart", 1, 60).await.unwrap_err().status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        next.clear(s, "restart").await.unwrap();
+        next.limit(s, "restart", 1, 60).await.unwrap();
+    }
+    use ostool_service::persistence::query::Statement;
+    db.query(Statement::common("UPDATE risk_windows SET expires_at=0"))
+        .execute()
+        .await
+        .unwrap();
+    next.limit(Scope::MailGlobal, "restart", 1, 60)
+        .await
+        .unwrap();
+    db.query(Statement::dialect(
+        "INSERT INTO risk_windows SELECT 'capacity',i::text,1,9223372036854775807 FROM generate_series(1,9999) i",
+        "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<9999) INSERT INTO risk_windows SELECT 'capacity',CAST(i AS TEXT),1,9223372036854775807 FROM seq"
+    )).execute().await.unwrap();
+    assert_eq!(
+        next.limit(Scope::WebLogin, "new", 1, 60)
             .await
-            .is_err()
+            .unwrap_err()
+            .status,
+        StatusCode::SERVICE_UNAVAILABLE
     );
+    assert_eq!(
+        next.limit(Scope::MailGlobal, "restart", 1, 60)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    db.query(Statement::common("UPDATE risk_windows SET expires_at=0"))
+        .execute()
+        .await
+        .unwrap();
+    next.limit(Scope::WebLogin, "new", 1, 60).await.unwrap();
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn hardware_access_rejects_external_and_invalid_proxy_sources() {
     let f = Fixture::new(true).await;
     // Direct public sources cannot claim loopback through an untrusted XFF.
@@ -1338,7 +1407,7 @@ async fn hardware_access_rejects_external_and_invalid_proxy_sources() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn account_settings_are_validated_private_versioned_persistent_and_enforced() {
     let f = Fixture::new(true).await;
     let endpoint = "/api/v1/admin/account-settings";
@@ -1355,7 +1424,6 @@ async fn account_settings_are_validated_private_versioned_persistent_and_enforce
     let mut settings = initial.body["settings"].clone();
     assert!(settings.get("smtp_password").is_none());
     assert!(settings.get("mfa_encryption_key").is_none());
-    assert!(settings.get("redis_url").is_none());
     assert!(settings.get("turnstile_secret").is_none());
     settings["login_max_failures"] = json!(2);
     let invalid = f
@@ -1566,7 +1634,7 @@ async fn account_settings_are_validated_private_versioned_persistent_and_enforce
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn explicit_origins_preserve_auth_and_reject_unlisted_websites() {
     let mut f = Fixture::new(true).await;
     f.origin = "https://192.168.20.10:3443".into();
@@ -1614,7 +1682,7 @@ async fn explicit_origins_preserve_auth_and_reject_unlisted_websites() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn durable_browser_sessions_survive_server_state_recreation_and_refresh() {
     let f = Fixture::new(true).await;
     let website_login = f.login(false).await;
@@ -1678,7 +1746,7 @@ async fn durable_browser_sessions_survive_server_state_recreation_and_refresh() 
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn unavailable_session_storage_closes_stream_without_expiring_credentials() {
     use futures_util::StreamExt;
     let f = Fixture::new(true).await;
@@ -1709,7 +1777,7 @@ async fn unavailable_session_storage_closes_stream_without_expiring_credentials(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn global_usernames_are_required_unique_and_support_both_login_identifiers() {
     let f = Fixture::new(true).await;
     let password = "username-test-password-123";
@@ -1762,7 +1830,7 @@ async fn global_usernames_are_required_unique_and_support_both_login_identifiers
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn username_and_email_share_login_failure_limits() {
     let f = Fixture::new(true).await;
     for index in 0..7 {
@@ -1784,7 +1852,7 @@ async fn username_and_email_share_login_failure_limits() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn page_bootstrap_is_safe_and_available_without_waiting_for_database_queries() {
     let f = Fixture::new(true).await;
     f.state.database.pool().close().await;
@@ -1806,11 +1874,10 @@ async fn page_bootstrap_is_safe_and_available_without_waiting_for_database_queri
     assert!(html.contains("\"edition\":\"public\""));
     assert!(!html.contains("security-admin-password-123"));
     assert!(!html.contains("mfa_encryption_key"));
-    assert!(!html.contains("redis_url"));
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn username_edits_revoke_credentials_but_display_name_edits_do_not() {
     let f = Fixture::new(true).await;
     let login = f.login(true).await;
@@ -1850,7 +1917,7 @@ async fn username_edits_revoke_credentials_but_display_name_edits_do_not() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn settings_secrets_are_encrypted_write_only_versioned_and_recoverable() {
     let f = Fixture::new(true).await;
     let login = f.login(true).await;
@@ -1952,7 +2019,7 @@ async fn settings_secrets_are_encrypted_write_only_versioned_and_recoverable() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn management_pages_are_bounded_filtered_and_member_scoped() {
     use futures_util::StreamExt;
     let f = Fixture::new(true).await;
@@ -2153,7 +2220,7 @@ async fn management_pages_are_bounded_filtered_and_member_scoped() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn reserved_names_are_enforced_at_registration_without_creating_partial_accounts() {
     let f = Fixture::new(true).await;
     let mut safe = None;
@@ -2212,7 +2279,7 @@ async fn reserved_names_are_enforced_at_registration_without_creating_partial_ac
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn reserved_name_settings_apply_to_admin_writes_and_survive_restart_without_locking_existing_accounts()
  {
     let f = Fixture::new(true).await;
@@ -2397,7 +2464,7 @@ async fn reserved_name_settings_apply_to_admin_writes_and_survive_restart_withou
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn builtin_roles_include_advanced_members_with_only_approval_free_use_added()
 -> anyhow::Result<()> {
     let f = Fixture::new(true).await;
@@ -2491,7 +2558,7 @@ async fn builtin_roles_include_advanced_members_with_only_approval_free_use_adde
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn capability_roles_gate_admin_login_http_and_scoped_events_and_prevent_escalation()
 -> anyhow::Result<()> {
     use futures_util::StreamExt;
@@ -2795,7 +2862,7 @@ fn tomorrow() -> chrono::DateTime<chrono::Utc> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn website_and_admin_cookies_cover_rental_submission_and_review() -> anyhow::Result<()> {
     let fixture = ApplicationFixture::new(1).await?;
     let f = &fixture.f;
@@ -2862,7 +2929,7 @@ async fn website_and_admin_cookies_cover_rental_submission_and_review() -> anyho
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn member_rental_requests_reject_past_starts_without_persisting_records() -> anyhow::Result<()>
 {
     use chrono::Duration;
@@ -2900,7 +2967,7 @@ async fn member_rental_requests_reject_past_starts_without_persisting_records() 
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn member_rental_requests_recheck_time_after_waiting_for_transaction_locks()
 -> anyhow::Result<()> {
     use chrono::Duration;
@@ -2954,7 +3021,7 @@ async fn member_rental_requests_recheck_time_after_waiting_for_transaction_locks
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn scheduled_rentals_share_one_board_by_time_and_calendar_privacy_is_scoped()
 -> anyhow::Result<()> {
     rental_calendar(ApplicationFixture::new(1).await?).await
@@ -3076,7 +3143,7 @@ async fn rental_calendar(f: ApplicationFixture) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn rental_applications_auto_approve_only_within_board_and_role_limits() -> anyhow::Result<()>
 {
     use chrono::Duration;
@@ -3210,7 +3277,7 @@ async fn rental_applications_auto_approve_only_within_board_and_role_limits() ->
     // Approval creates a normal reservation: restarts and later permission changes
     // must not shorten a user's already approved time windows.
     assert_eq!(rental["source"], "scheduled");
-    f.f.state.history.recover_interrupted_leases().await?;
+    f.f.state.history.recover_interrupted_leases(&[]).await?;
     sqlx::query("UPDATE users SET role_id='member' WHERE id=$1")
         .bind(f.advanced.user.id)
         .execute(f.f.state.database.pool())
@@ -3234,7 +3301,7 @@ async fn rental_applications_auto_approve_only_within_board_and_role_limits() ->
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn automatic_approval_uses_peak_concurrency_instead_of_intersection_count()
 -> anyhow::Result<()> {
     use chrono::Duration;
@@ -3284,7 +3351,7 @@ async fn automatic_approval_uses_peak_concurrency_instead_of_intersection_count(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn auto_approval_is_atomic_under_request_failure_and_competing_bookings() -> anyhow::Result<()>
 {
     use chrono::Duration;
@@ -3414,7 +3481,7 @@ async fn auto_approval_is_atomic_under_request_failure_and_competing_bookings() 
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn role_codes_are_unique_immutable_and_disabling_revokes_all_credentials()
 -> anyhow::Result<()> {
     let f = Fixture::new(true).await;
@@ -3643,7 +3710,7 @@ async fn role_codes_are_unique_immutable_and_disabling_revokes_all_credentials()
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn quick_status_board_patch_preserves_configuration_and_activation_guards() {
     let f = Fixture::new(true).await;
     let cookie = test_security::cookie_header(&f.login(true).await.headers);
@@ -3651,7 +3718,7 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
         "id":"quick-board", "board_type":"patch-test", "tags":["preserve"], "notes":"保留备注", "allow_instant_use":true,
         "reset_command":"true", "disabled":false, "serial":null, "network_identity":null,
         "boot":{"kind":"pxe","notes":"保留启动配置"},
-        "power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}
+        "power_management":{"kind":"custom","resource_id":"quick-board-fixture","power_on_cmd":"true","power_off_cmd":"true"}
     })).await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
     let path = "/api/v1/admin/boards/quick-board";
@@ -3791,7 +3858,7 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn quick_status_user_patch_preserves_identity_and_revokes_credentials() {
     let f = Fixture::new(true).await;
     let cookie = test_security::cookie_header(&f.login(true).await.headers);
@@ -3901,7 +3968,7 @@ async fn quick_status_user_patch_preserves_identity_and_revokes_credentials() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board() {
     let f = Fixture::new(true).await;
     let cookie = test_security::cookie_header(&f.login(true).await.headers);
@@ -4047,7 +4114,7 @@ async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn force_release_requires_explicit_session_and_rental_management_permissions() {
     let f = Fixture::new(true).await;
     let cookie = test_security::cookie_header(&f.login(true).await.headers);
@@ -4120,7 +4187,7 @@ async fn request_test_mail(f: &Fixture, email: &str, registration: bool) -> Repl
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn mail_limits_share_cooldowns_and_enforce_site_budget() {
     let f = Fixture::new(true).await;
     let (port, mut messages, task) = smtp_sink().await;
@@ -4145,7 +4212,7 @@ async fn mail_limits_share_cooldowns_and_enforce_site_budget() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn malformed_mail_codes_exhaust_attempts_and_reset_cannot_replay() {
     let f = Fixture::new(true).await;
     let (port, mut messages, task) = smtp_sink().await;
@@ -4179,7 +4246,7 @@ async fn malformed_mail_codes_exhaust_attempts_and_reset_cannot_replay() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn mail_submission_hides_unknown_accounts_and_delivery_failure() {
     let f = Fixture::new(true).await;
     // Reserve then close a local port: delivery must fail without contacting any real provider.
@@ -4213,7 +4280,7 @@ async fn mail_submission_hides_unknown_accounts_and_delivery_failure() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn mail_request_budget_applies_before_human_verification() {
     let f = Fixture::new(true).await;
     for _ in 0..30 {
@@ -4245,7 +4312,7 @@ async fn mail_request_budget_applies_before_human_verification() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn mail_recipient_and_ip_budgets_cannot_be_bypassed_by_switching_purpose() {
     let f = Fixture::new(true).await;
     let (port, mut messages, task) = smtp_sink().await;
@@ -4263,10 +4330,13 @@ async fn mail_recipient_and_ip_budgets_cannot_be_bypassed_by_switching_purpose()
     );
     mail_code(&mut messages).await;
     f.state
-        .security_cache
+        .rate_limiter
         .as_ref()
         .unwrap()
-        .clear("mail-recipient-cooldown", "budget@security.test")
+        .clear(
+            ostool_server::security::rate_limit::Scope::MailRecipientCooldown,
+            "budget@security.test",
+        )
         .await
         .unwrap();
     // Register and reset have separate purpose counters; the shared email budget still denies reset.
@@ -4293,7 +4363,7 @@ async fn mail_recipient_and_ip_budgets_cannot_be_bypassed_by_switching_purpose()
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn registration_precheck_preserves_code_until_account_creation_commits() {
     let f = Fixture::new(true).await;
     let (port, mut messages, task) = smtp_sink().await;
@@ -4391,7 +4461,7 @@ async fn registration_precheck_preserves_code_until_account_creation_commits() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn registration_precheck_binds_email_expires_and_shares_failure_budget() {
     let f = Fixture::new(true).await;
     let (port, mut messages, task) = smtp_sink().await;
@@ -4456,7 +4526,7 @@ async fn registration_precheck_binds_email_expires_and_shares_failure_budget() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn registration_precheck_is_rate_limited_origin_checked_and_feature_gated() {
     let f = Fixture::new(true).await;
     let input =
@@ -4528,7 +4598,7 @@ async fn registration_precheck_is_rate_limited_origin_checked_and_feature_gated(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn registration_resend_invalidates_prechecked_code_and_concurrent_creation_is_single_use() {
     let f = Fixture::new(true).await;
     let (port, mut messages, task) = smtp_sink().await;
@@ -4556,10 +4626,13 @@ async fn registration_resend_invalidates_prechecked_code_and_concurrent_creation
         StatusCode::OK
     );
     f.state
-        .security_cache
+        .rate_limiter
         .as_ref()
         .unwrap()
-        .clear("mail-recipient-cooldown", email)
+        .clear(
+            ostool_server::security::rate_limit::Scope::MailRecipientCooldown,
+            email,
+        )
         .await
         .unwrap();
     let second = request_test_mail(&f, email, true).await;
@@ -4607,7 +4680,7 @@ async fn registration_resend_invalidates_prechecked_code_and_concurrent_creation
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn development_registration_codes_allow_admin_testing_without_smtp_and_keep_public_proofs_hashed()
  {
     let f = Fixture::new(true).await;
@@ -4719,7 +4792,7 @@ async fn development_registration_codes_allow_admin_testing_without_smtp_and_kee
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn development_registration_previews_follow_resend_expiry_disabling_and_restart() {
     let f = Fixture::new(true).await;
     {
@@ -4734,10 +4807,13 @@ async fn development_registration_previews_follow_resend_expiry_disabling_and_re
     let limited = request_test_mail(&f, "lifecycle@security.test", true).await;
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     f.state
-        .security_cache
+        .rate_limiter
         .as_ref()
         .unwrap()
-        .clear("mail-recipient-cooldown", "lifecycle@security.test")
+        .clear(
+            ostool_server::security::rate_limit::Scope::MailRecipientCooldown,
+            "lifecycle@security.test",
+        )
         .await
         .unwrap();
     let second = request_test_mail(&f, "lifecycle@security.test", true).await;
@@ -4827,7 +4903,7 @@ async fn development_registration_previews_follow_resend_expiry_disabling_and_re
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn captcha_configuration_test_is_admin_only_action_bound_single_use_and_rate_limited() {
     let f = Fixture::new(true).await;
     let path = "/api/v1/admin/account-settings/captcha";
@@ -4917,7 +4993,7 @@ async fn captcha_configuration_test_is_admin_only_action_bound_single_use_and_ra
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn captcha_provider_and_key_rotation_invalidate_outstanding_challenges_before_cloudflare_calls()
  {
     let f = Fixture::new(true).await;
@@ -4970,7 +5046,7 @@ async fn captcha_provider_and_key_rotation_invalidate_outstanding_challenges_bef
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn malformed_captcha_answers_consume_the_proof_and_cannot_be_retried() {
     let f = Fixture::new(true).await;
     for answer in [String::new(), "x".repeat(2049)] {
@@ -4994,7 +5070,7 @@ async fn malformed_captcha_answers_consume_the_proof_and_cannot_be_retried() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn runtime_credentials_are_write_only_and_debug_policy_is_persistent_without_environment_overrides()
  {
     let f = Fixture::new(true).await;
@@ -5146,7 +5222,7 @@ async fn runtime_credentials_are_write_only_and_debug_policy_is_persistent_witho
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn old_account_settings_are_rejected_without_importing_or_rewriting_them() {
     let f = Fixture::new(true).await;
     let canonical: Value = f
@@ -5185,7 +5261,7 @@ async fn old_account_settings_are_rejected_without_importing_or_rewriting_them()
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn audit_retention_runtime_settings_persist_across_restart_and_validate_before_mutation() {
     let f = Fixture::new(true).await;
     let admin = f.login(true).await;
@@ -5215,7 +5291,12 @@ async fn audit_retention_runtime_settings_persist_across_restart_and_validate_be
         .await;
     assert_eq!(denied.unwrap_err().status, StatusCode::FORBIDDEN);
     f.state
-        .update_runtime_settings(current.network, current.upload_limits, None, false)
+        .update_runtime_settings(
+            current.runtime.network,
+            current.runtime.upload_limits,
+            None,
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(f.state.config.read().await.audit.retention_days, Some(30));
@@ -5240,7 +5321,7 @@ async fn audit_retention_runtime_settings_persist_across_restart_and_validate_be
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn account_settings_snapshot_keeps_revision_and_values_together() {
     let f = Fixture::new(true).await;
     let mut config = f.state.config.write().await;
@@ -5278,7 +5359,7 @@ async fn account_settings_snapshot_keeps_revision_and_values_together() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn changing_mail_provider_never_reuses_the_previous_provider_credentials() {
     let f = Fixture::new(true).await;
     let login = f.login(true).await;
@@ -5362,7 +5443,7 @@ async fn changing_mail_provider_never_reuses_the_previous_provider_credentials()
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn mail_profiles_keep_independent_encrypted_credentials_across_switches_and_restart() {
     use ostool_server::security::config::MailProvider;
     let f = Fixture::new(true).await;
@@ -5445,7 +5526,7 @@ async fn mail_profiles_keep_independent_encrypted_credentials_across_switches_an
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn mail_connection_tests_use_unsaved_drafts_without_sending_saving_or_bypassing_limits() {
     let f = Fixture::new(true).await;
     let login = f.login(true).await;
@@ -5521,7 +5602,7 @@ async fn mail_connection_tests_use_unsaved_drafts_without_sending_saving_or_bypa
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn mail_connection_tests_authenticate_draft_username_with_saved_provider_password() {
     let f = Fixture::new(true).await;
     let login = f.login(true).await;
@@ -5599,7 +5680,7 @@ async fn mail_connection_tests_authenticate_draft_username_with_saved_provider_p
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn registration_reports_used_emails_without_issuing_challenges_or_mail() {
     let f = Fixture::new(true).await;
     let disabled = f
@@ -5674,7 +5755,7 @@ async fn registration_reports_used_emails_without_issuing_challenges_or_mail() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn password_reset_links_are_private_single_use_expiring_and_not_consumed_by_page_visits() {
     let f = Fixture::new(true).await;
     let (port, mut messages, task) = smtp_sink().await;
@@ -5810,10 +5891,13 @@ async fn password_reset_links_are_private_single_use_expiring_and_not_consumed_b
     );
 
     f.state
-        .security_cache
+        .rate_limiter
         .as_ref()
         .unwrap()
-        .clear("mail-recipient-cooldown", email)
+        .clear(
+            ostool_server::security::rate_limit::Scope::MailRecipientCooldown,
+            email,
+        )
         .await
         .unwrap();
     let expired = request_test_mail(&f, email, false).await;
@@ -5844,7 +5928,6 @@ async fn password_reset_links_are_private_single_use_expiring_and_not_consumed_b
 }
 
 #[tokio::test]
-#[ignore = "requires disposable Redis"]
 async fn sqlite_public_credentials_and_mfa() -> anyhow::Result<()> {
     let f = Fixture::backend(true, true).await;
     let db = &f.state.database;
@@ -5861,7 +5944,6 @@ async fn sqlite_public_credentials_and_mfa() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable Redis"]
 async fn sqlite_public_rentals_and_paging() -> anyhow::Result<()> {
     let f = ApplicationFixture::backend(1, true).await?;
     let start = tomorrow();
@@ -5889,7 +5971,6 @@ async fn sqlite_public_rentals_and_paging() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable Redis"]
 async fn force_delete_rolls_back_rental_cancellation_on_failure() -> anyhow::Result<()> {
     let f = ApplicationFixture::backend(1, true).await?;
     let start = tomorrow();

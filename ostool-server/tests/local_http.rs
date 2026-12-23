@@ -1,4 +1,4 @@
-//! Local edition retains anonymous HTTP without accounts, rentals or Redis.
+//! Local edition retains anonymous HTTP without accounts and rentals.
 #[path = "support/database.rs"]
 mod test_database;
 use axum::{
@@ -12,7 +12,7 @@ use tower::ServiceExt;
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn editions_share_board_rest_and_serial_contracts() -> anyhow::Result<()> {
     use std::{
         io::{Read, Write},
@@ -31,17 +31,21 @@ async fn editions_share_board_rest_and_serial_contracts() -> anyhow::Result<()> 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}/", listener.local_addr()?);
         let mut config = ServerConfig {
+            runtime: ostool_service::RuntimeConfig {
+                data_dir: root.path().join("data"),
+                listen_addr: listener.local_addr()?,
+                tftp: TftpConfig::Builtin(BuiltinTftpConfig {
+                    enabled: false,
+                    ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
+                }),
+                ..Default::default()
+            },
             edition,
-            data_dir: root.path().join("data"),
-            listen_addr: listener.local_addr()?,
-            tftp: TftpConfig::Builtin(BuiltinTftpConfig {
-                enabled: false,
-                ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
-            }),
             ..Default::default()
         };
         config.auth.public_base_url = Some(base.clone());
-        let database = test_database::prepare(&root.path().join("test.env"), &mut config).await?;
+        let database =
+            test_database::prepare_postgres(&root.path().join("test.env"), &mut config).await?;
         let token = if edition.is_public() {
             let admin = database
                 .create_user(
@@ -59,7 +63,6 @@ async fn editions_share_board_rest_and_serial_contracts() -> anyhow::Result<()> 
                     .access_token,
             )
         } else {
-            config.security.redis_url = None;
             None
         };
         let board = BoardConfig {
@@ -321,8 +324,11 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let mut config = ServerConfig {
-        data_dir: root.path().join("data"),
-        listen_addr: "127.0.0.1:18444".parse()?,
+        runtime: ostool_service::RuntimeConfig {
+            data_dir: root.path().join("data"),
+            listen_addr: "127.0.0.1:18444".parse()?,
+            ..Default::default()
+        },
         ..Default::default()
     };
     config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
@@ -335,7 +341,6 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
         uuid::Uuid::new_v4().simple()
     ));
     config.database.max_connections = 4;
-    config.security.redis_url = None;
     config.auth.public_base_url = None;
     let state = build_app_state(
         root.path().join("server.env"),
@@ -344,7 +349,7 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
     )
     .await?;
     assert!(!state.config.read().await.auth.enabled);
-    assert!(state.security_cache.is_none());
+    assert!(state.rate_limiter.is_none());
     let app = build_router(state.clone());
     let call = |method: &str, path: &str, body: Value| {
         app.clone().oneshot(

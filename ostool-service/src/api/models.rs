@@ -256,6 +256,9 @@ pub struct BoardRuntimeStatusResponse {
     pub lease_state: BoardLeaseState,
     pub active_session_id: Option<String>,
     pub last_release_error: Option<String>,
+    #[serde(default)]
+    pub persistence_pending: bool,
+    pub persistence_error: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -264,6 +267,8 @@ impl From<BoardRuntimeState> for BoardRuntimeStatusResponse {
         Self {
             lease_state: state.lease_state,
             active_session_id: state.active_session_id,
+            persistence_pending: state.persistence_pending,
+            persistence_error: state.persistence_error.map(str::to_owned),
             last_release_error: state
                 .last_release_error
                 .map(|_| crate::persistence::leases::RELEASE_ERROR.into()),

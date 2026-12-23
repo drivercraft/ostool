@@ -461,7 +461,7 @@ impl TftpManager for DatabaseTftpManager {
         self.inner.remove_session_file(sid, path).await
     }
     async fn remove_session_dir(&self, sid: &str) -> anyhow::Result<()> {
-        self.files.delete_session(sid).await?;
+        // Metadata is removed atomically with lease finalization.
         self.inner.remove_session_dir(sid).await
     }
 }

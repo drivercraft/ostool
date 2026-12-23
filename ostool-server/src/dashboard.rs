@@ -190,13 +190,8 @@ impl Monitor {
                     )
                 };
                 let db_latency = ping.elapsed().as_millis();
-                let redis_ok = match &state.security_cache {
-                    Some(cache) => Some(cache.ping().await.is_ok()),
-                    None => None,
-                };
                 let (pool_size, pool_idle) = state.database.stats();
                 let sample = json!({
-                    "redis_ok": redis_ok,
                     "ready": true,
                     "sampled_at": Utc::now(),
                     "hostname": raw.hostname,
@@ -227,11 +222,7 @@ impl Monitor {
                     }
                 }
                 previous = Some(raw);
-                monitor.task_finished(
-                    "runtime",
-                    database_ok && redis_ok.unwrap_or(true),
-                    started.elapsed(),
-                );
+                monitor.task_finished("runtime", database_ok, started.elapsed());
                 state.admin_events.invalidate(&["dashboard"]);
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }

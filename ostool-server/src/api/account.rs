@@ -108,7 +108,7 @@ async fn release_rental(
     Extension(CurrentUser(user)): Extension<CurrentUser>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    let _gate = state.rental_gate.lock().await;
+    let _gate = state.admission_gate.lock().await;
     state.database.cancel_own_rental(id, user.id).await?;
     state
         .admin_events
@@ -271,7 +271,7 @@ async fn submit(
     ApiError,
 > {
     input.validate(Utc::now())?;
-    let _gate = state.rental_gate.lock().await;
+    let _gate = state.admission_gate.lock().await;
     let _inventory = state.board_inventory_gate.lock().await;
     let board = state
         .boards

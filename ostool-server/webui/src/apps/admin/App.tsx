@@ -1,4 +1,4 @@
-import { boardEditorId } from "./board-form";
+import { useAdminRoutes, usePageTopics } from "./routes";
 import { MessageToast } from "@/components/message-toast";
 import {
   PermissionsProvider,
@@ -43,34 +43,14 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/sonner";
 import { Notice, ListDataLoadingContext } from "@/components/forms";
-const DeviceDocuments = lazy(
-  () => import("@/apps/admin/pages/DeviceDocuments"),
-);
-const Boards = lazy(() => import("@/apps/admin/pages/Boards"));
-const BoardEditor = lazy(() => import("@/apps/admin/pages/BoardEditor"));
 const Overview = lazy(() => import("@/apps/admin/pages/Overview"));
 const Audits = lazy(() => import("@/apps/admin/pages/Audits"));
-const Dtbs = lazy(() => import("@/apps/admin/pages/Dtbs"));
-const Jobs = lazy(() => import("@/apps/admin/pages/Jobs"));
-const Sessions = lazy(() => import("@/apps/admin/pages/Sessions"));
-const LeaseHistory = lazy(() => import("@/apps/admin/pages/LeaseHistory"));
-const Settings = lazy(() => import("@/apps/admin/pages/SystemSettings"));
 const Rentals = lazy(() => import("@/apps/admin/pages/Rentals"));
 const RentalEditor = lazy(() => import("@/apps/admin/pages/RentalEditor"));
 const Users = lazy(() => import("@/apps/admin/pages/Users"));
 const Roles = lazy(() => import("@/apps/admin/pages/Roles"));
 const RoleEditor = lazy(() => import("@/apps/admin/pages/RoleEditor"));
 const RentalRequests = lazy(() => import("@/apps/admin/pages/RentalRequests"));
-const boardNavigation = [
-  ["boards", "设备列表"],
-  ["device-documents", "设备文档"],
-  ["dtbs", "DTB 管理"],
-] as const;
-const sessionNavigation = [
-  ["sessions", "当前会话"],
-  ["runtime-jobs", "会话任务"],
-  ["session-history", "会话历史"],
-] as const;
 const userNavigation = [
   ["users", "用户列表"],
   ["users/roles", "用户角色"],
@@ -197,11 +177,9 @@ function AdminConsole({
   const publicEdition = useEdition().enabled;
   const errors = useErrors();
   const { can } = usePermissions();
-  const visibleBoardNavigation = boardNavigation.filter(
-    ([path]) =>
-      (publicEdition || path !== "device-documents") &&
-      can(pagePermission("/" + path, false, !publicEdition)),
-  );
+  const { navigation, elements } = useAdminRoutes();
+  const visibleBoardNavigation = navigation("boards");
+  const sessionNavigation = navigation("sessions");
   const [menu, setMenu] = useState(false);
   useEffect(() => {
     if (pending) return;
@@ -275,28 +253,22 @@ function AdminConsole({
                 ))}
               </SidebarGroup>
             )}
-            {sessionNavigation.some(([path]) =>
-              can(pagePermission("/" + path, false, !publicEdition)),
-            ) && (
+            {sessionNavigation.length > 0 && (
               <SidebarGroup
                 label="会话管理"
                 icon={<MonitorIcon />}
                 paths={sessionNavigation.map(([path]) => "/" + path)}
               >
-                {sessionNavigation
-                  .filter(([path]) =>
-                    can(pagePermission("/" + path, false, !publicEdition)),
-                  )
-                  .map(([path, label]) => (
-                    <NavLink
-                      key={path}
-                      to={`/${path}`}
-                      onClick={() => setMenu(false)}
-                    >
-                      <span className="admin-nav-dot" aria-hidden="true" />
-                      <span>{label}</span>
-                    </NavLink>
-                  ))}
+                {sessionNavigation.map(([path, label]) => (
+                  <NavLink
+                    key={path}
+                    to={`/${path}`}
+                    onClick={() => setMenu(false)}
+                  >
+                    <span className="admin-nav-dot" aria-hidden="true" />
+                    <span>{label}</span>
+                  </NavLink>
+                ))}
               </SidebarGroup>
             )}
             {publicEdition && (
@@ -359,12 +331,16 @@ function AdminConsole({
             )}
           </nav>
           <nav className="admin-bottom-nav" aria-label="系统导航">
-            {["site.read", "server.read", "security.read"].some(can) && (
-              <NavLink to="/settings" onClick={() => setMenu(false)}>
+            {navigation("system").map(([path, label]) => (
+              <NavLink
+                key={path}
+                to={"/" + path}
+                onClick={() => setMenu(false)}
+              >
                 <SettingsIcon />
-                系统设置
+                {label}
               </NavLink>
-            )}
+            ))}
           </nav>
         </aside>
         <main>
@@ -400,21 +376,7 @@ function AdminConsole({
                       path="/dashboard"
                       element={<Navigate replace to={firstPage(can)} />}
                     />
-                    <Route path="/boards" element={<Boards />} />
-                    <Route path="/boards/new" element={<BoardEditor />} />
-                    <Route path="/boards/:boardId" element={<BoardEditor />} />
-                    <Route
-                      path="/device-documents"
-                      element={<DeviceDocuments />}
-                    />
-                    <Route
-                      path="/device-documents/:boardId"
-                      element={<DeviceDocuments />}
-                    />
-                    <Route path="/dtbs" element={<Dtbs />} />
-                    <Route path="/sessions" element={<Sessions />} />
-                    <Route path="/runtime-jobs/:jobId?" element={<Jobs />} />
-                    <Route path="/session-history" element={<LeaseHistory />} />
+                    {elements}
                     <Route
                       path="/tftp"
                       element={<Navigate replace to="/settings?tab=tftp" />}
@@ -423,7 +385,7 @@ function AdminConsole({
                       path="/server"
                       element={<Navigate replace to="/settings?tab=server" />}
                     />
-                    <Route path="/settings" element={<Settings />} />
+
                     <Route
                       path="/users"
                       element={
@@ -531,112 +493,11 @@ function AdminConsole({
   );
 }
 function ResourceLoading({ children }: { children: ReactNode }) {
-  const { pathname, search } = useLocation();
-  const topic =
-    pathname === "/runtime-jobs" || pathname.startsWith("/runtime-jobs/")
-      ? "jobs"
-      : pathname.startsWith("/users/roles")
-        ? "roles"
-        : pathname.startsWith("/boards")
-          ? "boards"
-          : pathname.startsWith("/device-documents")
-            ? "device_documents"
-            : pathname.startsWith("/dtbs")
-              ? "dtbs"
-              : pathname.startsWith("/session-history")
-                ? "session_history"
-                : pathname.startsWith("/sessions")
-                  ? "sessions"
-                  : "site";
-  const { can, local, user } = usePermissions();
+  const { pathname } = useLocation();
+  const topic = usePageTopics();
+  const { can, local } = usePermissions();
   const data = useResource(topic),
     errors = useErrors();
-  useEffect(() => {
-    const common = [
-      "site",
-      ...(!local && can("security.read") ? ["account_settings"] : []),
-      ...(can("devices.read") ? ["runtimes"] : []),
-      ...(can("devices.power") ? ["power_actions"] : []),
-    ];
-    const topics =
-      topic === "jobs"
-        ? ["jobs"]
-        : ["/overview", "/jobs", "/operations"].some((path) =>
-              pathname.startsWith(path),
-            )
-          ? ["dashboard"]
-          : pathname.startsWith("/boards/")
-            ? [
-                "boards",
-                "serial",
-                "dtbs",
-                "loaders",
-                "virtual",
-                "tftp_status",
-                "sessions",
-                "serial_manager",
-                "ota",
-              ]
-            : pathname.startsWith("/device-documents")
-              ? ["boards", "device_documents"]
-              : pathname === "/boards"
-                ? ["boards", "loaders", "virtual"]
-                : pathname.startsWith("/dtbs")
-                  ? ["dtbs"]
-                  : pathname.startsWith("/session-history")
-                    ? ["session_history"]
-                    : pathname.startsWith("/sessions")
-                      ? ["sessions", ...(can("devices.read") ? ["boards"] : [])]
-                      : pathname.startsWith("/users")
-                        ? ["roles", "listing", "deployment"]
-                        : pathname.startsWith("/rentals")
-                          ? ["boards", "listing", "rental_editor"]
-                          : pathname.startsWith("/rental-requests")
-                            ? ["listing"]
-                            : pathname.startsWith("/audits")
-                              ? ["audit"]
-                              : pathname.startsWith("/settings")
-                                ? [
-                                    ...(!local
-                                      ? ["legal_history", "mail_deliveries"]
-                                      : []),
-                                    "server",
-                                    "network",
-                                    "tftp",
-                                    "tftp_status",
-                                  ]
-                                : [];
-    const required: Record<string, string> = {
-      boards: "devices.read",
-      serial: "devices.read",
-      loaders: "devices.read",
-      virtual: "devices.read",
-      serial_manager: "devices.read",
-      network: "devices.read",
-      dtbs: "dtbs.read",
-      ota: "ota.read",
-      tftp: "server.read",
-      tftp_status: "server.read",
-      server: "server.read",
-      sessions: "sessions.read",
-      roles: "roles.read",
-      legal_history: "site.read",
-      mail_deliveries: "security.read",
-      rental_editor: "rentals.manage",
-    };
-    admin.setTopics(
-      [
-        ...common,
-        ...(can(pagePermission(pathname, false, local))
-          ? topics.filter((key) => !required[key] || can(required[key]))
-          : []),
-        ...(!local && pathname.startsWith("/users/roles")
-          ? ["permissions"]
-          : []),
-      ],
-      can("devices.manage") ? boardEditorId(pathname, search) : null,
-    );
-  }, [pathname, search, local, user, topic]);
   if (local && !can(pagePermission(pathname, false, local)))
     return <Navigate replace to={firstPage(can)} />;
   if (!can(pagePermission(pathname, false, local)))

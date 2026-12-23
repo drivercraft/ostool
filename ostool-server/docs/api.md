@@ -1,8 +1,8 @@
 # `ostool` 后端服务 API
 
-`ostool-server` 提供本地版和公网版，二者共用 PostgreSQL 和 Board REST / 串口 WebSocket 契约：
+`ostool-server` 提供本地版和公网版，二者共用数据库访问层和 Board REST / 串口 WebSocket 契约：
 
-- `local` 使用 HTTP 免登录，不启用用户、租赁分配或审批，也不需要 Redis；`public` 使用 HTTPS，强制登录、角色权限和租赁授权。`OSTOOL_AUTH_ENABLED` 如显式填写必须与部署版本一致。
+- `local` 使用 HTTP 免登录，不启用用户、租赁分配或审批；`public` 使用 HTTPS，强制登录、角色权限和租赁授权。`OSTOOL_AUTH_ENABLED` 如显式填写必须与部署版本一致。
 - CLI 保留手动 `auth_mode`：本地版配置 `"disabled"` 后直接使用；公网版配置 `"required"` 和 HTTPS，通过 OAuth Device Authorization 或 PAT 登录。
 - 本地管理后台免登录；公网管理后台与前台有独立登录界面和浏览器 Cookie。
 
@@ -370,8 +370,8 @@ GET /api/v1/admin/boards/{board_id}
 列表接口返回 `AdminBoardSummary` 数组，包含 `id`、`board_type`、`tags`、`disabled`、
 `allow_instant_use`、`serial`、`network_identity`、`boot.kind`、`power_management` 摘要、
 `created_at` 和 `updated_at`，不包含电源/恢复命令、备注和完整启动网络配置。
-列表以服务端内存中的板卡和禁用状态为准，包含启动恢复失败时临时禁用的板卡。
-时间为只读的 RFC 3339 时间戳，修改或重命名开发板保留原创建时间。板卡未匹配到数据库记录、时间查询失败或超时时，列表仍返回内存中的板卡，两个时间字段均为 `null`。
+列表从同一数据库快照读取板卡、时间和预设 DTB 状态。查询失败或超时时回退到内存清单，两个时间字段均为 `null`。正常时间采用 RFC 3339，重命名保留创建时间。
+`dtb_disabled` 为 `true` 表示预设已禁用，为 `false` 表示预设已启用或未绑定，为 `null` 表示已绑定但暂时无法确认。选择不存在的 DTB 返回 404，新增禁用引用或删除仍被引用的 DTB 返回 409。
 单板接口返回一个 `BoardConfig`，仅供已授权管理员维护当前设备。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
 
 `GET /api/v1/admin/events?topics=board_editor&board_editor_id={board_id}` 订阅当前设备的变更通知。
@@ -502,11 +502,15 @@ GET /api/v1/admin/boards/{board_id}/runtime-status
   "lease_state": "idle",
   "active_session_id": null,
   "last_release_error": null,
+  "persistence_pending": false,
+  "persistence_error": null,
   "updated_at": "2026-07-30T06:00:00Z"
 }
 ```
 
 当前 `ostool-server` 只用该接口确认开发板是否存在，尚未维护可查询的实时电源状态，因此对存在的开发板固定返回 `available: false`，其余三个字段为 `null`。响应模型为后续电源状态后端预留了 `powered`、`last_action` 和 `updated_at`；实现这些字段后，`last_action` 可为 `power_on` 或 `power_off`。`lease_state` 可为 `idle`、`using`、`releasing` 或 `error`。
+
+`persistence_pending` 表示会话收尾记录尚未持久化完成。若本机恢复凭据无法写入，服务会保留租约并通过 `persistence_error` 提示检查存储。凭据保存后，即使数据库暂时无法补写，已清理的设备也能退出释放流程。此时硬件可为 `idle`，该板仍不计入可用数量，按板型申请会选择其他可用板。补写成功后状态自动刷新。硬件故障由 `last_release_error` 单独报告。
 
 硬件发现接口读取服务器当前可见的串口和网络接口：
 
@@ -789,15 +793,15 @@ Content-Type: application/json
 }
 ```
 
-`network.interface` 不能为空，`session_file_max_mib` 必须大于 0。成功后配置立即持久化，并返回与 GET 相同的完整响应。`readonly` 中的监听地址、数据目录、HTTP Boot 公网地址和 DTB 上传上限不能通过此接口修改。
+`network.interface` 必须是有 IPv4 地址的本机网卡或回环接口 `lo`，`session_file_max_mib` 必须大于 0。成功后配置立即持久化，并返回与 GET 相同的完整响应。`readonly` 中的监听地址、数据目录、HTTP Boot 公网地址和 DTB 上传上限不能通过此接口修改。
 
 ## Board REST API
 
-本节定义同一 Rust `ostool-server` 在本地版和公网版共用的开发板服务契约。两版使用统一 PostgreSQL 数据层；公网版校验身份和租赁使用权；本地版无需账号或租赁。这里覆盖 `ostool-server` 的全部公开、非管理 REST 接口。`ostool` 当前命令会使用会话文件上传；配置宿主 initramfs 时还会调用普通 HTTP Boot 文件上传。它不直接调用会话详情、会话文件列表/查询/删除和显式电源控制；这些仍属于公开 board 服务契约，其中显式电源控制也已有 `BoardServerClient` 方法。
+本节定义同一 Rust `ostool-server` 在本地版和公网版共用的开发板服务契约。两版使用统一的数据访问层，默认使用 SQLite，也支持 PostgreSQL；公网版校验身份和租赁使用权；本地版无需账号或租赁。这里覆盖 `ostool-server` 的全部公开、非管理 REST 接口。`ostool` 当前命令会使用会话文件上传；配置宿主 initramfs 时还会调用普通 HTTP Boot 文件上传。它不直接调用会话详情、会话文件列表/查询/删除和显式电源控制；这些仍属于公开 board 服务契约，其中显式电源控制也已有 `BoardServerClient` 方法。
 
 axloader 只接入 v7。设备可通过固定 HTTP/HTTPS 地址或启用的内网 UDP 监听接入；原生 axloader HTTP 不需要证书或 Bearer。发现后核对设备状态中的 MAC 和 boot_epoch。设备 `GET /api/v1/status` 的 `protocol_version` 必须为 `7`；server→device 的 boot、serial、OTA mutation 统一携带 `X-Axloader-Protocol-Version: 7`。缺失、非数字或不等同于 7 时，设备端在解析请求体、写文件或修改事务前返回 `400`：`{"code":"unsupported_protocol","message":"axloader protocol 7 is required"}`。UART 身份帧仍是独立的 `AXLOADER-SERIAL/1` 格式。旧 poll/status 路由不存在，也不提供用于升级的旧协议桥接。
 
-部署切换时先暂停新 session 和 OTA 任务，完成或取消活动旧 OTA 并确认设备退出 pending/trial；停止旧 server 后备份并人工整理板卡配置中的 `boot_arch`/`uefi_http`、删除 `loader_network.public_base_url`，同时备份 PostgreSQL 中的 OTA 记录并按当前 `boot_epoch` 形状整理 `ota-observations` 文档。用现有刷写/恢复方式安装 v7 axloader 和配套 CLI/server 后重新发现并验证。不要删除 PostgreSQL 中的 `ota-jobs`、镜像历史、板卡身份、电源配置或设备侧回滚记录。
+部署切换时先暂停新 session 和 OTA 任务，完成或取消活动旧 OTA 并确认设备退出 pending/trial；停止旧 server 后备份并人工整理板卡配置中的 `boot_arch`/`uefi_http`、删除 `loader_network.public_base_url`，同时备份数据库中的 OTA 记录并按当前 `boot_epoch` 形状整理 `ota-observations` 文档。用现有刷写/恢复方式安装 v7 axloader 和配套 CLI/server 后重新发现并验证。不要删除数据库中的 `ota-jobs`、镜像历史、板卡身份、电源配置或设备侧回滚记录。
 
 服务器只保留 `GET /api/v1/sessions/{session_id}/loader-status` 查询 session 当前 boot 状态；响应中的 `boot_epoch` 在尚未关联设备时为 `null`。axloader 上报的 `arch` 是开放字符串，只用于诊断和 UI 显示。设备准入与关联核对永久 MAC、当前启动代次 `boot_epoch`、UART `serial_id` 和 binding，不再比较 arch。
 
@@ -811,7 +815,7 @@ axloader 只接入 v7。设备可通过固定 HTTP/HTTPS 地址或启用的内�
 | --- | --- | --- |
 | `GET /api/v1/admin/loader-images` | `200`，返回持久镜像元数据列表 | 镜像库读取失败返回 `500` |
 | `POST /api/v1/admin/loader-images` | `201`，按请求体保存不透明镜像字节并返回 SHA-256、长度和可选 `X-Image-Version` | 空请求体、缺少/错误/不匹配的 `Content-Length` 或无效版本返回 `400`，超过 32 MiB 返回 `413`；不解析 PE/COFF 或 `Machine` |
-| `DELETE /api/v1/admin/loader-images/{sha256}` | `204`，删除 PostgreSQL 中未被活动任务引用的镜像字节和元数据 | 摘要无效返回 `400`，镜像不存在返回 `404`，仍被非终态任务引用返回 `409` |
+| `DELETE /api/v1/admin/loader-images/{sha256}` | `204`，删除数据库中未被活动任务引用的镜像字节和元数据 | 摘要无效返回 `400`，镜像不存在返回 `404`，仍被非终态任务引用返回 `409` |
 | `GET /api/v1/admin/boards/{board_id}/loader-updates` | `200`，返回该板卡当前任务或 `null` | 未知板卡返回 `404` |
 | `POST /api/v1/admin/boards/{board_id}/loader-updates` | `201`，为 HTTP Boot 板卡创建绑定当前 MAC 的独立升级 ID；离线可先排队，不限制 CPU 架构 | 启动类型不支持、缺少 MAC 或身份冲突、板卡租约非空闲/已有 Session、已有非终态任务、设备有未确认升级或镜像已激活时返回 `409` |
 | `DELETE /api/v1/admin/boards/{board_id}/loader-updates/{update_id}` | `200`，取消任意非终态任务并返回 `cancelled` 任务 | ID 已被替代或任务已经终结返回 `409` |
@@ -1337,7 +1341,7 @@ GET `/api/v1/account/availability?board=...&from=...&to=...` 返回 `{query,item
 
 本节适用于公网版网页端，本地版不启用身份接口。上述 CLI Device Authorization、
 `/oauth/token`、`/oauth/revoke`、Bearer/PAT 协议保持不变。公网版启用身份和租赁 API，
-CLI 使用 `auth_mode=required`；业务数据和会话文件均由 PostgreSQL 存储。
+CLI 使用 `auth_mode=required`；业务数据和会话文件均由所选数据库存储。
 
 浏览器认证使用 HttpOnly、SameSite=Strict 的独立前台/后台 Cookie，不返回访问/刷新令牌。
 HTTPS Cookie 带 Secure 和 `__Host-` 前缀。网页请求同源并携带 Cookie，
@@ -1435,7 +1439,7 @@ MFA 设置变更会撤销其他会话/PAT，保留当前已验证会话。
 每邮箱 5 次/小时、每 IP 8 次/小时，以及全站 100 次/小时额度。共享邮箱/IP 额度和窗口来自
 `email_policy`，注册额外受 `registration_email_policy` 约束，冷却取两者较大值。
 未知账号和发送失败仍消耗额度，换用途不能绕过总额度。密码恢复确认、已登录邮箱确认各有
-每 IP 10 次/15 分钟限制。Redis 故障拒绝验证请求，验证码不明文入库或向公开接口返回；下述本地调试预览为后台显示例外。
+每 IP 10 次/15 分钟限制。持久限流写入失败时返回 503，验证码不明文入库或向公开接口返回；下述本地调试预览为后台显示例外。
 
 超限统一返回 429、`code=rate_limited`、`Retry-After` 响应头；
 Cookie 写请求拒绝不匹配/缺失的 Origin。配置、部署与升级说明见
@@ -1452,8 +1456,8 @@ Cookie 写请求拒绝不匹配/缺失的 Origin。配置、部署与升级说�
 
 ## 站点配置与注册协议版本
 
-公网版新增 Redis 连接配置 OSTOOL_REDIS_URL，用于认证入口限流和冷却计数；
-公网用户/会话/验证证明仍以 PostgreSQL 为准；公网版需要 Redis，本地版不需要。
+公网认证入口的短期 IP 和人机验证流量在进程内限流。账号、双重验证、注册与邮件预算保存在当前数据库，服务重启后继续计数。
+超限返回 429 并提供 `Retry-After`，持久窗口写入失败或无法分配新窗口时返回 503。
 
 公开事件流 `GET /api/v1/site/events` 只通知 `site`、`device_catalog`、`device_documents` 的变更。
 
@@ -1470,7 +1474,7 @@ Cookie 写请求拒绝不匹配/缺失的 Origin。配置、部署与升级说�
 必须匹配当前已发布版本；缺失同意时拒绝注册，版本变化返回 409 legal_changed。
 注册与同意记录在同一事务完成，不会创建缺少对应同意记录的账号。
 站点配置包括名称、简称、标语、描述、标志和图标路径、联系方式、备案信息、版权、
-维护提示以及用户协议和隐私政策。设置保存到 PostgreSQL，部署密钥与连接凭据不返回浏览器。
+维护提示以及用户协议和隐私政策。设置保存到数据库，部署密钥与连接凭据不返回浏览器。
 
 | 接口 | 行为 |
 | --- | --- |
@@ -1533,8 +1537,8 @@ Brevo 填 SMTP login/SMTP Key；Mailjet 填 API Key/Secret Key；SES 填区域 S
 公开 `site.auth` 只包含注册、邮箱验证和密码恢复可用性。配置内容和部署密钥不进入公开投影，
 管理员响应中的 `secrets` 也仅为是否已配置的布尔值。
 
-MFA 主加密密钥、数据库及 Redis 连接不接受此接口修改；SMTP 密码和 Turnstile 服务端密钥通过下述 `secret_updates` 更新。
-业务策略从服务默认值初始化，此后只由系统设置维护；启动环境不再导入或覆盖 SMTP、Turnstile、验证码、会话、调试注册码等业务参数。数据库/Redis 连接、主加密密钥及其他启动依赖仍由部署配置管理。
+MFA 主加密密钥、数据库连接不接受此接口修改；SMTP 密码和 Turnstile 服务端密钥通过下述 `secret_updates` 更新。
+业务策略从服务默认值初始化，此后只由系统设置维护；启动环境不再导入或覆盖 SMTP、Turnstile、验证码、会话、调试注册码等业务参数。数据库连接、主加密密钥及其他启动依赖仍由部署配置管理。
 新时效用于新签发的令牌或邮件证明，旧证明保留已记录的截止时间；尝试耗尽后不可恢复使用。
 
 账号策略 PUT `/api/v1/admin/account-settings` 可带 `secret_updates`，其字段包括
@@ -1604,12 +1608,12 @@ SSE 同样逐主题过滤，伪造 `topics/list_view/board_editor_id` 不能取�
 
 `GET/PUT/DELETE /api/v1/admin/boards/{id}/device-connection` 要求 `devices.manage`。
 PUT 字段为 `endpoint`（内网 IP 的 HTTP 来源，或 HTTPS 来源）、`token`（可选，后续空值保留已有凭据）和 `ca_pem`（可选 HTTPS CA PEM）。
-接口返回 `endpoint,ca_pem,configured`，从不返回 token 或密文。凭据用部署主密钥加密入 PostgreSQL。
+接口返回 `endpoint,ca_pem,configured`，从不返回 token 或密文。凭据用部署主密钥加密后写入数据库。
 设备 HTTP 地址仅接受内网 IP，不跟随重定向或系统代理；HTTPS 仍校验证书。启用 UDP 发现后使用报文来源内网 IP 和上报端口核验当前 v7 设备。v7 内核、initramfs 和 OTA 使用服务器主动 HTTP PUT，不要求固件从公网 HTTPS 下载。
 
 `GET /device-files/{file_id}?token=...` 使用独立随机文件凭据，数据库仅存摘要；凭据绑定文件 ID 并在 60 秒后过期。
 结束或释放的会话不能下载，错误/过期凭据返回 401。该接口支持 Range 和有界流式读取，并返回 `Cache-Control: no-store`。
-会话文件元数据和 256 KiB 内容块事务性保存在 PostgreSQL；磁盘暂存不是持久存储，串口缓存可从数据库重建。
+会话文件元数据和 256 KiB 内容块事务性保存在数据库中；磁盘暂存不是持久存储，串口缓存可从数据库重建。
 内核上传从接收第一个数据块之前开始检查并发、超时和会话取消，校验失败不发布文件。
 
 

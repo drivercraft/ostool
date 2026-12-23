@@ -307,9 +307,9 @@ export function Documentation() {
         title: "准备运行环境",
         content: (
           <p>
-            服务使用 SQLite 或 PostgreSQL 保存业务数据，公网版使用 Redis
-            处理限流等短期安全状态。Caddy 提供 HTTPS
-            入口；设备侧端口和硬件访问应位于受信任的设备网络。
+            服务使用 SQLite 或 PostgreSQL
+            保存业务数据，公网版通过进程内计数和数据库持久化限流。Caddy 提供
+            HTTPS 入口；设备侧端口和硬件访问应位于受信任的设备网络。
           </p>
         ),
       },

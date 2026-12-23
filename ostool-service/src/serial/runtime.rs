@@ -702,7 +702,7 @@ mod tests {
     };
     use crate::{
         BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
-        PowerManagementConfig, ServerConfig, TftpConfig, UefiHttpProfile, build_app_state,
+        PowerManagementConfig, RuntimeConfig, TftpConfig, UefiHttpProfile, build_lab_fixture,
         session::SessionState, tftp::service::build_tftp_manager,
     };
     use httpboot_protocol::{SerialFlowControl, SerialParameters, SerialParity, SerialStopBits};
@@ -745,15 +745,13 @@ mod tests {
     async fn serial_runtime_preserves_terminal_outcome_on_shutdown() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("server.toml");
-        let mut config = ServerConfig::default_for_path(&path);
+        let mut config = RuntimeConfig::default_for_path(&path);
         config.data_dir = root.path().join("data");
-        config.board_dir = root.path().join("boards");
-        config.dtb_dir = root.path().join("dtbs");
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
             root.path().join("tftp"),
         ));
         let manager = build_tftp_manager(&config.tftp);
-        let state = build_app_state(path, config, manager).await.unwrap();
+        let state = build_lab_fixture(config, manager).await.unwrap();
         for failure in [
             None,
             Some("kernel ELF architecture does not match declaration"),

@@ -69,7 +69,7 @@ pub(crate) async fn save(
     if input.notes.encode_utf16().count() > 2000 {
         return Err(ApiError::bad_request("备注不能超过 2000 字符"));
     }
-    let _gate = state.rental_gate.lock().await;
+    let _gate = state.admission_gate.lock().await;
     let _inventory = state.board_inventory_gate.lock().await;
     let disabled = state
         .boards
@@ -95,7 +95,7 @@ async fn cancel(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<StatusCode, ApiError> {
-    let _gate = state.rental_gate.lock().await;
+    let _gate = state.admission_gate.lock().await;
     state.database.cancel_rental(id).await?;
     enforce(&state).await?;
     state.admin_events.invalidate(&["rentals"]);
@@ -145,26 +145,24 @@ pub async fn enforce(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
-pub fn start_deadlines(state: AppState) {
-    tokio::spawn(async move {
-        loop {
-            let next = state.database.next_rental_boundary().await;
-            let delay = match next {
-                Ok(Some(time)) => (time - Utc::now()).to_std().unwrap_or_default(),
-                Ok(None) => std::time::Duration::from_secs(3600),
-                Err(error) => {
-                    log::warn!("rental deadline lookup failed: {error}");
-                    std::time::Duration::from_secs(1)
-                }
-            };
-            tokio::select! {_=tokio::time::sleep(delay)=>{},_=state.rental_changed.notified()=>{}}
-            let _gate = state.rental_gate.lock().await;
-            if let Err(error) = enforce(&state).await {
-                log::warn!("rental enforcement failed: {}", error.message);
+pub(crate) async fn run_deadlines(state: AppState) {
+    loop {
+        let next = state.database.next_rental_boundary().await;
+        let delay = match next {
+            Ok(Some(time)) => (time - Utc::now()).to_std().unwrap_or_default(),
+            Ok(None) => std::time::Duration::from_secs(3600),
+            Err(error) => {
+                log::warn!("rental deadline lookup failed: {error}");
+                std::time::Duration::from_secs(1)
             }
-            state.admin_events.invalidate(&["rentals"]);
+        };
+        tokio::select! {_=tokio::time::sleep(delay)=>{},_=state.rental_changed.notified()=>{}}
+        let _gate = state.admission_gate.lock().await;
+        if let Err(error) = enforce(&state).await {
+            log::warn!("rental enforcement failed: {}", error.message);
         }
-    });
+        state.admin_events.invalidate(&["rentals"]);
+    }
 }
 
 pub async fn protect_board(state: &AppState, board: &str) -> Result<(), ApiError> {

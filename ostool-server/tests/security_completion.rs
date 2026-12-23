@@ -28,9 +28,12 @@ impl Fixture {
     async fn backend(sqlite: bool) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let mut config = ServerConfig {
+            runtime: ostool_service::RuntimeConfig {
+                data_dir: root.path().join("data"),
+                listen_addr: "127.0.0.1:0".parse()?,
+                ..Default::default()
+            },
             edition: Edition::Public,
-            data_dir: root.path().join("data"),
-            listen_addr: "127.0.0.1:0".parse()?,
             ..Default::default()
         };
         config.security.mfa_encryption_key =
@@ -44,7 +47,9 @@ impl Fixture {
                 root.path().join("lab.sqlite3").display()
             ));
         }
-        let db = test_database::prepare(&root.path().join("server.env"), &mut config).await?;
+        let db =
+            test_database::prepare_backend(sqlite, &root.path().join("server.env"), &mut config)
+                .await?;
         let admin = db
             .create_user(
                 "admin",
@@ -172,7 +177,7 @@ impl Fixture {
     }
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn public_requires_authentication_while_local_keeps_anonymous_board_access() -> Result<()> {
     let f = Fixture::new().await?;
     for edition in [Edition::Public] {
@@ -257,7 +262,7 @@ async fn public_requires_authentication_while_local_keeps_anonymous_board_access
     Ok(())
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scoped() -> Result<()> {
     let f = Fixture::new().await?;
     f.board("files", false, false).await?;
@@ -430,7 +435,7 @@ async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scop
     Ok(())
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn kernel_upload_admission_and_timeout_cover_receiving_the_request_body() -> Result<()> {
     let f = Fixture::new().await?;
     f.board("kernel", true, false).await?;
@@ -502,7 +507,7 @@ async fn kernel_upload_admission_and_timeout_cover_receiving_the_request_body() 
     Ok(())
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn applications_share_a_form_and_auto_approval_keeps_ownership_and_time_limits() -> Result<()>
 {
     let f = Fixture::new().await?;
@@ -618,7 +623,7 @@ async fn applications_share_a_form_and_auto_approval_keeps_ownership_and_time_li
     Ok(())
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis, Node.js"]
+#[ignore = "requires disposable PostgreSQL, Node.js"]
 async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addresses() -> Result<()>
 {
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -762,7 +767,7 @@ async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addres
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn database_publication_rechecks_revocation_and_cancellation_after_staging_waits()
 -> Result<()> {
     for revoke in [true, false] {
@@ -839,7 +844,7 @@ async fn database_publication_rechecks_revocation_and_cancellation_after_staging
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Redis and Node.js"]
+#[ignore = "requires disposable PostgreSQL and Node.js"]
 async fn removing_device_credentials_cancels_a_pending_authenticated_callback() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let f = Fixture::new().await?;
@@ -919,7 +924,7 @@ async fn removing_device_credentials_cancels_a_pending_authenticated_callback() 
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn upload_deadline_includes_database_publication_and_releases_admission_slots() -> Result<()>
 {
     let f = Fixture::new().await?;
@@ -968,7 +973,7 @@ async fn upload_deadline_includes_database_publication_and_releases_admission_sl
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Redis and Node.js"]
+#[ignore = "requires disposable PostgreSQL and Node.js"]
 async fn cancelled_begin_does_not_poison_pool_or_block_subsequent_login() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let f = Fixture::new().await?;
@@ -1052,7 +1057,7 @@ async fn cancelled_begin_does_not_poison_pool_or_block_subsequent_login() -> Res
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn automatic_approval_defaults_are_per_board_type_and_members_can_release_rentals()
 -> Result<()> {
     use chrono::{Duration, Utc};
@@ -1230,7 +1235,7 @@ async fn automatic_approval_defaults_are_per_board_type_and_members_can_release_
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn approval_policy_migration_updates_old_defaults_and_preserves_custom_limits() -> Result<()>
 {
     let f = Fixture::new().await?;
@@ -1265,7 +1270,6 @@ async fn approval_policy_migration_updates_old_defaults_and_preserves_custom_lim
 }
 
 #[tokio::test]
-#[ignore = "requires disposable Redis"]
 async fn sqlite_public_session_owner_and_artifacts_are_atomic() -> Result<()> {
     let f = Fixture::backend(true).await?;
     f.board("contract", false, false).await?;

@@ -6,14 +6,27 @@ use super::{
 };
 use crate::{BoardConfig, session::Session};
 use chrono::{DateTime, Utc};
+use ostool_core::scheduler::Completion;
 use serde::{Deserialize, Serialize};
 use sqlx::QueryBuilder;
+use std::sync::Arc;
 use uuid::Uuid;
 
-#[derive(Clone, Debug)]
+#[async_trait::async_trait]
+pub trait LeaseLifecycle: Send + Sync {
+    async fn finalize(
+        &self,
+        tx: &mut Transaction,
+        id: &str,
+        ended: DateTime<Utc>,
+    ) -> anyhow::Result<()>;
+    async fn recover(&self, tx: &mut Transaction, ended: DateTime<Utc>) -> anyhow::Result<()>;
+}
+
+#[derive(Clone)]
 pub struct LeaseStore {
     database: Database,
-    lab: bool,
+    lifecycle: Option<Arc<dyn LeaseLifecycle>>,
 }
 
 /// Called with the hardware reserved and before publishing a session.
@@ -29,8 +42,11 @@ pub enum Decision {
 }
 
 impl LeaseStore {
-    pub fn new(database: Database, lab: bool) -> Self {
-        Self { database, lab }
+    pub fn new(database: Database, lifecycle: Option<Arc<dyn LeaseLifecycle>>) -> Self {
+        Self {
+            database,
+            lifecycle,
+        }
     }
 
     pub async fn start_lease(&self, session: &Session, board: &BoardConfig) -> anyhow::Result<()> {
@@ -122,21 +138,17 @@ impl LeaseStore {
         }
     }
 
-    pub async fn stopping_lease(&self, id: &str, reason: &str) -> anyhow::Result<()> {
-        self.database
-            .query(leases::STOP)
-            .bind(id)
-            .bind(reason)
-            .bind(Utc::now())
-            .execute()
-            .await?;
-        Ok(())
-    }
-
-    pub async fn lease_release_failed(&self, id: &str, error: &str) -> anyhow::Result<()> {
+    pub async fn lease_release_failed(
+        &self,
+        id: &str,
+        reason: &str,
+        error: &str,
+    ) -> anyhow::Result<()> {
         self.database
             .query(leases::RELEASE_FAILED)
             .bind(id)
+            .bind(reason)
+            .bind(Utc::now())
             .bind(error)
             .execute()
             .await?;
@@ -144,52 +156,66 @@ impl LeaseStore {
     }
 
     pub async fn finish_lease(&self, id: &str, reason: &str) -> anyhow::Result<()> {
-        self.finish(id, reason, None).await
+        self.finish(id, reason, Utc::now(), None).await
     }
-
-    pub(crate) async fn finish_forced(&self, id: &str, message: &str) -> anyhow::Result<()> {
-        self.finish(id, "admin_forced", Some(message)).await
+    pub(crate) async fn reconcile(&self, record: &Completion) -> anyhow::Result<()> {
+        self.finish(
+            &record.session_id,
+            &record.reason,
+            record.ended_at,
+            Some(record),
+        )
+        .await
     }
-
-    async fn finish(&self, id: &str, reason: &str, failure: Option<&str>) -> anyhow::Result<()> {
+    async fn finish(
+        &self,
+        id: &str,
+        reason: &str,
+        ended: DateTime<Utc>,
+        record: Option<&Completion>,
+    ) -> anyhow::Result<()> {
         let mut tx = self.database.begin().await?;
-        if let Some(message) = failure {
-            tx.query(leases::RELEASE_FAILED)
-                .bind(id)
-                .bind(message)
-                .execute()
-                .await?;
+        tx.lock_session(id).await?;
+        if let Some(record) = record {
+            tx.query(Statement::common("UPDATE session_history SET last_heartbeat_at=$2,expires_at=$3 WHERE session_id=$1 AND ended_at IS NULL AND last_heartbeat_at<=$2"))
+                .bind(id).bind(record.heartbeat).bind(record.expires_at).execute().await?;
+            if let Some(message) = &record.failure {
+                tx.query(leases::RELEASE_FAILED)
+                    .bind(id)
+                    .bind(reason)
+                    .bind(ended)
+                    .bind(message)
+                    .execute()
+                    .await?;
+            }
         }
         tx.query(leases::FINISH)
             .bind(id)
             .bind(reason)
-            .bind(Utc::now())
+            .bind(ended)
             .execute()
             .await?;
-        if self.lab {
-            tx.query(leases::RELEASE_INSTANT).bind(id).execute().await?;
-            tx.query(Statement::common(
-                "DELETE FROM session_owners WHERE session_id=$1",
-            ))
+        tx.query(super::sql::files::DELETE_FILES)
             .bind(id)
             .execute()
             .await?;
+        if let Some(hooks) = &self.lifecycle {
+            hooks.finalize(&mut tx, id, ended).await?;
         }
         tx.commit().await?;
         Ok(())
     }
 
-    pub async fn recover_interrupted_leases(&self) -> anyhow::Result<()> {
+    pub async fn recover_interrupted_leases(&self, pending: &[String]) -> anyhow::Result<()> {
         let mut tx = self.database.begin().await?;
+        let ended = Utc::now();
         tx.query(leases::INTERRUPT)
-            .bind(Utc::now())
+            .bind(ended)
+            .bind_strings(pending)
             .execute()
             .await?;
-        if self.lab {
-            tx.query(leases::RELEASE_INTERRUPTED).execute().await?;
-            tx.query(Statement::common("DELETE FROM session_owners"))
-                .execute()
-                .await?;
+        if let Some(hooks) = &self.lifecycle {
+            hooks.recover(&mut tx, ended).await?;
         }
         tx.commit().await?;
         Ok(())

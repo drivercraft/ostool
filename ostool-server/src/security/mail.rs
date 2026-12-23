@@ -1,11 +1,12 @@
 //! Optional email verification/recovery. No SMTP is required for local or image-only deployments.
+use super::rate_limit::Scope;
 use super::{
     captcha::{self, HumanAction, HumanProof},
     config::{SecurityConfig, SmtpTls},
     crypto,
     store::{self, ClientContext},
 };
-use crate::persistence::sql;
+use crate::persistence::mail::{PendingProof, VerifiedEmail};
 use crate::{
     AppState,
     api::{auth::CurrentUser, error::ApiError},
@@ -149,14 +150,14 @@ pub async fn test_connection(
         config.clone()
     };
     store::limit(
-        &state.security_cache,
-        "mail-test-user",
+        &state.rate_limiter,
+        Scope::MailTestUser,
         &user.id.to_string(),
         5,
         60,
     )
     .await?;
-    store::limit(&state.security_cache, "mail-test-ip", &client.ip, 10, 60).await?;
+    store::limit(&state.rate_limiter, Scope::MailTestIp, &client.ip, 10, 60).await?;
     next.security.mail_provider = input.settings.mail_provider;
     next.security.smtp_host = input.settings.smtp_host;
     next.security.smtp_port = input.settings.smtp_port;
@@ -255,14 +256,7 @@ async fn issue(
     if registration && !state.config.read().await.auth.allow_registration {
         return Err(ApiError::forbidden("注册已关闭"));
     }
-    if registration
-        && state
-            .database
-            .query(sql::mail::EMAIL_TAKEN)
-            .bind(email)
-            .scalar_one::<bool>()
-            .await?
-    {
+    if registration && state.database.email_taken(email).await? {
         return Err(registration_email_used());
     }
     let development = registration && config.dev_registration_codes;
@@ -284,16 +278,16 @@ async fn issue(
     };
     if registration {
         store::limit(
-            &state.security_cache,
-            "registration-email-ip",
+            &state.rate_limiter,
+            Scope::RegistrationEmailIp,
             &client.ip,
             policy.ip_limit as i32,
             policy.window_secs as i64,
         )
         .await?;
         store::limit(
-            &state.security_cache,
-            "registration-email-total",
+            &state.rate_limiter,
+            Scope::RegistrationEmailTotal,
             email,
             policy.email_limit as i32,
             policy.window_secs as i64,
@@ -302,32 +296,32 @@ async fn issue(
     }
     // Shared limits prevent switching purposes to bypass a recipient's cooldown/budget.
     store::limit(
-        &state.security_cache,
-        "mail-recipient-cooldown",
+        &state.rate_limiter,
+        Scope::MailRecipientCooldown,
         email,
         1,
         policy.resend_secs.max(config.email_policy.resend_secs) as i64,
     )
     .await?;
     store::limit(
-        &state.security_cache,
-        "mail-recipient-total",
+        &state.rate_limiter,
+        Scope::MailRecipientTotal,
         email,
         config.email_policy.email_limit as i32,
         config.email_policy.window_secs as i64,
     )
     .await?;
     store::limit(
-        &state.security_cache,
-        "mail-ip-total",
+        &state.rate_limiter,
+        Scope::MailIpTotal,
         &client.ip,
         config.email_policy.ip_limit as i32,
         config.email_policy.window_secs as i64,
     )
     .await?;
     store::limit(
-        &state.security_cache,
-        "mail-global",
+        &state.rate_limiter,
+        Scope::MailGlobal,
         "all",
         config.mail_hourly_limit as i32,
         3600,
@@ -338,8 +332,7 @@ async fn issue(
     } else {
         format!("{:06}", rand::random_range(0..1_000_000))
     };
-    let subject = crypto::hash(email);
-    let table = proof_table(purpose);
+
     let id = Uuid::new_v4();
     let reset_link = if purpose == "email:reset" {
         let config = state.config.read().await;
@@ -366,68 +359,27 @@ async fn issue(
     // Recovery remains uniform for unknown/disabled accounts. Registration reports used emails.
     // Delivery runs after acceptance, keeping provider latency out of the response.
     let deliver = match purpose {
-        "email:register" => {
-            !state
-                .database
-                .query(sql::mail::EMAIL_TAKEN)
-                .bind(email)
-                .scalar_one::<bool>()
-                .await?
-        }
+        "email:register" => !state.database.email_taken(email).await?,
         "email:reset" => user.is_some(),
         _ => true,
     };
     if registration && !deliver {
         return Err(registration_email_used());
     }
-    let mut tx = state.database.begin().await?;
-    tx.lock_proofs().await?;
-    let active: i64 = tx.query(sql::mail::PROOF_COUNT).scalar_one().await?;
-    if active >= 10000 {
-        return Err(ApiError::service_unavailable("验证服务繁忙，请稍后重试"));
-    }
-    tx.query(sql::mail::invalidate_old(table))
-        .bind(purpose)
-        .bind(&subject)
-        .execute()
+    let (expires_at, delivery) = state
+        .database
+        .create_proof(PendingProof {
+            id,
+            purpose,
+            user: user.as_ref(),
+            email,
+            code_hash: crypto::proof_hash(purpose, id, &code),
+            ip_hash: crypto::hash(&client.ip),
+            ttl_secs,
+            deliver,
+            development,
+        })
         .await?;
-    let expires_at: DateTime<Utc> = tx
-        .query(sql::mail::create_proof(table))
-        .bind(id)
-        .bind(purpose)
-        .bind(user.as_ref().map(|u| u.id))
-        .bind(&subject)
-        .bind(crypto::proof_hash(purpose, id, &code))
-        .bind(user.as_ref().map(|u| u.security_version))
-        .bind(crypto::hash(&client.ip))
-        .bind(ttl_secs as f64)
-        .scalar_one()
-        .await?;
-    let delivery = if deliver {
-        Some(
-            tx.query(sql::mail::MAIL_START)
-                .bind(id)
-                .bind(user.as_ref().map(|u| u.id))
-                .bind(purpose)
-                .bind(email)
-                .bind(&subject)
-                .bind(if development { "development" } else { "smtp" })
-                .bind(if development { "sent" } else { "sending" })
-                .bind(development)
-                .scalar_one::<Uuid>()
-                .await?,
-        )
-    } else {
-        tx.query(sql::mail::invalidate_proof(table))
-            .bind(id)
-            .execute()
-            .await?;
-        None
-    };
-    if development && deliver {
-        tx.query(sql::mail::EMAIL_SENT).bind(id).execute().await?;
-    }
-    tx.commit().await?;
     if development && deliver {
         state
             .dev_registration_codes
@@ -444,29 +396,13 @@ async fn issue(
     if let Some(delivery) = delivery.filter(|_| !development) {
         let state = state.clone();
         let email = email.to_owned();
+        let purpose = purpose.to_owned();
         tokio::spawn(async move {
             let result = send(&config, &email, &code, ttl_secs, reset_link.as_deref()).await;
-            let update = async {
-                let mut tx = state.database.begin().await?;
-                tx.query(sql::mail::MAIL_FINISH)
-                    .bind(delivery)
-                    .bind(if result.is_ok() { "sent" } else { "failed" })
-                    .bind(if result.is_ok() {
-                        None
-                    } else {
-                        Some("smtp_delivery_failed")
-                    })
-                    .execute()
-                    .await?;
-                tx.query(sql::mail::mark_sent(table))
-                    .bind(id)
-                    .bind(result.is_ok())
-                    .execute()
-                    .await?;
-                tx.commit().await?;
-                Ok::<_, sqlx::Error>(())
-            }
-            .await;
+            let update = state
+                .database
+                .finish_delivery(delivery, id, &purpose, result.is_ok())
+                .await;
             if update.is_err() {
                 log::error!("Failed to record mail delivery outcome: {delivery}");
             }
@@ -484,8 +420,8 @@ async fn request(
     Json(input): Json<EmailRequest>,
 ) -> Result<Json<Value>, ApiError> {
     store::limit(
-        &state.security_cache,
-        "mail-request-ip",
+        &state.rate_limiter,
+        Scope::MailRequestIp,
         &client.ip,
         30,
         900,
@@ -514,13 +450,6 @@ async fn request(
     )
     .await
 }
-fn proof_table(purpose: &str) -> &'static str {
-    if purpose == "email:reset" {
-        "password_reset_tokens"
-    } else {
-        "email_verification_tokens"
-    }
-}
 fn registration_email_used() -> ApiError {
     ApiError::new(
         axum::http::StatusCode::CONFLICT,
@@ -528,7 +457,7 @@ fn registration_email_used() -> ApiError {
         "该邮箱已被使用，请直接登录或找回密码",
     )
 }
-fn registration_error() -> ApiError {
+pub(crate) fn registration_error() -> ApiError {
     ApiError::new(
         axum::http::StatusCode::BAD_REQUEST,
         "registration_email_invalid",
@@ -546,8 +475,8 @@ async fn verify_registration_email(
     }
     drop(config);
     store::limit(
-        &state.security_cache,
-        "registration-email-confirm",
+        &state.rate_limiter,
+        Scope::RegistrationEmailConfirm,
         &client.ip,
         10,
         900,
@@ -561,40 +490,10 @@ async fn verify_registration_email(
         "email:register",
         Some(&email),
         input.code.trim(),
-        false,
     )
     .await?
     .ok_or_else(registration_error)?;
     Ok(Json(json!({"verified": true})))
-}
-/// Final consumption shares the account-creation transaction, so failed account setup can be retried.
-pub async fn consume_registration(
-    connection: &mut ostool_service::persistence::query::Transaction,
-    email: &str,
-    id: Option<Uuid>,
-    code: Option<&str>,
-    max_attempts: u32,
-) -> Result<(), ApiError> {
-    let (Some(id), Some(code)) = (id, code) else {
-        return Err(registration_error());
-    };
-    let count = connection
-        .query(sql::mail::CONSUME_REGISTRATION)
-        .bind(id)
-        .bind(crypto::hash(email))
-        .bind(crypto::proof_hash("email:register", id, code.trim()))
-        .bind(max_attempts as i32)
-        .execute()
-        .await?
-        .rows_affected();
-    if count != 1 {
-        return Err(registration_error());
-    }
-    Ok(())
-}
-struct VerifiedEmail {
-    user_id: Option<Uuid>,
-    security_version: Option<i64>,
 }
 /// Each proof retains its lifecycle metadata; only code hashes are persisted.
 async fn check(
@@ -603,7 +502,6 @@ async fn check(
     purpose: &str,
     email: Option<&str>,
     code: &str,
-    consume_on_success: bool,
 ) -> Result<Option<VerifiedEmail>, ApiError> {
     let config = state.config.read().await.security.clone();
     let max_attempts = if purpose == "email:register" {
@@ -611,69 +509,15 @@ async fn check(
     } else {
         config.email_policy.max_attempts
     } as i32;
-    let table = proof_table(purpose);
-    let mut tx = state.database.begin().await?;
-    let row = tx
-        .query(sql::mail::proof_for_update(table))
-        .bind(id)
-        .fetch_optional()
+    let proof = state
+        .database
+        .check_proof(id, purpose, email, code, max_attempts, None)
         .await?;
-    let Some(row) = row else { return Ok(None) };
-    let valid_format = if purpose == "email:reset" {
-        code.len() == 43
-            && code
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-    } else {
-        code.len() == 6 && code.bytes().all(|c| c.is_ascii_digit())
-    };
-    let valid = valid_format
-        && row.try_get::<String, _>("purpose")? == purpose
-        && row.try_get::<DateTime<Utc>, _>("expires_at")? > Utc::now()
-        && row
-            .try_get::<Option<DateTime<Utc>>, _>("consumed_at")?
-            .is_none()
-        && row
-            .try_get::<Option<DateTime<Utc>>, _>("invalidated_at")?
-            .is_none()
-        && row.try_get::<i32, _>("attempts")? < max_attempts
-        && email.is_none_or(|value| {
-            row.try_get::<String, _>("email_hash")
-                .is_ok_and(|h| h == crypto::hash(value))
-        })
-        && crypto::equal(
-            &row.try_get::<String, _>("code_hash")?,
-            &crypto::proof_hash(purpose, id, code),
-        );
-    tx.query(sql::mail::check_proof(table))
-        .bind(id)
-        .bind(valid)
-        .bind(max_attempts)
-        .bind(consume_on_success)
-        .execute()
-        .await?;
-    tx.commit().await?;
     if purpose == "email:register" && config.dev_registration_codes {
         state.admin_events.invalidate(&["mail_deliveries"]);
     }
 
-    Ok(if valid {
-        Some(VerifiedEmail {
-            user_id: row.try_get("user_id")?,
-            security_version: row.try_get("security_version")?,
-        })
-    } else {
-        None
-    })
-}
-async fn consume(
-    state: &AppState,
-    id: Uuid,
-    purpose: &str,
-    email: Option<&str>,
-    code: &str,
-) -> Result<Option<VerifiedEmail>, ApiError> {
-    check(state, id, purpose, email, code, true).await
+    Ok(proof)
 }
 pub async fn registration_proof(
     state: &AppState,
@@ -691,7 +535,7 @@ pub async fn registration_proof(
         return Ok(false);
     }
     if let (Some(id), Some(code)) = (id, code)
-        && check(state, id, "email:register", Some(email), code.trim(), false)
+        && check(state, id, "email:register", Some(email), code.trim())
             .await?
             .is_some()
     {
@@ -707,7 +551,14 @@ async fn reset(
     if !state.config.read().await.security.password_reset_enabled {
         return Err(ApiError::forbidden("密码找回已关闭"));
     }
-    store::limit(&state.security_cache, "reset-confirm", &client.ip, 10, 900).await?;
+    store::limit(
+        &state.rate_limiter,
+        Scope::ResetConfirm,
+        &client.ip,
+        10,
+        900,
+    )
+    .await?;
     crypto::validate_password(&input.new_password)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let proof = check(
@@ -716,7 +567,6 @@ async fn reset(
         "email:reset",
         None,
         input.code.trim(),
-        false,
     )
     .await?
     .ok_or_else(|| ApiError::bad_request("重置链接无效、已使用或已过期，请重新申请"))?;
@@ -728,49 +578,11 @@ async fn reset(
         .ok_or_else(|| ApiError::bad_request("重置链接已失效，请重新申请"))?;
     let hash = crate::persistence::accounts::hash_password_async(input.new_password).await?;
     let max_attempts = state.config.read().await.security.email_policy.max_attempts as i32;
-    let mut tx = state.database.begin().await?;
-    // Match account mutations' user-before-proof lock order. A failed password write
-    // must leave the link retryable, and concurrent requests must consume it once.
-    let valid: Option<bool> = tx
-        .query(sql::mail::VALIDATE_USER)
-        .bind(user)
-        .bind(version)
-        .scalar_optional()
+    let proof = crypto::proof_hash("email:reset", input.challenge_id, input.code.trim());
+    state
+        .database
+        .reset_password(user, version, input.challenge_id, proof, hash, max_attempts)
         .await?;
-    if valid != Some(true) {
-        return Err(ApiError::bad_request("重置链接已失效，请重新申请"));
-    }
-    let consumed = tx
-        .query(sql::mail::CONSUME_RESET)
-        .bind(input.challenge_id)
-        .bind(user)
-        .bind(crypto::proof_hash(
-            "email:reset",
-            input.challenge_id,
-            input.code.trim(),
-        ))
-        .bind(version)
-        .bind(max_attempts)
-        .execute()
-        .await?
-        .rows_affected();
-    if consumed != 1 {
-        return Err(ApiError::bad_request(
-            "重置链接无效、已使用或已过期，请重新申请",
-        ));
-    }
-    let count = tx
-        .query(sql::mail::RESET_PASSWORD)
-        .bind(user)
-        .bind(hash)
-        .bind(version)
-        .execute()
-        .await?
-        .rows_affected();
-    if count != 1 {
-        return Err(ApiError::bad_request("重置链接已失效，请重新申请"));
-    }
-    tx.commit().await?;
     Ok(Json(json!({"reset":true})))
 }
 async fn send_verification(
@@ -793,28 +605,26 @@ async fn confirm_email(
     Extension(client): Extension<ClientContext>,
     Json(input): Json<VerifyEmail>,
 ) -> Result<Json<Value>, ApiError> {
-    store::limit(&state.security_cache, "email-confirm", &client.ip, 10, 900).await?;
-    let proof = consume(
-        &state,
-        input.challenge_id,
-        "email:verify",
-        Some(&user.email),
-        input.code.trim(),
+    store::limit(
+        &state.rate_limiter,
+        Scope::EmailConfirm,
+        &client.ip,
+        10,
+        900,
     )
-    .await?
-    .ok_or_else(|| ApiError::bad_request("验证码错误或已过期"))?;
-    if proof.user_id != Some(user.id) || proof.security_version != Some(user.security_version) {
-        return Err(ApiError::bad_request("验证码不匹配"));
-    }
-    let result = state
+    .await?;
+    let attempts = state.config.read().await.security.email_policy.max_attempts as i32;
+    state
         .database
-        .query(sql::mail::VERIFY_EMAIL)
-        .bind(user.id)
-        .bind(user.email)
-        .execute()
-        .await?;
-    if result.rows_affected() != 1 {
-        return Err(ApiError::bad_request("验证码已失效，请重新申请"));
-    }
+        .check_proof(
+            input.challenge_id,
+            "email:verify",
+            Some(&user.email),
+            input.code.trim(),
+            attempts,
+            Some(&user),
+        )
+        .await?
+        .ok_or_else(|| ApiError::bad_request("验证码错误或已过期"))?;
     Ok(Json(json!({"verified":true})))
 }

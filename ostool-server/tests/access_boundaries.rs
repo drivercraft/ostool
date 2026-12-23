@@ -27,16 +27,20 @@ impl Fixture {
     async fn new() -> anyhow::Result<Self> {
         let root = tempfile::tempdir()?;
         let mut config = ServerConfig {
+            runtime: ostool_service::RuntimeConfig {
+                listen_addr: "127.0.0.1:0".parse()?,
+                data_dir: root.path().join("data"),
+                tftp: TftpConfig::Builtin(BuiltinTftpConfig {
+                    enabled: false,
+                    ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
+                }),
+                ..Default::default()
+            },
             edition: Edition::Public,
-            listen_addr: "127.0.0.1:0".parse()?,
-            data_dir: root.path().join("data"),
-            tftp: TftpConfig::Builtin(BuiltinTftpConfig {
-                enabled: false,
-                ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
-            }),
             ..Default::default()
         };
-        let db = test_database::prepare(&root.path().join("test.env"), &mut config).await?;
+        let db =
+            test_database::prepare_postgres(&root.path().join("test.env"), &mut config).await?;
         let user = db
             .create_user(
                 "upload_user",
@@ -178,7 +182,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn release_cancels_inflight_upload_without_recreating_files() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let sid = f.acquire("board-one").await?;
@@ -208,7 +212,7 @@ async fn release_cancels_inflight_upload_without_recreating_files() -> anyhow::R
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn upload_commit_rechecks_revoked_credentials_and_rental_deadlines() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let sid = f.acquire("board-one").await?;
@@ -235,7 +239,7 @@ async fn upload_commit_rechecks_revoked_credentials_and_rental_deadlines() -> an
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn quotas_bound_counts_capacity_and_concurrency_but_allow_overwrite() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let one = f.acquire("board-one").await?;
@@ -294,7 +298,7 @@ async fn quotas_bound_counts_capacity_and_concurrency_but_allow_overwrite() -> a
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn stalled_upload_times_out_and_releases_its_slot_and_tempfile() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let sid = f.acquire("board-one").await?;
@@ -380,7 +384,7 @@ async fn builtin_tftp_rejects_write_requests_and_preserves_downloads() -> anyhow
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn restoration_failure_keeps_board_reserved_until_baseline_is_restored() -> anyhow::Result<()>
 {
     let f = Fixture::new().await?;
@@ -438,7 +442,7 @@ async fn restoration_failure_keeps_board_reserved_until_baseline_is_restored() -
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn non_lan_discovery_cannot_initiate_device_callbacks() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -473,7 +477,7 @@ async fn non_lan_discovery_cannot_initiate_device_callbacks() -> anyhow::Result<
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn account_quotas_apply_across_multiple_rented_boards() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let one = f.acquire("board-one").await?;
@@ -504,7 +508,7 @@ async fn account_quotas_apply_across_multiple_rented_boards() -> anyhow::Result<
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn stale_cleanup_removes_only_owned_ended_session_directories() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let sid = f.acquire("board-one").await?;
@@ -541,7 +545,7 @@ async fn stale_cleanup_removes_only_owned_ended_session_directories() -> anyhow:
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn stalled_downloads_are_bounded_and_cancelled_when_the_session_ends() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let sid = f.acquire("board-one").await?;
@@ -586,7 +590,7 @@ async fn stalled_downloads_are_bounded_and_cancelled_when_the_session_ends() -> 
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn public_download_url_uses_the_authenticated_user_api_without_internal_addresses()
 -> anyhow::Result<()> {
     let f = Fixture::new().await?;
@@ -662,7 +666,7 @@ async fn public_download_url_uses_the_authenticated_user_api_without_internal_ad
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn public_user_auth_is_independent_of_device_lan_http_capabilities() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     {
@@ -744,7 +748,7 @@ async fn public_user_auth_is_independent_of_device_lan_http_capabilities() -> an
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn public_httpboot_responses_keep_device_network_and_uart_configuration_on_server()
 -> anyhow::Result<()> {
     let f = Fixture::new().await?;
@@ -817,7 +821,7 @@ async fn public_httpboot_responses_keep_device_network_and_uart_configuration_on
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn public_requires_credentials_and_local_accepts_anonymous_user_routes() -> anyhow::Result<()>
 {
     let f = Fixture::new().await?;
@@ -954,7 +958,7 @@ impl TftpManager for ReadyTftp {
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn managed_uboot_keeps_tftp_and_shared_command_addresses_on_the_server() -> anyhow::Result<()>
 {
     exercise_managed_boot(Some(UbootNetworkMode::StaticIp), false).await
@@ -962,21 +966,21 @@ async fn managed_uboot_keeps_tftp_and_shared_command_addresses_on_the_server() -
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn managed_uboot_downloads_fit_with_one_dhcp_command() -> anyhow::Result<()> {
     exercise_managed_boot(Some(UbootNetworkMode::Dhcp), false).await
 }
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn managed_uboot_uses_server_serial_transfer_without_tftp() -> anyhow::Result<()> {
     exercise_managed_boot(None, false).await
 }
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn managed_uboot_disconnect_cancels_preparation_and_releases_the_device() -> anyhow::Result<()>
 {
     exercise_managed_boot(Some(UbootNetworkMode::StaticIp), true).await

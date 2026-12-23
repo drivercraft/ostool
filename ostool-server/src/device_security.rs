@@ -1,5 +1,5 @@
 //! Configured device LAN endpoints and optional encrypted credentials. Discovery never chooses the callback origin.
-use crate::persistence::sql;
+
 use crate::{AppState, api::error::ApiError, security::crypto};
 use anyhow::{Context, ensure};
 use axum::{
@@ -32,20 +32,15 @@ pub fn routes() -> Router<AppState> {
     )
 }
 pub async fn projection(state: &AppState, id: &str) -> anyhow::Result<Option<ConnectionView>> {
-    let row = state
+    Ok(state
         .database
-        .query(sql::devices::CONNECTION_INFO)
-        .bind(id)
-        .fetch_optional()
-        .await?;
-    row.map(|row| {
-        Ok(ConnectionView {
-            endpoint: row.try_get("endpoint")?,
-            ca_pem: row.try_get("ca_pem")?,
+        .connection_info(id)
+        .await?
+        .map(|(endpoint, ca_pem)| ConnectionView {
+            endpoint,
+            ca_pem,
             configured: true,
-        })
-    })
-    .transpose()
+        }))
 }
 async fn view(
     State(state): State<AppState>,
@@ -89,15 +84,6 @@ async fn save(
     if !matches!(board.boot, crate::BootConfig::UefiHttp(_)) {
         return Err(ApiError::bad_request("此设备不使用网络装载器"));
     }
-    let count: i64 = state
-        .database
-        .query(sql::devices::OTHER_CONNECTIONS)
-        .bind(&id)
-        .scalar_one()
-        .await?;
-    if count >= 4096 {
-        return Err(ApiError::conflict("设备认证配置数量已达上限"));
-    }
     let endpoint = validate_endpoint(&input.endpoint)
         .map_err(|e| ApiError::bad_request(e.to_string()))?
         .origin()
@@ -139,22 +125,11 @@ async fn save(
             token.as_bytes(),
         )?)
     } else {
-        state
-            .database
-            .query(sql::devices::TOKEN)
-            .bind(&id)
-            .scalar_optional::<Option<String>>()
-            .await?
-            .flatten()
+        None
     };
     state
         .database
-        .query(sql::devices::UPSERT_CONNECTION)
-        .bind(&id)
-        .bind(&endpoint)
-        .bind(&ca_pem)
-        .bind(ciphertext)
-        .execute()
+        .save_device_connection(&id, &endpoint, &ca_pem, ciphertext)
         .await?;
     state.admin_events.boards_changed(&[&id]);
     Ok(Json(ConnectionView {
@@ -185,27 +160,20 @@ async fn remove(
     {
         return Err(ApiError::conflict("请先禁用开发板再移除设备认证"));
     }
-    state
-        .database
-        .query(sql::devices::DELETE_CONNECTION)
-        .bind(&id)
-        .execute()
-        .await?;
+    state.database.remove_device_connection(&id).await?;
     state.admin_events.boards_changed(&[&id]);
     Ok(StatusCode::NO_CONTENT)
 }
 pub async fn connection(state: &AppState, id: &str) -> anyhow::Result<DeviceConnection> {
     let row = state
         .database
-        .query(sql::devices::CONNECTION)
-        .bind(id)
-        .fetch_optional()
+        .device_credentials(id)
         .await?
         .context("device endpoint is not configured")?;
-    let endpoint: String = row.try_get("endpoint")?;
+    let endpoint = row.endpoint;
     let url = validate_endpoint(&endpoint)?;
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(ciphertext) = row.try_get::<Option<String>, _>("token_ciphertext")? {
+    if let Some(ciphertext) = row.token_ciphertext {
         let config = state.config.read().await;
         let key = config
             .security
@@ -226,7 +194,7 @@ pub async fn connection(state: &AppState, id: &str) -> anyhow::Result<DeviceConn
         .read_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(300))
         .default_headers(headers);
-    if let Some(ca) = row.try_get::<Option<String>, _>("ca_pem")? {
+    if let Some(ca) = row.ca_pem {
         client = client.add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes())?);
     }
     Ok(DeviceConnection {
@@ -242,7 +210,11 @@ mod tests {
     async fn public_axloader_connection_supports_plain_http_without_credentials() {
         let root = tempfile::tempdir().unwrap();
         let config = crate::ServerConfig {
-            data_dir: root.path().join("data"),
+            runtime: ostool_service::RuntimeConfig {
+                data_dir: root.path().join("data"),
+
+                ..Default::default()
+            },
             ..Default::default()
         };
         let state = crate::test_support::build_test_app_state(
@@ -308,7 +280,11 @@ mod tests {
     async fn public_device_authentication_can_only_be_removed_after_disabling() {
         let root = tempfile::tempdir().unwrap();
         let mut config = crate::ServerConfig {
-            data_dir: root.path().join("data"),
+            runtime: ostool_service::RuntimeConfig {
+                data_dir: root.path().join("data"),
+
+                ..Default::default()
+            },
             ..Default::default()
         };
         config.security.mfa_encryption_key =
@@ -428,15 +404,7 @@ pub async fn file_url(state: &AppState, sid: &str, path: &str) -> anyhow::Result
     let token = crypto::random_token();
     state
         .database
-        .query(sql::devices::PRUNE_GRANTS)
-        .execute()
-        .await?;
-    state
-        .database
-        .query(sql::devices::GRANT_FILE)
-        .bind(crypto::hash(&token))
-        .bind(file.id)
-        .execute()
+        .grant_device_file(file.id, crypto::hash(&token))
         .await?;
     let mut base = crate::device_network::file_base_url(&*state.config.read().await)?;
     base.set_path(&format!("/device-files/{}", file.id));
@@ -457,16 +425,12 @@ pub async fn download(
     if query.token.len() > 128 {
         return Err(ApiError::unauthorized("设备文件凭据无效"));
     }
-    let row = state
+    let public = state.config.read().await.edition.is_public();
+    let sid = state
         .database
-        .query(sql::devices::VERIFY_FILE)
-        .bind(id)
-        .bind(crypto::hash(&query.token))
-        .bind(state.config.read().await.edition.is_public())
-        .fetch_optional()
+        .authorized_file_session(id, crypto::hash(&query.token), public)
         .await?
         .ok_or_else(|| ApiError::unauthorized("设备文件凭据无效或已过期"))?;
-    let sid: String = row.try_get("session_id")?;
     let session = state
         .session_state(&sid)
         .await

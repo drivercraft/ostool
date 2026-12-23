@@ -1,5 +1,5 @@
 //! Durable, append-only operation audit. Request/response bodies and credentials are never stored.
-use crate::persistence::sql;
+
 use crate::{
     AppState,
     api::{auth::CurrentUser, error::ApiError},
@@ -183,19 +183,11 @@ pub async fn page(state: &AppState, filters: &Filters) -> Result<Value, ApiError
         .as_ref()
         .is_none_or(|facets| facets.at.elapsed().as_secs() >= 60)
     {
-        let actions = pool
-            .query(sql::audit::ACTIONS)
-            .typed_all::<(String, String)>()
-            .await
-            .map_err(db_error)?
+        let (actions, resources) = pool.audit_facets().await.map_err(db_error)?;
+        let actions = actions
             .into_iter()
             .map(|(value, label)| json!({ "value": value, "label": label }))
             .collect();
-        let resources: Vec<String> = pool
-            .query(sql::audit::RESOURCES)
-            .scalar_all()
-            .await
-            .map_err(db_error)?;
         *facets = Some(AuditFacets {
             at: Instant::now(),
             actions: Value::Array(actions),
@@ -227,9 +219,7 @@ async fn detail(
 ) -> Result<Json<Event>, ApiError> {
     state
         .database
-        .query(sql::audit::AUDIT_DETAIL)
-        .bind(id)
-        .typed_optional()
+        .audit_detail(id)
         .await
         .map_err(db_error)?
         .map(Json)
@@ -325,12 +315,9 @@ pub async fn cleanup(state: &AppState, days: u32) -> Result<u64, ApiError> {
     }
     let count = state
         .database
-        .query(sql::audit::CLEANUP)
-        .bind(Utc::now() - chrono::Duration::days(i64::from(days)))
-        .execute()
+        .prune_audit(Utc::now() - chrono::Duration::days(i64::from(days)))
         .await
-        .map_err(db_error)?
-        .rows_affected();
+        .map_err(db_error)?;
     state.audit.changed(state);
     Ok(count)
 }
@@ -888,23 +875,9 @@ async fn begin(
     let id = Uuid::new_v4();
     let result = state
         .database
-        .query(sql::audit::START_EVENT)
-        .bind(id)
-        .bind(ctx.request_id)
-        .bind(ctx.actor.id)
-        .bind(&ctx.actor.name)
-        .bind(&ctx.actor.kind)
-        .bind(&ctx.source)
-        .bind(action)
-        .bind(summary)
-        .bind(resource)
-        .bind(target)
-        .bind(method)
-        .bind(route)
-        .bind(&ctx.ip)
-        .bind(&ctx.user_agent)
-        .bind(details)
-        .execute()
+        .begin_audit(
+            id, ctx, action, summary, resource, target, method, route, details,
+        )
         .await;
     if let Err(error) = result {
         state.audit.failed();
@@ -928,16 +901,7 @@ async fn finish(
 ) -> Result<(), ApiError> {
     let update = state
         .database
-        .query(sql::audit::FINISH_EVENT)
-        .bind(id)
-        .bind(actor.id)
-        .bind(&actor.name)
-        .bind(&actor.kind)
-        .bind(result)
-        .bind(status.map(i32::from))
-        .bind(duration)
-        .bind(details)
-        .execute()
+        .finish_audit(id, actor, result, status, duration, details)
         .await;
     if let Err(error) = update {
         state.audit.failed();

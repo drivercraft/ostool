@@ -26,7 +26,7 @@ ostool-server/
 ├── sqlite/                   # Lab extensions to the shared SQLite schema
 ├── tools/migrate-boards.rs    # Standalone offline board importer
 ├── scripts/migrate-boards.sh  # Manual migration launcher
-├── tests/                    # Rust integration tests with disposable PostgreSQL
+├── tests/                    # Rust integration tests with SQLite and disposable PostgreSQL
 └── webui/                    # React/Vite website and management console
 ```
 
@@ -133,8 +133,9 @@ For hardware deployments, see [device networking](#device-networking) and
 keep its database URL, root key and any listener settings it uses.
 See [startup settings](#startup-configuration-and-system-settings) for optional overrides.
 
-For a new installation, generate a URL-safe database password with `openssl rand -hex 24`
-and the root key with `openssl rand -base64 32`. Back up the key with the database.
+For a new public installation, generate the root key with `openssl rand -base64 32`.
+Back up the key with the database. For bundled PostgreSQL, also generate a
+URL-safe password with `openssl rand -hex 24`.
 
 Use the unified deployment script from a repository checkout:
 
@@ -146,7 +147,7 @@ ostool-server/scripts/deploy.sh docker check
 ostool-server/scripts/deploy.sh docker up
 ostool-server/scripts/deploy.sh docker status
 ostool-server/scripts/deploy.sh docker down
-# Native installation, with existing PostgreSQL/Redis connection URLs:
+# Native installation, with existing database configuration:
 ostool-server/scripts/deploy.sh systemd check
 ostool-server/scripts/deploy.sh systemd up --dry-run
 ostool-server/scripts/deploy.sh systemd up
@@ -158,12 +159,42 @@ selects the one source file; deployment ignores stale `OSTOOL_*` variables inher
 from the caller. `systemd up --output-dir /tmp/deployment-preview` only generates
 installation artifacts and does not build, modify `/etc`, or manage host services.
 
-Docker requires Docker/Compose and includes PostgreSQL/Redis. It uses the supplied
-connection URLs without silently rewriting them. For managed databases, configure
-the URLs and ensure the supplied containers' ports do not conflict with your services.
+By default Compose starts the server with SQLite. The `server-data` volume
+persists both the database and recovery records. Use a dedicated project and
+volume per installation. For an external PostgreSQL server, set
+`OSTOOL_DATABASE_URL` without an override. For a bundled PostgreSQL instance,
+set `OSTOOL_POSTGRES_PASSWORD` and a matching
+`OSTOOL_DATABASE_URL=postgres://ostool:PASSWORD@127.0.0.1:54329/ostool`.
+Pass the override to every command, including status, down and the dev launcher.
+
+```bash
+ostool-server/scripts/deploy.sh docker check --compose-file ostool-server/deploy/compose.postgres.yaml
+ostool-server/scripts/deploy.sh docker up --compose-file ostool-server/deploy/compose.postgres.yaml
+```
+
+### Upgrading an existing installation
+
+Drain active sessions and stop the old instance in a maintenance window. Back up
+the database (a consistent SQLite backup or PostgreSQL dump), data directory,
+recovery records, old binary, deployment files and encryption key together.
+Preserve the configured database URL and schema. A different URL selects
+different data. Keep the PostgreSQL override for an existing bundled volume.
+Remove `OSTOOL_REDIS_URL`, `OSTOOL_REDIS_PORT` and `OSTOOL_REDIS_PREFIX`.
+Redis counters are not imported. Restrict public access during the change
+until outstanding security windows have expired. Existing credentials and
+proofs stay in the database.
+
+PostgreSQL migrations stop on inconsistent inventory. Check the reported board
+ID against the payload, supply the missing board type or restore the referenced
+DTB from a known-good backup. Verify its byte length and SHA-256 before retrying.
+Do not remove the migration or discard invalid rows. Verify sign-in, board
+history and device assignments before reopening access. For rollback stop the
+new binary and restore the complete backup and previous services, including
+the former rate limiter. Never run two schedulers against the same resources.
+
 Native builds require Rust, Node.js with `util.parseEnv` support (20.12+), the
 project-declared pnpm and the normal crate dependencies.
-The systemd installer uses existing database/cache services; it does not install OS
+The systemd installer uses SQLite or an existing PostgreSQL service; it does not install OS
 packages or change package sources. Public systemd deployment also requires Caddy.
 
 `deploy/` contains the Dockerfile, Compose definition, the backend systemd unit and
@@ -219,7 +250,7 @@ and reloads Caddy. Existing sites and global options remain intact. Failed valid
 restores the site fragment without replacing the main file or stopping the running
 service. Failed reload restores the previous files. Public deployments use the existing Caddy service. Local deployments use direct HTTP without login.
 
-Docker deployment manages only the backend, PostgreSQL and Redis. Connect its
+Docker deployment manages the backend and optionally PostgreSQL. Connect its
 loopback API to your existing Caddy, whether that Caddy uses the official systemd
 service or the official container. Copy the site block from `deploy/ostool-server.caddy` into
 the existing configuration, substitute your domain/upstream, run `caddy validate`,
@@ -238,10 +269,10 @@ re-encryption of existing settings and MFA seeds, not an ordinary settings edit.
 
 ### Local and public editions
 
-`local` uses anonymous HTTP with exclusive hardware sessions; it has no account, rental or approval workflow and does not require Redis. Set CLI `auth_mode="disabled"`.
+`local` uses anonymous HTTP with exclusive hardware sessions; it has no account, rental or approval workflow. Set CLI `auth_mode="disabled"`.
 Local serves only the management console: `/` redirects to `/admin/overview`, matching the `main` branch. The website and `/qcl/*` routes are unavailable in local mode; public keeps its website at `/` and console at `/qcl/*`.
 The local console retains device management, sessions/history, audit logs, site branding, network/upload settings and TFTP. Account, role, registration, email, CAPTCHA and legal-policy screens are hidden; their APIs and SSE queries are disabled.
-`public` requires login, permissions, rentals and Redis, with a loopback backend behind Caddy HTTPS. Bootstrap its first administrator through `.env`. Authentication follows the edition: local=false, public=true; a conflicting `OSTOOL_AUTH_ENABLED` is rejected.
+`public` requires login, permissions and rentals, with a loopback backend behind Caddy HTTPS. Bootstrap its first administrator through `.env`. Authentication follows the edition: local=false, public=true; a conflicting `OSTOOL_AUTH_ENABLED` is rejected.
 
 Both editions serve the same Board REST and serial WebSocket routes, request
 fields, response structures and success status codes. Local board operations and
@@ -269,7 +300,7 @@ The persistence model separates durable identity and scheduling from live I/O:
 | Resource | Stored data |
 | --- | --- |
 | Users and roles | Identity, password hash, role/status, verification and login/change timestamps; MFA, email proofs, password resets, consent and audits have their own tables |
-| Board inventory | Complete typed board profile in JSONB; generated/indexed board type, status, tags, MAC and boot kind support lookup and uniqueness |
+| Board inventory | Typed board profile in JSON (PostgreSQL JSONB or SQLite text), generated/indexed board type, status, tags, MAC and boot kind support lookup and uniqueness |
 | DTBs | Name, size, SHA-256, binary content and update timestamp |
 | Browser/CLI sign-ins | Hashed access/refresh credentials, client/scope, rotation family, expiry, revocation and security version in `oauth_sessions` |
 | Scheduled rentals | Users, boards and time windows in `board_rentals` and `rental_requests` |
@@ -383,8 +414,7 @@ ostool-server/scripts/dev.sh stop
 
 The debugging example serves the public edition on `https://localhost:8443` and
 allows `https://127.0.0.1:8443` through `OSTOOL_ALLOWED_ORIGINS`. It uses
-a loopback API on port 3999, PostgreSQL on 54339 and Redis on 56390, with an
-`ostool_dev` schema/cache namespace. This exercises the real login/registration
+a loopback API on port 3999 and a persistent SQLite database. This exercises the real login/registration
 flow without a production domain. After first startup, run `scripts/dev.sh cert`
 and trust the exported CA on the browser/CLI machine. For anonymous hardware
 work, change the edition to `local`, set the public origin to `http://127.0.0.1:3999`
@@ -398,10 +428,10 @@ the domain/email and credential placeholders before use. Use URL-safe passwords
 or URL-encode the password in the database URL; it must match the Docker database
 initialization password. Preserve the existing password for reused database volumes
 and keep the root key stable across deployments. Native installations use their
-existing PostgreSQL/Redis connection URLs and Caddy service.
+existing database configuration and Caddy service.
 
 The independent Docker-only launcher runs the same release binary as deployment,
-together with PostgreSQL/Redis and a standard Caddy container. It has no development authentication/origin bypass or simulated
+together with a standard Caddy container for the public edition. It has no development authentication/origin bypass or simulated
 runtime. `start` and `restart` build current source, apply Compose configuration and
 reload the development gateway configuration;
 `build` only builds the image. `stop` removes backend/database/cache containers and retains named data
@@ -513,7 +543,15 @@ Board and user status updates use `PATCH` on their admin item routes with a
 Current sessions show one primary status; terminal connection is secondary text
 and automatic serial diagnostics are available on demand. Releasing sessions no
 longer display unrelated connection or default device-wait badges.
-Normal release waits for cleanup. Administrators can explicitly force-end a
+Normal release waits for physical cleanup. If the database is unavailable, a
+durable completion record in `<data_dir>/recovery/` preserves the session ID
+and final timestamps. The board reports `persistence_pending` until the
+controller commits history, ownership, rental and file metadata changes. New
+admissions for that board wait for reconciliation. Keep completion records in
+place during upgrades and restarts. If writing the record fails, the scheduler
+retains the lease.
+
+Administrators can explicitly force-end a
 disconnected or stuck session from sessions or device lists; this cancels old
 release retries, removes the active session and persistently disables the board.
 History records `admin_forced` and preserves cleanup errors without claiming
@@ -588,7 +626,7 @@ System settings manage branding, contacts, filing information, maintenance
 notices, versioned user agreements and privacy policies. Public settings update
 via SSE. Registration requires explicit consent to current legal versions;
 publication preserves immutable history and per-user acceptance records. Database,
-SMTP/Turnstile secrets are encrypted in the database. Redis connections and the root encryption key remain in the protected bootstrap file,
+SMTP/Turnstile secrets are encrypted in the database. The database URL and the root encryption key remain in the protected bootstrap file,
 not browser responses or editable site settings. Logo/favicon settings accept
 same-origin static paths; Caddy can serve those assets. Legal text is escaped
 plain text, not executable HTML.
@@ -677,8 +715,8 @@ support email when empty.
 ### Startup configuration and system settings
 
 `.env` contains only dependencies needed before the server can open its runtime
-settings: edition, API listener/data directory, database and Redis connections and
-cache namespace, root encryption key, first-admin bootstrap, external origins and
+settings: edition, API listener/data directory, database connection and optional
+PostgreSQL schema, root encryption key, first-admin bootstrap, external origins and
 trusted proxies, plus separately bound hardware/test listeners and QEMU process
 resources. Container database/serial mount variables also stay in the startup file.
 The root key cannot be stored in the database that it decrypts.
@@ -686,8 +724,8 @@ The root key cannot be stored in the database that it decrypts.
 | Optional setting | When to set it |
 | --- | --- |
 | `OSTOOL_ALLOWED_ORIGINS` | Add other browser origins as a comma-separated list using the public URL scheme. Omit it for a single origin. |
-| `OSTOOL_POSTGRES_PORT`, `OSTOOL_REDIS_PORT` | Override the Docker host ports 54329 and 56380. Match the ports in both connection URLs. |
-| `OSTOOL_DATABASE_SCHEMA`, `OSTOOL_REDIS_PREFIX` | Isolate environments sharing PostgreSQL or Redis. Keep the existing schema and prefix on upgrades. The default Redis prefix is `ostool`. |
+| `OSTOOL_POSTGRES_PORT` | Override host port 54329 for bundled PostgreSQL and use that port in the URL. |
+| `OSTOOL_DATABASE_SCHEMA` | Isolate PostgreSQL installations. Keep the existing schema on upgrades. |
 | `OSTOOL_POSTGRES_PASSWORD` | Required by the bundled Compose database. Omit this variable when using an existing PostgreSQL server with systemd. |
 
 System settings own mail, CAPTCHA, registration/recovery/MFA policies, session and
@@ -739,7 +777,7 @@ provider/key/hostname configuration. Wrong, empty, oversized or replayed answers
 consume the challenge; provider/key/allowlist changes invalidate outstanding proofs.
 Issuance defaults to 20 challenges per IP/action/minute and 60 per IP/minute across
 all actions; verification has a shared 60/IP/minute budget. Admin test issuance and
-verification each allow five/IP/minute. Redis failures deny verification. The local
+verification each allow five/IP/minute. The local
 registration-code preview does not disable human verification. There is no bypass
 switch or automatic fallback when Cloudflare is unavailable.
 
@@ -758,13 +796,16 @@ authorization keeps the login form and displays the error.
 New/changed passwords require at least 8 characters and at most 1024 bytes;
 Argon2 hashing is concurrency-limited. Login is limited by account and source IP,
 with six failed attempts causing a 15-minute cooldown by default. Auth entrypoints
-also have a per-IP limit; 429 includes `Retry-After`. Redis stores TTL-bound
-counters using atomic operations; the database remains authoritative for users,
-sessions, challenges, email verification/reset proofs and audit. Redis connection
-failure prevents public startup; runtime limiter failure rejects verification
-with 503. Only public edition connects to Redis. Keep Redis private with
-credentials/ACL, use TLS (`rediss://`) remotely, configure `noeviction`, and enable
-AOF if lockout windows must survive restart. Clearing Redis resets counters.
+also have a per-IP limit. Public requests share a single limiter. Short-lived IP
+and CAPTCHA traffic windows use monotonic process time and reset on restart.
+Account, MFA, registration and mail budgets use UTC deadlines in the database
+and survive restart. The recipient cooldown and shared budgets span mail purposes.
+Each store allows 10,000 active keys. Expired keys are reclaimed on demand.
+A rejected attempt returns 429 and `Retry-After` without extending the window.
+A full store rejects new keys with 503. Persistent budgets require a successful
+commit and never fall back to memory. A budget is charged independently of the
+subsequent credential transaction. Registration, recovery and verification
+consume their proofs in the transaction that changes the account.
 
 Browser credentials use separate HttpOnly, SameSite=Strict, host-only cookies;
 HTTPS adds Secure and `__Host-`. Access/refresh tokens are absent from JavaScript
@@ -888,7 +929,7 @@ all mail purposes; and 100 requests per site per hour (`mail_hourly_limit`, adju
 from 1 to 100000). The shared email/IP limits and window follow `email_policy`;
 registration additionally follows `registration_email_policy`, and uses the longer
 of its cooldown and the shared cooldown. Unknown recipients and failures count toward
-these budgets. Redis enforces distributed counters and fails closed on errors;
+these budgets. Database errors deny the request.
 HTTP 429 includes `Retry-After`. Codes default to ten minutes and five attempts,
 including malformed answers, are single-use and purpose-bound; a resend invalidates
 the previous code for that purpose. Reset and signed-in email confirmations are each limited to 10 attempts
@@ -1064,8 +1105,9 @@ notes use the same 2000 UTF-16 code-unit limit as browser inputs.
 
 ## Existing board migration
 
-For a SQLite database, including the per-user Local service, use the same
+For SQLite, including the per-user Local service, use the same
 importer with `--sqlite <state-directory>/ostool.sqlite3` instead of `--env-file`.
+For a new SQLite Lab database, initialize it once with the server and stop it before importing. This makes the Lab audit schema available. Each successful import that changes inventory produces one audit event. Dry runs and identical imports produce none.
 See the [offline import guide](../docs/runtime.md#迁移本机开发板和-dtb).
 Neither service imports legacy inventory on startup. After deploying the new binaries, back up the database
 and the old board/DTB directories, stop the old service, then import manually:
@@ -1135,18 +1177,20 @@ sessions and rentals remain independent of these short-lived hardware leases.
 
 ## Verification
 
-Use disposable loopback PostgreSQL and Redis instances, never development or
-production inventory. Tests create isolated database schemas:
+The default suite uses temporary SQLite databases. For the PostgreSQL checks
+use a disposable instance with isolated schemas. Keep both suites away from
+development and production inventory. The [migration verification report](docs/migration-verification.md)
+lists coverage and platform limits.
 
 ```bash
-export OSTOOL_TEST_DATABASE_URL=postgres://ostool:ostool@127.0.0.1:5432/ostool_tests
-export OSTOOL_TEST_REDIS_URL=redis://127.0.0.1:6379/0
 export RUST_TEST_THREADS=4
 cargo test -p ostool-server
+export OSTOOL_TEST_DATABASE_URL=postgres://ostool:ostool@127.0.0.1:5432/ostool_tests
 cargo test -p ostool-server --test auth_postgres --test account_postgres \
   --test audit_postgres --test security_postgres --test unified_persistence \
-  --test board_migration --test dtb_status --test lease_history --test cli_rental_contract --test security_completion -- --ignored
-cargo test -p ostool-server --test cli_gateway_contract
+  --test board_migration --test dtb_status --test lease_history --test cli_rental_contract \
+  --test security_completion --test access_boundaries --test local_http \
+  --test device_documents --test api_response_security --test seed_admin -- --ignored
 pnpm --dir ostool-server/webui test
 pnpm --dir ostool-server/webui build
 cargo build -p ostool-server
@@ -1156,7 +1200,7 @@ The web test command covers API clients, event streams and business algorithms.
 UI component and browser tests, their fixtures and their dependencies have been
 removed. Verify visual changes manually and keep the production web build passing.
 Server tests continue to cover authentication, authorization, persistence, session
-lifecycle and hardware transport boundaries with disposable PostgreSQL/Redis.
+lifecycle and hardware transport boundaries with disposable PostgreSQL.
 
 ### Board creation and activation
 

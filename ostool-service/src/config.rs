@@ -15,13 +15,11 @@ const SYSTEM_DATA_DIR: &str = "/var/lib/ostool-server";
 const LOADER_DISCOVERY_PORT: u16 = 2998;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct ServerConfig {
+pub struct RuntimeConfig {
     pub listen_addr: SocketAddr,
     #[serde(default)]
     pub network_test: NetworkTestConfig,
     pub data_dir: PathBuf,
-    pub board_dir: PathBuf,
-    pub dtb_dir: PathBuf,
     pub tftp: TftpConfig,
     #[serde(default)]
     pub http_boot: HttpBootConfig,
@@ -34,13 +32,13 @@ pub struct ServerConfig {
     pub upload_limits: UploadLimitsConfig,
 }
 
-impl Default for ServerConfig {
+impl Default for RuntimeConfig {
     fn default() -> Self {
         Self::default_for_path(Path::new(".ostool-server.toml"))
     }
 }
 
-impl ServerConfig {
+impl RuntimeConfig {
     pub fn default_for_path(path: &Path) -> Self {
         let use_system_layout = path.starts_with(SYSTEM_CONFIG_DIR);
 
@@ -49,8 +47,6 @@ impl ServerConfig {
         } else {
             PathBuf::from(".ostool-server")
         };
-        let board_dir = data_dir.join("boards");
-        let dtb_dir = data_dir.join("dtbs");
         let http_boot = HttpBootConfig::default_with_root(data_dir.join("http-boot"));
         let virtual_qemu = VirtualQemuConfig::default_with_runtime_dir(data_dir.join("qemu"));
 
@@ -63,11 +59,9 @@ impl ServerConfig {
         ));
 
         Self {
-            listen_addr: SocketAddr::from(([0, 0, 0, 0], 2999)),
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 2999)),
             network_test: NetworkTestConfig::default(),
             data_dir,
-            board_dir,
-            dtb_dir,
             tftp,
             http_boot,
             loader_network: LoaderNetworkConfig::default(),
@@ -145,11 +139,10 @@ impl ServerConfig {
         Ok(())
     }
 
-    fn sync_network_defaults(&mut self) {
-        if self.network.interface.trim().is_empty()
-            && let Some(interface) = crate::serial::network::default_non_loopback_interface_name()
-        {
-            self.network.interface = interface;
+    pub fn sync_network_defaults(&mut self) {
+        if self.network.interface.trim().is_empty() {
+            self.network.interface = crate::serial::network::default_non_loopback_interface_name()
+                .unwrap_or_else(|| "lo".into());
         }
     }
 
@@ -161,8 +154,6 @@ impl ServerConfig {
             .unwrap_or(current_dir()?);
 
         self.data_dir = absolutize_path(&config_dir, &self.data_dir);
-        self.board_dir = absolutize_path(&config_dir, &self.board_dir);
-        self.dtb_dir = absolutize_path(&config_dir, &self.dtb_dir);
         self.http_boot.root_dir = absolutize_path(&config_dir, &self.http_boot.root_dir);
         self.virtual_qemu.runtime_dir =
             absolutize_path(&config_dir, &self.virtual_qemu.runtime_dir);
@@ -188,14 +179,12 @@ impl ServerConfig {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         self.network_test.validate(self.listen_addr)?;
-        if self.network.interface.trim().is_empty() {
-            bail!(
-                "network.interface must be configured or auto-detected from a non-loopback interface"
-            );
-        }
-        if self.upload_limits.session_file_max_mib == 0 {
-            bail!("upload_limits.session_file_max_mib must be greater than 0");
-        }
+        self.network.validate(
+            self.tftp.enabled()
+                || self.loader_network.enabled
+                || (self.http_boot.enabled && self.http_boot.public_base_url.is_none()),
+        )?;
+        self.upload_limits.validate(false)?;
         if self.loader_network.bind_addr.port() != LOADER_DISCOVERY_PORT {
             bail!(
                 "loader_network.bind_addr must use UDP port {}",
@@ -220,7 +209,7 @@ impl Default for NetworkTestConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            listen_addr: SocketAddr::from(([0, 0, 0, 0], 3000)),
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 3000)),
             max_active_tests: 64,
             max_duration_secs: 3600,
         }
@@ -244,6 +233,8 @@ impl NetworkTestConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct HttpBootConfig {
+    #[serde(default)]
+    pub listen_addr: Option<SocketAddr>,
     pub enabled: bool,
     pub root_dir: PathBuf,
     pub public_base_url: Option<String>,
@@ -259,7 +250,7 @@ pub struct LoaderNetworkConfig {
 impl Default for LoaderNetworkConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             bind_addr: SocketAddr::from(([0, 0, 0, 0], LOADER_DISCOVERY_PORT)),
         }
     }
@@ -334,6 +325,7 @@ impl HttpBootConfig {
         Self {
             enabled: true,
             root_dir,
+            listen_addr: None,
             public_base_url: None,
         }
     }
@@ -438,6 +430,23 @@ impl TftpConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
 pub struct TftpNetworkConfig {
     pub interface: String,
+}
+
+impl TftpNetworkConfig {
+    pub(crate) fn validate(&self, require_ipv4: bool) -> anyhow::Result<()> {
+        let name = &self.interface;
+        anyhow::ensure!(
+            !name.trim().is_empty(),
+            "network.interface must not be empty"
+        );
+        if require_ipv4 && name != "lo" {
+            anyhow::ensure!(
+                crate::tftp::status::resolve_interface_ipv4(name)?.is_some(),
+                "network.interface `{name}` has no local IPv4 address"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -570,38 +579,38 @@ mod tests {
     use super::{
         AxloaderSerialFlowControl, AxloaderSerialParameters, AxloaderSerialParity,
         AxloaderSerialStopBits, BoardConfig, BoardNetworkIdentity, BootConfig,
-        CustomPowerManagement, LoaderNetworkConfig, PowerManagementConfig, SerialPortKey,
-        SerialPortKeyKind, ServerConfig, UbootNetworkMode, UbootProfile, UefiHttpProfile,
+        CustomPowerManagement, LoaderNetworkConfig, PowerManagementConfig, RuntimeConfig,
+        SerialPortKey, SerialPortKeyKind, UbootNetworkMode, UbootProfile, UefiHttpProfile,
         ZhongshengRelayPowerManagement,
     };
 
     #[test]
     fn server_config_round_trip_includes_network() {
-        let config = ServerConfig::default();
+        let config = RuntimeConfig::default();
         let encoded = toml::to_string_pretty(&config).unwrap();
-        let decoded: ServerConfig = toml::from_str(&encoded).unwrap();
-        assert_eq!(decoded.listen_addr, SocketAddr::from(([0, 0, 0, 0], 2999)));
+        let decoded: RuntimeConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.listen_addr,
+            SocketAddr::from(([127, 0, 0, 1], 2999))
+        );
         assert_eq!(
             decoded.network_test.listen_addr,
-            SocketAddr::from(([0, 0, 0, 0], 3000))
+            SocketAddr::from(([127, 0, 0, 1], 3000))
         );
         assert!(decoded.network_test.enabled);
         assert_eq!(decoded.network_test.max_active_tests, 64);
         assert_eq!(decoded.network_test.max_duration_secs, 3600);
         assert_eq!(decoded.network.interface, "");
         assert_eq!(decoded.upload_limits.session_file_max_mib, 64);
-        assert!(decoded.dtb_dir.ends_with("dtbs"));
         assert!(decoded.http_boot.root_dir.ends_with("http-boot"));
     }
 
     #[test]
     fn server_config_defaults_upload_limits_when_missing() {
-        let decoded: ServerConfig = toml::from_str(
+        let decoded: RuntimeConfig = toml::from_str(
             r#"
 listen_addr = "0.0.0.0:2999"
 data_dir = ".ostool-server"
-board_dir = ".ostool-server/boards"
-dtb_dir = ".ostool-server/dtbs"
 
 [tftp]
 provider = "builtin"
@@ -622,7 +631,7 @@ interface = "eth0"
 
     #[test]
     fn network_test_config_accepts_partial_table_and_rejects_invalid_values() {
-        let config = ServerConfig::default();
+        let config = RuntimeConfig::default();
         let encoded = toml::to_string_pretty(&config).unwrap();
         let mut value: toml::Value = toml::from_str(&encoded).unwrap();
         let mut network_test = toml::map::Map::new();
@@ -632,7 +641,7 @@ interface = "eth0"
             .unwrap()
             .insert("network_test".into(), toml::Value::Table(network_test));
         let partial = toml::to_string(&value).unwrap();
-        let mut decoded: ServerConfig = toml::from_str(&partial).unwrap();
+        let mut decoded: RuntimeConfig = toml::from_str(&partial).unwrap();
         assert_eq!(decoded.network_test.max_active_tests, 8);
 
         decoded.network_test.max_active_tests = 0;
@@ -665,12 +674,10 @@ interface = "eth0"
 
     #[test]
     fn server_config_defaults_http_boot_when_missing_optional_fields() {
-        let decoded: ServerConfig = toml::from_str(
+        let decoded: RuntimeConfig = toml::from_str(
             r#"
 listen_addr = "0.0.0.0:2999"
 data_dir = ".ostool-server"
-board_dir = ".ostool-server/boards"
-dtb_dir = ".ostool-server/dtbs"
 
 [http_boot]
 enabled = true
@@ -697,14 +704,25 @@ interface = "eth0"
     }
 
     #[test]
-    fn system_config_defaults_use_fhs_layout() {
-        let config = ServerConfig::default_for_path(Path::new("/etc/ostool-server/config.toml"));
-        assert_eq!(config.data_dir, PathBuf::from("/var/lib/ostool-server"));
-        assert_eq!(
-            config.board_dir,
-            PathBuf::from("/var/lib/ostool-server/boards")
+    fn device_network_requires_an_available_interface() {
+        let mut config = RuntimeConfig::default();
+        config.network.interface = "missing-interface-for-ostool-tests".into();
+        config.http_boot.enabled = false;
+        config.validate().unwrap();
+        config.loader_network.enabled = true;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("network.interface")
         );
-        assert_eq!(config.dtb_dir, PathBuf::from("/var/lib/ostool-server/dtbs"));
+    }
+
+    #[test]
+    fn system_config_defaults_use_fhs_layout() {
+        let config = RuntimeConfig::default_for_path(Path::new("/etc/ostool-server/config.toml"));
+        assert_eq!(config.data_dir, PathBuf::from("/var/lib/ostool-server"));
         assert_eq!(
             config.http_boot.root_dir,
             PathBuf::from("/var/lib/ostool-server/http-boot")
@@ -716,13 +734,13 @@ interface = "eth0"
         let temp = tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let mut config =
-            ServerConfig::default_for_path(Path::new("/etc/ostool-server/config.toml"));
+            RuntimeConfig::default_for_path(Path::new("/etc/ostool-server/config.toml"));
         config.network.interface = "eth0".into();
 
         config.write_to_path(&path).await.unwrap();
 
         let content = std::fs::read_to_string(path).unwrap();
-        assert!(content.contains("listen_addr = \"0.0.0.0:2999\""));
+        assert!(content.contains("listen_addr = \"127.0.0.1:2999\""));
         assert!(content.contains("session_file_max_mib = 64"));
         assert!(content.contains("[http_boot]"));
     }

@@ -112,10 +112,20 @@ async fn member_workspace_isolation_approvals_and_security() {
     url.query_pairs_mut()
         .append_pair("options", &format!("-c search_path={schema},public"));
     let dir = tempfile::tempdir().unwrap();
-    let mut config = ServerConfig {
-        edition: Edition::Public,
-        data_dir: dir.path().join("data"),
+    let config = ServerConfig {
+        runtime: ostool_service::RuntimeConfig {
+            data_dir: dir.path().join("data"),
 
+            tftp: TftpConfig::Builtin(BuiltinTftpConfig {
+                enabled: false,
+                ..BuiltinTftpConfig::default_with_root(dir.path().join("tftp"))
+            }),
+            network: ostool_server::TftpNetworkConfig {
+                interface: "lo".into(),
+            },
+            ..Default::default()
+        },
+        edition: Edition::Public,
         database: DatabaseConfig {
             url: Some(url.to_string()),
             ..Default::default()
@@ -126,13 +136,6 @@ async fn member_workspace_isolation_approvals_and_security() {
             bootstrap_admin_email: Some("admin@test.local".into()),
             bootstrap_admin_password: Some("test-admin-password".into()),
             ..Default::default()
-        },
-        tftp: TftpConfig::Builtin(BuiltinTftpConfig {
-            enabled: false,
-            ..BuiltinTftpConfig::default_with_root(dir.path().join("tftp"))
-        }),
-        network: ostool_server::TftpNetworkConfig {
-            interface: "lo".into(),
         },
         ..Default::default()
     };
@@ -157,8 +160,6 @@ async fn member_workspace_isolation_approvals_and_security() {
         })
         .await
         .unwrap();
-    config.security.redis_url =
-        Some(std::env::var("OSTOOL_TEST_REDIS_URL").expect("disposable Redis required"));
     let state = build_app_state(
         dir.path().join("config.toml"),
         config.clone(),

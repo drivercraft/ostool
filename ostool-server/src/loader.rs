@@ -117,7 +117,11 @@ mod tests {
         ] {
             let root = tempfile::tempdir().unwrap();
             let mut config = crate::ServerConfig {
-                data_dir: root.path().join("data"),
+                runtime: ostool_service::RuntimeConfig {
+                    data_dir: root.path().join("data"),
+
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             config.tftp = crate::TftpConfig::Builtin(crate::BuiltinTftpConfig::default_with_root(

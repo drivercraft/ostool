@@ -48,7 +48,7 @@ flowchart TD
 
 ### 本机与实验室的策略
 
-`ostool service` 启动的 Local 只服务于当前系统用户，使用独立的本机板卡清单。通过 HTTP(S) 访问的 `ostool-server` 都属于 Lab。它的 `local` 和 `public` 两个版本都从环境变量或 `.env` 读取部署配置，在未设置 `OSTOOL_DATABASE_URL` 时使用数据目录下的 `ostool.sqlite3`。可通过 `sqlite:///绝对路径/ostool.sqlite3` 指定文件，也可通过 PostgreSQL URL 使用已有的 PostgreSQL。数据库连接失败会中止启动。更改 URL 不会搬迁数据，已有部署应保留原连接设置。公网版还需要 Redis。公网用户排队时，服务器在分配前重新核对可用的租用时段。
+`ostool service` 启动的 Local 只服务于当前系统用户，使用独立的本机板卡清单。通过 HTTP(S) 访问的 `ostool-server` 都属于 Lab。它的 `local` 和 `public` 两个版本都从环境变量或 `.env` 读取部署配置，在未设置 `OSTOOL_DATABASE_URL` 时使用数据目录下的 `ostool.sqlite3`。可通过 `sqlite:///绝对路径/ostool.sqlite3` 指定文件，也可通过 PostgreSQL URL 使用已有的 PostgreSQL。数据库连接失败会中止启动。更改 URL 不会搬迁数据，已有部署应保留原连接设置。公网版的账号、双重验证和发信限额保存在同一数据库，短期 IP 计数在进程内维护。公网用户排队时，服务器在分配前重新核对可用的租用时段。
 
 | 项目 | 本机服务（Local） | 实验室服务（Lab） |
 | --- | --- | --- |
@@ -221,3 +221,9 @@ python3 tests/uboot_service.py target/debug/ostool target/debug/ostool-server
 `ostool board schema` 返回实体板的 JSON Schema，`ostool board local` 只查询当前用户的本机服务。登记时用 `ostool board local --create` 从标准输入读取一份 JSON 配置，更新时用 `ostool board local --update ID`，板卡 ID 必须与原记录一致。两种写入都经过现有服务的权限与资源检查。
 
 `ostool board types` 使用已有服务配置列出板型、标签、总数和空闲数。可用 `--server` 显式选择服务。项目工作台不需要读取租约人员信息。
+
+## 会话收尾与本机视图
+
+会话任务停止、按电源策略恢复开发板并清除实际文件后，调度器原子记录完成时间和会话标识。历史记录、文件元数据及关联的即时租用在同一事务内收尾。同步失败时，管理页显示“会话记录待同步”，该板暂不接受新会话。重启时先补写已确认的记录，再处理未正常结束的会话。强制结束保留硬件隔离，记录补写不会解除隔离。
+
+Studio 和 Lab 共用会话历史分页、删除已结束记录、网络接口和上传配置。Studio 只允许修改本机网络和上传参数，不能修改审计策略、账号限额或开启 TFTP 监听。管理入口、设备监听、数据库等启动项修改后需重启。历史和设置更新沿用管理事件流通知查询缓存刷新。

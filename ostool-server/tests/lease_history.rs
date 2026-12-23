@@ -1,4 +1,4 @@
-//! Real PostgreSQL hardware-lease lifecycle; every fixture uses a disposable schema.
+//! Hardware lease contracts against isolated SQLite files and PostgreSQL schemas.
 #[path = "support/database.rs"]
 mod test_database;
 use axum::{
@@ -13,9 +13,9 @@ use ostool_server::{
     config::Edition, persistence::leases::LeaseFilters, session::Session,
     tftp::service::build_tftp_manager,
 };
+use ostool_service::persistence::query::Statement;
 use ostool_service::runtime::SessionHost as _;
 use serde_json::{Value, json};
-use test_database::PostgresFixture as _;
 use tower::ServiceExt;
 struct Fixture {
     state: AppState,
@@ -23,23 +23,28 @@ struct Fixture {
     _root: tempfile::TempDir,
 }
 impl Fixture {
-    async fn new(public: bool) -> Self {
+    async fn new(public: bool, sqlite: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config = ServerConfig {
+            runtime: ostool_service::RuntimeConfig {
+                data_dir: root.path().join("data"),
+                tftp: TftpConfig::Builtin(BuiltinTftpConfig {
+                    enabled: false,
+                    ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
+                }),
+                ..Default::default()
+            },
             edition: if public {
                 Edition::Public
             } else {
                 Edition::Local
             },
-            data_dir: root.path().join("data"),
-            tftp: TftpConfig::Builtin(BuiltinTftpConfig {
-                enabled: false,
-                ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
-            }),
             ..Default::default()
         };
         let path = root.path().join("config.toml");
-        test_database::prepare(&path, &mut config).await.unwrap();
+        test_database::prepare_backend(sqlite, &path, &mut config)
+            .await
+            .unwrap();
         let state = build_app_state(path, config.clone(), build_tftp_manager(&config.tftp))
             .await
             .unwrap();
@@ -56,6 +61,30 @@ impl Fixture {
             _root: root,
         }
     }
+    async fn rent(&self) -> (uuid::Uuid, uuid::Uuid, String) {
+        let db = &self.state.database;
+        let user = db
+            .create_user(
+                "lease_member",
+                "lease@example.test",
+                "lease-fixture-password-123",
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let auth = self.state.config.read().await.auth.clone();
+        let grant = db
+            .issue_grant(user.clone(), "ostool", "board:operate", &auth)
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let rental = db.query(Statement::common(
+        "INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES($1,$2,$3,$4) RETURNING id"
+    )).bind("history-board").bind(user.id).bind(now - Duration::hours(1)).bind(now + Duration::hours(1)).scalar_one().await.unwrap();
+        (user.id, rental, grant.access_token)
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -125,8 +154,15 @@ fn board() -> BoardConfig {
 }
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
-async fn local_lease_lifecycle_persists_filters_and_survives_restart() {
-    let f = Fixture::new(false).await;
+async fn postgres_local_lease_lifecycle_persists_filters_and_survives_restart() {
+    local_lease_lifecycle_persists_filters_and_survives_restart(false).await;
+}
+#[tokio::test]
+async fn sqlite_local_lease_lifecycle_persists_filters_and_survives_restart() {
+    local_lease_lifecycle_persists_filters_and_survives_restart(true).await;
+}
+async fn local_lease_lifecycle_persists_filters_and_survives_restart(sqlite: bool) {
+    let f = Fixture::new(false, sqlite).await;
     let id = f.create(None).await;
     let first = f
         .state
@@ -244,26 +280,20 @@ async fn local_lease_lifecycle_persists_filters_and_survives_restart() {
     );
 }
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
-async fn rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history() {
-    let f = Fixture::new(true).await;
+#[ignore = "requires disposable PostgreSQL"]
+async fn postgres_rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history() {
+    rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history(false).await;
+}
+#[tokio::test]
+async fn sqlite_rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history() {
+    rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history(true).await;
+}
+async fn rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history(
+    sqlite: bool,
+) {
+    let f = Fixture::new(true, sqlite).await;
     let db = &f.state.database;
-    let user = db
-        .create_user(
-            "lease_member",
-            "lease@example.test",
-            "lease-fixture-password-123",
-            None,
-            false,
-        )
-        .await
-        .unwrap();
-    let auth = f.state.config.read().await.auth.clone();
-    let grant = db
-        .issue_grant(user.clone(), "ostool", "board:operate", &auth)
-        .await
-        .unwrap();
-    let rental:uuid::Uuid=sqlx::query_scalar("INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES($1,$2,now()-interval '1 hour',now()+interval '1 hour') RETURNING id").bind("history-board").bind(user.id).fetch_one(db.pool()).await.unwrap();
+    let (user_id, rental, token) = f.rent().await;
     assert_eq!(
         f.call("GET", "/api/v1/admin/session-history", None, Value::Null)
             .await
@@ -274,14 +304,14 @@ async fn rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_
         f.call(
             "GET",
             "/api/v1/admin/session-history",
-            Some(&grant.access_token),
+            Some(&token),
             Value::Null
         )
         .await
         .0,
         StatusCode::FORBIDDEN
     );
-    let id = f.create(Some(&grant.access_token)).await;
+    let id = f.create(Some(&token)).await;
     let record = f
         .state
         .history
@@ -291,17 +321,19 @@ async fn rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_
         .items
         .remove(0);
     assert_eq!(record.username.as_deref(), Some("lease_member"));
-    assert_eq!(record.user_id, Some(user.id));
+    assert_eq!(record.user_id, Some(user_id));
     assert_eq!(record.rental_id, Some(rental));
-    sqlx::query("UPDATE users SET username='renamed_member' WHERE id=$1")
-        .bind(user.id)
-        .execute(db.pool())
-        .await
-        .unwrap();
+    db.query(Statement::common(
+        "UPDATE users SET username='renamed_member' WHERE id=$1",
+    ))
+    .bind(user_id)
+    .execute()
+    .await
+    .unwrap();
     // Delete user/rental authorization, then run the same deadline enforcement as production.
-    sqlx::query("DELETE FROM users WHERE id=$1")
-        .bind(user.id)
-        .execute(db.pool())
+    db.query(Statement::common("DELETE FROM users WHERE id=$1"))
+        .bind(user_id)
+        .execute()
         .await
         .unwrap();
     ostool_server::api::rentals::enforce(&f.state)
@@ -317,12 +349,12 @@ async fn rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_
         .items
         .remove(0);
     assert_eq!(record.username.as_deref(), Some("lease_member"));
-    assert_eq!(record.user_id, Some(user.id));
+    assert_eq!(record.user_id, Some(user_id));
     assert_eq!(record.rental_id, Some(rental));
     assert_eq!(record.end_reason.as_deref(), Some("rental_revoked"));
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM session_owners")
-            .fetch_one(db.pool())
+        db.query(Statement::common("SELECT count(*) FROM session_owners"))
+            .scalar_one::<i64>()
             .await
             .unwrap(),
         0
@@ -330,15 +362,23 @@ async fn rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_
 }
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
-async fn interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons() {
-    let f = Fixture::new(false).await;
+async fn postgres_interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons()
+ {
+    interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons(false).await;
+}
+#[tokio::test]
+async fn sqlite_interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons()
+{
+    interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons(true).await;
+}
+async fn interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons(
+    sqlite: bool,
+) {
+    let f = Fixture::new(false, sqlite).await;
     let db = &f.state.history;
     let orphan = Session::new("history-board".into(), Some("crashed-client".into()));
     db.start_lease(&orphan, &board()).await.unwrap();
-    db.stopping_lease(&orphan.id, "client_released")
-        .await
-        .unwrap();
-    db.lease_release_failed(&orphan.id, "fixture cleanup error")
+    db.lease_release_failed(&orphan.id, "client_released", "fixture cleanup error")
         .await
         .unwrap();
     let config = f.state.config.read().await.clone();
@@ -427,10 +467,19 @@ async fn interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distin
 }
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
-async fn failed_history_write_cannot_allocate_hardware() {
-    let f = Fixture::new(false).await;
-    sqlx::query("DROP TABLE session_history")
-        .execute(f.state.database.pool())
+async fn postgres_failed_history_write_cannot_allocate_hardware() {
+    failed_history_write_cannot_allocate_hardware(false).await;
+}
+#[tokio::test]
+async fn sqlite_failed_history_write_cannot_allocate_hardware() {
+    failed_history_write_cannot_allocate_hardware(true).await;
+}
+async fn failed_history_write_cannot_allocate_hardware(sqlite: bool) {
+    let f = Fixture::new(false, sqlite).await;
+    f.state
+        .database
+        .query(Statement::common("DROP TABLE session_history"))
+        .execute()
         .await
         .unwrap();
     let (status, _) = f
@@ -454,9 +503,16 @@ async fn failed_history_write_cannot_allocate_hardware() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
-async fn history_deletion_only_removes_ended_records_and_keeps_the_board() {
-    let f = Fixture::new(false).await;
+#[ignore = "requires disposable PostgreSQL"]
+async fn postgres_history_deletion_only_removes_ended_records_and_keeps_the_board() {
+    history_deletion_only_removes_ended_records_and_keeps_the_board(false).await;
+}
+#[tokio::test]
+async fn sqlite_history_deletion_only_removes_ended_records_and_keeps_the_board() {
+    history_deletion_only_removes_ended_records_and_keeps_the_board(true).await;
+}
+async fn history_deletion_only_removes_ended_records_and_keeps_the_board(sqlite: bool) {
+    let f = Fixture::new(false, sqlite).await;
     let id = f.create(None).await;
     let path = format!("/api/v1/admin/session-history/{id}");
     assert_eq!(
@@ -506,9 +562,16 @@ async fn history_deletion_only_removes_ended_records_and_keeps_the_board() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
-async fn history_deletion_requires_session_management_permission() {
-    let f = Fixture::new(true).await;
+#[ignore = "requires disposable PostgreSQL"]
+async fn postgres_history_deletion_requires_session_management_permission() {
+    history_deletion_requires_session_management_permission(false).await;
+}
+#[tokio::test]
+async fn sqlite_history_deletion_requires_session_management_permission() {
+    history_deletion_requires_session_management_permission(true).await;
+}
+async fn history_deletion_requires_session_management_permission(sqlite: bool) {
+    let f = Fixture::new(true, sqlite).await;
     let manager = f
         .state
         .database
@@ -544,8 +607,13 @@ async fn history_deletion_requires_session_management_permission() {
         .await
         .unwrap();
     assert_eq!(f.call("POST", "/api/v1/admin/roles", Some(&manager.access_token), json!({"code":"history_reader","name":"History reader","enabled":true,"description":"","permissions":["sessions.read"]})).await.0, StatusCode::CREATED);
-    let role: String = sqlx::query_scalar("SELECT id FROM roles WHERE code='history_reader'")
-        .fetch_one(f.state.database.pool())
+    let role: String = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT id FROM roles WHERE code='history_reader'",
+        ))
+        .scalar_one()
         .await
         .unwrap();
     let user = f
@@ -560,10 +628,12 @@ async fn history_deletion_requires_session_management_permission() {
         )
         .await
         .unwrap();
-    sqlx::query("UPDATE users SET role_id=$1 WHERE id=$2")
+    f.state
+        .database
+        .query(Statement::common("UPDATE users SET role_id=$1 WHERE id=$2"))
         .bind(role)
         .bind(user.id)
-        .execute(f.state.database.pool())
+        .execute()
         .await
         .unwrap();
     let user = f
@@ -611,4 +681,116 @@ async fn history_deletion_requires_session_management_permission() {
             .total,
         1
     );
+}
+
+#[tokio::test]
+async fn sqlite_recovers_completed_sessions_after_storage_outage() {
+    storage_outage(true).await;
+}
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn postgres_recovers_completed_sessions_after_storage_outage() {
+    storage_outage(false).await;
+}
+async fn storage_outage(sqlite: bool) {
+    for (public, instant) in [(false, false), (true, false), (true, true)] {
+        let mut f = Fixture::new(public, sqlite).await;
+        let rental = if public { Some(f.rent().await) } else { None };
+        let token = rental.as_ref().map(|(_, _, token)| token.as_str());
+        let config = f.state.config.read().await.clone();
+        let path = (*f.state.config_path).clone();
+        let id = f.create(token).await;
+        if instant {
+            let rental_id = rental.as_ref().unwrap().1;
+            f.state
+                .database
+                .query(Statement::common(
+                    "UPDATE board_rentals SET source='instant' WHERE id=$1",
+                ))
+                .bind(rental_id)
+                .execute()
+                .await
+                .unwrap();
+            // A confirmed cleanup awaiting reconciliation keeps its owner on restart.
+            f.state
+                .history
+                .recover_interrupted_leases(std::slice::from_ref(&id))
+                .await
+                .unwrap();
+            let owner: uuid::Uuid = f.state.database.query(Statement::common(
+                "SELECT rental_id FROM session_owners o JOIN board_rentals r ON r.id=o.rental_id
+                WHERE o.session_id=$1 AND r.released_at IS NULL"))
+                .bind(&id).scalar_one().await.unwrap();
+            assert_eq!(owner, rental_id);
+        }
+        f.state.database.close().await;
+        if public {
+            let _ = f.state.cleanup_expired_sessions().await;
+            f.wait_ended(&id).await;
+        } else {
+            f.state.remove_session(&id).await.unwrap();
+        }
+        assert!(f.state.sessions.read().await.is_empty());
+        let pending =
+            ostool_core::scheduler::Completion::pending(&config.data_dir.join("recovery")).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.session_id, id);
+        let (status, _) = f
+            .call(
+                "POST",
+                "/api/v1/sessions",
+                token,
+                json!({"board_type":"history-fixture"}),
+            )
+            .await;
+        assert!(!status.is_success());
+        assert!(f.state.sessions.read().await.is_empty());
+        drop(f.app);
+        drop(f.state);
+        let state = build_app_state(path, config.clone(), build_tftp_manager(&config.tftp))
+            .await
+            .unwrap();
+        let page = state
+            .history
+            .lease_page(&LeaseFilters::default())
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].session_id, id);
+        assert_eq!(
+            page.items[0].end_reason.as_deref(),
+            Some(if public {
+                "authorization_unavailable"
+            } else {
+                "client_released"
+            })
+        );
+        assert!(
+            ostool_core::scheduler::Completion::pending(&config.data_dir.join("recovery"))
+                .unwrap()
+                .is_empty()
+        );
+        if instant {
+            let ended = pending[0].1.ended_at.timestamp_micros();
+            assert_eq!(page.items[0].ended_at.unwrap().timestamp_micros(), ended);
+            let row = state
+                .database
+                .query(Statement::common(
+                    "SELECT released_at,ends_at FROM board_rentals WHERE id=$1",
+                ))
+                .bind(rental.as_ref().unwrap().1)
+                .fetch_one()
+                .await
+                .unwrap();
+            for column in ["released_at", "ends_at"] {
+                let time: chrono::DateTime<Utc> = row.try_get(column).unwrap();
+                assert_eq!(time.timestamp_micros(), ended);
+            }
+            continue;
+        }
+        f.app = build_router(state.clone());
+        f.state = state;
+        let next = f.create(token).await;
+        f.state.remove_session(&next).await.unwrap();
+    }
 }

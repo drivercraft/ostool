@@ -150,7 +150,9 @@ impl Database {
         permission: &str,
     ) -> Result<(Transaction, Access), ApiError> {
         let mut tx = self.begin().await.map_err(sql_error)?;
-        tx.lock_users().await.map_err(sql_error)?;
+        tx.postgres_only("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
+            .await
+            .map_err(sql_error)?;
         let access = read_access(tx.query(sql::mfa::PRIVILEGES), actor).await?;
         if !access.allows(permission) {
             return Err(ApiError::forbidden("当前账号无权执行此操作"));

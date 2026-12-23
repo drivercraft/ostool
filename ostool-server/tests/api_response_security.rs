@@ -34,26 +34,29 @@ impl Fixture {
     async fn new(public: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config = ServerConfig {
+            runtime: ostool_service::RuntimeConfig {
+                data_dir: root.path().join("data"),
+                tftp: TftpConfig::Builtin(BuiltinTftpConfig {
+                    enabled: false,
+                    ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
+                }),
+                ..Default::default()
+            },
             edition: if public {
                 Edition::Public
             } else {
                 Edition::Local
             },
-            data_dir: root.path().join("data"),
             auth: AuthConfig {
                 public_base_url: Some("http://127.0.0.1:4190".into()),
                 bootstrap_admin_email: Some("admin@security.test".into()),
                 bootstrap_admin_password: Some("security-admin-password-123".into()),
                 ..Default::default()
             },
-            tftp: TftpConfig::Builtin(BuiltinTftpConfig {
-                enabled: false,
-                ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
-            }),
             ..Default::default()
         };
         config.security.mfa_encryption_key = Some(STANDARD.encode([7u8; 32]));
-        test_database::prepare(&root.path().join("config.toml"), &mut config)
+        test_database::prepare_postgres(&root.path().join("config.toml"), &mut config)
             .await
             .unwrap();
         let state = build_app_state(
@@ -236,7 +239,7 @@ async fn snapshot(response: axum::response::Response) -> anyhow::Result<Value> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor_keeps_working()
 -> anyhow::Result<()> {
     let f = Fixture::new(true).await;
@@ -444,7 +447,7 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn editor_scope_never_bypasses_management_authentication_or_public_member_projection()
 -> anyhow::Result<()> {
     let f = Fixture::new(true).await;
@@ -527,7 +530,7 @@ async fn editor_scope_never_bypasses_management_authentication_or_public_member_
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn errors_and_power_results_are_redacted_and_have_correlatable_request_ids()
 -> anyhow::Result<()> {
     let f = Fixture::new(true).await;
@@ -656,7 +659,7 @@ fn runtime_and_history_serialization_omit_binding_credentials_and_raw_diagnostic
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Redis"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn revoked_editor_stream_does_not_receive_subsequent_device_configuration()
 -> anyhow::Result<()> {
     use futures_util::StreamExt;

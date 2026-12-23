@@ -491,7 +491,6 @@ export interface UserRole extends RoleInput {
 export interface DeploymentInfo {
   edition: "local" | "public";
   database_connected: boolean;
-  redis_connected?: boolean;
   security?: Record<string, string | number | boolean | null>;
   auth_enabled: boolean;
   allow_registration: boolean;
@@ -674,7 +673,6 @@ export interface DashboardInfo {
       tx_bytes?: number | null;
       rx_bytes_per_second?: number | null;
       tx_bytes_per_second?: number | null;
-      redis_ok?: boolean | null;
       database_backend?: "SQLite" | "PostgreSQL";
       database_ok?: boolean;
       database_latency_ms?: number;

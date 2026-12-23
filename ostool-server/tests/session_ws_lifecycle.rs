@@ -2,8 +2,8 @@
 #![cfg(unix)]
 #[path = "support/database.rs"]
 mod test_database;
-use test_database::PostgresFixture as _;
-use test_database::build_test_app_state as build_app_state;
+use ostool_server::build_app_state;
+use ostool_service::persistence::query::Statement;
 
 use std::{
     io::{Read, Write},
@@ -133,22 +133,24 @@ fn spawn_test_server_with_power_on(
     tftp.enabled = false;
 
     let config = ServerConfig {
+        runtime: ostool_service::RuntimeConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            network_test: ostool_server::config::NetworkTestConfig::default(),
+            data_dir,
+            tftp: TftpConfig::Builtin(tftp),
+            http_boot: ostool_server::config::HttpBootConfig::default_with_root(http_boot_root),
+            loader_network: ostool_server::LoaderNetworkConfig::default(),
+            virtual_qemu: ostool_server::VirtualQemuConfig::default(),
+            network: ostool_server::TftpNetworkConfig {
+                interface: "lo".into(),
+            },
+            upload_limits: UploadLimitsConfig::default(),
+        },
         security: Default::default(),
         audit: Default::default(),
         edition: ostool_server::config::Edition::Local,
-        listen_addr: "127.0.0.1:0".parse().unwrap(),
         database: ostool_server::config::DatabaseConfig::default(),
         auth: ostool_server::config::AuthConfig::default(),
-        network_test: ostool_server::config::NetworkTestConfig::default(),
-        data_dir,
-        tftp: TftpConfig::Builtin(tftp),
-        http_boot: ostool_server::config::HttpBootConfig::default_with_root(http_boot_root),
-        loader_network: ostool_server::LoaderNetworkConfig::default(),
-        virtual_qemu: ostool_server::VirtualQemuConfig::default(),
-        network: ostool_server::TftpNetworkConfig {
-            interface: "lo".into(),
-        },
-        upload_limits: UploadLimitsConfig::default(),
     };
     let board = sample_board_with_power_on(serial_port, power_on_cmd, root.display().to_string());
     let (addr_tx, addr_rx) = mpsc::channel::<
@@ -166,7 +168,8 @@ fn spawn_test_server_with_power_on(
 
         let result: Result<()> = runtime.block_on(async move {
             let mut config = config;
-            let database = test_database::prepare(&config_path_for_thread, &mut config).await?;
+            let database =
+                test_database::prepare_backend(true, &config_path_for_thread, &mut config).await?;
             ostool_server::persistence::BoardStore::new(database)
                 .write_board(&board)
                 .await?;
@@ -905,12 +908,16 @@ fn public_credential_ending_closes_serial(expire_access: bool) -> Result<()> {
                 .contains_key(&created.session_id)
         );
         if expire_access {
-            sqlx::query(
-                "UPDATE oauth_sessions SET access_expires_at=now()-interval '1 second' WHERE id=$1",
-            )
-            .bind(refreshed.session_id)
-            .execute(server.state.database.pool())
-            .await?;
+            server
+                .state
+                .database
+                .query(Statement::common(
+                    "UPDATE oauth_sessions SET access_expires_at=$2 WHERE id=$1",
+                ))
+                .bind(refreshed.session_id)
+                .bind(chrono::Utc::now() - chrono::Duration::seconds(1))
+                .execute()
+                .await?;
         } else {
             server
                 .state

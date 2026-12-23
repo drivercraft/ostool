@@ -50,8 +50,8 @@ pub use api::router::build_router;
 pub use config::{
     AxloaderSerialFlowControl, AxloaderSerialParameters, AxloaderSerialParity,
     AxloaderSerialStopBits, BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig,
-    CustomPowerManagement, LoaderNetworkConfig, PowerManagementConfig, PxeProfile, SerialConfig,
-    SerialPortKey, SerialPortKeyKind, ServerConfig, SystemTftpdHpaConfig, TftpConfig,
+    CustomPowerManagement, LoaderNetworkConfig, PowerManagementConfig, PxeProfile, RuntimeConfig,
+    SerialConfig, SerialPortKey, SerialPortKeyKind, SystemTftpdHpaConfig, TftpConfig,
     TftpNetworkConfig, UbootNetworkMode, UbootProfile, UefiHttpProfile, UploadLimitsConfig,
     VirtualQemuConfig, ZhongshengRelayPowerManagement,
 };
@@ -59,8 +59,10 @@ pub use config::{
 pub use persistence::dtbs::{DtbFile, DtbStore};
 #[cfg(feature = "server")]
 pub use runtime::SessionHost;
+#[cfg(all(test, feature = "server"))]
+use state::build_lab_fixture;
 #[cfg(feature = "server")]
-pub use state::{AppState, BoardLeaseState, build_app_state};
+pub use state::{AppState, BoardLeaseState};
 
 #[cfg(feature = "server")]
 pub mod jobs;

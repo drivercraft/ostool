@@ -1,16 +1,8 @@
-use std::{
-    env::current_dir,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-};
+use std::{net::SocketAddr, path::Path};
 
 use anyhow::{Context, bail};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-
-const SYSTEM_CONFIG_DIR: &str = "/etc/ostool-server";
-const SYSTEM_DATA_DIR: &str = "/var/lib/ostool-server";
-const LOADER_DISCOVERY_PORT: u16 = 2998;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ServerConfig {
@@ -20,24 +12,23 @@ pub struct ServerConfig {
     pub audit: AuditConfig,
     #[serde(default)]
     pub edition: Edition,
-    pub listen_addr: SocketAddr,
+    #[serde(flatten)]
+    pub runtime: RuntimeConfig,
     #[serde(default)]
     pub database: DatabaseConfig,
     #[serde(default)]
     pub auth: AuthConfig,
-    #[serde(default)]
-    pub network_test: NetworkTestConfig,
-    pub data_dir: PathBuf,
-    pub tftp: TftpConfig,
-    #[serde(default)]
-    pub http_boot: HttpBootConfig,
-    #[serde(default)]
-    pub loader_network: LoaderNetworkConfig,
-    #[serde(default)]
-    pub virtual_qemu: VirtualQemuConfig,
-    pub network: TftpNetworkConfig,
-    #[serde(default)]
-    pub upload_limits: UploadLimitsConfig,
+}
+impl std::ops::Deref for ServerConfig {
+    type Target = RuntimeConfig;
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
+}
+impl std::ops::DerefMut for ServerConfig {
+    fn deref_mut(&mut self) -> &mut RuntimeConfig {
+        &mut self.runtime
+    }
 }
 
 impl Default for ServerConfig {
@@ -82,72 +73,14 @@ impl ServerConfig {
     }
 
     pub fn default_for_path(path: &Path) -> Self {
-        let use_system_layout = path.starts_with(SYSTEM_CONFIG_DIR);
-
-        let data_dir = if use_system_layout {
-            PathBuf::from(SYSTEM_DATA_DIR)
-        } else {
-            PathBuf::from(".ostool-server")
-        };
-
-        let http_boot = HttpBootConfig::default_with_root(data_dir.join("http-boot"));
-        let virtual_qemu = VirtualQemuConfig::default_with_runtime_dir(data_dir.join("qemu"));
-
-        #[cfg(target_os = "linux")]
-        let tftp = TftpConfig::SystemTftpdHpa(SystemTftpdHpaConfig::default());
-
-        #[cfg(not(target_os = "linux"))]
-        let tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
-            data_dir.join("tftp-root"),
-        ));
-
         Self {
-            security: crate::security::config::SecurityConfig::default(),
-            audit: AuditConfig::default(),
+            runtime: RuntimeConfig::default_for_path(path),
             edition: Edition::Local,
-            listen_addr: SocketAddr::from(([127, 0, 0, 1], 2999)),
-            database: DatabaseConfig::default(),
-            auth: AuthConfig::default(),
-            network_test: NetworkTestConfig::default(),
-            data_dir,
-            tftp,
-            http_boot,
-            loader_network: LoaderNetworkConfig::default(),
-            virtual_qemu,
-            network: TftpNetworkConfig::default(),
-            upload_limits: UploadLimitsConfig::default(),
+            security: Default::default(),
+            audit: Default::default(),
+            database: Default::default(),
+            auth: Default::default(),
         }
-    }
-
-    pub fn normalize_paths(&mut self, config_path: &Path) -> anyhow::Result<()> {
-        let config_dir = config_path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or(current_dir()?);
-
-        self.data_dir = absolutize_path(&config_dir, &self.data_dir);
-        self.http_boot.root_dir = absolutize_path(&config_dir, &self.http_boot.root_dir);
-        self.virtual_qemu.runtime_dir =
-            absolutize_path(&config_dir, &self.virtual_qemu.runtime_dir);
-        self.virtual_qemu.qemu_binary =
-            absolutize_path(&config_dir, &self.virtual_qemu.qemu_binary);
-        self.virtual_qemu.ovmf_code = absolutize_path(&config_dir, &self.virtual_qemu.ovmf_code);
-        self.virtual_qemu.ovmf_vars = absolutize_path(&config_dir, &self.virtual_qemu.ovmf_vars);
-        self.virtual_qemu.axloader_efi =
-            absolutize_path(&config_dir, &self.virtual_qemu.axloader_efi);
-
-        match &mut self.tftp {
-            TftpConfig::Builtin(cfg) => {
-                cfg.root_dir = absolutize_path(&config_dir, &cfg.root_dir);
-            }
-            TftpConfig::SystemTftpdHpa(cfg) => {
-                cfg.root_dir = absolutize_path(&config_dir, &cfg.root_dir);
-                cfg.config_path = absolutize_path(&config_dir, &cfg.config_path);
-            }
-        }
-
-        Ok(())
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -167,6 +100,14 @@ impl ServerConfig {
             self.auth.bootstrap_credentials()?;
         }
         validate_tftp(&self.tftp, self.edition)?;
+        if self.loader_network.enabled {
+            let addr = self.loader_network.bind_addr;
+            anyhow::ensure!(
+                crate::device_network::is_lan_address(addr.ip()) && addr.port() != 0,
+                "loader discovery requires an explicit LAN address in OSTOOL_LOADER_BIND_ADDR"
+            );
+        }
+
         if let Some(addr) = self.http_boot.listen_addr {
             anyhow::ensure!(
                 crate::device_network::is_lan_address(addr.ip())
@@ -207,31 +148,7 @@ impl ServerConfig {
         if !(1..=100).contains(&self.auth.max_active_sessions) {
             bail!("auth.max_active_sessions must be 1..100");
         }
-        match self.database.url.as_deref() {
-            None => anyhow::ensure!(
-                self.database.schema.is_none(),
-                "a PostgreSQL schema requires a database URL"
-            ),
-            Some(url) if url.starts_with("sqlite:") => {
-                anyhow::ensure!(
-                    self.database.schema.is_none(),
-                    "PostgreSQL schema cannot be used with SQLite"
-                );
-                url.parse::<sqlx::sqlite::SqliteConnectOptions>()
-                    .map_err(|_| anyhow::anyhow!("invalid SQLite URL"))?;
-            }
-            Some(url) => {
-                anyhow::ensure!(
-                    url.starts_with("postgres://") || url.starts_with("postgresql://"),
-                    "unsupported database URL"
-                );
-                url.parse::<sqlx::postgres::PgConnectOptions>()
-                    .map_err(|_| anyhow::anyhow!("invalid PostgreSQL URL"))?;
-            }
-        }
-        if self.database.max_connections == 0 {
-            bail!("database.max_connections must be greater than 0");
-        }
+        self.database.validate()?;
         for base in self
             .auth
             .public_base_url
@@ -267,20 +184,14 @@ impl ServerConfig {
                 "authentication origins must use the same scheme as public_base_url"
             );
         }
-        self.network_test.validate(self.listen_addr)?;
-        if self.network.interface.trim().is_empty() {
-            bail!(
-                "network.interface must be configured or auto-detected from a non-loopback interface"
-            );
+        anyhow::ensure!(
+            !self.network_test.enabled || self.network_test.listen_addr.ip().is_loopback(),
+            "network test API must use a loopback listener behind the HTTPS gateway"
+        );
+        self.runtime.validate()?;
+        if self.edition.is_public() {
+            self.upload_limits.validate(true)?;
         }
-        self.upload_limits.validate(self.edition.is_public())?;
-        if self.loader_network.bind_addr.port() != LOADER_DISCOVERY_PORT {
-            bail!(
-                "loader_network.bind_addr must use UDP port {}",
-                LOADER_DISCOVERY_PORT
-            );
-        }
-        self.virtual_qemu.validate()?;
         Ok(())
     }
 }
@@ -326,6 +237,37 @@ pub struct DatabaseConfig {
     pub schema: Option<String>,
     pub max_connections: u32,
     pub migrate: bool,
+}
+
+impl DatabaseConfig {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        match self.url.as_deref() {
+            None => anyhow::ensure!(
+                self.schema.is_none(),
+                "a PostgreSQL schema requires a database URL"
+            ),
+            Some(url) if url.starts_with("sqlite:") => {
+                anyhow::ensure!(
+                    self.schema.is_none(),
+                    "PostgreSQL schema cannot be used with SQLite"
+                );
+                url.parse::<sqlx::sqlite::SqliteConnectOptions>()
+                    .map_err(|_| anyhow::anyhow!("invalid SQLite URL"))?;
+            }
+            Some(url) => {
+                anyhow::ensure!(
+                    url.starts_with("postgres://") || url.starts_with("postgresql://"),
+                    "unsupported database URL"
+                );
+                url.parse::<sqlx::postgres::PgConnectOptions>()
+                    .map_err(|_| anyhow::anyhow!("invalid PostgreSQL URL"))?;
+            }
+        }
+        if self.max_connections == 0 {
+            bail!("database.max_connections must be greater than 0");
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for DatabaseConfig {
@@ -426,91 +368,9 @@ impl Default for AuthConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct NetworkTestConfig {
-    pub enabled: bool,
-    pub listen_addr: SocketAddr,
-    pub max_active_tests: usize,
-    pub max_duration_secs: u64,
-}
-
-impl Default for NetworkTestConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            listen_addr: SocketAddr::from(([127, 0, 0, 1], 3000)),
-            max_active_tests: 64,
-            max_duration_secs: 3600,
-        }
-    }
-}
-
-impl NetworkTestConfig {
-    fn validate(&self, management_addr: SocketAddr) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.enabled || self.listen_addr.ip().is_loopback(),
-            "network test API must use a loopback listener behind the HTTPS gateway"
-        );
-        if self.listen_addr.port() == management_addr.port() {
-            bail!("network_test.listen_addr must use a different port from listen_addr");
-        }
-        if self.max_active_tests == 0 {
-            bail!("network_test.max_active_tests must be greater than 0");
-        }
-        if self.max_duration_secs == 0 {
-            bail!("network_test.max_duration_secs must be greater than 0");
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct HttpBootConfig {
-    pub enabled: bool,
-    #[serde(default)]
-    pub listen_addr: Option<SocketAddr>,
-    pub root_dir: PathBuf,
-    pub public_base_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct LoaderNetworkConfig {
-    pub enabled: bool,
-    pub bind_addr: SocketAddr,
-}
-
-impl Default for LoaderNetworkConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            bind_addr: SocketAddr::from(([0, 0, 0, 0], LOADER_DISCOVERY_PORT)),
-        }
-    }
-}
-
-pub use ostool_service::VirtualQemuConfig;
-
-impl HttpBootConfig {
-    pub fn default_with_root(root_dir: PathBuf) -> Self {
-        Self {
-            enabled: true,
-            listen_addr: None,
-            root_dir,
-            public_base_url: None,
-        }
-    }
-}
-
-impl Default for HttpBootConfig {
-    fn default() -> Self {
-        Self::default_with_root(PathBuf::from(".ostool-server/http-boot"))
-    }
-}
-
 pub use ostool_service::config::{
-    BuiltinTftpConfig, SystemTftpdHpaConfig, TftpConfig, TftpNetworkConfig, UploadLimitsConfig,
+    BuiltinTftpConfig, HttpBootConfig, LoaderNetworkConfig, NetworkTestConfig, RuntimeConfig,
+    SystemTftpdHpaConfig, TftpConfig, TftpNetworkConfig, UploadLimitsConfig, VirtualQemuConfig,
 };
 pub(crate) fn validate_tftp(tftp: &TftpConfig, edition: Edition) -> anyhow::Result<()> {
     if edition.is_public() && tftp.enabled() {
@@ -527,14 +387,6 @@ pub(crate) fn validate_tftp(tftp: &TftpConfig, edition: Edition) -> anyhow::Resu
         );
     }
     Ok(())
-}
-
-fn absolutize_path(base_dir: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base_dir.join(path)
-    }
 }
 
 pub use ostool_core::config::*;
@@ -638,6 +490,7 @@ mod tests {
             ..super::BuiltinTftpConfig::default_with_root("/tmp/local-tftp".into())
         });
         config.loader_network.enabled = true;
+        config.loader_network.bind_addr = "192.168.10.2:2998".parse().unwrap();
         config.validate().unwrap();
         config.edition = super::Edition::Public;
         config.auth.enabled = true;

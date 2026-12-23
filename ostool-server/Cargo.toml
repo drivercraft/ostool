@@ -33,7 +33,6 @@ path = "tools/seed-demo.rs"
 
 [dependencies]
 unicode-normalization = "0.1"
-redis = { version = "1.7", default-features = false, features = ["tokio-rustls-comp", "connection-manager", "script", "tls-rustls-webpki-roots"] }
 captcha = { version = "1.0", default-features = false }
 ring = "0.17"
 subtle = "2.6"
@@ -90,6 +89,6 @@ tokio-util = { version = "0.7", features = ["compat"] }
 uboot-shell = { workspace = true }
 ostool = { version = "0.33.0", path = "../ostool" }
 nix = {version="0.30", features=["term"]}
-tokio-modbus = {version = "0.17.0", default-features = false, features = ["rtu", "rtu-server"]}
+ostool-core = {workspace = true, features = ["test-support"]}
 tokio-tungstenite = "0.28"
 tower = {version = "0.5", features = ["util"]}

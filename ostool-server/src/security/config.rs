@@ -8,9 +8,6 @@ use std::collections::BTreeMap;
 #[serde(default)]
 pub struct SecurityConfig {
     pub name_policy: super::names::NamePolicy,
-    #[serde(skip_serializing)]
-    pub redis_url: Option<String>,
-    pub redis_prefix: String,
     pub captcha_provider: CaptchaProvider,
     pub turnstile_site_key: Option<String>,
     #[serde(skip_serializing)]
@@ -161,8 +158,6 @@ impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             name_policy: Default::default(),
-            redis_url: None,
-            redis_prefix: "ostool".into(),
             captcha_provider: CaptchaProvider::Image,
             turnstile_site_key: None,
             turnstile_secret: None,
@@ -203,22 +198,6 @@ impl SecurityConfig {
             return Ok(());
         }
         self.name_policy.validate()?;
-        ensure!(
-            !self.redis_prefix.is_empty()
-                && self.redis_prefix.len() <= 80
-                && self
-                    .redis_prefix
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            "invalid Redis prefix"
-        );
-        if let Some(value) = &self.redis_url {
-            let value = url::Url::parse(value).map_err(|_| anyhow::anyhow!("invalid Redis URL"))?;
-            ensure!(
-                matches!(value.scheme(), "redis" | "rediss"),
-                "Redis URL must use redis or rediss"
-            );
-        }
         ensure!(
             (3..=20).contains(&self.login_max_failures),
             "security.login_max_failures must be 3..20"
@@ -596,8 +575,12 @@ mod tests {
                 .is_some()
         );
         let server = crate::ServerConfig {
+            runtime: ostool_service::RuntimeConfig {
+                listen_addr: "0.0.0.0:2999".parse().unwrap(),
+
+                ..Default::default()
+            },
             security: config,
-            listen_addr: "0.0.0.0:2999".parse().unwrap(),
             ..Default::default()
         };
         assert!(

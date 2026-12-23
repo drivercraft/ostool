@@ -276,6 +276,13 @@ export default function Boards() {
                   </Cell>
                   <Cell>
                     <BoardStatus status={boardStatus(b)} />
+                    {runtimes[b.id]?.persistence_error ? (
+                      <small className="text-destructive">
+                        {runtimes[b.id].persistence_error}
+                      </small>
+                    ) : runtimes[b.id]?.persistence_pending ? (
+                      <div className="text-amber-700">会话记录待同步</div>
+                    ) : null}
                     {runtimes[b.id]?.last_release_error && (
                       <small className="text-destructive">
                         {runtimes[b.id].last_release_error}

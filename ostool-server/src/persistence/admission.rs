@@ -74,3 +74,65 @@ impl Admission for SessionAccess {
         Ok(Decision::Granted(deadline))
     }
 }
+
+use ostool_service::persistence::{leases::LeaseLifecycle, query::Statement};
+pub(crate) struct LabLeases;
+// Keep the minimum rental duration identical for normal release and crash recovery.
+macro_rules! release_instant {
+    ($condition:literal) => {
+        Statement::dialect(
+            concat!(
+                "UPDATE board_rentals SET released_at=$1,
+                    ends_at=LEAST(ends_at,GREATEST($1,starts_at+interval '1 millisecond'))
+                    WHERE source='instant' AND released_at IS NULL AND ",
+                $condition
+            ),
+            concat!(
+                "UPDATE board_rentals SET released_at=$1,
+                    ends_at=min(ends_at,max($1,
+                        strftime('%Y-%m-%dT%H:%M:%f+00:00',starts_at,'+0.001 seconds')))
+                    WHERE source='instant' AND released_at IS NULL AND ",
+                $condition
+            ),
+        )
+    };
+}
+
+const RELEASE_INSTANT: Statement<'static> =
+    release_instant!("id=(SELECT rental_id FROM session_owners WHERE session_id=$2)");
+const RELEASE_INTERRUPTED: Statement<'static> = release_instant!(
+    "NOT EXISTS (SELECT 1 FROM session_owners o JOIN session_history h ON h.session_id=o.session_id
+                 WHERE o.rental_id=board_rentals.id AND h.ended_at IS NULL)"
+);
+#[async_trait::async_trait]
+impl LeaseLifecycle for LabLeases {
+    async fn finalize(
+        &self,
+        tx: &mut Transaction,
+        id: &str,
+        ended: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        tx.query(RELEASE_INSTANT)
+            .bind(ended)
+            .bind(id)
+            .execute()
+            .await?;
+        tx.query(Statement::common(
+            "DELETE FROM session_owners WHERE session_id=$1",
+        ))
+        .bind(id)
+        .execute()
+        .await?;
+        Ok(())
+    }
+    async fn recover(&self, tx: &mut Transaction, ended: DateTime<Utc>) -> anyhow::Result<()> {
+        tx.query(RELEASE_INTERRUPTED).bind(ended).execute().await?;
+        // The only open sessions at startup have durable completion markers.
+        tx.query(Statement::common("DELETE FROM session_owners WHERE NOT EXISTS (
+            SELECT 1 FROM session_history h WHERE h.session_id=session_owners.session_id AND h.ended_at IS NULL
+        )"))
+            .execute()
+            .await?;
+        Ok(())
+    }
+}

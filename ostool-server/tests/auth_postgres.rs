@@ -123,9 +123,11 @@ async fn registration_roles_revocation_and_inventory_restart() {
         .append_pair("options", &format!("-c search_path={schema},public"));
     let dir = tempfile::tempdir().unwrap();
     let mut config = ServerConfig {
+        runtime: ostool_service::RuntimeConfig {
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        },
         edition: ostool_server::config::Edition::Public,
-        data_dir: dir.path().join("data"),
-
         ..Default::default()
     };
     config.network.interface = "lo".into();
@@ -164,8 +166,6 @@ async fn registration_roles_revocation_and_inventory_restart() {
         disabled: false,
     };
     repository.write_board(&board).await.unwrap();
-    config.security.redis_url =
-        Some(std::env::var("OSTOOL_TEST_REDIS_URL").expect("disposable Redis required"));
     let state = build_app_state(
         dir.path().join("config.toml"),
         config.clone(),
@@ -693,7 +693,15 @@ async fn registration_roles_revocation_and_inventory_restart() {
 
     assert_eq!(restarted.load_all().await.unwrap()["db-only"].id, "db-only");
     // Editable settings are authoritative in PostgreSQL and exclude deployment credentials.
-    state.save_config().await.unwrap();
+    state
+        .update_runtime_settings(
+            config.network.clone(),
+            config.upload_limits.clone(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
     let stored = state
         .database
         .record::<Value>("settings")
@@ -763,13 +771,13 @@ async fn registration_roles_revocation_and_inventory_restart() {
             .0,
         StatusCode::OK
     );
-    let mut no_database = config.clone();
-    no_database.database.url = None;
+    let mut invalid = config.clone();
+    invalid.database.url = Some("unsupported://invalid".into());
     assert!(
         build_app_state(
             dir.path().join("invalid.toml"),
-            no_database.clone(),
-            build_tftp_manager(&no_database.tftp)
+            invalid.clone(),
+            build_tftp_manager(&invalid.tftp)
         )
         .await
         .is_err()
