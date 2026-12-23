@@ -21,9 +21,8 @@ impl Deployment {
         serde_json::json!({
             "mode":if local {"local"} else {"lab"},
             "trusted_permissions": if local { &[
-                "console.access", "dashboard.read", "devices.read", "devices.manage", "devices.power",
-                "dtbs.read", "dtbs.manage", "sessions.read", "sessions.manage", "ota.read", "ota.manage",
-                "server.read", "server.manage",
+                "console.access", "devices.read", "devices.manage", "devices.power",
+                "dtbs.read", "dtbs.manage", "sessions.read", "sessions.manage",
             ][..] } else { &[] },
             "http_boot_requires_connection":false,
             "rentals":false,
@@ -73,6 +72,23 @@ impl SessionPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[test]
+    fn studio_grants_cover_local_routes_only() {
+        let caps = Deployment::Local.capabilities();
+        let grants = caps["trusted_permissions"].as_array().unwrap();
+        assert!(grants.iter().any(|code| code == "devices.manage"));
+        for code in [
+            "ota.manage",
+            "server.manage",
+            "site.manage",
+            "rentals.manage",
+            "audits.read",
+        ] {
+            assert!(!grants.iter().any(|grant| grant == code));
+        }
+    }
+
     #[test]
     fn local_preserves_power_and_uses_the_supplied_lease() {
         let policy = SessionPolicy::local(Duration::minutes(2));
