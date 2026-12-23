@@ -10,7 +10,6 @@ import { useEffect, useState } from "react";
 import { formatDateTime, formatLeaseRemaining } from "@/utils/time";
 import { admin, useList, useResource } from "@/api/events";
 import { api } from "@/api/client";
-import { usePermissions } from "@/components/permissions";
 import {
   DataTable,
   Row,
@@ -33,7 +32,7 @@ export default function Sessions() {
   );
 }
 function ActiveSessions() {
-  const publicEdition = !usePermissions().local;
+  const { rentals } = admin.capabilities;
   const [filters] = useSearchParams();
   const sessions = useList("sessions"),
     boards = useList("boards"),
@@ -47,7 +46,7 @@ function ActiveSessions() {
       (!board || s.board_id === board) &&
       (!status ||
         sessionPresentation(s, runtimes[s.board_id]).state === status) &&
-      `${s.id} ${s.board_id} ${s.owner_username ?? ""} ${s.client_name ?? ""}`
+      `${s.id} ${s.board_id} ${rentals ? (s.owner_username ?? "") : ""} ${s.client_name ?? ""}`
         .toLowerCase()
         .includes(search.toLowerCase()),
   );
@@ -66,9 +65,7 @@ function ActiveSessions() {
               value={search}
               onValue={setSearch}
               placeholder={
-                publicEdition
-                  ? "会话、设备、用户名或客户端"
-                  : "会话、设备或客户端"
+                rentals ? "会话、设备、用户名或客户端" : "会话、设备或客户端"
               }
             />
             <SelectField
@@ -103,7 +100,7 @@ function ActiveSessions() {
           headers={[
             "会话",
             "开发板",
-            ...(publicEdition ? ["使用用户"] : []),
+            ...(rentals ? ["使用用户"] : []),
             "客户端",
             "创建 / 到期",
             "状态",
@@ -122,7 +119,7 @@ function ActiveSessions() {
                   {s.board_id}
                 </Link>
               </Cell>
-              {publicEdition && (
+              {rentals && (
                 <Cell>
                   {s.owner_username ?? "本地会话"}
                   {s.rental_id && (
@@ -184,13 +181,15 @@ function ActiveSessions() {
                     permission="devices.manage"
                     to={`/boards/${encodeURIComponent(s.board_id)}`}
                   />
-                  <RowAction
-                    key="转到租赁"
-                    label="转到租赁"
-                    icon={Calendar}
-                    permission="rentals.read"
-                    to={`/rentals?board=${encodeURIComponent(s.board_id)}`}
-                  />
+                  {rentals && (
+                    <RowAction
+                      key="转到租赁"
+                      label="转到租赁"
+                      icon={Calendar}
+                      permission="rentals.read"
+                      to={`/rentals?board=${encodeURIComponent(s.board_id)}`}
+                    />
+                  )}
                 </ListActions>
               </Cell>
             </Row>

@@ -15,11 +15,12 @@ export function DeleteBoardAction({
   busy?: boolean;
   onDeleted?: () => void;
 }) {
-  const { can, local } = usePermissions();
+  const { can } = usePermissions();
+  const { rentals, force_delete } = admin.capabilities;
   const force =
-    !!admin.capabilities.force_delete &&
+    !!force_delete &&
     can("sessions.manage") &&
-    (local || can("rentals.manage"));
+    (rentals === false || can("rentals.manage"));
   return (
     <ConfirmAction
       permission="devices.manage"
@@ -27,7 +28,7 @@ export function DeleteBoardAction({
       label={icon ? "删除" : "删除开发板"}
       description={
         force
-          ? `删除开发板 ${id}？将强制结束其会话${local ? "" : "并取消未结束的租赁"}，不等待设备恢复。历史记录将保留。`
+          ? `删除开发板 ${id}？将强制结束其会话${rentals ? "并取消未结束的租赁" : ""}，不等待设备恢复。历史记录将保留。`
           : `删除开发板 ${id} 的配置？`
       }
       disabled={!force && busy}
