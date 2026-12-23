@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AuthUser } from "@/api/client";
-import { firstPage, hasPermission, pagePermission } from "./permissions";
+import { hasPermission } from "./permissions";
 
 const administrator: AuthUser = {
   id: "admin",
@@ -35,27 +35,6 @@ describe("edition capabilities", () => {
       "system.admin",
     ])
       expect(hasPermission(administrator, grants, code), code).toBe(false);
-    for (const path of [
-      "/users",
-      "/users/roles/new",
-      "/users/roles/member",
-      "/rentals/new",
-      "/rental-requests",
-    ])
-      expect(hasPermission(undefined, grants, pagePermission(path)), path).toBe(
-        false,
-      );
-    expect(firstPage((code) => hasPermission(undefined, grants, code))).toBe(
-      "/overview",
-    );
-  });
-  it("limits the shared job feed to system administrators in the public edition", () => {
-    for (const path of ["/runtime-jobs", "/runtime-jobs/demo"]) {
-      expect(pagePermission(path)).toBe("system.admin");
-      expect(
-        hasPermission(undefined, grants, pagePermission(path, false, true)),
-      ).toBe(true);
-    }
   });
   it("preserves public edition role permissions and administrator access", () => {
     expect(hasPermission(undefined, undefined, "devices.read")).toBe(false);

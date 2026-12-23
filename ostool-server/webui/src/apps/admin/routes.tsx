@@ -1,7 +1,7 @@
 import { lazy, useEffect } from "react";
 import { matchPath, Route, useLocation } from "react-router-dom";
-import { pagePermission, usePermissions } from "@/components/permissions";
-import { admin } from "@/api/events";
+import { usePermissions } from "@/components/permissions";
+import { admin, type Resources } from "@/api/events";
 import type { Capabilities } from "@/api/client";
 import { boardEditorId } from "./board-form";
 
@@ -13,25 +13,29 @@ const RuntimeSettings = lazy(() =>
 );
 
 type Capability = keyof Capabilities;
-type Entry = {
+export type Entry = {
   path: string;
   label?: string;
-  group?: "boards" | "sessions" | "system";
+  group?:
+    | "dashboard"
+    | "boards"
+    | "sessions"
+    | "rentals"
+    | "users"
+    | "audit"
+    | "system";
+  publicOnly?: boolean;
+  permission: string;
+  trustedPermission?: string;
   component: React.ComponentType;
   capability?: Capability;
-  topic:
-    | "boards"
-    | "device_documents"
-    | "dtbs"
-    | "jobs"
-    | "sessions"
-    | "session_history"
-    | "server";
-  topics: string[];
+  topic: keyof Resources;
+  topics: (keyof Resources)[];
 };
-const routes: Entry[] = [
+export const sharedRoutes: Entry[] = [
   {
     path: "boards",
+    permission: "devices.read",
     label: "设备列表",
     group: "boards",
     component: lazy(() => import("./pages/Boards")),
@@ -41,6 +45,7 @@ const routes: Entry[] = [
   ...["boards/new", "boards/:boardId"].map((path): Entry => ({
     path,
     component: BoardEditor,
+    permission: "devices.manage",
     topic: "boards",
     topics: [
       "boards",
@@ -56,6 +61,7 @@ const routes: Entry[] = [
   })),
   {
     path: "device-documents",
+    permission: "devices.read",
     label: "设备文档",
     group: "boards",
     component: DocumentEditor,
@@ -65,6 +71,7 @@ const routes: Entry[] = [
   },
   {
     path: "device-documents/:boardId",
+    permission: "devices.manage",
     component: DocumentEditor,
     capability: "device_documents",
     topic: "device_documents",
@@ -72,6 +79,7 @@ const routes: Entry[] = [
   },
   {
     path: "dtbs",
+    permission: "dtbs.read",
     label: "DTB 管理",
     group: "boards",
     component: lazy(() => import("./pages/Dtbs")),
@@ -80,6 +88,7 @@ const routes: Entry[] = [
   },
   {
     path: "sessions",
+    permission: "sessions.read",
     label: "当前会话",
     group: "sessions",
     component: lazy(() => import("./pages/Sessions")),
@@ -88,6 +97,8 @@ const routes: Entry[] = [
   },
   {
     path: "runtime-jobs/:jobId?",
+    permission: "system.admin",
+    trustedPermission: "sessions.manage",
     label: "会话任务",
     group: "sessions",
     component: lazy(() => import("./pages/Jobs")),
@@ -97,6 +108,7 @@ const routes: Entry[] = [
   },
   {
     path: "session-history",
+    permission: "sessions.read",
     label: "会话历史",
     group: "sessions",
     component: lazy(() => import("./pages/LeaseHistory")),
@@ -106,6 +118,7 @@ const routes: Entry[] = [
   },
   {
     path: "settings",
+    permission: "console.access",
     group: "system",
     label: "系统设置",
     component: () =>
@@ -123,7 +136,7 @@ const routes: Entry[] = [
   },
 ];
 
-const required: Record<string, string> = {
+const required: Partial<Record<keyof Resources, string>> = {
   boards: "devices.read",
   serial: "devices.read",
   loaders: "devices.read",
@@ -141,22 +154,24 @@ const required: Record<string, string> = {
   rental_editor: "rentals.manage",
 };
 
-function visible(
-  { path, capability }: Entry,
+export function visible(
+  { path, capability, publicOnly, permission, trustedPermission }: Entry,
   { can, local }: ReturnType<typeof usePermissions>,
+  caps = admin.capabilities,
 ) {
-  if (capability && !admin.capabilities[capability]) return false;
-  if (!can(pagePermission("/" + path, false, local))) return false;
+  if (publicOnly && local) return false;
+  if (capability && !caps[capability]) return false;
+  if (!can(local && trustedPermission ? trustedPermission : permission))
+    return false;
   return (
     path !== "settings" ||
     can("runtime.read") ||
     can("server.read") ||
-    (admin.capabilities.site &&
-      (can("site.read") || (!local && can("security.read"))))
+    (caps.site && (can("site.read") || (!local && can("security.read"))))
   );
 }
 
-export function useAdminRoutes() {
+export function useAdminRoutes(routes = sharedRoutes) {
   const permissions = usePermissions();
   const entries = routes.filter((entry) => visible(entry, permissions));
   return {
@@ -166,22 +181,22 @@ export function useAdminRoutes() {
     navigation: (group?: Entry["group"]) =>
       entries.flatMap(({ path, label, group: section }) =>
         label && (!group || section === group)
-          ? [[path.split("/")[0], label] as const]
+          ? [[path.split("/:")[0], label] as const]
           : [],
       ),
   };
 }
 
-export function usePageTopics() {
+export function usePageTopics(routes = sharedRoutes) {
   const { pathname, search } = useLocation();
   const permissions = usePermissions();
   const { can, local, user } = permissions;
   const entry = routes.find(({ path }) => matchPath("/" + path, pathname));
-  const roles = pathname.startsWith("/users/roles");
+  const allowed = entry && visible(entry, permissions);
   const topic =
     entry?.topic === "server" && !can("server.read") && !can("runtime.read")
       ? "site"
-      : (entry?.topic ?? (roles ? "roles" : "site"));
+      : (entry?.topic ?? "site");
   useEffect(() => {
     const caps = admin.capabilities;
     const common = [
@@ -190,29 +205,7 @@ export function usePageTopics() {
       ...(can("devices.read") ? ["runtimes"] : []),
       ...(can("devices.power") ? ["power_actions"] : []),
     ];
-    const topics =
-      entry?.topics ??
-      (["/overview", "/jobs", "/operations"].some((path) =>
-        pathname.startsWith(path),
-      )
-        ? ["dashboard"]
-        : pathname.startsWith("/users")
-          ? [
-              "roles",
-              "listing",
-              "deployment",
-              ...(!local && roles ? ["permissions"] : []),
-            ]
-          : pathname.startsWith("/rentals")
-            ? ["boards", "listing", "rental_editor"]
-            : pathname.startsWith("/rental-requests")
-              ? ["listing"]
-              : pathname.startsWith("/audits")
-                ? ["audit"]
-                : []);
-    const allowed = entry
-      ? visible(entry, permissions)
-      : caps.site && can(pagePermission(pathname, false, local));
+    const topics = entry?.topics ?? [];
     admin.setTopics(
       [
         ...common,
@@ -231,6 +224,6 @@ export function usePageTopics() {
       ],
       allowed && can("devices.manage") ? boardEditorId(pathname, search) : null,
     );
-  }, [pathname, search, local, user, entry, roles]);
-  return topic;
+  }, [pathname, search, local, user, entry, allowed]);
+  return { topic, denied: !!entry && !allowed };
 }

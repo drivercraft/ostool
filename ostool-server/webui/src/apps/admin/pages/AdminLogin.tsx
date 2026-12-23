@@ -1,5 +1,6 @@
 import { MessageToast } from "@/components/message-toast";
-import { firstPage } from "@/components/permissions";
+import { firstPage } from "../lab-routes";
+import { hasPermission } from "@/components/permissions";
 import { AuthLegal } from "@/components/auth-legal";
 import { useSiteSettings } from "@/components/site-settings";
 import { useEffect, useState, type FormEvent } from "react";
@@ -55,10 +56,7 @@ export default function AdminLogin() {
       const redirect = new URLSearchParams(window.location.search).get(
         "redirect",
       );
-      const allowed = (code: string) =>
-        user.is_admin ||
-        !!user.permissions?.includes("system.admin") ||
-        !!user.permissions?.includes(code);
+      const allowed = (code: string) => hasPermission(user, undefined, code);
       const target = safeAdminRedirect(redirect);
       window.location.replace(
         target === "/qcl/overview" && !allowed("dashboard.read")

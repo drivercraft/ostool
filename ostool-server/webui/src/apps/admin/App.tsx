@@ -1,11 +1,7 @@
+import { firstPage, labRoutes } from "./lab-routes";
 import { useAdminRoutes, usePageTopics } from "./routes";
 import { MessageToast } from "@/components/message-toast";
-import {
-  PermissionsProvider,
-  usePermissions,
-  pagePermission,
-  firstPage,
-} from "@/components/permissions";
+import { PermissionsProvider, usePermissions } from "@/components/permissions";
 import {
   SiteSettingsProvider,
   useSiteSettings,
@@ -15,7 +11,7 @@ import { NotFound } from "@/components/not-found";
 import { SecuritySettings } from "@/components/security-settings";
 import { PagePanel } from "@/components/page-panel";
 import AdminLogin from "@/apps/admin/pages/AdminLogin";
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
 import {
   BrowserRouter,
   NavLink,
@@ -43,18 +39,15 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/sonner";
 import { Notice, ListDataLoadingContext } from "@/components/forms";
-const Overview = lazy(() => import("@/apps/admin/pages/Overview"));
-const Audits = lazy(() => import("@/apps/admin/pages/Audits"));
-const Rentals = lazy(() => import("@/apps/admin/pages/Rentals"));
-const RentalEditor = lazy(() => import("@/apps/admin/pages/RentalEditor"));
-const Users = lazy(() => import("@/apps/admin/pages/Users"));
-const Roles = lazy(() => import("@/apps/admin/pages/Roles"));
-const RoleEditor = lazy(() => import("@/apps/admin/pages/RoleEditor"));
-const RentalRequests = lazy(() => import("@/apps/admin/pages/RentalRequests"));
-const userNavigation = [
-  ["users", "用户列表"],
-  ["users/roles", "用户角色"],
+
+const groups = [
+  ["dashboard", "仪表盘", LayoutDashboardIcon],
+  ["boards", "设备管理", CircuitBoardIcon],
+  ["sessions", "会话管理", MonitorIcon],
+  ["rentals", "租赁管理", CalendarClockIcon],
+  ["users", "用户管理", UserCircleIcon],
 ] as const;
+
 export default function App() {
   return (
     <ThemeProvider
@@ -176,10 +169,9 @@ function AdminConsole({
   const { settings } = useSiteSettings();
   const publicEdition = useEdition().enabled;
   const errors = useErrors();
-  const { can } = usePermissions();
-  const { navigation, elements } = useAdminRoutes();
-  const visibleBoardNavigation = navigation("boards");
-  const sessionNavigation = navigation("sessions");
+  const { can, local } = usePermissions();
+  const home = firstPage(can, local);
+  const { navigation, elements } = useAdminRoutes(labRoutes);
   const [menu, setMenu] = useState(false);
   useEffect(() => {
     if (pending) return;
@@ -211,124 +203,40 @@ function AdminConsole({
             </span>
           </NavLink>
           <nav aria-label="主导航">
-            {can("dashboard.read") && (
-              <SidebarGroup
-                label="仪表盘"
-                icon={<LayoutDashboardIcon />}
-                paths={["/overview", "/jobs", "/operations"]}
-              >
-                {[
-                  ["/overview", "运行状态"],
-                  ["/jobs", "后台任务"],
-                  ["/operations", "运营状态"],
-                ]
-                  .filter(([path]) => can(pagePermission(path)))
-                  .map(([path, label]) => (
+            {groups.map(([group, label, Icon]) => {
+              const items = navigation(group);
+              if (!items.length) return null;
+              return (
+                <SidebarGroup
+                  key={group}
+                  label={label}
+                  icon={<Icon />}
+                  paths={items.map(([path]) => "/" + path)}
+                >
+                  {items.map(([path, title]) => (
                     <NavLink
+                      end={path === "users"}
                       key={path}
-                      to={path}
+                      to={"/" + path}
                       onClick={() => setMenu(false)}
                     >
                       <span className="admin-nav-dot" aria-hidden="true" />
-                      <span>{label}</span>
+                      <span>{title}</span>
                     </NavLink>
                   ))}
-              </SidebarGroup>
-            )}
-            {visibleBoardNavigation.length > 0 && (
-              <SidebarGroup
-                label="设备管理"
-                icon={<CircuitBoardIcon />}
-                paths={visibleBoardNavigation.map(([path]) => "/" + path)}
+                </SidebarGroup>
+              );
+            })}
+            {navigation("audit").map(([path, label]) => (
+              <NavLink
+                key={path}
+                to={"/" + path}
+                onClick={() => setMenu(false)}
               >
-                {visibleBoardNavigation.map(([path, label]) => (
-                  <NavLink
-                    key={path}
-                    to={`/${path}`}
-                    onClick={() => setMenu(false)}
-                  >
-                    <span className="admin-nav-dot" aria-hidden="true" />
-                    <span>{label}</span>
-                  </NavLink>
-                ))}
-              </SidebarGroup>
-            )}
-            {sessionNavigation.length > 0 && (
-              <SidebarGroup
-                label="会话管理"
-                icon={<MonitorIcon />}
-                paths={sessionNavigation.map(([path]) => "/" + path)}
-              >
-                {sessionNavigation.map(([path, label]) => (
-                  <NavLink
-                    key={path}
-                    to={`/${path}`}
-                    onClick={() => setMenu(false)}
-                  >
-                    <span className="admin-nav-dot" aria-hidden="true" />
-                    <span>{label}</span>
-                  </NavLink>
-                ))}
-              </SidebarGroup>
-            )}
-            {publicEdition && (
-              <>
-                {(can("rentals.read") || can("requests.read")) && (
-                  <SidebarGroup
-                    label="租赁管理"
-                    icon={<CalendarClockIcon />}
-                    paths={["/rentals", "/rental-requests"]}
-                  >
-                    {can("rentals.read") && (
-                      <NavLink to="/rentals" onClick={() => setMenu(false)}>
-                        <span className="admin-nav-dot" aria-hidden="true" />
-                        <span>租赁列表</span>
-                      </NavLink>
-                    )}
-                    {can("requests.read") && (
-                      <NavLink
-                        to="/rental-requests"
-                        onClick={() => setMenu(false)}
-                      >
-                        <span className="admin-nav-dot" aria-hidden="true" />
-                        <span>租赁申请</span>
-                      </NavLink>
-                    )}
-                  </SidebarGroup>
-                )}
-                {userNavigation.some(([path]) =>
-                  can(pagePermission("/" + path, false, !publicEdition)),
-                ) && (
-                  <SidebarGroup
-                    label="用户管理"
-                    icon={<UserCircleIcon />}
-                    paths={["/users"]}
-                  >
-                    {userNavigation
-                      .filter(([path]) =>
-                        can(pagePermission("/" + path, false, !publicEdition)),
-                      )
-                      .map(([path, label]) => (
-                        <NavLink
-                          end={path === "users"}
-                          key={path}
-                          to={`/${path}`}
-                          onClick={() => setMenu(false)}
-                        >
-                          <span className="admin-nav-dot" aria-hidden="true" />
-                          <span>{label}</span>
-                        </NavLink>
-                      ))}
-                  </SidebarGroup>
-                )}
-              </>
-            )}
-            {can("audits.read") && (
-              <NavLink to="/audits" onClick={() => setMenu(false)}>
                 <ScrollTextIcon />
-                审计日志
+                {label}
               </NavLink>
-            )}
+            ))}
           </nav>
           <nav className="admin-bottom-nav" aria-label="系统导航">
             {navigation("system").map(([path, label]) => (
@@ -358,23 +266,13 @@ function AdminConsole({
             {pending ? (
               <PageLoading />
             ) : (
-              <ResourceLoading>
+              <ResourceLoading home={home}>
                 <Suspense fallback={<PageLoading />}>
                   <Routes>
-                    <Route
-                      path="/"
-                      element={<Navigate replace to={firstPage(can)} />}
-                    />
-                    <Route path="/overview" element={<Overview />} />
-                    <Route path="/jobs" element={<Overview view="jobs" />} />
-                    <Route
-                      path="/operations"
-                      element={<Overview view="operations" />}
-                    />
-                    <Route path="/audits" element={<Audits />} />
+                    <Route path="/" element={<Navigate replace to={home} />} />
                     <Route
                       path="/dashboard"
-                      element={<Navigate replace to={firstPage(can)} />}
+                      element={<Navigate replace to={home} />}
                     />
                     {elements}
                     <Route
@@ -384,85 +282,6 @@ function AdminConsole({
                     <Route
                       path="/server"
                       element={<Navigate replace to="/settings?tab=server" />}
-                    />
-
-                    <Route
-                      path="/users"
-                      element={
-                        publicEdition ? (
-                          <Users />
-                        ) : (
-                          <Navigate replace to={firstPage(can)} />
-                        )
-                      }
-                    />
-                    <Route
-                      path="/users/roles"
-                      element={
-                        publicEdition ? (
-                          <Roles />
-                        ) : (
-                          <Navigate replace to={firstPage(can)} />
-                        )
-                      }
-                    />
-                    <Route path="/users/roles/new" element={<RoleEditor />} />
-                    <Route
-                      path="/users/roles/:roleId"
-                      element={<RoleEditor />}
-                    />
-
-                    <Route
-                      path="/account"
-                      element={
-                        publicEdition ? (
-                          <PagePanel>
-                            <SecuritySettings />
-                          </PagePanel>
-                        ) : (
-                          <Navigate replace to={firstPage(can)} />
-                        )
-                      }
-                    />
-                    <Route
-                      path="/rental-requests"
-                      element={
-                        publicEdition ? (
-                          <RentalRequests />
-                        ) : (
-                          <Navigate replace to={firstPage(can)} />
-                        )
-                      }
-                    />
-                    <Route
-                      path="/rentals/new"
-                      element={
-                        publicEdition ? (
-                          <RentalEditor />
-                        ) : (
-                          <Navigate replace to={firstPage(can)} />
-                        )
-                      }
-                    />
-                    <Route
-                      path="/rentals/:rentalId"
-                      element={
-                        publicEdition ? (
-                          <RentalEditor />
-                        ) : (
-                          <Navigate replace to={firstPage(can)} />
-                        )
-                      }
-                    />
-                    <Route
-                      path="/rentals"
-                      element={
-                        publicEdition ? (
-                          <Rentals />
-                        ) : (
-                          <Navigate replace to={firstPage(can)} />
-                        )
-                      }
                     />
                     <Route
                       path="*"
@@ -475,10 +294,7 @@ function AdminConsole({
                             </span>
                           }
                         >
-                          <NotFound
-                            homeTo={firstPage(can)}
-                            homeLabel="返回管理后台"
-                          />
+                          <NotFound homeTo={home} homeLabel="返回管理后台" />
                         </PagePanel>
                       }
                     />
@@ -492,15 +308,21 @@ function AdminConsole({
     </BrowserRouter>
   );
 }
-function ResourceLoading({ children }: { children: ReactNode }) {
+function ResourceLoading({
+  children,
+  home,
+}: {
+  children: ReactNode;
+  home: string;
+}) {
   const { pathname } = useLocation();
-  const topic = usePageTopics();
-  const { can, local } = usePermissions();
+  const { topic, denied } = usePageTopics(labRoutes);
+  const { local } = usePermissions();
   const data = useResource(topic),
     errors = useErrors();
-  if (local && !can(pagePermission(pathname, false, local)))
-    return <Navigate replace to={firstPage(can)} />;
-  if (!can(pagePermission(pathname, false, local)))
+  if (denied && local && pathname !== home)
+    return <Navigate replace to={home} />;
+  if (denied)
     return (
       <Notice variant="destructive">当前角色没有此页面的访问权限。</Notice>
     );
