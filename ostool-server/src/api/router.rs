@@ -583,7 +583,6 @@ mod tests {
         tftp::service::{TftpManager, build_tftp_manager},
     };
     use ostool_service::api::router::DTB_UPLOAD_MAX_MIB;
-    use ostool_service::api::router::http_boot_url;
     use ostool_service::api::router::mib_to_bytes;
 
     fn test_server_config(root: &std::path::Path) -> ServerConfig {
@@ -1502,53 +1501,21 @@ mod tests {
     }
 
     #[test]
-    fn http_boot_url_uses_configured_public_base_url_first() {
-        let mut config = ServerConfig {
-            runtime: ostool_service::RuntimeConfig {
-                listen_addr: "0.0.0.0:2999".parse().unwrap(),
-
-                ..Default::default()
-            },
-            ..ServerConfig::default()
-        };
-        config.network.interface = "lo".into();
-        config.auth.public_base_url = Some("https://boards.example.com/".into());
-
-        let url = http_boot_url(
-            http_boot_public_base_url(&config).unwrap(),
-            "asus-1",
-            "kernel.bin",
-        )
-        .unwrap();
+    fn lab_boot_downloads_use_the_service_origin_instead_of_the_device_lan() {
+        let mut config = ServerConfig::default();
+        config.http_boot.public_base_url = Some("http://192.168.1.2:8080".into());
+        config.auth.public_base_url = None;
         assert_eq!(
-            url.as_str(),
-            "https://boards.example.com/boot/sessions/asus-1/kernel.bin"
+            http_boot_public_base_url(&config).unwrap().as_str(),
+            "http://127.0.0.1:2999/"
         );
-    }
 
-    #[test]
-    fn http_boot_url_defaults_to_resolved_server_ip() {
-        let mut config = ServerConfig {
-            runtime: ostool_service::RuntimeConfig {
-                listen_addr: "0.0.0.0:2999".parse().unwrap(),
-
-                ..Default::default()
-            },
-            ..ServerConfig::default()
-        };
-        config.network.interface = "lo".into();
-        config.http_boot.public_base_url = None;
-        config.auth.public_base_url = Some("http://127.0.0.1:2999".into());
-
-        let url = http_boot_url(
-            http_boot_public_base_url(&config).unwrap(),
-            "asus-1",
-            "kernel.elf",
-        )
-        .unwrap();
+        config.edition = crate::config::Edition::Public;
+        assert!(http_boot_public_base_url(&config).is_err());
+        config.auth.public_base_url = Some("https://boards.example.com/".into());
         assert_eq!(
-            url.as_str(),
-            "http://127.0.0.1:2999/boot/sessions/asus-1/kernel.elf"
+            http_boot_public_base_url(&config).unwrap().as_str(),
+            "https://boards.example.com/"
         );
     }
 
@@ -1770,7 +1737,7 @@ mod tests {
 
     #[tokio::test]
     async fn onboarding_public_httpboot_stays_disabled_until_credentials_are_provisioned() {
-        let (_router, state) = test_router_and_state_with_config(|_| {}).await;
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
         state.config.write().await.edition = crate::config::Edition::Public;
         let board = sample_httpboot_board("public-draft");
         let (_, _, Json(mut saved)) = ostool_service::api::router::create_board(
@@ -1799,28 +1766,36 @@ mod tests {
         );
         let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
         state.config.write().await.security.mfa_encryption_key = Some(key.into());
-        let ciphertext = crate::security::crypto::seal(
-            key,
-            &format!("device:{}", saved.id),
-            b"0123456789abcdef0123456789abcdef",
-        )
-        .unwrap();
-        state
-            .database
-            .query(crate::persistence::sql::site::REGISTER_DEVICE)
-            .bind(&saved.id)
-            .bind("https://board.test")
-            .bind(ciphertext)
-            .execute()
+        let response = app
+            .clone()
+            .oneshot(
+                Request::put(format!(
+                    "/api/v1/admin/boards/{}/device-connection",
+                    saved.id
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "endpoint": "https://board.test",
+                        "token": "0123456789abcdef0123456789abcdef",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            )
             .await
             .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        crate::device_security::connection(&state, &saved.id)
+            .await
+            .expect("saved device connection must be usable");
         let Json(enabled) = ostool_service::api::router::update_board(
             Path(saved.id.clone()),
             State(state.clone()),
             Json(request()),
         )
         .await
-        .unwrap();
+        .expect("enabling HTTP Boot after provisioning credentials");
         assert!(!enabled.disabled);
     }
 
@@ -3656,29 +3631,30 @@ mod tests {
 
     #[tokio::test]
     async fn nested_upload_method_is_not_supported() {
-        let app = test_router().await;
-        assert_eq!(
-            create_board(
-                &app,
-                serde_json::to_value(sample_board("legacy-files")).unwrap()
-            )
-            .await,
-            StatusCode::CREATED
-        );
-        let session_id = create_session(&app, "rk3568").await;
+        for app in contract_routers().await {
+            assert_eq!(
+                create_board(
+                    &app,
+                    serde_json::to_value(sample_board("legacy-files")).unwrap()
+                )
+                .await,
+                StatusCode::CREATED
+            );
+            let session_id = create_session(&app, "rk3568").await;
 
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/v1/sessions/{session_id}/files/kernel"))
-                    .body(Body::from("legacy"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/api/v1/sessions/{session_id}/files/kernel"))
+                        .body(Body::from("legacy"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
     }
 
     #[tokio::test]

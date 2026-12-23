@@ -168,10 +168,11 @@ pub async fn connection(state: &AppState, id: &str) -> anyhow::Result<DeviceConn
     let row = state
         .database
         .device_credentials(id)
-        .await?
+        .await
+        .context("failed to load device credentials")?
         .context("device endpoint is not configured")?;
     let endpoint = row.endpoint;
-    let url = validate_endpoint(&endpoint)?;
+    let url = validate_endpoint(&endpoint).context("invalid stored device endpoint")?;
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(ciphertext) = row.token_ciphertext {
         let config = state.config.read().await;
@@ -180,7 +181,8 @@ pub async fn connection(state: &AppState, id: &str) -> anyhow::Result<DeviceConn
             .mfa_encryption_key
             .as_deref()
             .context("device credential encryption key is unavailable")?;
-        let token = crypto::open(key, &format!("device:{id}"), &ciphertext)?;
+        let token = crypto::open(key, &format!("device:{id}"), &ciphertext)
+            .context("failed to decrypt device credential")?;
         let token = std::str::from_utf8(&token)?;
         let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))?;
         header.set_sensitive(true);
@@ -195,11 +197,16 @@ pub async fn connection(state: &AppState, id: &str) -> anyhow::Result<DeviceConn
         .timeout(std::time::Duration::from_secs(300))
         .default_headers(headers);
     if let Some(ca) = row.ca_pem {
-        client = client.add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes())?);
+        client = client.add_root_certificate(
+            reqwest::Certificate::from_pem(ca.as_bytes())
+                .context("invalid device CA certificate")?,
+        );
     }
     Ok(DeviceConnection {
         endpoint,
-        client: client.build()?,
+        client: client
+            .build()
+            .context("failed to build device HTTP client")?,
     })
 }
 

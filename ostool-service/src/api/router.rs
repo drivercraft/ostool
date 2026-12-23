@@ -245,10 +245,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/admin/live", get(crate::admin_events::live))
         .route("/api/v1/admin/events", get(crate::admin_events::subscribe))
         .route("/api/v1/sessions/{session_id}/retain", post(retain_session))
-        .route(
-            "/api/v1/sessions/{session_id}/files/{*path}",
-            put(reject_legacy_put_session_file),
-        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             notify_admin_changes::<AppState>,
@@ -2223,14 +2219,6 @@ pub async fn get_session_file<T: FileHost>(
     Ok(axum::Json(state.describe(&session_id, file).await?))
 }
 
-async fn reject_legacy_put_session_file(
-    Path((_session_id, _path)): Path<(String, String)>,
-) -> Result<StatusCode, ApiError> {
-    Err(ApiError::not_found(
-        "upload files via PUT /api/v1/sessions/{session_id}/files with X-File-Path",
-    ))
-}
-
 pub async fn delete_session_file<T: FileHost>(
     Path((session_id, path)): Path<(String, String)>,
     State(state): State<T>,
@@ -3672,32 +3660,5 @@ mod tests {
         assert_eq!(profile.kernel_load_addr.as_deref(), Some("0x80200000"));
         assert_eq!(profile.fit_load_addr, None);
         assert_eq!(profile.bootm_addr.as_deref(), Some("0x82200000"));
-    }
-
-    #[tokio::test]
-    async fn legacy_slot_file_route_is_removed() {
-        let app = test_router().await;
-        assert_eq!(
-            create_board(
-                &app,
-                serde_json::to_value(sample_board("legacy-files")).unwrap()
-            )
-            .await,
-            StatusCode::CREATED
-        );
-        let session_id = create_session(&app, "rk3568").await;
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/v1/sessions/{session_id}/files/kernel"))
-                    .body(Body::from("legacy"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

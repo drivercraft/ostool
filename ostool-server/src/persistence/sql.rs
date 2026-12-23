@@ -167,10 +167,6 @@ pub(crate) mod rentals {
 }
 pub(crate) mod site {
     use ostool_service::persistence::query::Statement;
-    #[cfg(test)]
-    pub(crate) const REGISTER_DEVICE: Statement<'static> = Statement::common(
-        "INSERT INTO device_connections(board_id,endpoint,token_ciphertext) VALUES($1,$2,$3)",
-    );
     pub(crate) const INITIALIZE_SITE: Statement<'static> = Statement::common(
         "INSERT INTO site_settings(id,content) VALUES(1,$1) ON CONFLICT DO NOTHING",
     );
