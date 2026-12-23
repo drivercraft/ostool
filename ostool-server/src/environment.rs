@@ -251,6 +251,9 @@ fn apply_security_values(
     Ok(())
 }
 fn reject_runtime_settings(values: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    if values.contains_key("OSTOOL_AUTH_ENABLED") {
+        bail!("OSTOOL_AUTH_ENABLED 已移除，认证由 OSTOOL_EDITION 决定");
+    }
     for key in values.keys() {
         if key.starts_with("OSTOOL_TFTP_")
             || key == "OSTOOL_NETWORK_INTERFACE"
@@ -260,8 +263,7 @@ fn reject_runtime_settings(values: &BTreeMap<String, String>) -> anyhow::Result<
             || key.starts_with("OSTOOL_SES_")
             || matches!(
                 key.as_str(),
-                "OSTOOL_AUTH_ENABLED"
-                    | "OSTOOL_CAPTCHA_PROVIDER"
+                "OSTOOL_CAPTCHA_PROVIDER"
                     | "OSTOOL_ALLOW_REGISTRATION"
                     | "OSTOOL_DEV_REGISTRATION_CODES"
                     | "OSTOOL_REQUIRE_ADMIN_MFA"
@@ -366,6 +368,28 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn deployment_preflight_validates_postgres_schema_without_connecting() {
+        let check = |schema: &str| {
+            let mut config = ServerConfig::default();
+            config.network.interface = "lo".into();
+            apply_values(
+                &mut config,
+                &BTreeMap::from([
+                    (
+                        "OSTOOL_DATABASE_URL".into(),
+                        "postgres://localhost/test".into(),
+                    ),
+                    ("OSTOOL_DATABASE_SCHEMA".into(), schema.into()),
+                ]),
+            )
+        };
+        for invalid in ["", "bad-name", "例", &"a".repeat(64)] {
+            assert!(check(invalid).is_err(), "{invalid}");
+        }
+        check(&"a_1".repeat(21)).unwrap();
+    }
+
     #[test]
     fn edition_is_explicit_and_public_cannot_disable_authentication() {
         let mut config = ServerConfig::default();

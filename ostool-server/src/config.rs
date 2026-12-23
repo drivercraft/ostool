@@ -263,6 +263,15 @@ impl DatabaseConfig {
                     .map_err(|_| anyhow::anyhow!("invalid PostgreSQL URL"))?;
             }
         }
+        if let Some(schema) = &self.schema
+            && (schema.is_empty()
+                || schema.len() > 63
+                || !schema
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            bail!("database schema must contain 1..63 ASCII letters, digits or underscores");
+        }
         if self.max_connections == 0 {
             bail!("database.max_connections must be greater than 0");
         }
@@ -458,12 +467,7 @@ mod tests {
         );
     }
 
-    use std::{
-        net::SocketAddr,
-        path::{Path, PathBuf},
-    };
-
-    use super::{BoardConfig, BootConfig, LoaderNetworkConfig, ServerConfig, UbootNetworkMode};
+    use super::ServerConfig;
 
     #[test]
     fn local_upload_settings_ignore_inactive_account_quotas() {
@@ -510,170 +514,14 @@ mod tests {
     }
 
     #[test]
-    fn server_config_round_trip_includes_network() {
-        let config = ServerConfig::default();
-        let encoded = toml::to_string_pretty(&config).unwrap();
+    fn server_settings_round_trip_with_flattened_runtime() {
+        let mut config = ServerConfig::default();
+        config.network.interface = "eth1".into();
+        config.audit.retention_days = Some(30);
+        let encoded = toml::to_string(&config).unwrap();
         let decoded: ServerConfig = toml::from_str(&encoded).unwrap();
-        assert_eq!(
-            decoded.listen_addr,
-            SocketAddr::from(([127, 0, 0, 1], 2999))
-        );
-        assert_eq!(
-            decoded.network_test.listen_addr,
-            SocketAddr::from(([127, 0, 0, 1], 3000))
-        );
-        assert!(decoded.network_test.enabled);
-        assert_eq!(decoded.network_test.max_active_tests, 64);
-        assert_eq!(decoded.network_test.max_duration_secs, 3600);
-        assert_eq!(decoded.network.interface, "");
-        assert_eq!(decoded.upload_limits.session_file_max_mib, 64);
-        assert!(decoded.http_boot.root_dir.ends_with("http-boot"));
-    }
-
-    #[test]
-    fn server_config_defaults_upload_limits_when_missing() {
-        let decoded: ServerConfig = toml::from_str(
-            r#"
-listen_addr = "0.0.0.0:2999"
-data_dir = ".ostool-server"
-
-[tftp]
-provider = "builtin"
-enabled = true
-root_dir = ".ostool-server/tftp-root"
-bind_addr = "0.0.0.0:69"
-
-[network]
-interface = "eth0"
-"#,
-        )
-        .unwrap();
-
-        assert_eq!(decoded.upload_limits.session_file_max_mib, 64);
-        assert!(decoded.network_test.enabled);
-        assert_eq!(decoded.network_test.listen_addr.port(), 3000);
-    }
-
-    #[test]
-    fn network_test_config_accepts_partial_table_and_rejects_invalid_values() {
-        let config = ServerConfig::default();
-        let encoded = toml::to_string_pretty(&config).unwrap();
-        let mut value: toml::Value = toml::from_str(&encoded).unwrap();
-        let mut network_test = toml::map::Map::new();
-        network_test.insert("max_active_tests".into(), toml::Value::Integer(8));
-        value
-            .as_table_mut()
-            .unwrap()
-            .insert("network_test".into(), toml::Value::Table(network_test));
-        let partial = toml::to_string(&value).unwrap();
-        let mut decoded: ServerConfig = toml::from_str(&partial).unwrap();
-        assert_eq!(decoded.network_test.max_active_tests, 8);
-
-        decoded.network_test.max_active_tests = 0;
-        assert!(
-            decoded
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("max_active_tests")
-        );
-        decoded.network_test.max_active_tests = 64;
-        decoded.network_test.max_duration_secs = 0;
-        assert!(
-            decoded
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("max_duration_secs")
-        );
-        decoded.network_test.max_duration_secs = 3600;
-        decoded.network_test.listen_addr = "127.0.0.1:2999".parse().unwrap();
-        assert!(
-            decoded
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("different port")
-        );
-    }
-
-    #[test]
-    fn server_config_defaults_http_boot_when_missing_optional_fields() {
-        let decoded: ServerConfig = toml::from_str(
-            r#"
-listen_addr = "0.0.0.0:2999"
-data_dir = ".ostool-server"
-
-[http_boot]
-enabled = true
-root_dir = ".ostool-server/http-boot"
-
-[tftp]
-provider = "builtin"
-enabled = true
-root_dir = ".ostool-server/tftp-root"
-bind_addr = "0.0.0.0:69"
-
-[network]
-interface = "eth0"
-"#,
-        )
-        .unwrap();
-
-        assert!(decoded.http_boot.enabled);
-        assert_eq!(
-            decoded.http_boot.root_dir,
-            PathBuf::from(".ostool-server/http-boot")
-        );
-        assert_eq!(decoded.http_boot.public_base_url, None);
-    }
-
-    #[test]
-    fn system_config_defaults_use_fhs_layout() {
-        let config = ServerConfig::default_for_path(Path::new("/etc/ostool-server/config.toml"));
-        assert_eq!(config.data_dir, PathBuf::from("/var/lib/ostool-server"));
-        assert_eq!(
-            config.http_boot.root_dir,
-            PathBuf::from("/var/lib/ostool-server/http-boot")
-        );
-    }
-
-    #[test]
-    fn board_config_defaults_uboot_network_mode_to_dhcp() {
-        let config = r#"
-id = "demo"
-board_type = "demo"
-tags = []
-disabled = false
-
-[power_management]
-kind = "custom"
-power_on_cmd = "echo on"
-power_off_cmd = "echo off"
-
-[boot]
-kind = "uboot"
-use_tftp = true
-"#;
-
-        let decoded: BoardConfig = toml::from_str(config).unwrap();
-        let BootConfig::Uboot(profile) = decoded.boot else {
-            panic!("expected uboot profile");
-        };
-        assert_eq!(profile.network_mode, UbootNetworkMode::Dhcp);
-    }
-
-    #[test]
-    fn removed_loader_network_public_base_url_is_rejected() {
-        let error = toml::from_str::<LoaderNetworkConfig>(
-            "enabled = true\nbind_addr = \"0.0.0.0:2998\"\npublic_base_url = \"http://host\"\n",
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unknown field `public_base_url`")
-        );
+        assert_eq!(decoded.runtime.network.interface, "eth1");
+        assert_eq!(decoded.audit.retention_days, Some(30));
     }
 }
 

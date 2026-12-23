@@ -94,15 +94,6 @@ impl Database {
         let Some(url) = config.url.as_deref().filter(|url| !url.trim().is_empty()) else {
             bail!("database URL is required (OSTOOL_DATABASE_URL)");
         };
-        if let Some(schema) = &config.schema
-            && (schema.is_empty()
-                || schema.len() > 63
-                || !schema
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-        {
-            bail!("database schema must contain 1..63 ASCII letters, digits or underscores");
-        }
         let schema = config.schema.clone();
         let migrate = config.migrate;
         let pool = PgPoolOptions::new()
