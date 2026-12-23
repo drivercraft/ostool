@@ -5,6 +5,7 @@ use ostool_server::{
     BoardConfig, BootConfig, CustomPowerManagement, PowerManagementConfig, PxeProfile,
     ServerConfig, UbootProfile, persistence::Database,
 };
+use ostool_service::persistence::query::Statement;
 use serde_json::Value;
 use std::process::{Command, Output};
 use test_database::PostgresFixture as _;
@@ -14,7 +15,7 @@ struct Fixture {
     config: ServerConfig,
 }
 impl Fixture {
-    async fn new() -> Self {
+    async fn new(sqlite: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config = ServerConfig {
             runtime: ostool_service::RuntimeConfig {
@@ -24,7 +25,7 @@ impl Fixture {
             ..Default::default()
         };
         let database =
-            test_database::prepare_postgres(&root.path().join("server.toml"), &mut config)
+            test_database::prepare_backend(sqlite, &root.path().join("server.toml"), &mut config)
                 .await
                 .unwrap();
         std::fs::create_dir(root.path().join("boards")).unwrap();
@@ -48,8 +49,13 @@ impl Fixture {
     }
     async fn run(&self, dry: bool) -> Output {
         let path = self.root.path().to_owned();
-        let url = self.config.database.url.clone().unwrap();
-        let schema = self.config.database.schema.clone().unwrap();
+        let url = self.config.database.url.clone().unwrap_or_else(|| {
+            format!(
+                "sqlite://{}",
+                self.config.data_dir.join("ostool.sqlite3").display()
+            )
+        });
+        let schema = self.config.database.schema.clone();
         tokio::task::spawn_blocking(move || {
             let mut command = Command::new(env!("CARGO_BIN_EXE_ostool-server-migrate-boards"));
             command
@@ -62,8 +68,11 @@ impl Fixture {
                     path.join("empty.env").to_str().unwrap(),
                 ])
                 .env("OSTOOL_DATABASE_URL", url)
-                .env("OSTOOL_DATABASE_SCHEMA", schema)
+                .env_remove("OSTOOL_DATABASE_SCHEMA")
                 .env("OSTOOL_EDITION", "local");
+            if let Some(schema) = schema {
+                command.env("OSTOOL_DATABASE_SCHEMA", schema);
+            }
             if dry {
                 command.arg("--dry-run");
             }
@@ -72,9 +81,19 @@ impl Fixture {
         .await
         .unwrap()
     }
+    async fn audit_count(&self) -> i64 {
+        self.database
+            .query(Statement::common(
+                "SELECT count(*) FROM audit_events WHERE action='board.import'",
+            ))
+            .scalar_one()
+            .await
+            .unwrap()
+    }
     async fn count(&self) -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM board_records")
-            .fetch_one(self.database.pool())
+        self.database
+            .query(Statement::common("SELECT count(*) FROM board_records"))
+            .scalar_one()
             .await
             .unwrap()
     }
@@ -106,9 +125,18 @@ fn success(output: &Output) {
     );
 }
 #[tokio::test]
-#[ignore = "requires OSTOOL_TEST_DATABASE_URL and disposable PostgreSQL"]
-async fn imports_boards_and_referenced_dtbs_once_without_changing_sources() {
-    let f = Fixture::new().await;
+async fn sqlite_imports_boards_and_referenced_dtbs_once_without_changing_sources() {
+    imports_boards_and_referenced_dtbs_once_without_changing_sources(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn postgres_imports_boards_and_referenced_dtbs_once_without_changing_sources() {
+    imports_boards_and_referenced_dtbs_once_without_changing_sources(false).await;
+}
+
+async fn imports_boards_and_referenced_dtbs_once_without_changing_sources(sqlite: bool) {
+    let f = Fixture::new(sqlite).await;
     let mut first = board("board-a");
     first.network_identity = Some(ostool_server::BoardNetworkIdentity {
         mac_address: "02:00:00:00:00:01".parse().unwrap(),
@@ -144,40 +172,39 @@ async fn imports_boards_and_referenced_dtbs_once_without_changing_sources() {
     let dry = f.run(true).await;
     success(&dry);
     assert_eq!(f.count().await, 0);
-    let audit_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action='board.import'")
-            .fetch_one(f.database.pool())
-            .await
-            .unwrap();
-    assert_eq!(audit_count, 0);
+    assert_eq!(f.audit_count().await, 0);
     assert!(String::from_utf8_lossy(&dry.stdout).contains("Would import: 2 boards, 1 DTBs"));
     success(&f.run(false).await);
     assert_eq!(f.count().await, 2);
-    let record: Value = sqlx::query_scalar("SELECT payload FROM board_records WHERE id='board-a'")
-        .fetch_one(f.database.pool())
+    let record: Value = f
+        .database
+        .query(Statement::common(
+            "SELECT payload FROM board_records WHERE id='board-a'",
+        ))
+        .scalar_one()
         .await
         .unwrap();
     assert_eq!(record, serde_json::to_value(&first).unwrap());
-    let content: Vec<u8> =
-        sqlx::query_scalar("SELECT content FROM dtb_records WHERE name='board.dtb'")
-            .fetch_one(f.database.pool())
-            .await
-            .unwrap();
+    let content: Vec<u8> = f
+        .database
+        .query(Statement::common(
+            "SELECT content FROM dtb_records WHERE name='board.dtb'",
+        ))
+        .scalar_one()
+        .await
+        .unwrap();
     assert_eq!(content, b"original-dtb-content");
-    let dtb_count: i64 = sqlx::query_scalar("SELECT count(*) FROM dtb_records")
-        .fetch_one(f.database.pool())
+    let dtb_count: i64 = f
+        .database
+        .query(Statement::common("SELECT count(*) FROM dtb_records"))
+        .scalar_one()
         .await
         .unwrap();
     assert_eq!(dtb_count, 1);
     let repeat = f.run(false).await;
     success(&repeat);
     assert_eq!(f.count().await, 2);
-    let audit_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action='board.import'")
-            .fetch_one(f.database.pool())
-            .await
-            .unwrap();
-    assert_eq!(audit_count, 1);
+    assert_eq!(f.audit_count().await, 1);
     assert!(
         String::from_utf8_lossy(&repeat.stdout)
             .contains("Identical records skipped: 2 boards, 1 DTBs")
@@ -202,9 +229,18 @@ async fn imports_boards_and_referenced_dtbs_once_without_changing_sources() {
     );
 }
 #[tokio::test]
-#[ignore = "requires OSTOOL_TEST_DATABASE_URL and disposable PostgreSQL"]
-async fn conflicts_and_invalid_input_never_partially_import() {
-    let f = Fixture::new().await;
+async fn sqlite_conflicts_and_invalid_input_never_partially_import() {
+    conflicts_and_invalid_input_never_partially_import(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn postgres_conflicts_and_invalid_input_never_partially_import() {
+    conflicts_and_invalid_input_never_partially_import(false).await;
+}
+
+async fn conflicts_and_invalid_input_never_partially_import(sqlite: bool) {
+    let f = Fixture::new(sqlite).await;
     let initial = board("board-z");
     ostool_server::persistence::BoardStore::new(f.database.clone())
         .write_board(&initial)
@@ -228,9 +264,18 @@ async fn conflicts_and_invalid_input_never_partially_import() {
     assert_eq!(f.count().await, 1);
 }
 #[tokio::test]
-#[ignore = "requires OSTOOL_TEST_DATABASE_URL and disposable PostgreSQL"]
-async fn duplicate_macs_and_missing_referenced_dtb_are_rejected() {
-    let f = Fixture::new().await;
+async fn sqlite_duplicate_macs_and_missing_referenced_dtb_are_rejected() {
+    duplicate_macs_and_missing_referenced_dtb_are_rejected(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn postgres_duplicate_macs_and_missing_referenced_dtb_are_rejected() {
+    duplicate_macs_and_missing_referenced_dtb_are_rejected(false).await;
+}
+
+async fn duplicate_macs_and_missing_referenced_dtb_are_rejected(sqlite: bool) {
+    let f = Fixture::new(sqlite).await;
     let mut a = board("board-a");
     a.network_identity = Some(ostool_server::BoardNetworkIdentity {
         mac_address: "02:00:00:00:00:42".parse().unwrap(),
@@ -275,9 +320,18 @@ async fn duplicate_macs_and_missing_referenced_dtb_are_rejected() {
     assert_eq!(f.count().await, 1);
 }
 #[tokio::test]
-#[ignore = "requires OSTOOL_TEST_DATABASE_URL and disposable PostgreSQL"]
-async fn file_id_mismatch_and_dtb_conflict_preserve_database() {
-    let f = Fixture::new().await;
+async fn sqlite_file_id_mismatch_and_dtb_conflict_preserve_database() {
+    file_id_mismatch_and_dtb_conflict_preserve_database(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn postgres_file_id_mismatch_and_dtb_conflict_preserve_database() {
+    file_id_mismatch_and_dtb_conflict_preserve_database(false).await;
+}
+
+async fn file_id_mismatch_and_dtb_conflict_preserve_database(sqlite: bool) {
+    let f = Fixture::new(sqlite).await;
     std::fs::write(
         f.root.path().join("boards/wrong.toml"),
         toml::to_string(&board("different")).unwrap(),
@@ -319,7 +373,7 @@ async fn file_id_mismatch_and_dtb_conflict_preserve_database() {
 #[tokio::test]
 #[ignore = "requires OSTOOL_TEST_DATABASE_URL and disposable PostgreSQL"]
 async fn normal_import_initializes_empty_schema_without_starting_server() {
-    let f = Fixture::new().await;
+    let f = Fixture::new(false).await;
     f.source(&board("board-a"));
     let schema = f.config.database.schema.as_deref().unwrap();
     // A closed/empty target is initialized by the CLI itself, never by the runtime.
@@ -343,26 +397,36 @@ async fn normal_import_initializes_empty_schema_without_starting_server() {
 }
 
 #[tokio::test]
-#[ignore = "requires OSTOOL_TEST_DATABASE_URL and disposable PostgreSQL"]
-async fn database_write_failure_rolls_back_the_entire_import() {
-    let f = Fixture::new().await;
+async fn sqlite_database_write_failure_rolls_back_the_entire_import() {
+    database_write_failure_rolls_back_the_entire_import(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn postgres_database_write_failure_rolls_back_the_entire_import() {
+    database_write_failure_rolls_back_the_entire_import(false).await;
+}
+
+async fn database_write_failure_rolls_back_the_entire_import(sqlite: bool) {
+    let f = Fixture::new(sqlite).await;
     f.source(&board("board-a"));
     f.source(&board("board-z"));
-    sqlx::query(
-        "ALTER TABLE board_records ADD CONSTRAINT reject_test_board CHECK(id <> 'board-z')",
-    )
-    .execute(f.database.pool())
-    .await
-    .unwrap();
+    let source = f.root.path().join("boards/board-z.toml");
+    let original = std::fs::read(&source).unwrap();
+    f.database
+        .query(Statement::dialect(
+            "ALTER TABLE board_records ADD CONSTRAINT reject_test_board CHECK(id <> 'board-z')",
+            "CREATE TRIGGER reject_test_board BEFORE INSERT ON board_records WHEN NEW.id='board-z'
+         BEGIN SELECT RAISE(ABORT, 'reject board'); END",
+        ))
+        .execute()
+        .await
+        .unwrap();
     let result = f.run(false).await;
     assert!(!result.status.success());
     assert_eq!(f.count().await, 0);
-    let audit_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action='board.import'")
-            .fetch_one(f.database.pool())
-            .await
-            .unwrap();
-    assert_eq!(audit_count, 0);
+    assert_eq!(std::fs::read(source).unwrap(), original);
+    assert_eq!(f.audit_count().await, 0);
 }
 
 #[tokio::test]
