@@ -480,24 +480,44 @@ async fn audit_contract(sqlite: bool) -> anyhow::Result<()> {
         .cancel("audit-board", &job.update_id)
         .await
         .unwrap();
-    let transitions: Vec<Value> = db
-        .query(Statement::common(
-            "SELECT details FROM audit_events WHERE resource='ota' ORDER BY created_at,id",
-        ))
-        .scalar_all()
-        .await
-        .unwrap();
+    let records = db
+        .query(Statement::common("SELECT * FROM audit_events"))
+        .typed_all::<ostool_server::audit::Event>()
+        .await?;
+    // SQLite timestamps can tie, and random event IDs do not encode write order.
+    let transitions: Vec<_> = records
+        .iter()
+        .filter(|event| {
+            event.resource == "ota" && event.target_id.as_deref() == Some(&job.update_id)
+        })
+        .collect();
     assert_eq!(transitions.len(), 3);
-    assert_eq!(transitions.last().unwrap()["phase"], "cancelled");
-    assert!(db.query(Statement::common("SELECT EXISTS(SELECT 1 FROM audit_events WHERE action='ota.delivery_failed' AND result='failed')")).scalar_one::<bool>().await.unwrap());
-    let records: Value = serde_json::to_value(
-        db.query(Statement::common("SELECT * FROM audit_events"))
-            .typed_all::<ostool_server::audit::Event>()
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let serialized = records.to_string();
+    for (action, result, previous, phase) in [
+        ("ota.phase_changed", "accepted", None, "queued"),
+        (
+            "ota.delivery_failed",
+            "failed",
+            Some("queued"),
+            "downloading",
+        ),
+        (
+            "ota.phase_changed",
+            "success",
+            Some("downloading"),
+            "cancelled",
+        ),
+    ] {
+        assert!(
+            transitions.iter().any(|event| {
+                event.action == action
+                    && event.result == result
+                    && event.details["previous_phase"].as_str() == previous
+                    && event.details["phase"] == phase
+            }),
+            "missing {action} transition from {previous:?} to {phase}"
+        );
+    }
+    let serialized = serde_json::to_string(&records)?;
     for secret in [
         "NEVER_COPY_PASSWORD",
         "NEVER_COPY_WRONG_PASSWORD",
@@ -517,10 +537,8 @@ async fn audit_contract(sqlite: bool) -> anyhow::Result<()> {
     }
     assert!(
         records
-            .as_array()
-            .unwrap()
             .iter()
-            .any(|item| item["action"] == "auth.login" && item["result"] == "denied")
+            .any(|item| item.action == "auth.login" && item.result == "denied")
     );
     // Audit writes must be available before business mutations are executed.
     db.query(Statement::common(

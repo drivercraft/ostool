@@ -2502,7 +2502,9 @@ mod tests {
             upload_dtb(&app, "other.dtb", "other").await,
             StatusCode::CREATED
         );
+        // The router owns the temporary SQLite directory used by the reads below.
         let response = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("PUT")
