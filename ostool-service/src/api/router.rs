@@ -3080,6 +3080,38 @@ mod tests {
         (build_router(state.clone()), state)
     }
 
+    #[tokio::test]
+    async fn job_log_reports_actual_byte_offset_after_truncation() {
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        let job = state.jobs.submit("session".into(), "console").unwrap();
+        let path = format!("/api/v1/jobs/{}/log", job.snapshot().id);
+        job.output(&vec![0; 256 * 1024]);
+        job.output(b"abc");
+        for (query, start, len) in [
+            ("", "3", 256 * 1024),
+            ("?offset=1", "3", 256 * 1024),
+            ("?offset=262145", "262145", 2),
+            ("?offset=262147", "262147", 0),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("{path}{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-log-offset"], start);
+            let bytes = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
+            assert_eq!(bytes.len(), len);
+            if len > 0 {
+                assert!(bytes.ends_with(b"bc"));
+            }
+        }
+    }
+
     async fn create_board(app: &Router, request: impl Serialize) -> StatusCode {
         app.clone()
             .oneshot(

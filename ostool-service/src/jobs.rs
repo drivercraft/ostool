@@ -5,7 +5,7 @@ use anyhow::{Context, ensure};
 use axum::{
     Json, Router,
     extract::{
-        Path, State, WebSocketUpgrade,
+        Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     response::IntoResponse,
@@ -71,13 +71,24 @@ async fn status<T: BoardHost>(
         find(&state, actor.map(|v| v.0), &id).await?.snapshot(),
     ))
 }
+
+#[derive(Deserialize)]
+struct LogQuery {
+    #[serde(default)]
+    offset: u64,
+}
+
 async fn log<T: BoardHost>(
     State(state): State<T>,
     Path(id): Path<String>,
+    Query(query): Query<LogQuery>,
     actor: Option<axum::Extension<T::Actor>>,
-) -> Result<Vec<u8>, ApiError> {
-    Ok(find(&state, actor.map(|v| v.0), &id).await?.log())
+) -> Result<impl IntoResponse, ApiError> {
+    let job = find(&state, actor.map(|v| v.0), &id).await?;
+    let (start, bytes) = job.read_from(query.offset);
+    Ok(([("x-log-offset", start.to_string())], bytes))
 }
+
 async fn cancel<T: BoardHost>(
     State(state): State<T>,
     Path(id): Path<String>,

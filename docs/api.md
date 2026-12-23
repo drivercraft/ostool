@@ -15,6 +15,8 @@ Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先
 | `GET /api/v1/jobs/{kind}/ws` | Local 的 `qemu` 或 `axloader` 运行连接。Lab 不接受客户端的宿主机参数 |
 | `GET /api/v1/service`、`POST /api/v1/service/stop` | Local 原生客户端查询实例和版本、停止服务 |
 
+任务日志支持用 `GET /api/v1/jobs/{id}/log?offset=N` 从第 N 个字节续读，起点从 0 计算。省略 `offset` 时返回当前保留的全部原始字节。响应头 `X-Log-Offset` 给出实际起点，下一次请求使用实际起点加响应体字节数。若请求起点早于保留窗口，实际起点会向前推进，客户端应重置解码和颜色状态。到达或超过末尾时返回空响应体和当前末尾偏移量。
+
 公网 Lab 的任务接口需要设备使用权限。普通用户只能查询、读取日志或取消自己会话的任务。系统管理员可以查看所有任务。任务记录和日志保存在内存中，已结束的会话仍可通过数据库中的租约历史核对任务归属。
 
 当 Lab 返回的 `boot-profile` 包含 `server_side_operations: true` 时，CLI 使用会话下的 `POST uboot/prepare` 提交准备参数，连接 `serial/ws`，通过 `GET uboot/prepare` 读取地址，上传 FIT 后提交 `POST uboot/boot`。设备网络参数和文件地址由服务器解析。其他客户端也可使用下述 `uboot/ws` 控制流。同一会话只能建立一个控制连接。

@@ -44,8 +44,20 @@ describe("api client", () => {
       "\x1b[37m[ 43.830194 0 \x1b[37max_runtime::bootstrap:99] " +
       "\x1b[32mLogging is enabled.\x1b[m\x1b[m\r\n" +
       "\x1b[1;33m启动完成\x1b[0m\tC:\\boot\\\r\n";
-    vi.stubGlobal("fetch", async () => new Response(raw));
-    expect(await api.jobLog("one", new AbortController().signal)).toBe(raw);
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(raw, { headers: { "x-log-offset": "15" } }),
+      );
+    vi.stubGlobal("fetch", fetch);
+    const { start, bytes } = await api.jobLog(
+      "one",
+      10,
+      new AbortController().signal,
+    );
+    expect(fetch.mock.calls[0][0]).toBe("/api/v1/jobs/one/log?offset=10");
+    expect(start).toBe(15);
+    expect(new TextDecoder().decode(bytes)).toBe(raw);
   });
 
   it("submits a power test outside Studio when session storage is blocked", async () => {

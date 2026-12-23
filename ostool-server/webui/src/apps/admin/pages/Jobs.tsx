@@ -1,8 +1,8 @@
 import { formatDateTime } from "@/utils/time";
 import {
+  memo,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   type ComponentProps,
@@ -30,7 +30,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import { parseJobLog } from "../job-log";
+import { JobLog, type LogBlock } from "../job-log";
 
 type Job = Resources["jobs"][number];
 const kinds: Record<string, string> = {
@@ -193,37 +193,47 @@ export default function Jobs() {
   );
 }
 
-function useJobLog({ id, bytes, phase }: Job) {
-  const [log, setLog] = useState<string | Error>();
-  const reload = useRef<() => void>(() => {});
+const LogChunk = memo(function LogChunk({ block }: { block: LogBlock }) {
+  return block.parts.map(({ value, style }, index) => (
+    <span key={index} style={style}>
+      {value}
+    </span>
+  ));
+});
+
+function useJobLog({ id, bytes }: Job) {
+  const [log, setLog] = useState<LogBlock[] | Error>();
+  const reload = useRef<(target?: number) => void>(() => {});
   useEffect(() => {
     const abort = new AbortController();
+    const buffer = new JobLog();
     let loading = false;
-    let pending = false;
+    let pending = 0;
     // Coalesce pushes during a slow read so continuous output cannot starve it.
-    reload.current = async () => {
+    reload.current = async (target = Infinity) => {
+      if (buffer.offset > 0 && target <= buffer.offset) return;
       if (loading) {
-        pending = true;
+        pending = Math.max(pending, target);
         return;
       }
       loading = true;
       do {
-        pending = false;
+        pending = 0;
         try {
-          const text = await api.jobLog(id, abort.signal);
-          if (!abort.signal.aborted) setLog(text);
+          const chunk = await api.jobLog(id, buffer.offset, abort.signal);
+          if (!abort.signal.aborted) setLog(buffer.append(chunk));
         } catch (error) {
           if (!abort.signal.aborted)
             setLog(error instanceof Error ? error : new Error(String(error)));
         }
-      } while (pending && !abort.signal.aborted);
+      } while (pending > buffer.offset && !abort.signal.aborted);
       loading = false;
     };
     return () => abort.abort();
   }, [id]);
   useEffect(() => {
-    reload.current();
-  }, [id, bytes, phase]);
+    reload.current(bytes);
+  }, [id, bytes]);
   return { log, retry: () => reload.current() };
 }
 
@@ -235,14 +245,13 @@ function JobDetail({ job }: { job: Job }) {
     const el = output.current;
     if (follow && el) el.scrollTop = el.scrollHeight;
   }, [log, follow]);
-  const { text, parts } = useMemo(
-    () => parseJobLog(typeof log === "string" ? log : ""),
-    [log],
-  );
+  const blocks = Array.isArray(log) ? log : [];
+  const hasText = blocks.some((block) => block.text);
+  const plainText = () => blocks.map((block) => block.text).join("");
 
   async function copy() {
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(plainText());
       toast.success("已复制日志");
     } catch {
       toast.error("无法访问剪贴板，请手动选择日志复制。");
@@ -250,7 +259,7 @@ function JobDetail({ job }: { job: Job }) {
   }
   function download() {
     const url = URL.createObjectURL(
-      new Blob([text], { type: "text/plain;charset=utf-8" }),
+      new Blob([plainText()], { type: "text/plain;charset=utf-8" }),
     );
     const link = document.createElement("a");
     link.href = url;
@@ -284,14 +293,19 @@ function JobDetail({ job }: { job: Job }) {
               <Switch checked={follow} onCheckedChange={setFollow} />
               自动滚动
             </label>
-            <Button variant="outline" size="sm" disabled={!text} onClick={copy}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!hasText}
+              onClick={copy}
+            >
               <Copy />
               复制
             </Button>
             <Button
               variant="outline"
               size="sm"
-              disabled={!text}
+              disabled={!hasText}
               onClick={download}
             >
               <Download />
@@ -344,12 +358,10 @@ function JobDetail({ job }: { job: Job }) {
           >
             {log === undefined
               ? "正在加载日志…"
-              : !text
+              : !hasText
                 ? "暂无输出"
-                : parts.map(({ value, style }, index) => (
-                    <span key={index} style={style}>
-                      {value}
-                    </span>
+                : blocks.map((block) => (
+                    <LogChunk key={block.start} block={block} />
                   ))}
           </pre>
         )}
