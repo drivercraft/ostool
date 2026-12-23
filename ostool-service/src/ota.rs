@@ -141,14 +141,24 @@ impl OtaStore {
             image_catalog: Arc::new(Mutex::new(images)),
         })
     }
-    pub async fn image_bytes(&self, digest: &str) -> anyhow::Result<Vec<u8>> {
-        ensure!(valid_digest(digest), "invalid image digest");
-        self.database
-            .query(sql::ota::IMAGE)
-            .bind(digest)
-            .scalar_optional()
-            .await?
-            .context("OTA image not found")
+    pub async fn copy_image(
+        &self,
+        image: &Image,
+        output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ) -> anyhow::Result<()> {
+        ensure!(
+            valid_digest(&image.sha256) && (1..=MAX_IMAGE_BYTES as u64).contains(&image.size),
+            "invalid OTA image"
+        );
+        crate::persistence::files::copy_chunks(
+            self.database
+                .query(sql::ota::IMAGE_CHUNKS)
+                .bind(&image.sha256),
+            image.size,
+            &image.sha256,
+            output,
+        )
+        .await
     }
 
     pub async fn images(&self) -> anyhow::Result<Vec<Image>> {
@@ -157,22 +167,57 @@ impl OtaStore {
 
     pub async fn put_image(&self, bytes: &[u8], version: Option<String>) -> anyhow::Result<Image> {
         ensure!(
-            !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES,
+            (1..=MAX_IMAGE_BYTES).contains(&bytes.len()),
             "invalid EFI image size"
         );
-        let bytes = bytes.to_vec();
-        let db = &self.database;
+        self.store_image(
+            bytes,
+            bytes.len(),
+            format!("{:x}", Sha256::digest(bytes)),
+            version,
+        )
+        .await
+    }
 
+    pub(crate) async fn store_image(
+        &self,
+        mut source: impl tokio::io::AsyncRead + Unpin,
+        size: usize,
+        sha256: String,
+        version: Option<String>,
+    ) -> anyhow::Result<Image> {
+        use crate::persistence::files::CHUNK_SIZE;
+        use tokio::io::AsyncReadExt;
+        if let Some(label) = &version {
+            ensure!(
+                label.len() <= 96 && label.bytes().all(|byte| byte.is_ascii_graphic()),
+                "invalid image version"
+            );
+        }
+        let image = Image {
+            sha256,
+            size: size as u64,
+            version,
+        };
         let mut images = self.image_catalog.lock().await;
-        let validation_bytes = bytes.clone();
-        let image = tokio::task::spawn_blocking(move || validate_image(&validation_bytes, version))
-            .await??;
-        db.query(sql::ota::PUT_IMAGE)
+        let mut tx = self.database.begin().await?;
+        tx.query(sql::ota::PUT_IMAGE)
             .bind(&image.sha256)
             .bind(serde_json::to_value(&image)?)
-            .bind(bytes)
             .execute()
             .await?;
+        let mut buffer = vec![0; CHUNK_SIZE.min(size)];
+        for (index, offset) in (0..size).step_by(CHUNK_SIZE).enumerate() {
+            let chunk = &mut buffer[..CHUNK_SIZE.min(size - offset)];
+            source.read_exact(chunk).await?;
+            tx.query(sql::ota::WRITE_CHUNK)
+                .bind(&image.sha256)
+                .bind(index as i64)
+                .bind(&*chunk)
+                .execute()
+                .await?;
+        }
+        tx.commit().await?;
         images.insert(image.sha256.clone(), image.clone());
         Ok(image)
     }
@@ -710,22 +755,6 @@ async fn write_job_audit(
     Ok(())
 }
 
-fn validate_image(bytes: &[u8], version: Option<String>) -> anyhow::Result<Image> {
-    if let Some(label) = &version {
-        ensure!(
-            label.len() <= 96 && label.bytes().all(|byte| byte.is_ascii_graphic()),
-            "invalid image version"
-        );
-    }
-    let sha256 = format!("{:x}", Sha256::digest(bytes));
-    let image = Image {
-        sha256: sha256.clone(),
-        size: bytes.len() as u64,
-        version,
-    };
-    Ok(image)
-}
-
 fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -1234,8 +1263,12 @@ mod tests {
             .queue("board-1".into(), mac, &image.sha256)
             .await
             .unwrap();
-        let digest = image.sha256.clone();
-        assert!(store.image_bytes(&digest).await.is_ok());
+        assert!(
+            store
+                .copy_image(&image, &mut tokio::io::sink())
+                .await
+                .is_ok()
+        );
 
         assert!(matches!(
             store.delete_image(&image.sha256).await,
@@ -1244,7 +1277,12 @@ mod tests {
         store.cancel("board-1", &job.update_id).await.unwrap();
         store.delete_image(&image.sha256).await.unwrap();
         assert!(store.images().await.unwrap().is_empty());
-        assert!(store.image_bytes(&digest).await.is_err());
+        assert!(
+            store
+                .copy_image(&image, &mut tokio::io::sink())
+                .await
+                .is_err()
+        );
 
         let retained = store.job("board-1").await.unwrap();
         assert_eq!(retained.image.sha256, image.sha256);
@@ -1261,7 +1299,12 @@ mod tests {
             .unwrap();
 
         store.delete_image(&image.sha256).await.unwrap();
-        assert!(store.image_bytes(&digest).await.is_err());
+        assert!(
+            store
+                .copy_image(&image, &mut tokio::io::sink())
+                .await
+                .is_err()
+        );
 
         drop(store);
         let store = test_store(dir.path()).await;
@@ -1271,6 +1314,11 @@ mod tests {
         assert_eq!(retained.image.sha256, image.sha256);
         assert_eq!(retained.image.size, image.size);
         assert_eq!(retained.image.version, image.version);
-        assert!(store.image_bytes(&digest).await.is_err());
+        assert!(
+            store
+                .copy_image(&image, &mut tokio::io::sink())
+                .await
+                .is_err()
+        );
     }
 }

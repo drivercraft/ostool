@@ -305,7 +305,11 @@ later announcements in that boot generation do not recreate or re-upload it.
 
 Loader OTA treats images as opaque bytes. `OtaStore` accepts nonempty images up
 to 32 MiB, preserves labels, size and SHA-256, and verifies storage integrity
-before delivery. axloader owns PE/COFF, `Machine` and platform compatibility
+before delivery. Uploads are staged in temporary files and committed in 256 KiB
+chunks. The database migration splits existing images in place. Allow temporary
+storage for each concurrent upload and delivery. Delivery verifies the chunks
+before streaming a temporary file to the loader and defers while another owner
+holds any required hardware resource. axloader owns PE/COFF, `Machine` and platform compatibility
 checks. Neither the server nor the Web UI gates OTA by CPU architecture. Offline
 jobs may queue; missing `ota` state leaves a visible waiting reason. The current
 reverse OTA flow calls device `PUT /api/v1/ota/image` and

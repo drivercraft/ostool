@@ -70,7 +70,7 @@ fn board() -> BoardConfig {
     }
 }
 fn image() -> Vec<u8> {
-    let mut bytes = vec![0; 512];
+    let mut bytes = vec![0; ostool_service::persistence::files::CHUNK_SIZE + 37];
     bytes[..2].copy_from_slice(b"MZ");
     bytes[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
     bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
@@ -173,10 +173,13 @@ async fn restart(sqlite: bool) {
         public.dtb_store.read("board.dtb").await.unwrap(),
         b"database payload"
     );
-    assert_eq!(
-        public.ota.image_bytes(&ota_image.sha256).await.unwrap(),
-        image()
-    );
+    let mut restored = Vec::new();
+    public
+        .ota
+        .copy_image(&ota_image, &mut restored)
+        .await
+        .unwrap();
+    assert_eq!(restored, image());
     assert_eq!(
         public.ota.job("board-one").await.unwrap().update_id,
         job.update_id

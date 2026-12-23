@@ -516,13 +516,14 @@ async fn push_ota_image(
     observed: &LoaderDeviceStatus,
     job: &Job,
 ) -> Result<(), DeliveryFailure> {
-    let bytes = async {
-        let bytes = state.ota.image_bytes(&job.image.sha256).await?;
-        ensure!(
-            bytes.len() as u64 == job.image.size && hex_sha256(&bytes) == job.image.sha256,
-            "OTA image changed in storage"
-        );
-        Ok::<_, anyhow::Error>(bytes)
+    // Validate the entire stream before contacting the loader, without
+    // holding a database connection during network I/O.
+    let file = async {
+        use tokio::io::AsyncSeekExt;
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+        state.ota.copy_image(&job.image, &mut file).await?;
+        file.rewind().await?;
+        Ok::<_, anyhow::Error>(file)
     }
     .await
     .map_err(|error| DeliveryFailure::Rejected(format!("{error:#}")))?;
@@ -531,8 +532,8 @@ async fn push_ota_image(
         .header("X-Image-Sha256", &job.image.sha256)
         .header("X-Update-Source", "server")
         .header("X-Update-Id", &job.update_id)
-        .header("Content-Length", bytes.len())
-        .body(bytes)
+        .header("Content-Length", job.image.size)
+        .body(file)
         .send()
         .await
         .map_err(|error| {

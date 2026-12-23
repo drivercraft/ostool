@@ -2,10 +2,14 @@ pub(crate) mod ota {
     use crate::persistence::query::Statement;
     pub(crate) const IMAGES: Statement<'static> =
         Statement::common("SELECT sha256,metadata FROM ota_images ORDER BY sha256");
-    pub(crate) const IMAGE: Statement<'static> =
-        Statement::common("SELECT content FROM ota_images WHERE sha256=$1");
+    pub(crate) const IMAGE_CHUNKS: Statement<'static> = Statement::common(
+        "SELECT chunk_index,content FROM ota_image_chunks WHERE sha256=$1 ORDER BY chunk_index",
+    );
     pub(crate) const PUT_IMAGE: Statement<'static> = Statement::common(
-        "INSERT INTO ota_images (sha256,metadata,content) VALUES ($1,$2,$3) ON CONFLICT (sha256) DO UPDATE SET metadata=excluded.metadata",
+        "INSERT INTO ota_images (sha256,metadata) VALUES ($1,$2) ON CONFLICT (sha256) DO UPDATE SET metadata=excluded.metadata",
+    );
+    pub(crate) const WRITE_CHUNK: Statement<'static> = Statement::common(
+        "INSERT INTO ota_image_chunks (sha256,chunk_index,content) VALUES ($1,$2,$3) ON CONFLICT (sha256,chunk_index) DO UPDATE SET content=excluded.content",
     );
     pub(crate) const DELETE_IMAGE: Statement<'static> =
         Statement::common("DELETE FROM ota_images WHERE sha256=$1");

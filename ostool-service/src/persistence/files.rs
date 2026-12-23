@@ -295,25 +295,40 @@ async fn copy_verified(
     file: &StoredFile,
     output: &mut (impl AsyncWrite + Unpin),
 ) -> anyhow::Result<()> {
-    let mut rows = connection.query(sql::files::CHUNKS).bind(file.id).fetch();
+    copy_chunks(
+        connection.query(sql::files::CHUNKS).bind(file.id),
+        file.size,
+        &file.sha256,
+        output,
+    )
+    .await
+}
+
+pub(crate) async fn copy_chunks(
+    query: super::query::Query<'_>,
+    expected_size: u64,
+    sha256: &str,
+    output: &mut (impl AsyncWrite + Unpin),
+) -> anyhow::Result<()> {
+    let mut rows = query.fetch();
     let mut digest = Sha256::new();
     let mut size = 0u64;
     let mut index = 0i64;
     while let Some(row) = rows.try_next().await? {
         ensure!(
             row.try_get::<i64, _>("chunk_index")? == index,
-            "session file chunk not found"
+            "artifact chunk not found"
         );
         let chunk: &[u8] = row.try_get("content")?;
         size += chunk.len() as u64;
-        ensure!(size <= file.size, "session file integrity check failed");
+        ensure!(size <= expected_size, "artifact integrity check failed");
         digest.update(chunk);
         output.write_all(chunk).await?;
         index += 1;
     }
     ensure!(
-        size == file.size && format!("{:x}", digest.finalize()) == file.sha256,
-        "session file integrity check failed"
+        size == expected_size && format!("{:x}", digest.finalize()) == sha256,
+        "artifact integrity check failed"
     );
     Ok(())
 }

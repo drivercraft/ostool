@@ -2,7 +2,7 @@
 
 use axum::{
     Json, Router,
-    body::{Body, to_bytes},
+    body::Body,
     extract::{Path, State},
     http::{Request, StatusCode, header},
     routing::get,
@@ -70,19 +70,40 @@ async fn upload_image<T: crate::runtime::SessionHost>(
         .map(|value| value.to_str().map(str::to_owned))
         .transpose()
         .map_err(|_| ApiError::bad_request("invalid image version"))?;
-    let body = to_bytes(request.into_body(), MAX_IMAGE_BYTES + 1)
-        .await
-        .map_err(|_| ApiError::payload_too_large("OTA image exceeds 32 MiB"))?;
-    if body.len() != length {
+    // Stage before opening a write transaction so a slow upload cannot
+    // monopolize the SQLite writer or keep a PostgreSQL connection busy.
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    let temp = tempfile::tempfile().map_err(anyhow::Error::from)?;
+    let mut file = tokio::fs::File::from_std(temp);
+    let mut digest = Sha256::new();
+    let mut received = 0;
+    let mut body = request.into_body().into_data_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|_| ApiError::bad_request("incomplete OTA image"))?;
+        received += chunk.len();
+        if received > length {
+            return Err(ApiError::bad_request("incorrect Content-Length"));
+        }
+        digest.update(&chunk);
+        file.write_all(&chunk).await.map_err(anyhow::Error::from)?;
+    }
+    if received != length {
         return Err(ApiError::bad_request("incorrect Content-Length"));
     }
-    let image = state.ota.put_image(&body, version).await.map_err(|error| {
-        ApiError::operation(
-            error,
-            StatusCode::BAD_REQUEST,
-            "镜像校验失败，请检查文件格式",
-        )
-    })?;
+    file.rewind().await.map_err(anyhow::Error::from)?;
+    let image = state
+        .ota
+        .store_image(file, length, format!("{:x}", digest.finalize()), version)
+        .await
+        .map_err(|error| {
+            ApiError::operation(
+                error,
+                StatusCode::BAD_REQUEST,
+                "镜像校验失败，请检查文件格式",
+            )
+        })?;
     state.admin_events.invalidate(&["ota"]);
     Ok((
         StatusCode::CREATED,

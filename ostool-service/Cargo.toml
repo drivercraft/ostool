@@ -64,6 +64,7 @@ client = [
     "reqwest/form",
 ]
 server = [
+    "reqwest/stream",
     "dep:png",
     "dep:uboot-shell","dep:tokio-util","dep:futures","dep:tempfile",
     "dep:nix",
