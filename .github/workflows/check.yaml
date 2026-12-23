@@ -70,6 +70,8 @@ jobs:
       run: rustc --version --verbose
     - name: Check code format
       run: cargo fmt --all -- --check
+    - name: Check standalone service contracts
+      run: cargo check --locked -p ostool-service --no-default-features --lib
     - name: Clippy
       run: cargo clippy --target ${{ matrix.targets }} --all-features
     - name: Build
