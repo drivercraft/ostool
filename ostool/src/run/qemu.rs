@@ -319,6 +319,7 @@ pub(crate) async fn run_qemu_with_config(
     input: QemuRunInput,
     run_args: RunQemuOptions,
     config: QemuConfig,
+    terminal: QemuTerminal,
 ) -> anyhow::Result<()> {
     if config.requires_bin_artifact() {
         input
@@ -331,7 +332,7 @@ pub(crate) async fn run_qemu_with_config(
         config,
         dtbdump: run_args.dtb_dump,
     };
-    runner.run().await
+    runner.run(terminal).await
 }
 
 /// Runs an already prepared artifact in QEMU using a materialized configuration.
@@ -340,7 +341,42 @@ pub async fn run_qemu(
     config: &QemuConfig,
     options: RunQemuOptions,
 ) -> anyhow::Result<()> {
-    run_qemu_with_debug(invocation, config, options, invocation.options().debug()).await
+    run_qemu_with_terminal(invocation, config, options, QemuTerminal::Auto).await
+}
+
+/// Selects the console for one invocation. Shell checks always own input exclusively.
+#[derive(Default)]
+pub enum QemuTerminal {
+    /// Read the keyboard only when stdin and stdout are terminals.
+    #[default]
+    Auto,
+    /// Read a terminal stdin even when a recorder forwards stdout.
+    Local,
+    /// Mirror output to stdout and a caller-owned duplex stream. EOF cancels the run.
+    External(Box<dyn ConsoleStream>),
+    /// Forward output only.
+    Disabled,
+}
+
+/// A bidirectional, asynchronous console supplied by the caller.
+pub trait ConsoleStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> ConsoleStream for T {}
+
+/// Runs QEMU with an explicit per-run terminal, without replacing process descriptors.
+pub async fn run_qemu_with_terminal(
+    invocation: &mut Invocation,
+    config: &QemuConfig,
+    options: RunQemuOptions,
+    terminal: QemuTerminal,
+) -> anyhow::Result<()> {
+    run_qemu_with_debug(
+        invocation,
+        config,
+        options,
+        invocation.options().debug(),
+        terminal,
+    )
+    .await
 }
 
 /// Submit an explicit interactive profile after the service has pinned its assets.
@@ -386,6 +422,7 @@ pub(crate) async fn run_qemu_with_debug(
     config: &QemuConfig,
     options: RunQemuOptions,
     debug: bool,
+    terminal: QemuTerminal,
 ) -> anyhow::Result<()> {
     let scope = invocation.variable_scope()?;
     let config = prepare_qemu_runtime_config(&scope, config)?;
@@ -398,7 +435,7 @@ pub(crate) async fn run_qemu_with_debug(
         invocation.runtime_arch(),
         debug,
     );
-    run_qemu_with_config(input, options, config).await
+    run_qemu_with_config(input, options, config, terminal).await
 }
 
 pub(crate) async fn read_qemu_config_at_path(
@@ -563,7 +600,7 @@ impl QemuRunner {
         };
         Ok(spec)
     }
-    async fn run(&mut self) -> anyhow::Result<()> {
+    async fn run(&mut self, console: QemuTerminal) -> anyhow::Result<()> {
         let spec = self.prepare().await?;
         let started_at = Instant::now();
         let (inbound_tx, inbound_rx) = mpsc::channel(256);
@@ -584,9 +621,12 @@ impl QemuRunner {
             timeout: None,
             timeout_label: "QEMU".to_string(),
         });
-        let terminal_result = terminal
-            .run_with_write_ack(inbound_rx, outbound_tx, |_, _| {})
-            .await;
+        let console = if self.config.shell_check_steps.is_empty() {
+            console
+        } else {
+            QemuTerminal::Disabled
+        };
+        let terminal_result = terminal.run_console(inbound_rx, outbound_tx, console).await;
         let _ = stop.send(());
         let outcome = attachment.await.context("QEMU attachment task failed")?;
         let (code, writer_error) = match outcome {
@@ -1270,6 +1310,7 @@ fail_regex = []
                 to_bin: true,
                 ..Default::default()
             },
+            super::QemuTerminal::Auto,
         )
         .await
         .unwrap_err();
