@@ -505,6 +505,7 @@ pub async fn cargo_run_with_config(
                     dtb_dump: args.dtb_dump,
                 },
                 debug,
+                crate::run::qemu::QemuTerminal::Auto,
             )
             .await?;
         }

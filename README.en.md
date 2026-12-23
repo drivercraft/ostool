@@ -176,6 +176,8 @@ ostool board run --package paging-test --bin basic
 
 > Exit shortcut: In the serial terminal (e.g., `ostool run uboot`), press `Ctrl+A` then `x` to quit; the tool captures this sequence and exits gracefully instead of sending it to the target device.
 
+Library callers can select a per-run `QemuTerminal` with `ostool::run::qemu::run_qemu_with_terminal`. `Auto` requires terminal stdin and stdout. `Local` reads a terminal stdin even when a recorder pipes stdout. `Disabled` only displays output. `External(Box::new(stream))` exchanges raw bytes over a Tokio duplex stream and mirrors output to stdout. Drain the stream continuously. Disconnecting cancels the run. Configured `shell_check_steps` take exclusive control and disable interactive attachment.
+
 Unix interactive terminals forward input and output as raw bytes and do not enable mouse capture themselves. Guest applications control mouse modes; cursor reports and bracketed paste sequences are forwarded intact. Ordinary shells retain the host terminal’s mouse selection and paste behavior. When the serial exit prefix is enabled, press `Ctrl+A` twice to send one literal `Ctrl+A`.
 
 Serial sessions isolate serial and WebSocket I/O with bounded channels. Each binary or decoded `tx` command is limited to 256 KiB; queue overflow fails the session instead of silently dropping bytes. See [server serial transport](ostool-server/README.md#serial-transport).

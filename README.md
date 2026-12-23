@@ -176,6 +176,8 @@ ostool board run --package paging-test --bin basic
 
 > 交互退出：在串口终端（如 `ostool run uboot`）中，按下 `Ctrl+A` 后再按 `x`，工具会检测到该序列并优雅退出，不会将按键发送到目标设备。
 
+库调用方可通过 `ostool::run::qemu::run_qemu_with_terminal` 为本次启动指定 `QemuTerminal`。`Auto` 要求标准输入和输出均为终端，`Local` 允许记录器接管标准输出，同时从终端读取键盘，`Disabled` 只显示输出。`External(Box::new(stream))` 通过 Tokio 双向流传输原始字节，并将输出同步写入标准输出。调用方应持续读取该流，流断开会取消运行。配置了 `shell_check_steps` 时只有自动检查可以输入。
+
 Unix 交互终端按原始字节转发客户机输入输出，不主动开启鼠标捕获。鼠标模式由客户机应用控制；光标位置回复和括号粘贴序列完整透传。普通 shell 可使用宿主终端的鼠标选择与粘贴。串口退出前缀启用时，连续输入两次 `Ctrl+A` 可发送一个字面 `Ctrl+A`。
 
 串口会话通过有界通道隔离串口与 WebSocket 的收发。单条二进制或解码后的 `tx` 命令上限为 256 KiB；队列满时会话明确失败，不静默丢字节。详见 [服务器串口传输说明](ostool-server/README.md#serial-transport)。
