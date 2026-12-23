@@ -2,7 +2,7 @@
 
 `ostool-server` 提供本地版和公网版，二者共用数据库访问层和 Board REST / 串口 WebSocket 契约：
 
-- `local` 使用 HTTP 免登录，不启用用户、租赁分配或审批；`public` 使用 HTTPS，强制登录、角色权限和租赁授权。`OSTOOL_AUTH_ENABLED` 如显式填写必须与部署版本一致。
+- `local` 使用 HTTP 免登录，不启用用户、租赁分配或审批；`public` 使用 HTTPS，强制登录、角色权限和租赁授权。认证由 `OSTOOL_EDITION` 决定，请移除已停用的 `OSTOOL_AUTH_ENABLED`，否则启动检查会失败。
 - CLI 保留手动 `auth_mode`：本地版配置 `"disabled"` 后直接使用；公网版配置 `"required"` 和 HTTPS，通过 OAuth Device Authorization 或 PAT 登录。
 - 本地管理后台免登录；公网管理后台与前台有独立登录界面和浏览器 Cookie。
 
@@ -42,23 +42,22 @@ CLI 凭据的 `board:operate` scope 仅允许 Board REST、会话文件及串口
 
 ## 网络吞吐测试 API
 
-`ostool-server` 另开专用 HTTP 监听地址，配置为 `127.0.0.1:3000`，与默认使用 2999 端口的管理、开发板和会话文件接口分离。该监听器只安装本节路由，要求用户凭据和设备使用权限；只能绑定回环地址并由 HTTPS 网关转发。它使用 HTTP 原始流测量上传和下载，不兼容 iperf2 协议；`ostool` CLI 的 `board.server` 不指向此端口。
+`ostool-server` 默认关闭网络吞吐测试。启用后，专用 HTTP 监听器只绑定回环地址，默认使用 `127.0.0.1:3000`。它沿用部署版本的认证策略，公网版通过 HTTPS 网关访问并要求登录。该端口只提供原始 HTTP 流测试，不兼容 iperf2 协议。`ostool` CLI 的 `board.server` 仍指向管理服务。
 
 ### 测试生命周期
 
 `POST /v1/tests` 创建一个随机 `test_id`，上传和下载各有独立结果，可以使用同一 ID 同时传输。每个方向只能启动一次；开始后不能用同一 ID 重试该方向。`GET /v1/tests/{id}` 返回两个方向的状态和计数。状态依次从 `not_started` 进入 `running`，随后成为 `completed`、`canceled`、`timed_out` 或 `failed` 之一；连接中断、传输错误和超时仍保留可查询的终态。
 
-创建 ID 不占传输并发名额；首次启动上传或下载时才申请，默认最多允许 64 个 ID 同时传输，同一 ID 的双向流只占一个名额。第 65 个并发传输请求立即返回 `429`，该方向仍保持 `not_started`，可以稍后重试。默认传输时限为 3600 秒；未开始的记录 10 分钟过期，最后一个运行方向结束后记录保留 1 小时。内存中最多保留 4096 条记录，满额时优先清除最旧的结束记录。记录不写入磁盘，服务器重启后不再可查询。该独立监听器的内置参数如下；部署默认关闭，使用 `.env` 的 `OSTOOL_NETWORK_TEST_ENABLED`、`OSTOOL_NETWORK_TEST_LISTEN_ADDR`、`OSTOOL_NETWORK_TEST_MAX_ACTIVE` 和 `OSTOOL_NETWORK_TEST_MAX_DURATION_SECS` 显式启用与调整：
+创建 ID 不占传输并发名额；首次启动上传或下载时才申请，默认最多允许 64 个 ID 同时传输，同一 ID 的双向流只占一个名额。第 65 个并发传输请求立即返回 `429`，该方向仍保持 `not_started`，可以稍后重试。默认传输时限为 3600 秒；未开始的记录 10 分钟过期，最后一个运行方向结束后记录保留 1 小时。内存中最多保留 4096 条记录，满额时优先清除最旧的结束记录。记录不写入磁盘，服务器重启后不再可查询。
 
-```toml
-[network_test]
-enabled = true
-listen_addr = "0.0.0.0:3000"
-max_active_tests = 64
-max_duration_secs = 3600
+在服务端 `.env` 中按需启用并重启服务。监听端口不能与管理端口相同，并发上限和时长必须为正数。
+
+```dotenv
+OSTOOL_NETWORK_TEST_ENABLED=true
+OSTOOL_NETWORK_TEST_LISTEN_ADDR=127.0.0.1:3000
+OSTOOL_NETWORK_TEST_MAX_ACTIVE=64
+OSTOOL_NETWORK_TEST_MAX_DURATION_SECS=3600
 ```
-
-这些设置由 `ServerConfig.network_test` 读取。`listen_addr` 不能与管理监听器使用同一端口，`max_active_tests` 和 `max_duration_secs` 必须大于 0。`enabled = false` 关闭专用监听器；配置修改需重启服务才会改变监听地址和容量。
 
 ### 请求与响应
 
@@ -358,7 +357,7 @@ GET /api/v1/admin/overview
 }
 ```
 
-`board_count_total` 包含禁用开发板；`board_count_available` 只统计未禁用且租约状态为 `idle` 的开发板。`board_types` 与公开的开发板类型接口使用相同聚合规则，不包含禁用开发板。`active_session_count` 不包含已进入 `releasing` 状态的会话。
+`board_count_total` 包含禁用开发板；`board_count_available` 只统计可分配的开发板，排除已禁用、资源被占用、电源操作未完成、预置 DTB 已禁用或会话记录待补写的板。`board_types` 与公开的开发板类型接口使用相同聚合规则，不包含禁用开发板。`active_session_count` 不包含已进入 `releasing` 状态的会话。
 
 ### 开发板管理
 
@@ -1132,7 +1131,7 @@ DELETE /api/v1/sessions/{session_id}/files/{path}
 
 三个请求均没有请求体。前两个请求成功返回 `200 OK`：列表接口返回文件对象数组，单文件接口返回一个文件对象，格式与上传会话文件的成功响应相同。删除成功返回 `204 No Content`，文件不存在时删除同样按成功处理。URL 中的 `path` 必须是会话内相对路径，不应使用响应里的完整 `relative_path`。
 
-历史上传路径 `PUT /api/v1/sessions/{session_id}/files/{path}` 被明确拒绝并返回 `404`；上传必须使用前述 `PUT /files` 加 `X-File-Path` Header 的形式。
+`/api/v1/sessions/{session_id}/files/{path}` 只支持读取和删除，使用 `PUT` 返回 `405 Method Not Allowed`。上传请使用 `PUT /api/v1/sessions/{session_id}/files` 并指定 `X-File-Path` 请求头。
 
 ### 下载共享会话文件
 

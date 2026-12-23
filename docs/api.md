@@ -34,23 +34,22 @@ U-Boot WS 的二进制消息组成连续字节流。控制帧为大端 u32 长�
 
 ## 网络吞吐测试 API
 
-`ostool-server` 另开专用 HTTP 监听地址，默认 `0.0.0.0:3000`，与默认使用 2999 端口的管理、开发板和会话文件接口分离。该监听器只安装本节路由，没有登录认证，部署时应限制在可信局域网内。它使用 HTTP 原始流测量上传和下载，不兼容 iperf2 协议；`ostool` CLI 的 `board.server` 不指向此端口。
+`ostool-server` 默认关闭网络吞吐测试。启用后，专用 HTTP 监听器只绑定回环地址，默认使用 `127.0.0.1:3000`。它沿用部署版本的认证策略，公网版通过 HTTPS 网关访问并要求登录。该端口只提供原始 HTTP 流测试，不兼容 iperf2 协议。`ostool` CLI 的 `board.server` 仍指向管理服务。
 
 ### 测试生命周期
 
 `POST /v1/tests` 创建一个随机 `test_id`，上传和下载各有独立结果，可以使用同一 ID 同时传输。每个方向只能启动一次；开始后不能用同一 ID 重试该方向。`GET /v1/tests/{id}` 返回两个方向的状态和计数。状态依次从 `not_started` 进入 `running`，随后成为 `completed`、`canceled`、`timed_out` 或 `failed` 之一；连接中断、传输错误和超时仍保留可查询的终态。
 
-创建 ID 不占传输并发名额；首次启动上传或下载时才申请，默认最多允许 64 个 ID 同时传输，同一 ID 的双向流只占一个名额。第 65 个并发传输请求立即返回 `429`，该方向仍保持 `not_started`，可以稍后重试。默认传输时限为 3600 秒；未开始的记录 10 分钟过期，最后一个运行方向结束后记录保留 1 小时。内存中最多保留 4096 条记录，满额时优先清除最旧的结束记录。记录不写入磁盘，服务器重启后不再可查询。配置使用 `config.toml` 中的 `[network_test]`；旧配置省略此节时沿用默认值：
+创建 ID 不占传输并发名额；首次启动上传或下载时才申请，默认最多允许 64 个 ID 同时传输，同一 ID 的双向流只占一个名额。第 65 个并发传输请求立即返回 `429`，该方向仍保持 `not_started`，可以稍后重试。默认传输时限为 3600 秒；未开始的记录 10 分钟过期，最后一个运行方向结束后记录保留 1 小时。内存中最多保留 4096 条记录，满额时优先清除最旧的结束记录。记录不写入磁盘，服务器重启后不再可查询。
 
-```toml
-[network_test]
-enabled = true
-listen_addr = "0.0.0.0:3000"
-max_active_tests = 64
-max_duration_secs = 3600
+在服务端 `.env` 中按需启用并重启服务。监听端口不能与管理端口相同，并发上限和时长必须为正数。
+
+```dotenv
+OSTOOL_NETWORK_TEST_ENABLED=true
+OSTOOL_NETWORK_TEST_LISTEN_ADDR=127.0.0.1:3000
+OSTOOL_NETWORK_TEST_MAX_ACTIVE=64
+OSTOOL_NETWORK_TEST_MAX_DURATION_SECS=3600
 ```
-
-这些设置由 `ServerConfig.network_test` 读取。`listen_addr` 不能与管理监听器使用同一端口，`max_active_tests` 和 `max_duration_secs` 必须大于 0。`enabled = false` 关闭专用监听器；配置修改需重启服务才会改变监听地址和容量。
 
 ### 请求与响应
 
@@ -325,7 +324,7 @@ GET /api/v1/admin/overview
 }
 ```
 
-`board_count_total` 包含禁用开发板；`board_count_available` 只统计未禁用且租约状态为 `idle` 的开发板。`board_types` 与公开的开发板类型接口使用相同聚合规则，不包含禁用开发板。`active_session_count` 不包含已进入 `releasing` 状态的会话。
+`board_count_total` 包含禁用开发板；`board_count_available` 只统计可分配的开发板，排除已禁用、资源被占用、电源操作未完成、预置 DTB 已禁用或会话记录待补写的板。`board_types` 与公开的开发板类型接口使用相同聚合规则，不包含禁用开发板。`active_session_count` 不包含已进入 `releasing` 状态的会话。
 
 ### 开发板管理
 
@@ -457,11 +456,15 @@ GET /api/v1/admin/boards/{board_id}/runtime-status
   "lease_state": "idle",
   "active_session_id": null,
   "last_release_error": null,
+  "persistence_pending": false,
+  "persistence_error": null,
   "updated_at": "2026-07-30T06:00:00Z"
 }
 ```
 
 当前 `ostool-server` 只用该接口确认开发板是否存在，尚未维护可查询的实时电源状态，因此对存在的开发板固定返回 `available: false`，其余三个字段为 `null`。响应模型为后续电源状态后端预留了 `powered`、`last_action` 和 `updated_at`；实现这些字段后，`last_action` 可为 `power_on` 或 `power_off`。`lease_state` 可为 `idle`、`using`、`releasing` 或 `error`。
+
+`persistence_pending` 表示会话收尾记录尚未持久化完成。若本机恢复凭据无法写入，服务会保留租约并通过 `persistence_error` 提示检查存储。凭据保存后，即使数据库暂时无法补写，已清理的设备也能退出释放流程。此时硬件可为 `idle`，该板仍不计入可用数量，按板型申请会选择其他可用板。补写成功后状态自动刷新。硬件故障由 `last_release_error` 单独报告。
 
 硬件发现接口读取服务器当前可见的串口和网络接口：
 
@@ -550,9 +553,9 @@ GET 返回 `{ "enabled": false, "devices": [] }` 或当前设备列表。POST �
 虚拟环境由服务端子命令幂等管理：
 
 ```bash
-ostool-server --config .ostool-server.toml virtual-lab up
-ostool-server --config .ostool-server.toml virtual-lab status
-ostool-server --config .ostool-server.toml virtual-lab down
+ostool-server --env-file .env virtual-lab up
+ostool-server --env-file .env virtual-lab status
+ostool-server --env-file .env virtual-lab down
 ```
 
 默认创建独立 network namespace、bridge、veth、dnsmasq 和当前用户拥有的 TAP 池，客户机网段为 `10.77.0.0/24`，服务端地址为 `10.77.0.1`。该操作需要 Linux `CAP_NET_ADMIN`。
@@ -738,7 +741,7 @@ Local 与 Lab 共用以下开发板和会话接口。Lab 公网版由同一服�
 
 axloader 只接入 v7。UDP announcement 与设备 `GET /api/v1/status` 的 `protocol_version` 必须为 `7`；server→device 的 boot、serial、OTA mutation 统一携带 `X-Axloader-Protocol-Version: 7`。缺失、非数字或不等同于 7 时，设备端在解析请求体、写文件或修改事务前返回 `400`：`{"code":"unsupported_protocol","message":"axloader protocol 7 is required"}`。UART 身份帧仍是独立的 `AXLOADER-SERIAL/1` 格式。旧 poll/status 路由不存在，也不提供用于升级的旧协议桥接。
 
-部署切换时先暂停新 session 和 OTA 任务，完成或取消活动旧 OTA 并确认设备退出 pending/trial；停止旧 server 后备份并人工整理板卡配置中的 `boot_arch`/`uefi_http`、删除 `loader_network.public_base_url`，同时按当前 `boot_epoch` 形状整理 `loader-ota/devices.json`。用现有刷写/恢复方式安装 v7 axloader 和配套 CLI/server 后重新发现并验证。不要删除 `loader-ota/jobs.json`、镜像历史、板卡身份、电源配置或设备侧回滚记录。
+部署切换时先暂停新 session 和 OTA 任务，完成或取消活动旧 OTA 并确认设备退出 pending/trial；停止旧 server 后备份并人工整理板卡配置中的 `boot_arch`/`uefi_http`、删除 `loader_network.public_base_url`，同时备份数据库中的 OTA 记录并按当前 `boot_epoch` 形状整理 `ota-observations` 文档。用现有刷写/恢复方式安装 v7 axloader 和配套 CLI/server 后重新发现并验证。不要删除数据库中的 `ota-jobs`、镜像历史、板卡身份、电源配置或设备侧回滚记录。
 
 服务器只保留 `GET /api/v1/sessions/{session_id}/loader-status` 查询 session 当前 boot 状态；响应中的 `boot_epoch` 在尚未关联设备时为 `null`。axloader 上报的 `arch` 是开放字符串，只用于诊断和 UI 显示。设备准入与关联核对永久 MAC、当前启动代次 `boot_epoch`、UART `serial_id` 和 binding，不再比较 arch。
 
@@ -803,7 +806,7 @@ GET /api/v1/board-types
 ]
 ```
 
-每个 `board_type` 仅有一个聚合条目：`total` 是该类型未禁用开发板的数量，`available` 是其中租约状态为 idle 的数量，`tags` 是该类型所有未禁用开发板标签的去重并集。该接口不返回 `board_id`；创建会话时由服务端自动选择实际开发板，并在成功响应中返回 `board_id`。
+每个 `board_type` 仅有一个聚合条目。`total` 是该类型未禁用的开发板数量，`tags` 是这些开发板的标签并集。`available` 只统计当前可分配的板，排除资源占用、电源操作未完成、预置 DTB 已禁用和会话记录待补写等情况。创建会话成功后返回实际分配的 `board_id`。
 
 ### 创建会话
 
@@ -843,7 +846,7 @@ Content-Type: application/json
 
 实验室服务的默认心跳有效期为 10 秒，本机普通会话为 30 秒，本机显式保留的会话为一小时。客户端每秒发送一次心跳。会话的有效期以心跳期限和租用截止时间中较早者为准。心跳无法延长租用时段或恢复已过期的会话。
 
-指定类型不存在时返回 `404`。可选字段 `wait_timeout_ms` 指定服务端等待资源的毫秒数。省略或填 `0` 时不排队，资源冲突立即返回 `409 conflict`。正值表示允许等待，超过期限返回 `408 wait_timeout`。`ostool board run` 默认等待 60 秒，可用 `--wait-timeout 0s` 改为立即返回。此时间只限制资源申请，不限制内核启动或测试时长。
+指定类型不存在时返回 `404`。可选的 `wait_timeout_ms` 指定等待资源的毫秒数。若所有符合条件的板都在等待历史补写，服务端会在同一期限内等待，补写完成后重新核对候选设备和授权。等待超时返回 `408` 和 `wait_timeout`。省略或传入 `0` 时不排队，资源忙返回 `409`，仅因待补写而无法分配时返回 `503`。`ostool board run` 默认等待 60 秒，可用 `--wait-timeout 0s` 改为立即返回。此时间只限制资源申请，不限制内核启动或测试时长。
 
 `board_id` 是向后兼容的可选 JSON 字段。旧客户端不发送该字段，仍按类型自动分配。新客户端连接会忽略未知 JSON 字段但仍按类型分配的旧服务端时，会通过成功响应中的 `board_id` 检测到服务端未执行指定分配，尽力释放该会话并报错；因此不会因为旧服务端静默忽略字段而连接到另一块真实设备。若旧服务端拒绝未知字段，则直接返回其错误。
 
@@ -1088,7 +1091,7 @@ DELETE /api/v1/sessions/{session_id}/files/{path}
 
 三个请求均没有请求体。前两个请求成功返回 `200 OK`：列表接口返回文件对象数组，单文件接口返回一个文件对象，格式与上传会话文件的成功响应相同。删除成功返回 `204 No Content`，文件不存在时删除同样按成功处理。URL 中的 `path` 必须是会话内相对路径，不应使用响应里的完整 `relative_path`。
 
-历史上传路径 `PUT /api/v1/sessions/{session_id}/files/{path}` 被明确拒绝并返回 `404`；上传必须使用前述 `PUT /files` 加 `X-File-Path` Header 的形式。
+`/api/v1/sessions/{session_id}/files/{path}` 只支持读取和删除，使用 `PUT` 返回 `405 Method Not Allowed`。上传请使用 `PUT /api/v1/sessions/{session_id}/files` 并指定 `X-File-Path` 请求头。
 
 ### 下载共享会话文件
 

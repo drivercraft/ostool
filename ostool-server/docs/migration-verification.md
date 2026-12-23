@@ -45,9 +45,11 @@
 
 ## 验证记录和范围
 
-- Rust 使用仓库锁文件。格式、三个相关包的全特性 Clippy、服务无默认特性检查、CLI 与服务器构建通过。核心库 53 项、共享服务 200 项通过。单独的客户端特性测试通过 17 项，与共享服务测试有重叠。
-- 未设置测试数据库连接变量时，`cargo test --locked -p ostool-server` 通过 210 项，含 11 项 WebSocket 生命周期测试。默认命令跳过 126 项，其中 124 项由 PostgreSQL 专项命令执行，另有网关子进程探针和单独的固件验收。
-- PostgreSQL 专项命令覆盖现有 CI 的 15 个测试目标，124 项通过。使用独立 SQLite 重复执行演示数据导入成功。
-- 前端通过 144 项 Vitest 测试及 TypeScript 与 Vite 构建。通过路由契约和缓存测试检查分页、删除、重连与权限。没有进行人工浏览器视觉验收。
-- `tests/local_service.py` 验证并发首启、任务结束、超时、取消和崩溃恢复。`tests/uboot_service.py` 通过 QEMU 和伪终端验证临时串口、已登记的 Local 板卡和两种 Lab 数据库的启动流程。Docker 与 systemd 仅运行配置检查，未安装或更新服务。
-- 远端 `f1fbc6a` 的[分支单元测试](https://github.com/drivercraft/ostool/actions/runs/51268000636/job/158365721437)在 HTTP Boot 凭据检查时失败，[PR 无界面测试](https://github.com/drivercraft/ostool/actions/runs/51268015582/job/158365770574)在重新申请 Local 板时返回 503。本地保留测试路由持有的 SQLite 临时目录，并让排队请求等待历史补写。HTTP Boot 用例单独连续运行 6 次通过。本地修改尚未触发远端 CI。本机为 Linux，未在 Windows 验证本次变更。未使用真实串口、继电器或生产设备，未提供单独的 axloader / ArceOS 固件验收环境。
+- Rust 使用仓库锁文件。格式检查、核心库、共享服务和服务器的全特性 Clippy（含测试，拒绝警告）、共享服务无默认特性检查、CLI 与服务器构建通过。核心库 53 项、共享服务 199 项通过。单独的客户端特性测试通过 17 项，与共享服务测试有重叠。
+- 未设置测试数据库连接变量时，`cargo test --locked -p ostool-server` 通过 230 项，含 11 项 WebSocket 生命周期测试。默认命令跳过 126 项，其中 124 项由 PostgreSQL 专项命令执行，另有网关子进程探针和单独的固件验收。计数按测试目标汇总，不重复统计子进程输出。
+- PostgreSQL 16 专项覆盖现有 CI 的 15 个测试目标，124 项通过。其中 `access_boundaries`、`local_http` 和 `security_completion` 有 26 项业务用例使用同一组断言分别在 SQLite 和 PostgreSQL 上执行，覆盖串口和启动、权限、租赁审批、文件授权、上传超时及设备凭据。依赖 PostgreSQL 锁、连接代理和旧版迁移的用例保留专项验证。
+- `--check-config` 通过网络测试与虚拟板示例。合法 PostgreSQL schema 无需连接数据库即可通过检查，非法 schema 在配置检查和启动时均被拒绝。继续设置 `OSTOOL_AUTH_ENABLED` 会提示改用 `OSTOOL_EDITION`。
+- 前端通过 146 项 Vitest 测试及 TypeScript 与 Vite 构建。Studio 断线按退避间隔携带事件 ID 重连，切换订阅时丢弃旧 ID，收到 HTTP 401 或流内凭据过期事件后停止重试并清除私有数据。没有进行人工浏览器视觉验收。
+- `tests/local_service.py` 验证并发首启、任务结束、超时、取消和崩溃恢复。`tests/uboot_service.py` 通过 QEMU 和伪终端验证临时串口、已登记的 Local 板卡和两种 Lab 数据库的启动流程。临时串口及自定义电源操作使用机器级资源锁。与服务器集成测试并行时曾遇到一次 409，按 CI 顺序单独运行通过。
+- 远端 `a3f7360` 的[分支检查](https://github.com/drivercraft/ostool/actions/runs/51274516085)与 [PR 检查](https://github.com/drivercraft/ostool/actions/runs/51274526707)共六项通过。本轮在本地通过管理 API 写入 HTTP Boot 凭据、读取并解密后启用开发板，单独连续执行六次通过。远端结果只覆盖上述提交。
+- 本机为 Linux，未在 Windows 验证本轮变更。未更新部署服务，未使用真实串口、继电器或生产设备，未提供单独的 axloader / ArceOS 固件验收环境。

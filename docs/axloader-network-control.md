@@ -171,40 +171,36 @@ axloader 的设备端 OTA 实现（如 `ota::OtaContext`）和 A/B 启动器负�
 改写设备状态，已进入待试槽但未确认的设备按自身 A/B 规则回滚。
 
 管理端可删除没有被非终态任务引用的镜像；终态任务保留自身的摘要、版本和长度，
-因此删除文件不破坏历史任务记录。镜像上传和删除通过同一目录门闩串行，元数据
-列表在启动时载入内存并只在增删成功后更新；这既避免 SSE 快照重复扫描目录，也
-防止并发上传、删除或指派留下只有元数据、只有镜像文件或悬空任务的可见状态。
+因此删除镜像不破坏历史任务记录。镜像及其分块、任务和设备观测记录保存在数据库中，
+备份和恢复时需一并保留。
 
 ## 3. 内建 QEMU 虚拟板
 
-虚拟板默认关闭，当前固定使用 `x86_64 + OVMF + q35 + TCG`。示例服务端配置：
+虚拟板默认关闭，当前固定使用 `x86_64 + OVMF + q35 + TCG`。以下为服务端 `.env` 示例。
+将发现地址改为实际设备网络中的服务端地址，确保启动服务前该地址已就绪。
 
-```toml
-[loader_network]
-enabled = true
-bind_addr = "0.0.0.0:2998"
-
-[virtual_qemu]
-enabled = true
-qemu_binary = "/usr/bin/qemu-system-x86_64"
-ovmf_code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
-ovmf_vars = "/usr/share/OVMF/OVMF_VARS_4M.fd"
-axloader_efi = "/opt/ostool/BOOTX64.EFI"
-runtime_dir = "/var/lib/ostool-server/qemu"
-network_namespace = "ostool-qemu"
-bridge = "ostool-br0"
-tap_pool = ["ostool-tap0", "ostool-tap1"]
-memory_mib = 512
-cpus = 2
+```dotenv
+OSTOOL_LOADER_NETWORK_ENABLED=true
+OSTOOL_LOADER_BIND_ADDR=10.77.0.1:2998
+OSTOOL_VIRTUAL_QEMU_ENABLED=true
+OSTOOL_QEMU_BINARY=/usr/bin/qemu-system-x86_64
+OSTOOL_OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+OSTOOL_OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
+OSTOOL_AXLOADER_EFI=/opt/ostool/BOOTX64.EFI
+OSTOOL_QEMU_NAMESPACE=ostool-qemu
+OSTOOL_QEMU_BRIDGE=ostool-br0
+OSTOOL_QEMU_TAP_POOL=ostool-tap0,ostool-tap1
+OSTOOL_QEMU_MEMORY_MIB=512
+OSTOOL_QEMU_CPUS=2
 ```
 
-相对路径按配置文件目录解析。`virtual-lab` 需要创建 network namespace、veth、
+`virtual-lab` 需要创建 network namespace、veth、
 bridge、TAP 和 dnsmasq，应以具备 Linux `CAP_NET_ADMIN` 的身份运行：
 
 ```bash
-ostool-server --config /etc/ostool-server/config.toml virtual-lab up
-ostool-server --config /etc/ostool-server/config.toml virtual-lab status
-ostool-server --config /etc/ostool-server/config.toml virtual-lab down
+ostool-server --env-file /etc/ostool-server/.env virtual-lab up
+ostool-server --env-file /etc/ostool-server/.env virtual-lab status
+ostool-server --env-file /etc/ostool-server/.env virtual-lab down
 ```
 
 默认客户机网段为 `10.77.0.0/24`，服务端地址为 `10.77.0.1`，dnsmasq/bridge

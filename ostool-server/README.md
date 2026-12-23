@@ -180,7 +180,9 @@ recovery records, old binary, deployment files and encryption key together.
 Preserve the configured database URL and schema. A different URL selects
 different data. Keep the PostgreSQL override for an existing bundled volume.
 Remove `OSTOOL_REDIS_URL`, `OSTOOL_REDIS_PORT` and `OSTOOL_REDIS_PREFIX`.
-Redis counters are not imported. Restrict public access during the change
+Redis counters are not imported. Redis references in older PostgreSQL
+migration comments describe the original deployment. Leave applied migrations
+unchanged so SQLx can verify their checksums. Restrict public access during the change
 until outstanding security windows have expired. Existing credentials and
 proofs stay in the database.
 
@@ -272,7 +274,7 @@ re-encryption of existing settings and MFA seeds, not an ordinary settings edit.
 `local` uses anonymous HTTP with exclusive hardware sessions; it has no account, rental or approval workflow. Set CLI `auth_mode="disabled"`.
 Local serves only the management console: `/` redirects to `/admin/overview`, matching the `main` branch. The website and `/qcl/*` routes are unavailable in local mode; public keeps its website at `/` and console at `/qcl/*`.
 The local console retains device management, sessions/history, audit logs, site branding, network/upload settings and TFTP. Account, role, registration, email, CAPTCHA and legal-policy screens are hidden; their APIs and SSE queries are disabled.
-`public` requires login, permissions and rentals, with a loopback backend behind Caddy HTTPS. Bootstrap its first administrator through `.env`. Authentication follows the edition: local=false, public=true; a conflicting `OSTOOL_AUTH_ENABLED` is rejected.
+`public` requires login, permissions and rentals, with a loopback backend behind Caddy HTTPS. Bootstrap its first administrator through `.env`. Remove `OSTOOL_AUTH_ENABLED` from existing environments. Authentication follows `OSTOOL_EDITION` and startup rejects the obsolete setting even when the value agrees.
 
 Both editions serve the same Board REST and serial WebSocket routes, request
 fields, response structures and success status codes. Local board operations and
@@ -982,7 +984,7 @@ services are available in either edition; axloader does not need TLS firmware.
   a fixed device endpoint or enable discovery as described below.
 - Set `OSTOOL_LOADER_NETWORK_ENABLED=true` to receive v7 UDP discovery on port 2998.
   Set `OSTOOL_LOADER_BIND_ADDR` to the controller's device LAN address, for example
-  `192.168.10.2:2998`. Omitting it binds all IPv4 interfaces when discovery is enabled.
+  `192.168.10.2:2998`. Discovery requires an explicit LAN address and a nonzero port.
   Only private, link-local or loopback sources are accepted. The server contacts the
   announcement's source IP and advertised port over HTTP, checks MAC/boot epoch,
   and performs boot, serial and OTA using the existing v7 protocol. Old poll APIs
