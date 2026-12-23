@@ -552,14 +552,9 @@ async fn recover_ota_delivery(
     if current.update_id != job.update_id || current.phase.is_terminal() {
         return Ok(DeliveryRecovery::Observed);
     }
-    let idle = state
-        .board_runtime_status(&job.board_id)
-        .await
-        .is_some_and(|runtime| {
-            runtime.active_session_id.is_none()
-                && runtime.lease_state == BoardLeaseState::Idle
-                && actual.boot.is_none()
-        });
+    // Update delivery owns the exclusive maintenance lease throughout recovery.
+    // Its own Using state must not hide an otherwise idle device.
+    let idle = actual.boot.is_none();
     let _ = state
         .ota
         .decide(
@@ -2287,6 +2282,50 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn ota_recovery_recognizes_an_active_unconfirmed_image_under_maintenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mac = "02:00:00:00:00:51".parse().unwrap();
+        let state = ota_test_state(dir.path(), mac).await;
+        let bytes = b"loader".to_vec();
+        let image = state.ota.put_image(&bytes, None).await.unwrap();
+        state
+            .ota
+            .queue("board-1".into(), mac, &image.sha256)
+            .await
+            .unwrap();
+        let fake = fake_ota_device(mac, bytes);
+        let app = Router::new()
+            .route("/api/v1/status", get(fake_ota_status))
+            .route(
+                "/api/v1/ota/image",
+                put(
+                    |State(device): State<FakeOtaState>, headers: HeaderMap| async move {
+                        let mut device = device.lock().await;
+                        let ota = device.status.ota.as_mut().unwrap();
+                        ota.active_sha256 = headers["X-Image-Sha256"].to_str().unwrap().into();
+                        ota.running_sha256 = ota.active_sha256.clone();
+                        StatusCode::CONFLICT
+                    },
+                ),
+            )
+            .with_state(fake);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let announcement = fake_announcement(mac, "epoch-1", port);
+        reconcile(
+            state.clone(),
+            announcement,
+            "127.0.0.1:40100".parse().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        let job = state.ota.job("board-1").await.unwrap();
+        assert_eq!(job.phase, crate::ota::Phase::Failed);
+        assert!(job.error.unwrap().contains("image already active"));
     }
 
     #[tokio::test]
