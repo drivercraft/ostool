@@ -117,12 +117,15 @@ its values, and keep real credentials private. Examples are not loaded automatic
 runtime configuration through the API and need no separate environment file.
 Editable inventory, users, rentals and business settings remain in the database.
 
-For a new public deployment, set `OSTOOL_ADMIN_EMAIL` and `OSTOOL_ADMIN_PASSWORD`.
-The username defaults to `admin`. Set `OSTOOL_ADMIN_USERNAME` only to choose another name.
-After confirming the first login, remove these bootstrap entries from `.env`.
-The server checks for the configured email at each startup and creates the account
-if missing. Changing the bootstrap password never resets an existing account.
+Both templates specify `OSTOOL_ADMIN_USERNAME` (default `admin`), `OSTOOL_ADMIN_EMAIL`
+and `OSTOOL_ADMIN_PASSWORD`. In the public edition, the server creates an administrator
+at startup if the configured email is missing. Changing the bootstrap password
+never resets an existing account.
 Public deployments reject `OSTOOL_ADMIN_PASSWORD` values starting with `REPLACE_WITH_`.
+
+For local debugging, keep all three entries in the private `.env` so a fresh
+database gets the same initial administrator. In production, remove the three
+entries after confirming that the administrator can sign in.
 
 Both templates leave UDP discovery, HTTP Boot and throughput tests disabled.
 For hardware deployments, see [device networking](#device-networking) and
