@@ -12,10 +12,34 @@ use ostool_server::{
     tftp::service::{BuiltinTftpManager, TftpManager, build_tftp_manager},
     *,
 };
+use ostool_service::persistence::query::Statement;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use test_database::PostgresFixture as _;
 use tower::ServiceExt;
+
+test_database::contracts! {
+    release_cancels_inflight_upload_without_recreating_files,
+    upload_commit_rechecks_revoked_credentials_and_rental_deadlines,
+    quotas_bound_counts_capacity_and_concurrency_but_allow_overwrite,
+    stalled_upload_times_out_and_releases_its_slot_and_tempfile,
+    restoration_failure_keeps_board_reserved_until_baseline_is_restored,
+    non_lan_discovery_cannot_initiate_device_callbacks,
+    account_quotas_apply_across_multiple_rented_boards,
+    stale_cleanup_removes_only_owned_ended_session_directories,
+    stalled_downloads_are_bounded_and_cancelled_when_the_session_ends,
+    public_download_url_uses_the_authenticated_user_api_without_internal_addresses,
+    public_user_auth_is_independent_of_device_lan_http_capabilities,
+    public_httpboot_responses_keep_device_network_and_uart_configuration_on_server,
+    public_requires_credentials_and_local_accepts_anonymous_user_routes,
+    #[cfg(unix)]
+    managed_uboot_keeps_tftp_and_shared_command_addresses_on_the_server,
+    #[cfg(unix)]
+    managed_uboot_downloads_fit_with_one_dhcp_command,
+    #[cfg(unix)]
+    managed_uboot_uses_server_serial_transfer_without_tftp,
+    #[cfg(unix)]
+    managed_uboot_disconnect_cancels_preparation_and_releases_the_device,
+}
 
 struct Fixture {
     state: AppState,
@@ -24,7 +48,7 @@ struct Fixture {
     _root: tempfile::TempDir,
 }
 impl Fixture {
-    async fn new() -> anyhow::Result<Self> {
+    async fn new(sqlite: bool) -> anyhow::Result<Self> {
         let root = tempfile::tempdir()?;
         let mut config = ServerConfig {
             runtime: ostool_service::RuntimeConfig {
@@ -39,8 +63,8 @@ impl Fixture {
             edition: Edition::Public,
             ..Default::default()
         };
-        let db =
-            test_database::prepare_postgres(&root.path().join("test.env"), &mut config).await?;
+        let db = test_database::prepare_backend(sqlite, &root.path().join("test.env"), &mut config)
+            .await?;
         let user = db
             .create_user(
                 "upload_user",
@@ -77,7 +101,7 @@ impl Fixture {
                 disabled: false,
             };
             BoardStore::new(db.clone()).write_board(&board).await?;
-            sqlx::query("INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES($1,$2,now()-interval '1 minute',now()+interval '1 hour')").bind(id).bind(user.id).execute(db.pool()).await?;
+            test_database::rent_board(&db, id, user.id).await?;
         }
         let state = build_app_state(
             root.path().join("test.env"),
@@ -181,10 +205,10 @@ impl Fixture {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn release_cancels_inflight_upload_without_recreating_files() -> anyhow::Result<()> {
-    let f = Fixture::new().await?;
+async fn release_cancels_inflight_upload_without_recreating_files(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     let sid = f.acquire("board-one").await?;
     let (sender, upload) = f.paused(&sid).await?;
     f.state
@@ -211,37 +235,45 @@ async fn release_cancels_inflight_upload_without_recreating_files() -> anyhow::R
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn upload_commit_rechecks_revoked_credentials_and_rental_deadlines() -> anyhow::Result<()> {
-    let f = Fixture::new().await?;
+async fn upload_commit_rechecks_revoked_credentials_and_rental_deadlines(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     let sid = f.acquire("board-one").await?;
     let (sender, upload) = f.paused(&sid).await?;
-    sqlx::query("UPDATE oauth_sessions SET revoked_at=now() WHERE id=$1")
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE oauth_sessions SET revoked_at=$1 WHERE id=$2",
+        ))
+        .bind(chrono::Utc::now())
         .bind(f.grant.session_id)
-        .execute(f.state.database.pool())
+        .execute()
         .await?;
     drop(sender);
     assert_eq!(upload.await??.status(), StatusCode::UNAUTHORIZED);
     assert!(f.incoming_empty().await?);
-    let f = Fixture::new().await?;
+    let f = Fixture::new(sqlite).await?;
     let sid = f.acquire("board-one").await?;
     let (sender, upload) = f.paused(&sid).await?;
-    sqlx::query(
-        "UPDATE board_rentals SET ends_at=now()-interval '1 second' WHERE board_id='board-one'",
-    )
-    .execute(f.state.database.pool())
-    .await?;
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE board_rentals SET ends_at=$1 WHERE board_id='board-one'",
+        ))
+        .bind(chrono::Utc::now() - chrono::Duration::seconds(1))
+        .execute()
+        .await?;
     drop(sender);
     assert_eq!(upload.await??.status(), StatusCode::FORBIDDEN);
     assert!(f.incoming_empty().await?);
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn quotas_bound_counts_capacity_and_concurrency_but_allow_overwrite() -> anyhow::Result<()> {
-    let f = Fixture::new().await?;
+async fn quotas_bound_counts_capacity_and_concurrency_but_allow_overwrite(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     let one = f.acquire("board-one").await?;
     let two = f.acquire("board-two").await?;
     {
@@ -297,10 +329,10 @@ async fn quotas_bound_counts_capacity_and_concurrency_but_allow_overwrite() -> a
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn stalled_upload_times_out_and_releases_its_slot_and_tempfile() -> anyhow::Result<()> {
-    let f = Fixture::new().await?;
+async fn stalled_upload_times_out_and_releases_its_slot_and_tempfile(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     let sid = f.acquire("board-one").await?;
     f.state
         .config
@@ -383,11 +415,10 @@ async fn builtin_tftp_rejects_write_requests_and_preserves_downloads() -> anyhow
     result
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn restoration_failure_keeps_board_reserved_until_baseline_is_restored() -> anyhow::Result<()>
-{
-    let f = Fixture::new().await?;
+async fn restoration_failure_keeps_board_reserved_until_baseline_is_restored(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     let allow = f._root.path().join("allow-restore");
     let done = f._root.path().join("restored");
     let quote =
@@ -441,10 +472,8 @@ async fn restoration_failure_keeps_board_reserved_until_baseline_is_restored() -
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn non_lan_discovery_cannot_initiate_device_callbacks() -> anyhow::Result<()> {
-    let f = Fixture::new().await?;
+async fn non_lan_discovery_cannot_initiate_device_callbacks(sqlite: bool) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let mac = "02:00:00:00:00:01".parse()?;
@@ -476,10 +505,8 @@ async fn non_lan_discovery_cannot_initiate_device_callbacks() -> anyhow::Result<
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn account_quotas_apply_across_multiple_rented_boards() -> anyhow::Result<()> {
-    let f = Fixture::new().await?;
+async fn account_quotas_apply_across_multiple_rented_boards(sqlite: bool) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     let one = f.acquire("board-one").await?;
     let two = f.acquire("board-two").await?;
     {
@@ -507,10 +534,10 @@ async fn account_quotas_apply_across_multiple_rented_boards() -> anyhow::Result<
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn stale_cleanup_removes_only_owned_ended_session_directories() -> anyhow::Result<()> {
-    let f = Fixture::new().await?;
+async fn stale_cleanup_removes_only_owned_ended_session_directories(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     let sid = f.acquire("board-one").await?;
     assert_eq!(
         f.put(&sid, "active.bin", vec![1]).await?,
@@ -521,7 +548,17 @@ async fn stale_cleanup_removes_only_owned_ended_session_directories() -> anyhow:
     tokio::fs::write(stage.join("upload-interrupted"), b"partial").await?;
     tokio::fs::write(stage.join("operator-file"), b"keep").await?;
     let ended = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO session_history(session_id,board_id,board_type,created_at,last_heartbeat_at,expires_at,ended_at,end_reason) VALUES($1,'old','test',now(),now(),now(),now(),'server_interrupted')").bind(&ended).execute(f.state.database.pool()).await?;
+    f.state
+        .database
+        .query(Statement::common(
+            "INSERT INTO session_history(session_id,board_id,board_type,created_at,
+                                         last_heartbeat_at,expires_at,ended_at,end_reason)
+             VALUES($1,'old','test',$2,$2,$2,$2,'server_interrupted')",
+        ))
+        .bind(&ended)
+        .bind(chrono::Utc::now())
+        .execute()
+        .await?;
     let orphan = root.join("ostool/sessions").join(&ended);
     tokio::fs::create_dir_all(&orphan).await?;
     tokio::fs::write(orphan.join("late.bin"), b"old").await?;
@@ -544,10 +581,10 @@ async fn stale_cleanup_removes_only_owned_ended_session_directories() -> anyhow:
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn stalled_downloads_are_bounded_and_cancelled_when_the_session_ends() -> anyhow::Result<()> {
-    let f = Fixture::new().await?;
+async fn stalled_downloads_are_bounded_and_cancelled_when_the_session_ends(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     let sid = f.acquire("board-one").await?;
     assert_eq!(
         f.put(&sid, "large.bin", vec![1; 3 * 256 * 1024]).await?,
@@ -589,11 +626,10 @@ async fn stalled_downloads_are_bounded_and_cancelled_when_the_session_ends() -> 
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn public_download_url_uses_the_authenticated_user_api_without_internal_addresses()
--> anyhow::Result<()> {
-    let f = Fixture::new().await?;
+async fn public_download_url_uses_the_authenticated_user_api_without_internal_addresses(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     let user_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let user_address = user_listener.local_addr()?;
     {
@@ -665,10 +701,10 @@ async fn public_download_url_uses_the_authenticated_user_api_without_internal_ad
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn public_user_auth_is_independent_of_device_lan_http_capabilities() -> anyhow::Result<()> {
-    let f = Fixture::new().await?;
+async fn public_user_auth_is_independent_of_device_lan_http_capabilities(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     {
         let mut config = f.state.config.write().await;
         config.auth.public_base_url = Some("https://ostool.muxai.net:14321".into());
@@ -731,9 +767,7 @@ async fn public_user_auth_is_independent_of_device_lan_http_capabilities() -> an
         StatusCode::OK
     );
     let url = ostool_server::device_security::file_url(&f.state, &sid, "image.bin").await?;
-    sqlx::query("UPDATE device_file_grants SET expires_at=now()-interval '1 second'")
-        .execute(f.state.database.pool())
-        .await?;
+    test_database::expire_device_grants(&f.state.database).await?;
     assert_eq!(
         app.oneshot(
             Request::builder()
@@ -747,11 +781,10 @@ async fn public_user_auth_is_independent_of_device_lan_http_capabilities() -> an
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn public_httpboot_responses_keep_device_network_and_uart_configuration_on_server()
--> anyhow::Result<()> {
-    let f = Fixture::new().await?;
+async fn public_httpboot_responses_keep_device_network_and_uart_configuration_on_server(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     {
         let mut boards = f.state.boards.write().await;
         let board = boards.get_mut("board-one").unwrap();
@@ -820,11 +853,10 @@ async fn public_httpboot_responses_keep_device_network_and_uart_configuration_on
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn public_requires_credentials_and_local_accepts_anonymous_user_routes() -> anyhow::Result<()>
-{
-    let f = Fixture::new().await?;
+async fn public_requires_credentials_and_local_accepts_anonymous_user_routes(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    let f = Fixture::new(sqlite).await?;
     let sid = f.acquire("board-one").await?;
     f.put(&sid, "data.bin", b"private data".to_vec()).await?;
     for peer in ["127.0.0.1:4567", "192.168.7.10:4567", "203.0.113.10:4567"] {
@@ -957,37 +989,34 @@ impl TftpManager for ReadyTftp {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn managed_uboot_keeps_tftp_and_shared_command_addresses_on_the_server() -> anyhow::Result<()>
-{
-    exercise_managed_boot(Some(UbootNetworkMode::StaticIp), false).await
+async fn managed_uboot_keeps_tftp_and_shared_command_addresses_on_the_server(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    exercise_managed_boot(sqlite, Some(UbootNetworkMode::StaticIp), false).await
 }
 
 #[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn managed_uboot_downloads_fit_with_one_dhcp_command() -> anyhow::Result<()> {
-    exercise_managed_boot(Some(UbootNetworkMode::Dhcp), false).await
+async fn managed_uboot_downloads_fit_with_one_dhcp_command(sqlite: bool) -> anyhow::Result<()> {
+    exercise_managed_boot(sqlite, Some(UbootNetworkMode::Dhcp), false).await
 }
 
 #[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn managed_uboot_uses_server_serial_transfer_without_tftp() -> anyhow::Result<()> {
-    exercise_managed_boot(None, false).await
+async fn managed_uboot_uses_server_serial_transfer_without_tftp(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    exercise_managed_boot(sqlite, None, false).await
 }
 
 #[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn managed_uboot_disconnect_cancels_preparation_and_releases_the_device() -> anyhow::Result<()>
-{
-    exercise_managed_boot(Some(UbootNetworkMode::StaticIp), true).await
+async fn managed_uboot_disconnect_cancels_preparation_and_releases_the_device(
+    sqlite: bool,
+) -> anyhow::Result<()> {
+    exercise_managed_boot(sqlite, Some(UbootNetworkMode::StaticIp), true).await
 }
 
 #[cfg(unix)]
 async fn exercise_managed_boot(
+    sqlite: bool,
     network: Option<UbootNetworkMode>,
     disconnect: bool,
 ) -> anyhow::Result<()> {
@@ -996,7 +1025,7 @@ async fn exercise_managed_boot(
     let _ = env_logger::builder().is_test(true).try_init();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_serial::SerialPort;
-    let f = Fixture::new().await?;
+    let f = Fixture::new(sqlite).await?;
     let (mut master, mut slave) = tokio_serial::SerialStream::pair()?;
     slave.set_exclusive(false)?;
     let path = slave.name().unwrap();

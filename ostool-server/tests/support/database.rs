@@ -5,6 +5,59 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+// Default tests require only a temporary directory. The existing --ignored CI
+// invocation exercises exactly the same contracts on disposable PostgreSQL.
+#[allow(unused_macros)]
+macro_rules! contracts {
+    ($($(#[$attr:meta])* $name:ident),+ $(,)?) => {
+        mod sqlite {
+            $(
+                $(#[$attr])*
+                #[tokio::test]
+                async fn $name() -> anyhow::Result<()> {
+                    super::$name(true).await
+                }
+            )+
+        }
+        mod postgres {
+            $(
+                $(#[$attr])*
+                #[tokio::test]
+                #[ignore = "requires disposable PostgreSQL"]
+                async fn $name() -> anyhow::Result<()> {
+                    super::$name(false).await
+                }
+            )+
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use contracts;
+
+pub async fn rent_board(db: &Database, board: &str, user: uuid::Uuid) -> anyhow::Result<()> {
+    let now = chrono::Utc::now();
+    db.query(ostool_service::persistence::query::Statement::common(
+        "INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES($1,$2,$3,$4)",
+    ))
+    .bind(board)
+    .bind(user)
+    .bind(now - chrono::Duration::minutes(1))
+    .bind(now + chrono::Duration::hours(1))
+    .execute()
+    .await?;
+    Ok(())
+}
+
+pub async fn expire_device_grants(db: &Database) -> anyhow::Result<()> {
+    db.query(ostool_service::persistence::query::Statement::common(
+        "UPDATE device_file_grants SET expires_at=$1",
+    ))
+    .bind(chrono::Utc::now() - chrono::Duration::seconds(1))
+    .execute()
+    .await?;
+    Ok(())
+}
+
 pub async fn prepare_postgres(
     config_path: &Path,
     config: &mut ServerConfig,

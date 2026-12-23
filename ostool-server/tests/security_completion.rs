@@ -14,6 +14,17 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use test_database::PostgresFixture as _;
 use tower::ServiceExt;
+
+test_database::contracts! {
+    public_requires_authentication_while_local_keeps_anonymous_board_access,
+    applications_share_a_form_and_auto_approval_keeps_ownership_and_time_limits,
+    configured_devices_validate_optional_tls_and_ignore_udp_callback_addresses,
+    removing_device_credentials_cancels_a_pending_authenticated_callback,
+    automatic_approval_defaults_are_per_board_type_and_members_can_release_rentals,
+    database_artifacts_survive_cache_loss_and_download_grants_are_file_scoped,
+    kernel_upload_admission_and_timeout_cover_receiving_the_request_body,
+}
+
 struct Fixture {
     state: AppState,
     app: axum::Router,
@@ -22,10 +33,7 @@ struct Fixture {
     _root: tempfile::TempDir,
 }
 impl Fixture {
-    async fn new() -> Result<Self> {
-        Self::backend(false).await
-    }
-    async fn backend(sqlite: bool) -> Result<Self> {
+    async fn new(sqlite: bool) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let mut config = ServerConfig {
             runtime: ostool_service::RuntimeConfig {
@@ -41,12 +49,6 @@ impl Fixture {
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
             root.path().join("cache"),
         ));
-        if sqlite {
-            config.database.url = Some(format!(
-                "sqlite://{}",
-                root.path().join("lab.sqlite3").display()
-            ));
-        }
         let db =
             test_database::prepare_backend(sqlite, &root.path().join("server.env"), &mut config)
                 .await?;
@@ -134,18 +136,7 @@ impl Fixture {
         Ok(())
     }
     async fn session(&self, id: &str) -> Result<String> {
-        let now = chrono::Utc::now();
-        self.state
-            .database
-            .query(Statement::common(
-                "INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES($1,$2,$3,$4)",
-            ))
-            .bind(id)
-            .bind(self.member.user.id)
-            .bind(now - chrono::Duration::minutes(1))
-            .bind(now + chrono::Duration::hours(1))
-            .execute()
-            .await?;
+        test_database::rent_board(&self.state.database, id, self.member.user.id).await?;
         let (status, body) = self
             .call(
                 "POST",
@@ -176,45 +167,43 @@ impl Fixture {
             .status())
     }
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn public_requires_authentication_while_local_keeps_anonymous_board_access() -> Result<()> {
-    let f = Fixture::new().await?;
-    for edition in [Edition::Public] {
-        f.state.config.write().await.edition = edition;
-        for path in [
-            "/api/v1/admin/boards",
-            "/api/v1/account",
-            "/api/v1/board-types",
-        ] {
-            assert_eq!(
-                f.call("GET", path, None, Value::Null).await?.0,
-                StatusCode::UNAUTHORIZED
-            );
-        }
+async fn public_requires_authentication_while_local_keeps_anonymous_board_access(
+    sqlite: bool,
+) -> Result<()> {
+    let f = Fixture::new(sqlite).await?;
+
+    for path in [
+        "/api/v1/admin/boards",
+        "/api/v1/account",
+        "/api/v1/board-types",
+    ] {
         assert_eq!(
-            f.call(
-                "GET",
-                "/api/v1/admin/boards",
-                Some(&f.member.access_token),
-                Value::Null
-            )
-            .await?
-            .0,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            f.call(
-                "GET",
-                "/api/v1/admin/boards",
-                Some(&f.admin.access_token),
-                Value::Null
-            )
-            .await?
-            .0,
-            StatusCode::OK
+            f.call("GET", path, None, Value::Null).await?.0,
+            StatusCode::UNAUTHORIZED
         );
     }
+    assert_eq!(
+        f.call(
+            "GET",
+            "/api/v1/admin/boards",
+            Some(&f.member.access_token),
+            Value::Null
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call(
+            "GET",
+            "/api/v1/admin/boards",
+            Some(&f.admin.access_token),
+            Value::Null
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
     f.state.config.write().await.edition = Edition::Local;
     assert_eq!(
         f.call("GET", "/api/v1/admin/boards", None, Value::Null)
@@ -261,10 +250,10 @@ async fn public_requires_authentication_while_local_keeps_anonymous_board_access
     assert!(!f.state.config.read().await.tftp.enabled());
     Ok(())
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scoped() -> Result<()> {
-    let f = Fixture::new().await?;
+async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scoped(
+    sqlite: bool,
+) -> Result<()> {
+    let f = Fixture::new(sqlite).await?;
     f.board("files", false, false).await?;
     let sid = f.session("files").await?;
     let data: Vec<u8> = (0..3 * persistence::files::CHUNK_SIZE + 17)
@@ -331,9 +320,7 @@ async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scop
         f.call("GET", &wrong, None, Value::Null).await?.0,
         StatusCode::UNAUTHORIZED
     );
-    sqlx::query("UPDATE device_file_grants SET expires_at=now()-interval '1 second'")
-        .execute(f.state.database.pool())
-        .await?;
+    test_database::expire_device_grants(&f.state.database).await?;
     assert_eq!(
         f.call("GET", &route, None, Value::Null).await?.0,
         StatusCode::UNAUTHORIZED
@@ -390,9 +377,13 @@ async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scop
         }
     }
     // An incomplete stream must never replace a valid cache file.
-    sqlx::query("DELETE FROM session_file_chunks WHERE file_id=$1 AND chunk_index=1")
+    f.state
+        .database
+        .query(Statement::common(
+            "DELETE FROM session_file_chunks WHERE file_id=$1 AND chunk_index=1",
+        ))
         .bind(file.id)
-        .execute(f.state.database.pool())
+        .execute()
         .await?;
     assert!(f.state.session_files.read(&file).await.is_err());
     assert!(
@@ -404,10 +395,14 @@ async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scop
     );
     assert_eq!(tokio::fs::read(&cached.disk_path).await?, data);
     let chunk = persistence::files::CHUNK_SIZE;
-    sqlx::query("INSERT INTO session_file_chunks (file_id,chunk_index,content) VALUES ($1,1,$2)")
+    f.state
+        .database
+        .query(Statement::common(
+            "INSERT INTO session_file_chunks (file_id,chunk_index,content) VALUES ($1,1,$2)",
+        ))
         .bind(file.id)
         .bind(&data[chunk..2 * chunk])
-        .execute(f.state.database.pool())
+        .execute()
         .await?;
     let fresh = device_security::file_url(&f.state, &sid, "dir/blob.bin").await?;
     f.state
@@ -434,10 +429,10 @@ async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scop
     );
     Ok(())
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn kernel_upload_admission_and_timeout_cover_receiving_the_request_body() -> Result<()> {
-    let f = Fixture::new().await?;
+async fn kernel_upload_admission_and_timeout_cover_receiving_the_request_body(
+    sqlite: bool,
+) -> Result<()> {
+    let f = Fixture::new(sqlite).await?;
     f.board("kernel", true, false).await?;
     assert_eq!(
         f.call(
@@ -506,11 +501,10 @@ async fn kernel_upload_admission_and_timeout_cover_receiving_the_request_body() 
     );
     Ok(())
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn applications_share_a_form_and_auto_approval_keeps_ownership_and_time_limits() -> Result<()>
-{
-    let f = Fixture::new().await?;
+async fn applications_share_a_form_and_auto_approval_keeps_ownership_and_time_limits(
+    sqlite: bool,
+) -> Result<()> {
+    let f = Fixture::new(sqlite).await?;
     f.board("shared-a", false, true).await?;
     f.board("shared-b", false, true).await?;
     let auth = f.state.config.read().await.auth.clone();
@@ -543,10 +537,28 @@ async fn applications_share_a_form_and_auto_approval_keeps_ownership_and_time_li
     assert_eq!(status, StatusCode::CREATED, "{ordinary}");
     assert_eq!(ordinary["status"], "pending");
     // Capability dependencies apply to stored roles as well as new role edits.
-    sqlx::query("INSERT INTO roles(id,code,name,permissions,allocation_policy) VALUES('instant','instant','Automatic',ARRAY['board.use','board.instant'],'{\"max_duration_minutes\":30,\"max_concurrent_sessions\":1,\"min_available_minutes\":5,\"board_types\":[]}'::jsonb)").execute(f.state.database.pool()).await?;
-    sqlx::query("UPDATE users SET role_id='instant' WHERE id=$1")
+    f.state
+        .database
+        .query(Statement::common(
+            "INSERT INTO roles(id,code,name,permissions,allocation_policy)
+             VALUES('instant','instant','Automatic',$1,$2)",
+        ))
+        .bind_strings(vec!["board.use", "board.instant"])
+        .bind(json!({
+            "max_duration_minutes": 30,
+            "max_concurrent_sessions": 1,
+            "min_available_minutes": 5,
+            "board_types": [],
+        }))
+        .execute()
+        .await?;
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE users SET role_id='instant' WHERE id=$1",
+        ))
         .bind(f.member.user.id)
-        .execute(f.state.database.pool())
+        .execute()
         .await?;
     let user = f
         .state
@@ -590,13 +602,13 @@ async fn applications_share_a_form_and_auto_approval_keeps_ownership_and_time_li
         StatusCode::NOT_FOUND
     );
 
-    sqlx::query(
+    f.state.database.query(Statement::common(
         "INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES('shared-a',$1,$2,$3)",
-    )
+    ))
     .bind(f.admin.user.id)
     .bind(start)
     .bind(start + chrono::Duration::hours(1))
-    .execute(f.state.database.pool())
+    .execute()
     .await?;
     assert_eq!(
         f.call(
@@ -622,12 +634,11 @@ async fn applications_share_a_form_and_auto_approval_keeps_ownership_and_time_li
     );
     Ok(())
 }
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Node.js"]
-async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addresses() -> Result<()>
-{
+async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addresses(
+    sqlite: bool,
+) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let f = Fixture::new().await?;
+    let f = Fixture::new(sqlite).await?;
     f.board("secure-device", true, false).await?;
     let fixture =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/device-tls");
@@ -690,11 +701,15 @@ async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addres
         .await?;
     assert_eq!(status, StatusCode::OK, "{view}");
     assert!(!view.to_string().contains(token));
-    let ciphertext: String = sqlx::query_scalar(
-        "SELECT token_ciphertext FROM device_connections WHERE board_id='secure-device'",
-    )
-    .fetch_one(f.state.database.pool())
-    .await?;
+    let ciphertext: String = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT token_ciphertext FROM device_connections WHERE board_id='secure-device'",
+        ))
+        .fetch_one()
+        .await?
+        .try_get("token_ciphertext")?;
     assert!(ciphertext.starts_with("v1:"));
     assert!(!ciphertext.contains(token));
     assert_eq!(
@@ -771,7 +786,7 @@ async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addres
 async fn database_publication_rechecks_revocation_and_cancellation_after_staging_waits()
 -> Result<()> {
     for revoke in [true, false] {
-        let f = Fixture::new().await?;
+        let f = Fixture::new(false).await?;
         f.board("commit-race", false, false).await?;
         let sid = f.session("commit-race").await?;
         assert_eq!(
@@ -843,11 +858,11 @@ async fn database_publication_rechecks_revocation_and_cancellation_after_staging
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Node.js"]
-async fn removing_device_credentials_cancels_a_pending_authenticated_callback() -> Result<()> {
+async fn removing_device_credentials_cancels_a_pending_authenticated_callback(
+    sqlite: bool,
+) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let f = Fixture::new().await?;
+    let f = Fixture::new(sqlite).await?;
     f.board("revoked-device", true, false).await?;
     let fixture =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/device-tls");
@@ -927,7 +942,7 @@ async fn removing_device_credentials_cancels_a_pending_authenticated_callback() 
 #[ignore = "requires disposable PostgreSQL"]
 async fn upload_deadline_includes_database_publication_and_releases_admission_slots() -> Result<()>
 {
-    let f = Fixture::new().await?;
+    let f = Fixture::new(false).await?;
     f.board("deadline", false, false).await?;
     let sid = f.session("deadline").await?;
     assert_eq!(
@@ -976,7 +991,7 @@ async fn upload_deadline_includes_database_publication_and_releases_admission_sl
 #[ignore = "requires disposable PostgreSQL and Node.js"]
 async fn cancelled_begin_does_not_poison_pool_or_block_subsequent_login() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let f = Fixture::new().await?;
+    let f = Fixture::new(false).await?;
     let mut config = f.state.config.read().await.database.clone();
     let mut child = tokio::process::Command::new("node")
         .arg(concat!(
@@ -1056,12 +1071,11 @@ async fn cancelled_begin_does_not_poison_pool_or_block_subsequent_login() -> Res
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn automatic_approval_defaults_are_per_board_type_and_members_can_release_rentals()
--> Result<()> {
+async fn automatic_approval_defaults_are_per_board_type_and_members_can_release_rentals(
+    sqlite: bool,
+) -> Result<()> {
     use chrono::{Duration, Utc};
-    let mut f = Fixture::new().await?;
+    let mut f = Fixture::new(sqlite).await?;
     for id in ["type-a-1", "type-a-2", "type-a-3", "type-b-1", "closed"] {
         f.board(id, false, id != "closed").await?;
     }
@@ -1073,9 +1087,13 @@ async fn automatic_approval_defaults_are_per_board_type_and_members_can_release_
         .write()
         .await
         .insert(other_type.id.clone(), other_type);
-    sqlx::query("UPDATE users SET role_id='advanced' WHERE id=$1")
+    f.state
+        .database
+        .query(Statement::common(
+            "UPDATE users SET role_id='advanced' WHERE id=$1",
+        ))
         .bind(f.member.user.id)
-        .execute(f.state.database.pool())
+        .execute()
         .await?;
     let auth = f.state.config.read().await.auth.clone();
     let user = f
@@ -1203,11 +1221,16 @@ async fn automatic_approval_defaults_are_per_board_type_and_members_can_release_
 
     // Active hardware sessions lose authorization when their owner ends the rental.
     let sid = f.session("type-a-1").await?;
-    let rental: uuid::Uuid =
-        sqlx::query_scalar("SELECT rental_id FROM session_owners WHERE session_id=$1")
-            .bind(&sid)
-            .fetch_one(f.state.database.pool())
-            .await?;
+    let rental: uuid::Uuid = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT rental_id FROM session_owners WHERE session_id=$1",
+        ))
+        .bind(&sid)
+        .fetch_one()
+        .await?
+        .try_get("rental_id")?;
     let runtime = f.state.session_state(&sid).await.unwrap();
     assert!(!runtime.is_stop_requested());
     let path = format!("/api/v1/account/rentals/{rental}");
@@ -1238,7 +1261,7 @@ async fn automatic_approval_defaults_are_per_board_type_and_members_can_release_
 #[ignore = "requires disposable PostgreSQL"]
 async fn approval_policy_migration_updates_old_defaults_and_preserves_custom_limits() -> Result<()>
 {
-    let f = Fixture::new().await?;
+    let f = Fixture::new(false).await?;
     let old = json!({"max_duration_minutes":120,"max_concurrent_sessions":1,"min_available_minutes":10,"board_types":["completion"]});
     let custom = json!({"max_duration_minutes":60,"max_concurrent_sessions":3,"min_available_minutes":5,"board_types":["custom"]});
     for (id, policy) in [("old-defaults", &old), ("custom-limits", &custom)] {
@@ -1271,7 +1294,7 @@ async fn approval_policy_migration_updates_old_defaults_and_preserves_custom_lim
 
 #[tokio::test]
 async fn sqlite_public_session_owner_and_artifacts_are_atomic() -> Result<()> {
-    let f = Fixture::backend(true).await?;
+    let f = Fixture::new(true).await?;
     f.board("contract", false, false).await?;
     let db = &f.state.database;
     db.query(Statement::common("CREATE TRIGGER reject_owner BEFORE INSERT ON session_owners BEGIN SELECT RAISE(ABORT,'owner write failed'); END")).execute().await?;

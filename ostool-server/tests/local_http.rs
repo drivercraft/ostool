@@ -6,14 +6,18 @@ use axum::{
     http::{Request, StatusCode},
 };
 use ostool_server::{tftp::service::build_tftp_manager, *};
+use ostool_service::persistence::query::Statement;
 use serde_json::{Value, json};
-use test_database::PostgresFixture as _;
 use tower::ServiceExt;
 
+test_database::contracts! {
+    #[cfg(unix)]
+    editions_share_board_rest_and_serial_contracts,
+    local_anonymous_http_allocates_exclusively_and_persists_files_without_accounts,
+}
+
 #[cfg(unix)]
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn editions_share_board_rest_and_serial_contracts() -> anyhow::Result<()> {
+async fn editions_share_board_rest_and_serial_contracts(sqlite: bool) -> anyhow::Result<()> {
     use std::{
         io::{Read, Write},
         time::Duration,
@@ -45,7 +49,8 @@ async fn editions_share_board_rest_and_serial_contracts() -> anyhow::Result<()> 
         };
         config.auth.public_base_url = Some(base.clone());
         let database =
-            test_database::prepare_postgres(&root.path().join("test.env"), &mut config).await?;
+            test_database::prepare_backend(sqlite, &root.path().join("test.env"), &mut config)
+                .await?;
         let token = if edition.is_public() {
             let admin = database
                 .create_user(
@@ -318,10 +323,9 @@ fn json_shape(value: &Value) -> Value {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_accounts()
--> anyhow::Result<()> {
+async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_accounts(
+    sqlite: bool,
+) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let mut config = ServerConfig {
         runtime: ostool_service::RuntimeConfig {
@@ -335,12 +339,7 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
         root.path().join("cache"),
     ));
     config.network.interface = "lo".into();
-    config.database.url = Some(std::env::var("OSTOOL_TEST_DATABASE_URL")?);
-    config.database.schema = Some(format!(
-        "ostool_test_local_{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    config.database.max_connections = 4;
+    test_database::prepare_backend(sqlite, &root.path().join("server.env"), &mut config).await?;
     config.auth.public_base_url = None;
     let state = build_app_state(
         root.path().join("server.env"),
@@ -558,8 +557,10 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
         b"local file"
     );
     for table in ["users", "oauth_sessions", "session_owners", "board_rentals"] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-            .fetch_one(state.database.pool())
+        let count: i64 = state
+            .database
+            .query(Statement::common(&format!("SELECT count(*) FROM {table}")))
+            .scalar_one()
             .await?;
         assert_eq!(count, 0, "local must not create {table}");
     }
@@ -575,8 +576,10 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
         }
     })
     .await?;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM session_files")
-        .fetch_one(state.database.pool())
+    let count: i64 = state
+        .database
+        .query(Statement::common("SELECT count(*) FROM session_files"))
+        .scalar_one()
         .await?;
     assert_eq!(count, 0);
     assert_eq!(
