@@ -18,6 +18,9 @@ pub mod power;
 pub mod process;
 #[cfg(feature = "hardware")]
 pub mod qemu;
+#[cfg(all(unix, feature = "hardware", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub mod relay_test;
 #[cfg(feature = "hardware")]
 pub mod resource;
 #[cfg(feature = "hardware")]
