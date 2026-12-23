@@ -1,5 +1,4 @@
 import { formatDateTime } from "@/utils/time";
-import { isStudio } from "@/api/studio";
 import { EnableAction } from "@/components/enable-action";
 import { Badge } from "@/components/ui/badge";
 import { CircuitBoard } from "lucide-react";
@@ -125,18 +124,16 @@ export default function Dtbs() {
                     />
                   }
                   enable={
-                    !isStudio && (
-                      <EnableAction
-                        enabled={!d.disabled}
-                        name={`DTB ${d.name}`}
-                        permission="dtbs.manage"
-                        action={(enabled) =>
-                          admin.mutateDtb(d.name, () =>
-                            api.setDtbDisabled(d.name, !enabled),
-                          )
-                        }
-                      />
-                    )
+                    <EnableAction
+                      enabled={!d.disabled}
+                      name={`DTB ${d.name}`}
+                      permission="dtbs.manage"
+                      action={(enabled) =>
+                        admin.mutateDtb(d.name, () =>
+                          api.setDtbDisabled(d.name, !enabled),
+                        )
+                      }
+                    />
                   }
                 >
                   <RowAction

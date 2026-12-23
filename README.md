@@ -18,7 +18,6 @@
 axloader 网络控制（唯一 v7 协议、串口自动绑定、反向 OTA）、持久 MAC 绑定、Web 管理、内建 QEMU 虚拟板和本地真实 FAT 磁盘验证设计见 [docs/axloader-network-control.md](docs/axloader-network-control.md)，完整接口契约见 [docs/api.md](docs/api.md)。
 
 本地版仅提供 `/admin/` 管理控制台，访问 `/` 跳转到 `/admin/overview`；公网版提供前台网站 `/` 和管理后台 `/qcl/`。管理界面使用 React + shadcn/ui。新建开发板时可先选择电源模块并手动上电，再从实时发现列表选择或手工填写 MAC；保存后完成绑定。全部管理页面采用 SSE 推送更新，断线重连保留页面与编辑草稿。详见 [管理界面与事件协议](docs/admin-ui.md)。
-不兼容的板卡 TOML 会在启动时移入板卡目录下的 `quarantine/`，保留原文件和原因，其余有效板卡继续加载。
 
 中盛继电器支持默认电源通断和可选电源按键模式（按压 50–1000 ms，默认 200 ms）。按键无真实电源反馈，实际状态为 unknown；200 ms 仅在当前 SE3588 Linux 验证。配置、操作限制及回滚注意事项见 [服务器文档](ostool-server/README.md#relay-switch-and-power-button-modes)。
 
@@ -84,7 +83,7 @@ ostool job --server local://service/ log JOB_ID
 ostool service stop
 ```
 
-`local://service/` 使用独立的本机清单。通过 HTTP(S) 连接 `ostool-server` 时，服务器的本地版和公网版均使用 PostgreSQL。公网版按账号权限和租用时段分配板卡。详见[实验室服务部署](ostool-server/README.md)。
+`local://service/` 将本机开发板和 DTB 保存在当前用户状态目录的 `ostool.sqlite3` 中。旧版文件清单需要[离线导入](docs/runtime.md#迁移本机开发板和-dtb)。通过 HTTP(S) 连接 `ostool-server` 时，服务器的本地版和公网版默认使用 SQLite，也可通过数据库 URL 选择 PostgreSQL。公网版按账号权限和租用时段分配板卡。详见[实验室服务部署](ostool-server/README.md)。
 
 `ostool device scan` 列出本机设备。核对身份后用 `ostool board setup board.toml` 登记。用 `ostool board run --board ID --wait-timeout 60s` 等待指定板卡。可选的 `ostool studio` 使用预编译的管理界面。详见[架构、部署与迁移](docs/runtime.md)。
 

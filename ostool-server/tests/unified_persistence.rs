@@ -1,4 +1,4 @@
-//! PostgreSQL is the sole runtime authority in both editions.
+//! Shared repository contract across database drivers and editions.
 #[path = "support/database.rs"]
 mod test_database;
 use axum::{
@@ -14,25 +14,40 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 #[tokio::test]
-async fn production_builders_require_postgres_in_both_editions() {
-    for edition in [Edition::Local, Edition::Public] {
-        let config = ServerConfig {
-            edition,
-            ..Default::default()
-        };
-        let error = build_app_state(
-            "unused.toml".into(),
-            config.clone(),
-            build_tftp_manager(&config.tftp),
-        )
-        .await
-        .err()
-        .expect("database is required");
-        assert!(
-            error
-                .to_string()
-                .contains("both local and public editions require PostgreSQL")
-        );
+async fn local_defaults_to_sqlite_and_never_falls_back_from_invalid_urls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = ServerConfig {
+        data_dir: dir.path().join("data"),
+        ..Default::default()
+    };
+    config.network.interface = "lo".into();
+    config.tftp = TftpConfig::Builtin(BuiltinTftpConfig {
+        enabled: false,
+        ..BuiltinTftpConfig::default_with_root(dir.path().join("cache"))
+    });
+    let open = |config: ServerConfig| {
+        let manager = build_tftp_manager(&config.tftp);
+        build_app_state(dir.path().join("unused.env"), config, manager)
+    };
+    let state = open(config.clone()).await.unwrap();
+    assert!(config.data_dir.join("ostool.sqlite3").is_file());
+    state.board_store.write_board(&board()).await.unwrap();
+    drop(state);
+    assert!(
+        open(config.clone())
+            .await
+            .unwrap()
+            .boards
+            .read()
+            .await
+            .contains_key("board-one")
+    );
+    for url in [
+        "invalid://localhost",
+        "sqlite:///no-such-directory-for-ostool/invalid.sqlite3",
+    ] {
+        config.database.url = Some(url.into());
+        assert!(open(config.clone()).await.is_err());
     }
 }
 fn board() -> BoardConfig {
@@ -67,6 +82,14 @@ fn image() -> Vec<u8> {
 #[tokio::test]
 #[ignore = "requires OSTOOL_TEST_DATABASE_URL and disposable PostgreSQL"]
 async fn postgres_survives_restart_and_edition_switch_without_file_storage() {
+    restart(false).await;
+}
+#[tokio::test]
+#[ignore = "requires disposable Redis"]
+async fn sqlite_survives_restart_and_edition_switch() {
+    restart(true).await;
+}
+async fn restart(sqlite: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let mut config = ServerConfig {
@@ -80,7 +103,14 @@ async fn postgres_survives_restart_and_edition_switch_without_file_storage() {
         },
         ..Default::default()
     };
-    test_database::prepare(&path, &mut config).await.unwrap();
+    if sqlite {
+        config.database.url = Some(format!(
+            "sqlite://{}",
+            dir.path().join("inventory.db").display()
+        ));
+    } else {
+        test_database::prepare(&path, &mut config).await.unwrap();
+    }
     // Leftover old data is never discovered or imported by the running service.
     let old_boards = config.data_dir.join("boards");
     std::fs::create_dir_all(&old_boards).unwrap();
@@ -190,7 +220,7 @@ async fn postgres_survives_restart_and_edition_switch_without_file_storage() {
     for key in ["auth", "database", "edition"] {
         assert!(metadata.get(key).is_none());
     }
-    local.database.pool().close().await;
+    local.database.close().await;
     assert!(local.dtb_store.read("board.dtb").await.is_err());
     assert!(local.board_store.load_all().await.is_err());
     assert_eq!(

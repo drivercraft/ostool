@@ -9,6 +9,18 @@ import type {
 type PowerManagementKind = "manual" | "custom" | "zhongsheng_relay" | "qemu";
 type BootKind = "uboot" | "pxe" | "httpboot";
 
+export function boardEditorId(pathname: string, search: string) {
+  if (pathname === "/boards/new")
+    return new URLSearchParams(search).get("copy") || null;
+  if (!pathname.startsWith("/boards/")) return null;
+  const id = pathname.slice("/boards/".length);
+  try {
+    return decodeURIComponent(id) || null;
+  } catch {
+    return null;
+  }
+}
+
 export interface BoardEditorFormState {
   id: string;
   board_type: string;

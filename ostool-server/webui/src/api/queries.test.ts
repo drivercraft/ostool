@@ -7,7 +7,11 @@ const stores: AdminStore[] = [];
 function setup(scope: "admin" | "account" = "admin") {
   vi.useFakeTimers();
   vi.stubGlobal("EventSource", undefined);
-  const store = new AdminStore(scope);
+  const store = new AdminStore(scope, {
+    site: true,
+    device_connections: true,
+    device_documents: true,
+  });
   stores.push(store);
   return store;
 }
@@ -107,8 +111,7 @@ it("makes the saved board immediately available to copy and ignores an older rea
       resolve = done;
     });
   });
-  store.setTopics(["board_editor"]);
-  store.setBoardEditor(board.id);
+  store.setTopics([], board.id);
   store.connect();
   await vi.advanceTimersByTimeAsync(1);
   const editor = store.get("board_editor")!;
@@ -324,3 +327,38 @@ it("keeps invalidations while a superseded DTB read is still settling", async ()
   cache.sync([]);
   expect(reads[1].signal.aborted).toBe(true);
 });
+
+it.each([
+  [{ site: false, device_connections: false }, ["/api/v1/admin/boards/demo"]],
+  [
+    { site: true, device_connections: false },
+    ["/api/v1/site", "/api/v1/admin/boards/demo"],
+  ],
+  [
+    { site: false, device_connections: true },
+    [
+      "/api/v1/admin/boards/demo",
+      "/api/v1/admin/boards/demo/device-connection",
+    ],
+  ],
+] as const)(
+  "loads site and connection resources independently for %o",
+  async (capabilities, expected) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", undefined);
+    const store = new AdminStore("admin", capabilities);
+    stores.push(store);
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (path: string) => {
+      requests.push(path);
+      return Response.json({ id: "demo", notes: "editor only" });
+    });
+    store.setTopics([], "demo");
+    store.connect();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests).toEqual(expected);
+    expect(store.get("board_editor")?.board?.notes).toBe("editor only");
+    store.setTopics([]);
+    expect(store.get("board_editor")).toBeUndefined();
+  },
+);

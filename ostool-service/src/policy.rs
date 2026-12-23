@@ -12,6 +12,25 @@ pub enum Deployment {
     Local,
     Lab,
 }
+impl Deployment {
+    /// Feature availability is independent of the caller's grants.
+    pub fn capabilities(self) -> serde_json::Value {
+        let local = matches!(self, Self::Local);
+        serde_json::json!({
+            "mode":if local {"local"} else {"lab"},
+            "jobs":true,
+            "host_qemu":local,
+            "site": !local,
+            "device_connections": !local,
+            "device_documents": !local,
+            "force_delete": !local,
+            "force_end": !local,
+            "board_recovery": !local,
+            "power_off_on_release": !local,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SessionPolicy {
     pub deployment: Deployment,
@@ -21,6 +40,10 @@ pub struct SessionPolicy {
 }
 
 impl SessionPolicy {
+    pub fn is_local(self) -> bool {
+        matches!(self.deployment, Deployment::Local)
+    }
+
     pub const LAB: Self = Self {
         deployment: Deployment::Lab,
         heartbeat_ttl: Duration::seconds(10),

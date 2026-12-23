@@ -1,12 +1,12 @@
 //! One capability catalog for role editing, HTTP authorization and scoped events.
+use crate::persistence::sql;
 use crate::{
     AppState,
     api::error::ApiError,
-    persistence::{Database, postgres::User},
+    persistence::{Database, accounts::User},
 };
 use axum::http::Method;
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Serialize)]
@@ -350,10 +350,14 @@ pub fn expand(values: &[String]) -> Result<Vec<String>, ApiError> {
     Ok(result.into_iter().collect())
 }
 pub async fn access(db: &Database, user: &User) -> Result<Access, ApiError> {
-    let row=sqlx::query("SELECT r.id AS role_id,u.is_admin,r.permissions,r.allocation_policy FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=$1 AND NOT u.disabled AND r.enabled").bind(user.id).fetch_optional(db.pool()).await?.ok_or_else(||ApiError::unauthorized("账号或角色不可用"))?;
-    let mut permissions: BTreeSet<String> = expand(&row.try_get::<Vec<String>, _>("permissions")?)?
-        .into_iter()
-        .collect();
+    let row = db
+        .query(sql::mfa::PRIVILEGES)
+        .bind(user.id)
+        .fetch_optional()
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("账号或角色不可用"))?;
+    let mut permissions: BTreeSet<String> =
+        expand(&row.strings("permissions")?)?.into_iter().collect();
     if row.try_get::<bool, _>("is_admin")? {
         permissions.insert("system.admin".into());
     }

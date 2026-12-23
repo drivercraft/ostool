@@ -1,14 +1,7 @@
 pub use ostool_core::discovery;
 pub use ostool_service::serial::network;
-pub(crate) mod ports;
-mod transport;
-pub mod ws;
-
-#[cfg(unix)]
-mod physical;
-
-pub mod backend;
-pub mod runtime;
+pub(crate) use ostool_service::serial::ports;
+pub use ostool_service::serial::{backend, runtime};
 
 pub mod uboot;
 

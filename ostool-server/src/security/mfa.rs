@@ -3,10 +3,11 @@ use super::{
     store::{self, ClientContext},
     web::{self, CurrentCredential, Surface},
 };
+use crate::persistence::sql;
 use crate::{
     AppState,
     api::{auth::CurrentUser, error::ApiError},
-    persistence::postgres::User,
+    persistence::accounts::User,
 };
 use axum::{
     Json, Router,
@@ -19,7 +20,7 @@ use chrono::{DateTime, Utc};
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Postgres, Row, Transaction};
+
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -69,12 +70,12 @@ fn invalid() -> ApiError {
     )
 }
 async fn enabled(state: &AppState, user: Uuid) -> Result<bool, ApiError> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mfa_credentials WHERE user_id=$1)")
-            .bind(user)
-            .fetch_one(state.database.pool())
-            .await?,
-    )
+    Ok(state
+        .database
+        .query(sql::mfa::HAS_MFA)
+        .bind(user)
+        .scalar_one()
+        .await?)
 }
 pub async fn begin_login(
     state: &AppState,
@@ -86,7 +87,7 @@ pub async fn begin_login(
     if enabled(state, user.id).await? {
         key(&config.security)?;
         let id = store::challenge(
-            state.database.pool(),
+            &state.database,
             "mfa-login",
             &client.binding(),
             "",
@@ -113,12 +114,16 @@ pub async fn begin_login(
     web::browser_grant(state, grant, surface, client).await
 }
 async fn verify_mfa(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut ostool_service::persistence::query::Transaction,
     encryption: &str,
     user: Uuid,
     code: &str,
 ) -> Result<bool, ApiError> {
-    let row=sqlx::query("SELECT secret_ciphertext,last_step,recovery_hashes FROM mfa_credentials WHERE user_id=$1 FOR UPDATE").bind(user).fetch_optional(&mut **tx).await?;
+    let row = tx
+        .query(sql::mfa::MFA_FOR_UPDATE)
+        .bind(user)
+        .fetch_optional()
+        .await?;
     let Some(row) = row else { return Ok(false) };
     let secret = crypto::open(
         encryption,
@@ -135,22 +140,22 @@ async fn verify_mfa(
         Utc::now().timestamp(),
         row.try_get("last_step")?,
     ) {
-        sqlx::query("UPDATE mfa_credentials SET last_step=$2 WHERE user_id=$1")
+        tx.query(sql::mfa::ADVANCE_STEP)
             .bind(user)
             .bind(step)
-            .execute(&mut **tx)
+            .execute()
             .await?;
         return Ok(true);
     }
     let normalized = normalize_recovery(code);
     let hash = crypto::hash(&format!("recovery:{user}:{normalized}"));
-    let mut hashes: Vec<String> = row.try_get("recovery_hashes")?;
+    let mut hashes: Vec<String> = row.strings("recovery_hashes")?;
     if let Some(index) = hashes.iter().position(|value| crypto::equal(value, &hash)) {
         hashes.remove(index);
-        sqlx::query("UPDATE mfa_credentials SET recovery_hashes=$2 WHERE user_id=$1")
+        tx.query(sql::mfa::UPDATE_RECOVERY)
             .bind(user)
-            .bind(hashes)
-            .execute(&mut **tx)
+            .bind_strings(hashes)
+            .execute()
             .await?;
         return Ok(true);
     }
@@ -165,44 +170,48 @@ async fn complete_login(
         return Err(invalid());
     }
     store::limit(&state.security_cache, "mfa-ip", &client.ip, 12, 60).await?;
-    let user: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM security_challenges WHERE id=$1 AND purpose='mfa-login'",
-    )
-    .bind(input.challenge_id)
-    .fetch_optional(state.database.pool())
-    .await?
-    .flatten();
+    let user: Option<Uuid> = state
+        .database
+        .query(sql::mfa::CHALLENGE_OWNER)
+        .bind(input.challenge_id)
+        .scalar_optional()
+        .await?
+        .flatten();
     let user = user.ok_or_else(invalid)?;
     store::limit(&state.security_cache, "mfa-user", &user.to_string(), 6, 900).await?;
     let config = state.config.read().await.clone();
     let encryption = key(&config.security)?;
     let mut tx = state.database.begin().await?;
-    let version: Option<i64> = sqlx::query_scalar(
-        "SELECT security_version FROM users WHERE id=$1 AND NOT disabled FOR UPDATE",
-    )
-    .bind(user)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let version: Option<i64> = tx
+        .query(sql::mfa::LOCK_VERSION)
+        .bind(user)
+        .scalar_optional()
+        .await?;
     let Some(version) = version else {
         return Err(invalid());
     };
-    let challenge=sqlx::query("SELECT subject,payload,expires_at,attempts FROM security_challenges WHERE id=$1 AND purpose='mfa-login' FOR UPDATE").bind(input.challenge_id).fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
+    let challenge = tx
+        .query(sql::mfa::CHALLENGE)
+        .bind(input.challenge_id)
+        .fetch_optional()
+        .await?
+        .ok_or_else(invalid)?;
     let payload: Value = challenge.try_get("payload")?;
     let valid = challenge.try_get::<DateTime<Utc>, _>("expires_at")? > Utc::now()
         && challenge.try_get::<i32, _>("attempts")? < 5
         && challenge.try_get::<String, _>("subject")? == client.binding()
         && payload["version"].as_i64() == Some(version);
-    sqlx::query("UPDATE security_challenges SET attempts=attempts+1 WHERE id=$1")
+    tx.query(sql::mfa::ATTEMPT)
         .bind(input.challenge_id)
-        .execute(&mut *tx)
+        .execute()
         .await?;
     if !valid || !verify_mfa(&mut tx, encryption, user, input.code.trim()).await? {
         tx.commit().await?;
         return Err(invalid());
     }
-    sqlx::query("DELETE FROM security_challenges WHERE id=$1")
+    tx.query(sql::mfa::DELETE_CHALLENGE)
         .bind(input.challenge_id)
-        .execute(&mut *tx)
+        .execute()
         .await?;
     let surface: Surface =
         serde_json::from_value(payload["surface"].clone()).map_err(|_| invalid())?;
@@ -260,22 +269,27 @@ async fn step_up(
     }
     let config = state.config.read().await.security.clone();
     let mut tx = state.database.begin().await?;
-    sqlx::query(
-        "SELECT id FROM users WHERE id=$1 AND security_version=$2 AND NOT disabled FOR UPDATE",
-    )
-    .bind(user.id)
-    .bind(user.security_version)
-    .fetch_one(&mut *tx)
-    .await?;
-    let mfa_enabled: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mfa_credentials WHERE user_id=$1)")
-            .bind(user.id)
-            .fetch_one(&mut *tx)
-            .await?;
+    tx.query(sql::mfa::VERIFY_VERSION)
+        .bind(user.id)
+        .bind(user.security_version)
+        .fetch_one()
+        .await?;
+    let mfa_enabled: bool = tx
+        .query(sql::mfa::HAS_MFA)
+        .bind(user.id)
+        .scalar_one()
+        .await?;
     if mfa_enabled && !verify_mfa(&mut tx, key(&config)?, user.id, input.code.trim()).await? {
         return Err(invalid());
     }
-    let count=sqlx::query("UPDATE oauth_sessions SET step_up_until=now()+interval '3 minutes' WHERE id=$1 AND user_id=$2 AND security_version=$3 AND revoked_at IS NULL AND access_expires_at>now()").bind(id).bind(user.id).bind(user.security_version).execute(&mut *tx).await?.rows_affected();
+    let count = tx
+        .query(sql::mfa::STEP_UP)
+        .bind(id)
+        .bind(user.id)
+        .bind(user.security_version)
+        .execute()
+        .await?
+        .rows_affected();
     tx.commit().await?;
     if count != 1 {
         return Err(ApiError::unauthorized("登录已失效"));
@@ -289,7 +303,12 @@ async fn status(
     Ok(Json(status_projection(&state, user.id).await?))
 }
 pub async fn status_projection(state: &AppState, user: Uuid) -> Result<Value, ApiError> {
-    let row=sqlx::query("SELECT (SELECT cardinality(recovery_hashes) FROM mfa_credentials WHERE user_id=$1) AS recovery_count,(SELECT email_verified_at IS NOT NULL FROM users WHERE id=$1) AS email_verified").bind(user).fetch_one(state.database.pool()).await?;
+    let row = state
+        .database
+        .query(sql::mfa::MFA_STATUS)
+        .bind(user)
+        .fetch_one()
+        .await?;
     let count: Option<i32> = row.try_get("recovery_count")?;
     let config = state.config.read().await.security.clone();
     Ok(
@@ -322,9 +341,11 @@ async fn enroll(
         .append_pair("digits", "6")
         .append_pair("period", "30");
     let ciphertext = crypto::seal(encryption, &format!("mfa:{}", user.id), &secret)?;
-    sqlx::query("DELETE FROM security_challenges WHERE user_id=$1 AND purpose='mfa-enroll'")
+    state
+        .database
+        .query(sql::mfa::CLEAR_CHALLENGES)
         .bind(user.id)
-        .execute(state.database.pool())
+        .execute()
         .await?;
     let subject = format!(
         "{}:{}",
@@ -332,7 +353,7 @@ async fn enroll(
         client.binding()
     );
     let id = store::challenge(
-        state.database.pool(),
+        &state.database,
         "mfa-enroll",
         &subject,
         "",
@@ -395,13 +416,18 @@ async fn confirm(
     let config = state.config.read().await.security.clone();
     let encryption = key(&config)?;
     let mut tx = state.database.begin().await?;
-    let version: i64 = sqlx::query_scalar(
-        "SELECT security_version FROM users WHERE id=$1 AND NOT disabled FOR UPDATE",
-    )
-    .bind(user.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let challenge=sqlx::query("SELECT subject,payload,expires_at,attempts FROM security_challenges WHERE id=$1 AND purpose='mfa-enroll' AND user_id=$2 FOR UPDATE").bind(input.challenge_id).bind(user.id).fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
+    let version: i64 = tx
+        .query(sql::mfa::LOCK_VERSION)
+        .bind(user.id)
+        .scalar_one()
+        .await?;
+    let challenge = tx
+        .query(sql::mfa::ENROLL_CHALLENGE)
+        .bind(input.challenge_id)
+        .bind(user.id)
+        .fetch_optional()
+        .await?
+        .ok_or_else(invalid)?;
     let payload: Value = challenge.try_get("payload")?;
     let subject = format!(
         "{}:{}",
@@ -412,9 +438,9 @@ async fn confirm(
         && challenge.try_get::<i32, _>("attempts")? < 5
         && challenge.try_get::<String, _>("subject")? == subject
         && payload["version"].as_i64() == Some(version);
-    sqlx::query("UPDATE security_challenges SET attempts=attempts+1 WHERE id=$1")
+    tx.query(sql::mfa::ATTEMPT)
         .bind(input.challenge_id)
-        .execute(&mut *tx)
+        .execute()
         .await?;
     let ciphertext = payload["secret"].as_str().ok_or_else(invalid)?;
     let secret = crypto::open(encryption, &format!("mfa:{}", user.id), ciphertext)?;
@@ -424,24 +450,32 @@ async fn confirm(
         return Err(invalid());
     }
     let (codes, hashes) = recovery_codes(user.id);
-    sqlx::query("INSERT INTO mfa_credentials(user_id,secret_ciphertext,last_step,recovery_hashes) VALUES($1,$2,$3,$4)").bind(user.id).bind(ciphertext).bind(step).bind(hashes).execute(&mut *tx).await?;
+    tx.query(sql::mfa::ENROLL)
+        .bind(user.id)
+        .bind(ciphertext)
+        .bind(step)
+        .bind_strings(hashes)
+        .execute()
+        .await?;
     let current = credential.session_id.ok_or_else(invalid)?;
-    let alive: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM oauth_sessions WHERE id=$1 AND revoked_at IS NULL)",
-    )
-    .bind(current)
-    .fetch_one(&mut *tx)
-    .await?;
+    let alive: bool = tx
+        .query(sql::mfa::CURRENT_LOGIN)
+        .bind(current)
+        .scalar_one()
+        .await?;
     if !alive {
         return Err(ApiError::unauthorized("登录会话已变化，请重新尝试"));
     }
-    sqlx::query("UPDATE users SET security_version=security_version+1 WHERE id=$1")
+    tx.query(sql::mfa::INVALIDATE_USER)
         .bind(user.id)
-        .execute(&mut *tx)
+        .execute()
         .await?;
     let current = credential.session_id.ok_or_else(invalid)?;
-    sqlx::query("UPDATE oauth_sessions SET revoked_at=NULL,security_version=(SELECT security_version FROM users WHERE id=$2),scope='board:operate offline_access',step_up_until=now()+interval '3 minutes' WHERE id=$1 AND user_id=$2")
-        .bind(current).bind(user.id).execute(&mut *tx).await?;
+    tx.query(sql::mfa::RESTORE_LOGIN)
+        .bind(current)
+        .bind(user.id)
+        .execute()
+        .await?;
     tx.commit().await?;
     Ok(Json(json!({"recovery_codes":codes,"reauthenticate":false})))
 }
@@ -452,13 +486,11 @@ async fn disable(
 ) -> Result<Response, ApiError> {
     web::require_step_up(&credential)?;
     let mut tx = state.database.begin().await?;
-    sqlx::query(
-        "SELECT id FROM users WHERE id=$1 AND security_version=$2 AND NOT disabled FOR UPDATE",
-    )
-    .bind(user.id)
-    .bind(user.security_version)
-    .fetch_one(&mut *tx)
-    .await?;
+    tx.query(sql::mfa::VERIFY_VERSION)
+        .bind(user.id)
+        .bind(user.security_version)
+        .fetch_one()
+        .await?;
     let config = state.config.read().await.security.clone();
     if crate::security::permissions::access(&state.database, &user)
         .await?
@@ -467,27 +499,29 @@ async fn disable(
     {
         return Err(ApiError::forbidden("管理员必须保留双重验证"));
     }
-    sqlx::query("DELETE FROM mfa_credentials WHERE user_id=$1")
+    tx.query(sql::mfa::REMOVE_MFA)
         .bind(user.id)
-        .execute(&mut *tx)
+        .execute()
         .await?;
     let current = credential.session_id.ok_or_else(invalid)?;
-    let alive: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM oauth_sessions WHERE id=$1 AND revoked_at IS NULL)",
-    )
-    .bind(current)
-    .fetch_one(&mut *tx)
-    .await?;
+    let alive: bool = tx
+        .query(sql::mfa::CURRENT_LOGIN)
+        .bind(current)
+        .scalar_one()
+        .await?;
     if !alive {
         return Err(ApiError::unauthorized("登录会话已变化，请重新尝试"));
     }
-    sqlx::query("UPDATE users SET security_version=security_version+1 WHERE id=$1")
+    tx.query(sql::mfa::INVALIDATE_USER)
         .bind(user.id)
-        .execute(&mut *tx)
+        .execute()
         .await?;
     let current = credential.session_id.ok_or_else(invalid)?;
-    sqlx::query("UPDATE oauth_sessions SET revoked_at=NULL,security_version=(SELECT security_version FROM users WHERE id=$2),step_up_until=now()+interval '3 minutes' WHERE id=$1 AND user_id=$2")
-        .bind(current).bind(user.id).execute(&mut *tx).await?;
+    tx.query(sql::mfa::RESTORE_STEP_UP)
+        .bind(current)
+        .bind(user.id)
+        .execute()
+        .await?;
     tx.commit().await?;
     Ok(Json(json!({"reauthenticate":false})).into_response())
 }
@@ -498,18 +532,17 @@ async fn recovery(
 ) -> Result<Json<Value>, ApiError> {
     web::require_step_up(&credential)?;
     let mut tx = state.database.begin().await?;
-    sqlx::query(
-        "SELECT id FROM users WHERE id=$1 AND security_version=$2 AND NOT disabled FOR UPDATE",
-    )
-    .bind(user.id)
-    .bind(user.security_version)
-    .fetch_one(&mut *tx)
-    .await?;
-    let (codes, hashes) = recovery_codes(user.id);
-    let count = sqlx::query("UPDATE mfa_credentials SET recovery_hashes=$2 WHERE user_id=$1")
+    tx.query(sql::mfa::VERIFY_VERSION)
         .bind(user.id)
-        .bind(hashes)
-        .execute(&mut *tx)
+        .bind(user.security_version)
+        .fetch_one()
+        .await?;
+    let (codes, hashes) = recovery_codes(user.id);
+    let count = tx
+        .query(sql::mfa::UPDATE_RECOVERY)
+        .bind(user.id)
+        .bind_strings(hashes)
+        .execute()
         .await?
         .rows_affected();
     if count != 1 {

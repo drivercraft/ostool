@@ -1,6 +1,7 @@
 //! Public security boundaries with real PostgreSQL; no production bypass switches.
 #[path = "support/database.rs"]
 mod test_database;
+use test_database::PostgresFixture as _;
 #[path = "support/security.rs"]
 mod test_security;
 use axum::{
@@ -197,7 +198,6 @@ async fn add_boards(f: &Fixture) -> anyhow::Result<()> {
         f.state.board_store.write_board(&board).await?;
         f.state.boards.write().await.insert(board.id.clone(), board);
     }
-    f.state.sync_board_runtime_states().await;
     f.state.admin_events.invalidate(&["boards"]);
     Ok(())
 }

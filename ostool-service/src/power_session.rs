@@ -4,47 +4,50 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use tokio::sync::watch;
 
-use crate::power::PowerAction;
 use crate::{
-    power::{PowerActionError, RelayButtonExecutionError},
+    config::{BoardConfig, PowerManagementConfig},
+    power::{
+        PowerAction, PowerActionError, RelayButtonExecutionError, execute_power_action_for_board,
+        execute_power_recovery_for_board,
+    },
+    runtime::Runtime,
     session::SessionState,
-    state::AppState,
 };
 use futures_util::FutureExt;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ErrorKind {
+pub enum ErrorKind {
     BadRequest,
     Conflict,
     Execution,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PowerFailure {
+pub struct PowerFailure {
     pub kind: ErrorKind,
     pub message: String,
     pub uncertain: bool,
     pub release_confirmed: Option<bool>,
 }
 
-pub(crate) type Outcome = Result<String, PowerFailure>;
-pub(crate) type Completion = watch::Receiver<Option<Outcome>>;
+pub type Outcome = Result<String, PowerFailure>;
+pub type Completion = watch::Receiver<Option<Outcome>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum RequestKey {
+pub enum RequestKey {
     Explicit(String),
     AutomaticOn,
     Cleanup(u64),
 }
 
-pub(crate) enum Request<'a> {
+pub enum Request<'a> {
     Explicit { id: &'a str, action: PowerAction },
     AutomaticOn,
     Cleanup,
 }
 
-pub(crate) enum Decision {
+pub enum Decision {
     Start {
         key: RequestKey,
         action: PowerAction,
@@ -82,12 +85,12 @@ struct Inner {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct SessionPower {
+pub struct SessionPower {
     inner: Mutex<Inner>,
 }
 
 impl SessionPower {
-    pub(crate) fn begin(&self, request: Request<'_>) -> Result<Decision, PowerFailure> {
+    pub fn begin(&self, request: Request<'_>) -> Result<Decision, PowerFailure> {
         let mut inner = self.inner.lock().expect("session power lock poisoned");
         let (key, action) = match request {
             Request::Explicit { id, action } => {
@@ -168,7 +171,7 @@ impl SessionPower {
         })
     }
 
-    pub(crate) fn finish(&self, key: &RequestKey, outcome: Outcome) {
+    pub fn finish(&self, key: &RequestKey, outcome: Outcome) {
         let mut inner = self.inner.lock().expect("session power lock poisoned");
         if inner.pending.as_ref() != Some(key) {
             return;
@@ -198,7 +201,7 @@ impl PowerFailure {
     fn unconfirmed() -> Self {
         Self { kind: ErrorKind::Conflict, message: "power button result is unconfirmed; contacts recovery will be attempted, inspect the board before another press".into(), uncertain: true, release_confirmed: None }
     }
-    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
+    pub fn bad_request(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::BadRequest,
             message: message.into(),
@@ -207,7 +210,7 @@ impl PowerFailure {
         }
     }
 
-    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+    pub fn conflict(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::Conflict,
             message: message.into(),
@@ -216,7 +219,7 @@ impl PowerFailure {
         }
     }
 
-    pub(crate) fn execution(message: impl Into<String>, uncertain: bool) -> Self {
+    pub fn execution(message: impl Into<String>, uncertain: bool) -> Self {
         Self {
             kind: ErrorKind::Execution,
             message: message.into(),
@@ -234,7 +237,7 @@ impl std::fmt::Display for PowerFailure {
 
 impl std::error::Error for PowerFailure {}
 
-pub(crate) async fn wait(mut completion: Completion) -> Outcome {
+pub async fn wait(mut completion: Completion) -> Outcome {
     loop {
         if let Some(outcome) = completion.borrow().clone() {
             return outcome;
@@ -265,8 +268,114 @@ fn action_failure(error: PowerActionError) -> PowerFailure {
     }
 }
 
-impl AppState {
-    pub(crate) async fn execute_session_power_action(
+impl Runtime {
+    pub async fn execute_board_power_action(
+        &self,
+        board: &BoardConfig,
+        action: PowerAction,
+    ) -> Result<String, PowerActionError> {
+        if board.power_management.is_power_button() {
+            // Own the reservation until the pulse has attempted its final release,
+            // even if an HTTP/WebSocket caller stops waiting for the result.
+            let state = self.clone();
+            let board = board.clone();
+            return tokio::spawn(async move {
+                state.execute_board_power_action_inner(&board, action).await
+            })
+            .await
+            .map_err(|error| {
+                PowerActionError::Execution(
+                    RelayButtonExecutionError {
+                        press_attempted: true,
+                        release_confirmed: false,
+                        message: format!("power button worker stopped: {error}"),
+                    }
+                    .into(),
+                )
+            })?;
+        }
+        self.execute_board_power_action_inner(board, action).await
+    }
+
+    async fn execute_board_power_action_inner(
+        &self,
+        board: &BoardConfig,
+        action: PowerAction,
+    ) -> Result<String, PowerActionError> {
+        if matches!(board.boot, crate::config::BootConfig::UefiHttp(_))
+            && let Some(runtime) = self.board_runtime_status(&board.id).await
+            && let Some(id) = runtime.active_session_id
+            && let Some(session) = self.session_state(&id).await
+        {
+            session.change_power(action == PowerAction::On).await;
+        }
+        if let PowerManagementConfig::Qemu { virtual_device_id } = &board.power_management {
+            return match action {
+                PowerAction::On => {
+                    let mac = board
+                        .network_identity
+                        .as_ref()
+                        .ok_or_else(|| {
+                            PowerActionError::InvalidConfig(
+                                "QEMU board has no network identity".into(),
+                            )
+                        })?
+                        .mac_address;
+                    self.virtual_boards
+                        .power_on(virtual_device_id, mac)
+                        .await
+                        .map_err(PowerActionError::Execution)
+                }
+                PowerAction::Off => self
+                    .virtual_boards
+                    .power_off(virtual_device_id)
+                    .await
+                    .map_err(PowerActionError::Execution),
+            };
+        }
+        let _reservation = self
+            .reserve_power_serial(&board.power_management)
+            .await
+            .map_err(PowerActionError::Execution)?;
+        if board.power_management.is_power_button()
+            && action == PowerAction::On
+            && let Some(runtime) = self.board_runtime_status(&board.id).await
+            && let Some(id) = runtime.active_session_id
+            && let Some(session) = self.session_state(&id).await
+            && session.is_stop_requested()
+        {
+            return Err(PowerActionError::InvalidConfig(
+                "session is stopping before power button press".into(),
+            ));
+        }
+        execute_power_action_for_board(board, action).await
+    }
+
+    pub async fn recover_board_power(
+        &self,
+        board: &BoardConfig,
+    ) -> Result<String, PowerActionError> {
+        if !board.power_management.is_power_button() {
+            return self
+                .execute_board_power_action(board, PowerAction::Off)
+                .await;
+        }
+        let state = self.clone();
+        let board = board.clone();
+        tokio::spawn(async move {
+            let _reservation = state
+                .reserve_power_serial(&board.power_management)
+                .await
+                .map_err(PowerActionError::Execution)?;
+            execute_power_recovery_for_board(&board).await
+        })
+        .await
+        .map_err(|error| {
+            PowerActionError::Execution(anyhow::anyhow!("power recovery worker stopped: {error}"))
+        })?
+    }
+
+    pub async fn execute_session_power_action(
         &self,
         session: Arc<SessionState>,
         request: Request<'_>,

@@ -8,12 +8,13 @@ use axum::{
 };
 use ostool_server::{
     config::Edition,
-    persistence::{BoardStore, postgres::AccessGrant},
+    persistence::{BoardStore, accounts::AccessGrant},
     tftp::service::{BuiltinTftpManager, TftpManager, build_tftp_manager},
     *,
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
+use test_database::PostgresFixture as _;
 use tower::ServiceExt;
 
 struct Fixture {

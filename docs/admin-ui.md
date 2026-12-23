@@ -2,7 +2,7 @@
 
 ## 本机 Studio 和电源权限
 
-`ostool studio` 打开同一份管理界面的任务页。使用 [Local 部署方法](runtime.md) 安装静态文件。任务详情展示实时日志、截断提示和取消结果。Local 不提供 Lab 的集中 OTA、虚拟设备和系统服务管理路由。
+`ostool studio` 打开同一份管理界面的任务页。使用 [Local 部署方法](runtime.md) 安装静态文件。任务详情展示实时日志、截断提示和取消结果。Studio 和 Lab 都支持启停开发板与 DTB。页面结合服务能力和用户权限决定是否请求设备连接信息、显示恢复命令和提供强制释放。Local 不提供 Lab 的集中 OTA、虚拟设备和系统服务管理路由。
 
 自定义电源动作必须与已保存的板卡配置完全匹配。尚未登记板卡时，可由管理员在数据目录的 `power-presets.json` 中预先保存允许使用的配置数组，例如 `[{"resource_id":"rack1-3","power_on_cmd":"rackctl on 3","power_off_cmd":"rackctl off 3"}]`。请替换示例命令并限制文件写权限。未配置受控电源的板卡选择 `manual`。共用自定义电源通道的板卡使用同一个 `resource_id`，未指定标识的自定义电源按共用通道串行执行。
 
@@ -125,18 +125,14 @@ QEMU 使用已有虚拟设备，保留原来的真实网络发现与匹配校验
 ```text
 id: <epoch>:<revision>
 event: snapshot
-data: {"epoch":"...","revision":1,"kind":"snapshot","data":{"boards":[],"sessions":[],"loaders":[]}}
+data: {"epoch":"...","revision":1,"kind":"snapshot","data":{"sessions":[],"jobs":[]},"invalidated":["boards"]}
 ```
 
-后续事件名为 `update`，信封字段相同，`data` 仅包含改变的资源集合。
-集合键包括 `quarantined_boards`、`boards`、`runtimes`、`sessions`、`loaders`、`ota`（镜像和升级任务）、`virtual`、`dtbs`、
-`serial`、`serial_manager`、`network`、`server`、`tftp`、`tftp_status`、`overview`、`power_actions`。
-集合更新是该集合的完整替换；消失的实体表示删除。前端按稳定 ID/MAC/name
-合并并复用未变化的对象，不重新挂载整张表或表单。
+`topics` 控制订阅范围，服务端按权限过滤。`data` 包含发生变化的实时集合，每个集合按完整值替换。会话、任务、串口、电源动作和租约状态可用 `GET /api/v1/admin/live?topics=sessions,jobs` 这样的请求按需读取。
 
-事件投影由单一发布器串行维护。业务模块提交后使相关集合失效，由发布器读取
-对应所有者；没有后台循环调用全部 GET。快照和 revision 在同一同步边界取出，
-订阅在读取快照前建立，读取期间发生的变化会进入后续更新，不会漏掉。
+开发板、DTB 和服务器设置等 REST 资源通过 `invalidated` 通知变化。前端的 `QueryCache` 只刷新当前页面使用的资源。编辑或复制开发板时传入 `board_editor_id` 并订阅 `board_editor`，仅在目标板卡变化或重取快照时刷新详情，保留尚未提交的草稿。电源命令、备注等可编辑字段不会随事件流广播。
+
+每个实例由同一个发布器维护实时投影和修订号。后续事件名为 `update`。即使可见数据为空，客户端仍应推进游标。公网版凭证失效时发送 `auth-expired` 并关闭连接，临时存储故障只断开连接，客户端可重试。
 
 浏览器重连通过 `Last-Event-ID` 请求重放。服务器保留最近 256 条更新；epoch
 不同、游标非法、超过保留窗口或消费者落后时发送新快照。客户端遇到 revision
@@ -172,22 +168,8 @@ pnpm --dir ostool-server/webui test:e2e
 测试覆盖真实电源提交、UDP/HTTP 发现、SSE 更新、双客户端冲突、Loader 无请求
 离线、DTB 管理、会话释放、配置保存和移动端布局。
 
-## 不兼容板卡配置的启动隔离
+## 开发板清单和编辑
 
-启动逐文件读取板卡 TOML。语法错误、不支持的枚举、缺失必填字段、校验失败、
-文件名与 ID 不一致或重复 MAC 的文件移动到
-`<board_dir>/quarantine/<UTC时间>-<UUID>/<原文件名>`，原始字节保持不变。
-同目录的 `reason.json` 保存来源、备份路径、时间和完整原因，启动日志报告本次
-隔离的配置。开发板页面的 `Boards` 将 `quarantined_boards` 与已加载的 `boards`
-核对，仅提示尚未恢复同名配置的隔离记录。配置恢复并成功加载后，即使板卡已禁用，
-旧错误也不再作为待修复问题显示；历史备份及原因仍保留。备份名称不会覆盖之前的
-文件，下次启动不再扫描隔离目录。
-
-目录按文件名排序加载；重复 MAC 保留排序最前的有效配置，隔离后续冲突文件。
-其余有效板卡继续提供服务。修正备份文件后，管理员可将其放回板卡配置目录并
-在维护窗口重启加载；系统不自动猜测旧字段含义或自动恢复隔离文件。
-
-目录读取、文件读取或备份移动失败仍作为存储错误报告，保留源文件，不以丢失
-配置为代价继续启动。顶层服务器配置错误不属于板卡逐文件隔离范围。
+Studio 和 Lab 的开发板列表均使用摘要。编辑或复制时，界面单独请求目标板卡的完整配置。旧文件清单通过[离线迁移工具](runtime.md#迁移本机开发板和-dtb)导入。导入失败时修正源文件后重试，服务启动时不会移动或改写旧文件。
 
 U-Boot 通过串口启动，无需绑定 MAC。切换到 U-Boot 后隐藏 MAC 选择器，保存时不提交网络身份；切回网络启动时保留尚未保存的 MAC 草稿。

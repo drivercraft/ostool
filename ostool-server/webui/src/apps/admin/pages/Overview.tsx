@@ -440,7 +440,7 @@ function Runtime({
                 </span>,
               ],
               [
-                "PostgreSQL",
+                sample.database_backend ?? "数据库",
                 <span
                   className={
                     synchronized && sample.database_ok

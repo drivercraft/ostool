@@ -1,5 +1,5 @@
+import { DeleteBoardAction } from "../components/delete-board-action";
 import { formatDateTime } from "@/utils/time";
-import { isStudio } from "@/api/studio";
 import { Copy, Terminal, Calendar, FileText } from "lucide-react";
 import { ListActions } from "@/components/list-actions";
 import { queryFilter, useListQuery } from "@/components/list-query";
@@ -19,7 +19,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft, Radar, Monitor, PlusIcon } from "lucide-react";
 import { api, ApiRequestError } from "@/api/client";
-import { useList, useResource } from "@/api/events";
+import { admin, useList, useResource } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
@@ -40,9 +40,7 @@ export const leaseLabels: Record<string, string> = {
   error: "释放失败",
 };
 export default function Boards() {
-  const { can, local } = usePermissions();
-  const canForceDelete =
-    !isStudio && can("sessions.manage") && (local || can("rentals.manage"));
+  const { can } = usePermissions();
   const navigate = useNavigate();
   const boards = useList("boards"),
     loaders = useList("loaders"),
@@ -245,7 +243,7 @@ export default function Boards() {
                 "通信端口",
                 "控制端口",
                 "启动方式",
-                isStudio ? "更新时间" : "创建 / 更新时间",
+                "创建 / 更新时间",
                 "操作",
               ]}
               empty={!filtered.length}
@@ -335,14 +333,8 @@ export default function Boards() {
                         : "HTTP Boot"}
                   </Cell>
                   <Cell>
-                    {isStudio ? (
-                      formatDateTime(b.updated_at)
-                    ) : (
-                      <>
-                        创建 {formatDateTime(b.created_at)}
-                        <small>更新 {formatDateTime(b.updated_at)}</small>
-                      </>
-                    )}
+                    创建 {formatDateTime(b.created_at)}
+                    <small>更新 {formatDateTime(b.updated_at)}</small>
                   </Cell>
                   <Cell>
                     <ListActions
@@ -356,27 +348,25 @@ export default function Boards() {
                         />
                       }
                       enable={
-                        !isStudio && (
-                          <EnableAction
-                            enabled={!b.disabled}
-                            name={`开发板 ${b.id}`}
-                            onError={(error) => {
-                              if (
-                                error instanceof ApiRequestError &&
-                                error.code === "serial_port_conflict"
-                              )
-                                navigate(`/boards/${encodeURIComponent(b.id)}`);
-                            }}
-                            permission="devices.manage"
-                            disabled={
-                              !!runtimes[b.id] &&
-                              runtimes[b.id].lease_state !== "idle"
-                            }
-                            action={(enabled) =>
-                              api.setBoardDisabled(b.id, !enabled)
-                            }
-                          />
-                        )
+                        <EnableAction
+                          enabled={!b.disabled}
+                          name={`开发板 ${b.id}`}
+                          onError={(error) => {
+                            if (
+                              error instanceof ApiRequestError &&
+                              error.code === "serial_port_conflict"
+                            )
+                              navigate(`/boards/${encodeURIComponent(b.id)}`);
+                          }}
+                          permission="devices.manage"
+                          disabled={
+                            !!runtimes[b.id] &&
+                            runtimes[b.id].lease_state !== "idle"
+                          }
+                          action={(enabled) =>
+                            api.setBoardDisabled(b.id, !enabled)
+                          }
+                        />
                       }
                     >
                       <RowAction
@@ -400,7 +390,7 @@ export default function Boards() {
                         permission="rentals.read"
                         to={`/rentals?board=${encodeURIComponent(b.id)}`}
                       />
-                      {!isStudio && (
+                      {admin.capabilities.device_documents && (
                         <RowAction
                           key="转到设备文档"
                           label="转到设备文档"
@@ -409,29 +399,22 @@ export default function Boards() {
                           to={`/device-documents/${encodeURIComponent(b.id)}`}
                         />
                       )}
-                      <ConfirmAction
-                        permission="devices.manage"
+                      <DeleteBoardAction
                         icon={ActionDelete}
-                        label="删除"
-                        description={
-                          canForceDelete
-                            ? `删除开发板 ${b.id}？将强制结束其会话${local ? "" : "并取消未结束的租赁"}，不等待失联设备恢复，历史记录保留。`
-                            : `删除开发板 ${b.id} 的配置？`
-                        }
-                        action={() => api.deleteBoard(b.id, canForceDelete)}
-                        disabled={
-                          !canForceDelete &&
+                        id={b.id}
+                        busy={
                           !!runtimes[b.id] &&
                           runtimes[b.id].lease_state !== "idle"
                         }
                       />
-                      {!isStudio && runtimes[b.id]?.active_session_id && (
-                        <ForceReleaseAction
-                          key="force-release"
-                          sessionId={runtimes[b.id].active_session_id!}
-                          boardId={b.id}
-                        />
-                      )}
+                      {admin.capabilities.force_end &&
+                        runtimes[b.id]?.active_session_id && (
+                          <ForceReleaseAction
+                            key="force-release"
+                            sessionId={runtimes[b.id].active_session_id!}
+                            boardId={b.id}
+                          />
+                        )}
                     </ListActions>
                   </Cell>
                 </Row>

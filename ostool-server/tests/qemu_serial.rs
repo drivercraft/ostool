@@ -5,6 +5,7 @@ mod serial_fixture;
 use futures_util::{SinkExt, StreamExt};
 use httpboot_protocol::{BootFile, LoaderAnnouncement, LoaderDeviceStatus};
 use ostool_serial::{PortLocator, SerialManager};
+use ostool_service::runtime::SessionHost as _;
 #[path = "support/database.rs"]
 mod test_database;
 use ostool_server::{session::SessionBootCommand, tftp::service::build_tftp_manager, *};
@@ -116,7 +117,7 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
         build_tftp_manager(&config.tftp),
     )
     .await?;
-    state.serial_manager = SerialManager::new(Arc::new(PtyBackend {
+    state.runtime.serial_manager = SerialManager::new(Arc::new(PtyBackend {
         ports: vec![PortLocator {
             name: path.clone(),
             aliases: vec![],
@@ -145,7 +146,6 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
         disabled: false,
     };
     state.boards.write().await.insert(board.id.clone(), board);
-    state.sync_board_runtime_states().await;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let app = build_router(state.clone());

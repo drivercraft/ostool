@@ -1,6 +1,9 @@
 //! Durable audit identity, secrets exclusion, pagination/export, retention and fail-closed writes.
+#[path = "support/database.rs"]
+mod test_database;
 #[path = "support/security.rs"]
 mod test_security;
+use test_database::PostgresFixture as _;
 use test_security::{access_cookie, refresh_cookie};
 static TEST_DATABASE: std::sync::OnceLock<ostool_server::persistence::Database> =
     std::sync::OnceLock::new();

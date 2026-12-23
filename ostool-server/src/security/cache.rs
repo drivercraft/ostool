@@ -1,4 +1,4 @@
-//! Redis holds only transient risk counters. PostgreSQL remains the credential authority.
+//! Redis holds only transient risk counters. The database remains the credential authority.
 use crate::{ServerConfig, api::error::ApiError};
 use anyhow::Context;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};

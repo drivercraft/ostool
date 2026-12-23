@@ -1,10 +1,137 @@
-//! PostgreSQL persistence.
-pub mod boards;
-pub mod documents;
-pub mod dtbs;
-pub mod files;
-pub mod leases;
-pub mod postgres;
+//! Lab storage configuration and repositories.
+use std::{path::Path, time::Duration};
+
+use anyhow::{Context, bail};
+use ostool_service::persistence::Database as Backend;
+use sqlx::postgres::PgPoolOptions;
+
+use crate::config::DatabaseConfig;
+
+pub mod accounts;
+mod admission;
+pub(crate) mod auto_approval;
+mod pages;
+pub(crate) mod rentals;
+pub(crate) mod sql;
+
+pub(crate) use admission::SessionAccess;
 pub use boards::BoardStore;
 pub use dtbs::{DtbFile, DtbStore};
-pub use postgres::Database;
+pub use ostool_service::persistence::{boards, documents, dtbs, files, leases};
+
+#[derive(Clone, Debug)]
+pub struct Database(pub(crate) Backend);
+impl std::ops::Deref for Database {
+    type Target = Backend;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<Database> for Backend {
+    fn from(database: Database) -> Self {
+        database.0
+    }
+}
+
+impl Database {
+    pub fn backend_name(&self) -> &'static str {
+        match self.0 {
+            Backend::Sqlite(_) => "SQLite",
+            Backend::Postgres(_) => "PostgreSQL",
+        }
+    }
+
+    pub async fn open(config: &DatabaseConfig, root: &Path) -> anyhow::Result<Self> {
+        if config.url.is_some() {
+            return Self::connect(config).await;
+        }
+        anyhow::ensure!(
+            config.schema.is_none(),
+            "a PostgreSQL schema requires a database URL"
+        );
+        tokio::fs::create_dir_all(root).await?;
+        Self::sqlite(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(root.join("ostool.sqlite3")),
+            config,
+        )
+        .await
+    }
+
+    pub async fn sqlite(
+        options: sqlx::sqlite::SqliteConnectOptions,
+        config: &DatabaseConfig,
+    ) -> anyhow::Result<Self> {
+        let mut migrations = ostool_service::persistence::sqlite_migrations();
+        migrations
+            .migrations
+            .to_mut()
+            .extend(sqlx::migrate!("./sqlite").iter().cloned());
+        let backend = Backend::open_sqlite(
+            options,
+            config.max_connections,
+            config.migrate.then_some(&migrations),
+        )
+        .await?;
+        Ok(Self(backend))
+    }
+
+    pub async fn connect(config: &DatabaseConfig) -> anyhow::Result<Self> {
+        if let Some(url) = config.url.as_deref().filter(|s| s.starts_with("sqlite:")) {
+            anyhow::ensure!(
+                config.schema.is_none(),
+                "PostgreSQL schema cannot be used with SQLite"
+            );
+            let options = url.parse::<sqlx::sqlite::SqliteConnectOptions>()?;
+            return Self::sqlite(options, config).await;
+        }
+        let Some(url) = config.url.as_deref().filter(|url| !url.trim().is_empty()) else {
+            bail!("database URL is required (OSTOOL_DATABASE_URL)");
+        };
+        if let Some(schema) = &config.schema
+            && (schema.is_empty()
+                || schema.len() > 63
+                || !schema
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            bail!("database schema must contain 1..63 ASCII letters, digits or underscores");
+        }
+        anyhow::ensure!(
+            config.max_connections > 0,
+            "database.max_connections must be greater than 0"
+        );
+        let schema = config.schema.clone();
+        let migrate = config.migrate;
+        let pool = PgPoolOptions::new()
+            .max_connections(config.max_connections)
+            .acquire_timeout(Duration::from_secs(10))
+            .after_connect(move |connection, _| {
+                let schema = schema.clone();
+                Box::pin(async move {
+                    if let Some(schema) = schema {
+                        if migrate {
+                            sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\""))
+                                .execute(&mut *connection)
+                                .await?;
+                        }
+                        sqlx::query("SELECT set_config('search_path',$1,false)")
+                            .bind(format!("\"{schema}\",public"))
+                            .execute(connection)
+                            .await?;
+                    }
+                    Ok(())
+                })
+            })
+            .connect(url)
+            .await
+            .context("failed to connect to PostgreSQL")?;
+        if config.migrate {
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .context("failed to run PostgreSQL migrations")?;
+        }
+        Ok(Self(Backend::Postgres(pool)))
+    }
+}

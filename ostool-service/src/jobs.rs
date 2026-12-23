@@ -32,45 +32,68 @@ pub enum Event {
     Failed { message: String },
 }
 
-pub fn routes() -> Router<AppState> {
+use crate::api::router::BoardHost;
+pub(crate) fn routes<T: BoardHost>() -> Router<T> {
     Router::new()
-        .route("/api/v1/jobs", get(list))
-        .route("/api/v1/jobs/{id}", get(status).delete(cancel))
-        .route("/api/v1/jobs/{id}/log", get(log))
-        .route("/api/v1/jobs/{kind}/ws", get(attach))
+        .route("/api/v1/jobs", get(list::<T>))
+        .route("/api/v1/jobs/{id}", get(status::<T>).delete(cancel::<T>))
+        .route("/api/v1/jobs/{id}/log", get(log::<T>))
 }
-fn find(state: &AppState, id: &str) -> Result<Job, ApiError> {
-    state
-        .jobs
-        .get(id)
-        .ok_or_else(|| ApiError::not_found("job not found"))
+async fn find<T: BoardHost>(state: &T, actor: Option<T::Actor>, id: &str) -> Result<Job, ApiError> {
+    let missing = || ApiError::not_found("job not found");
+    let job = state.jobs.get(id).ok_or_else(missing)?;
+    if state
+        .visible_jobs(actor, vec![job.snapshot()])
+        .await?
+        .is_empty()
+    {
+        return Err(missing());
+    }
+    Ok(job)
 }
-async fn list(State(state): State<AppState>) -> Json<Vec<Snapshot>> {
-    Json(state.jobs.snapshots())
+
+async fn list<T: BoardHost>(
+    State(state): State<T>,
+    actor: Option<axum::Extension<T::Actor>>,
+) -> Result<Json<Vec<Snapshot>>, ApiError> {
+    Ok(Json(
+        state
+            .visible_jobs(actor.map(|v| v.0), state.jobs.snapshots())
+            .await?,
+    ))
 }
-async fn status(
-    State(state): State<AppState>,
+async fn status<T: BoardHost>(
+    State(state): State<T>,
     Path(id): Path<String>,
+    actor: Option<axum::Extension<T::Actor>>,
 ) -> Result<Json<Snapshot>, ApiError> {
-    Ok(Json(find(&state, &id)?.snapshot()))
+    Ok(Json(
+        find(&state, actor.map(|v| v.0), &id).await?.snapshot(),
+    ))
 }
-async fn log(State(state): State<AppState>, Path(id): Path<String>) -> Result<Vec<u8>, ApiError> {
-    Ok(find(&state, &id)?.log())
-}
-async fn cancel(
-    State(state): State<AppState>,
+async fn log<T: BoardHost>(
+    State(state): State<T>,
     Path(id): Path<String>,
+    actor: Option<axum::Extension<T::Actor>>,
+) -> Result<Vec<u8>, ApiError> {
+    Ok(find(&state, actor.map(|v| v.0), &id).await?.log())
+}
+async fn cancel<T: BoardHost>(
+    State(state): State<T>,
+    Path(id): Path<String>,
+    actor: Option<axum::Extension<T::Actor>>,
 ) -> Result<Json<Snapshot>, ApiError> {
-    let job = find(&state, &id)?;
+    let job = find(&state, actor.map(|v| v.0), &id).await?;
     job.cancel();
     Ok(Json(job.snapshot()))
 }
-async fn attach(
+
+pub(crate) async fn attach(
     Path(kind): Path<String>,
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, ApiError> {
-    if !state.local || !matches!(kind.as_str(), "axloader" | "qemu") {
+    if !state.policy.is_local() || !matches!(kind.as_str(), "axloader" | "qemu") {
         return Err(ApiError::bad_request("unsupported local job"));
     }
     Ok(ws

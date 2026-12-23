@@ -98,6 +98,12 @@ impl LoaderRegistry {
         let now = Utc::now();
         let mut state = self.state.lock().await;
         prune(&mut state, now);
+        if state.devices.len() >= 4096 && !state.devices.contains_key(&device.mac_address) {
+            return Err(DeviceOperationError {
+                code: "device_capacity".into(),
+                message: "device registry is full".into(),
+            });
+        }
         let source_conflict = state
             .devices
             .get(&device.mac_address)

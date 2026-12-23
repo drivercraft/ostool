@@ -13,6 +13,7 @@ use tokio_util::compat::{
 };
 use uboot_shell::UbootShell;
 
+pub mod session;
 mod transfer;
 pub use transfer::{NetworkBoot, boot_fit};
 

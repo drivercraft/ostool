@@ -8,7 +8,10 @@ use httpboot_protocol::{LoaderStatusPhase, LoaderStatusResponse};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 
-use crate::{config::BoardConfig, state::AppState};
+use crate::{
+    config::BoardConfig,
+    runtime::{ReleaseJob, SessionHost},
+};
 
 pub const SESSION_TTL: Duration = crate::policy::SessionPolicy::LAB.heartbeat_ttl;
 
@@ -73,7 +76,12 @@ impl Session {
         Self::with_ttl(id, board_id, client_name, SESSION_TTL)
     }
 
-    fn with_ttl(id: String, board_id: String, client_name: Option<String>, ttl: Duration) -> Self {
+    pub(crate) fn with_ttl(
+        id: String,
+        board_id: String,
+        client_name: Option<String>,
+        ttl: Duration,
+    ) -> Self {
         let now = Utc::now();
         Self {
             id,
@@ -99,14 +107,36 @@ impl Session {
     }
 }
 
+// Heartbeat TTL measures elapsed time. Rental grants end at a UTC timestamp
+// and a renewal of one deadline must never extend the other.
+#[derive(Debug)]
+struct Deadlines {
+    heartbeat: tokio::time::Instant,
+    rental: Option<DateTime<Utc>>,
+}
+impl Deadlines {
+    fn expired(&self) -> bool {
+        tokio::time::Instant::now() >= self.heartbeat
+            || self.rental.is_some_and(|end| end <= Utc::now())
+    }
+}
+
 #[derive(Debug)]
 pub struct SessionState {
     lease: std::sync::Mutex<Option<ostool_core::scheduler::ResourceLease>>,
+    pub power_actions: Arc<crate::power_session::SessionPower>,
+    pub uboot: crate::uboot::session::UbootSession,
+    pub shell_commands: RwLock<std::collections::BTreeMap<uuid::Uuid, String>>,
+    pub upload_gate: Arc<Mutex<()>>,
+    pub file_gate: Mutex<()>,
+    pub downloads: Arc<tokio::sync::Semaphore>,
     pub serial_runtime: Arc<crate::serial::runtime::SessionSerialRuntime>,
+    pub release_gate: Mutex<()>,
+    pub force_end: watch::Sender<bool>,
     boot_generation: watch::Sender<u64>,
     info: RwLock<Session>,
     heartbeat_ttl: Duration,
-    deadline: std::sync::Mutex<tokio::time::Instant>,
+    deadlines: std::sync::Mutex<Deadlines>,
     retained: AtomicBool,
     board: BoardConfig,
     shutdown_tx: watch::Sender<bool>,
@@ -114,7 +144,7 @@ pub struct SessionState {
     stop_requested: AtomicBool,
     serial_connected: AtomicBool,
     // Kernel storage and publication must not overlap another upload or handoff.
-    pub(crate) boot_operation: Mutex<()>,
+    pub boot_operation: Mutex<()>,
     loader: RwLock<SessionLoaderState>,
     handoff_observation: Mutex<Option<HandoffObservation>>,
     command_tx: Option<mpsc::UnboundedSender<SessionCommand>>,
@@ -127,7 +157,7 @@ struct SessionLoaderState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HandoffObservation {
+pub struct HandoffObservation {
     generation: u64,
     boot_epoch: String,
     boot_id: String,
@@ -138,9 +168,8 @@ pub use ostool_core::session::{LoaderStatusUpdateError, SessionBootCommand};
 impl SessionState {
     pub fn new(board: BoardConfig, client_name: Option<String>) -> Arc<Self> {
         Self::new_inner(
-            uuid::Uuid::new_v4().to_string(),
+            Session::new(board.id.clone(), client_name),
             board,
-            client_name,
             SESSION_TTL,
             None,
         )
@@ -150,13 +179,26 @@ impl SessionState {
         session_id: String,
         board: BoardConfig,
         client_name: Option<String>,
-        app_state: AppState,
+        app_state: impl SessionHost,
+    ) -> Arc<Self> {
+        let info = Session::with_ttl(
+            session_id,
+            board.id.clone(),
+            client_name,
+            app_state.policy.heartbeat_ttl,
+        );
+        Self::start_actor(info, board, app_state)
+    }
+
+    pub(crate) fn start_actor(
+        info: Session,
+        board: BoardConfig,
+        app_state: impl SessionHost,
     ) -> Arc<Self> {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let session = Self::new_inner(
-            session_id,
+            info,
             board,
-            client_name,
             app_state.policy.heartbeat_ttl,
             Some(command_tx),
         );
@@ -165,28 +207,31 @@ impl SessionState {
     }
 
     fn new_inner(
-        session_id: String,
+        info: Session,
         board: BoardConfig,
-        client_name: Option<String>,
         ttl: Duration,
         command_tx: Option<mpsc::UnboundedSender<SessionCommand>>,
     ) -> Arc<Self> {
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         Arc::new(Self {
+            power_actions: Arc::default(),
             lease: Default::default(),
+            uboot: Default::default(),
+            shell_commands: Default::default(),
+            upload_gate: Arc::new(Mutex::new(())),
+            file_gate: Mutex::new(()),
+            downloads: Arc::new(tokio::sync::Semaphore::new(2)),
             serial_runtime: Arc::default(),
+            release_gate: Mutex::new(()),
+            force_end: watch::channel(false).0,
             boot_generation: watch::channel(0).0,
             heartbeat_ttl: ttl,
-            deadline: std::sync::Mutex::new(
-                tokio::time::Instant::now() + ttl.to_std().expect("positive TTL"),
-            ),
+            deadlines: std::sync::Mutex::new(Deadlines {
+                heartbeat: tokio::time::Instant::now() + ttl.to_std().expect("positive TTL"),
+                rental: None,
+            }),
             retained: AtomicBool::new(false),
-            info: RwLock::new(Session::with_ttl(
-                session_id,
-                board.id.clone(),
-                client_name,
-                ttl,
-            )),
+            info: RwLock::new(info),
             board,
             shutdown_tx,
             lifecycle_state: AtomicU8::new(SessionLifecycleState::Active.as_u8()),
@@ -199,18 +244,24 @@ impl SessionState {
         })
     }
 
-    pub(crate) fn install_lease(&self, mut lease: ostool_core::scheduler::ResourceLease) {
+    pub fn install_lease(&self, mut lease: ostool_core::scheduler::ResourceLease) {
         let mut slot = self.lease.lock().unwrap();
         assert!(slot.is_none());
         lease.activate();
         *slot = Some(lease);
     }
-    pub(crate) fn quarantine(&self, reason: String) {
+    pub fn quarantine(&self, reason: String) {
         if let Some(lease) = self.lease.lock().unwrap().as_ref() {
             lease.quarantine(reason);
         }
     }
-    pub(crate) fn finish_release(&self) -> anyhow::Result<()> {
+    pub fn abandon_lease(&self, reason: String) {
+        if let Some(lease) = self.lease.lock().unwrap().take() {
+            lease.quarantine(reason);
+            // Dropping an active lease keeps its resources quarantined across restarts.
+        }
+    }
+    pub fn finish_release(&self) -> anyhow::Result<()> {
         self.lease
             .lock()
             .unwrap()
@@ -244,49 +295,72 @@ impl SessionState {
         info
     }
 
-    pub async fn heartbeat(&self) -> Session {
-        let mut info = self.info.write().await;
-        let ttl = if self.is_retained() {
+    pub fn has_rental(&self) -> bool {
+        self.deadlines.lock().unwrap().rental.is_some()
+    }
+
+    fn ttl(&self) -> Duration {
+        if self.is_retained() {
             Duration::hours(1)
         } else {
             self.heartbeat_ttl
-        };
-        info.renew(ttl);
-        *self.deadline.lock().unwrap() =
-            tokio::time::Instant::now() + ttl.to_std().expect("positive TTL");
+        }
+    }
+
+    pub async fn bind_rental_deadline(&self, deadline: DateTime<Utc>) {
+        let mut info = self.info.write().await;
+        self.deadlines.lock().unwrap().rental = Some(deadline);
+        info.expires_at = (info.last_heartbeat_at + self.ttl()).min(deadline);
+    }
+
+    pub async fn heartbeat(&self) -> Session {
+        let mut info = self.info.write().await;
+        let mut deadlines = self.deadlines.lock().unwrap();
+        if deadlines.expired() {
+            self.request_stop(SessionStopReason::Expired);
+        } else if !self.is_stop_requested() && !self.is_releasing() {
+            let ttl = self.ttl();
+            info.renew(ttl);
+            if let Some(end) = deadlines.rental {
+                info.expires_at = info.expires_at.min(end);
+            }
+            deadlines.heartbeat = tokio::time::Instant::now() + ttl.to_std().expect("positive TTL");
+        }
         info.serial_connected = self.serial_connected.load(Ordering::Acquire);
         info.state = self.lifecycle_state();
         info.serial_runtime = self.serial_runtime.snapshot();
         info.clone()
     }
 
-    pub(crate) fn is_retained(&self) -> bool {
+    pub fn is_retained(&self) -> bool {
         self.retained.load(Ordering::Acquire)
     }
-    pub(crate) async fn retain(&self) -> Session {
+    pub async fn retain(&self) -> Session {
         self.retained.store(true, Ordering::Release);
         self.heartbeat().await
     }
-    pub(crate) fn expire_if_due(&self) -> bool {
-        let deadline = self.deadline.lock().unwrap();
-        if self.is_stop_requested()
-            || self.is_releasing()
-            || tokio::time::Instant::now() < *deadline
-        {
+    pub fn expire_if_due(&self) -> bool {
+        let deadlines = self.deadlines.lock().unwrap();
+        if self.is_stop_requested() || self.is_releasing() || !deadlines.expired() {
             return false;
         }
         self.request_stop(SessionStopReason::Expired);
         true
     }
     pub fn begin_release(&self) -> bool {
-        self.lifecycle_state
+        let started = self
+            .lifecycle_state
             .compare_exchange(
                 SessionLifecycleState::Active.as_u8(),
                 SessionLifecycleState::Releasing.as_u8(),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
+            .is_ok();
+        if started && let Some(lease) = self.lease.lock().unwrap().as_ref() {
+            lease.releasing();
+        }
+        started
     }
 
     pub fn is_releasing(&self) -> bool {
@@ -320,7 +394,7 @@ impl SessionState {
     }
 
     pub fn signal_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
     }
 
     pub fn try_set_serial_connected(&self) -> bool {
@@ -401,7 +475,7 @@ impl SessionState {
         })
     }
 
-    pub(crate) async fn handoff_was_submitted(&self, boot_id: &str) -> bool {
+    pub async fn handoff_was_submitted(&self, boot_id: &str) -> bool {
         self.loader
             .read()
             .await
@@ -416,7 +490,7 @@ impl SessionState {
             })
     }
 
-    pub(crate) async fn observed_handoff_for_generation(
+    pub async fn observed_handoff_for_generation(
         &self,
         generation: u64,
     ) -> Option<(String, String)> {
@@ -432,7 +506,7 @@ impl SessionState {
             .map(|current| (current.boot_epoch.clone(), current.boot_id.clone()))
     }
 
-    pub(crate) async fn mark_handoff_unconfirmed(
+    pub async fn mark_handoff_unconfirmed(
         &self,
         generation: u64,
         boot_epoch: String,
@@ -463,7 +537,7 @@ impl Drop for SessionState {
 }
 
 async fn run_session_actor(
-    app_state: AppState,
+    app_state: impl SessionHost,
     session: Arc<SessionState>,
     mut command_rx: mpsc::UnboundedReceiver<SessionCommand>,
 ) {
@@ -473,19 +547,8 @@ async fn run_session_actor(
         }
 
         session.signal_shutdown();
-        let snapshot = session.snapshot().await;
-
-        if let Some(lease) = session.lease.lock().unwrap().as_ref() {
-            lease.releasing();
-        }
-        app_state.admin_events.invalidate(&["runtimes"]);
-
-        if let Err(err) = app_state.enqueue_release(session.clone(), reason) {
-            log::warn!(
-                "failed to enqueue release job for session `{}`: {err}",
-                snapshot.id
-            );
-        }
+        app_state.invalidate(&["runtimes"]);
+        crate::release::release(&app_state, ReleaseJob { session, reason }).await;
     }
 }
 
@@ -537,6 +600,23 @@ mod tests {
         let updated = state.heartbeat().await;
         assert!(updated.last_heartbeat_at > first.last_heartbeat_at);
         assert!(updated.expires_at > first.expires_at);
+    }
+
+    #[tokio::test]
+    async fn rental_extension_is_bounded_by_heartbeat_and_expiry_cannot_be_renewed() {
+        let state = SessionState::new(sample_board(), None);
+        let original = state.snapshot().await;
+        let end = original.created_at + chrono::Duration::seconds(5);
+        state.bind_rental_deadline(end).await;
+        assert_eq!(state.snapshot().await.expires_at, end);
+        state
+            .bind_rental_deadline(original.expires_at + SESSION_TTL)
+            .await;
+        assert_eq!(state.snapshot().await.expires_at, original.expires_at);
+        state.bind_rental_deadline(original.created_at).await;
+        assert_eq!(state.heartbeat().await.expires_at, original.created_at);
+        assert!(state.is_stop_requested());
+        assert!(!state.expire_if_due());
     }
 
     #[test]

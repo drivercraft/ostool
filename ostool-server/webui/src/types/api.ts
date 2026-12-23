@@ -674,6 +674,7 @@ export interface DashboardInfo {
       rx_bytes_per_second?: number | null;
       tx_bytes_per_second?: number | null;
       redis_ok?: boolean | null;
+      database_backend?: "SQLite" | "PostgreSQL";
       database_ok?: boolean;
       database_latency_ms?: number;
       pool_size?: number;

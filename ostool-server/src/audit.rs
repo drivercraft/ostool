@@ -1,8 +1,9 @@
 //! Durable, append-only operation audit. Request/response bodies and credentials are never stored.
+use crate::persistence::sql;
 use crate::{
     AppState,
     api::{auth::CurrentUser, error::ApiError},
-    persistence::postgres::User,
+    persistence::accounts::User,
 };
 use axum::{
     Json, Router,
@@ -16,7 +17,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Postgres, QueryBuilder, Row};
+
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
@@ -33,8 +34,7 @@ pub struct Actor {
     pub name: String,
     pub kind: String,
 }
-#[derive(Clone)]
-pub struct Target(pub String);
+pub use ostool_service::api::Target;
 #[derive(Clone)]
 pub struct CompletedDetails(pub Value);
 impl Actor {
@@ -168,41 +168,6 @@ impl Filters {
         }
         Ok(())
     }
-    fn sql(&self, prefix: &str) -> QueryBuilder<'_, Postgres> {
-        let mut sql = QueryBuilder::new(format!("{prefix} FROM audit_events WHERE true"));
-        for (column, value) in [
-            ("action", &self.action),
-            ("resource", &self.resource),
-            ("result", &self.result),
-            ("source", &self.source),
-        ] {
-            if let Some(value) = value.as_deref().filter(|v| !v.is_empty()) {
-                sql.push(format!(" AND {column}=")).push_bind(value);
-            }
-        }
-        if let Some(value) = self.ip.as_deref().filter(|v| !v.is_empty()) {
-            sql.push(" AND ip=").push_bind(
-                value
-                    .parse::<IpAddr>()
-                    .map(|ip| ip.to_string())
-                    .unwrap_or_default(),
-            );
-        }
-        if let Some(value) = self.actor.as_deref().filter(|v| !v.is_empty()) {
-            sql.push(" AND actor_name ILIKE ")
-                .push_bind(format!("%{value}%"));
-        }
-        if let Some(value) = self.q.as_deref().filter(|v| !v.is_empty()) {
-            sql.push(" AND concat_ws(' ',summary,actor_name,actor_id::text,action,resource,target_id,request_id::text,details->>'claimed_identity') ILIKE ").push_bind(format!("%{value}%"));
-        }
-        if let Some(value) = self.from {
-            sql.push(" AND created_at>=").push_bind(value);
-        }
-        if let Some(value) = self.to {
-            sql.push(" AND created_at<").push_bind(value);
-        }
-        sql
-    }
 }
 fn db_error(error: sqlx::Error) -> ApiError {
     log::error!("audit database operation failed: {error}");
@@ -210,52 +175,27 @@ fn db_error(error: sqlx::Error) -> ApiError {
 }
 pub async fn page(state: &AppState, filters: &Filters) -> Result<Value, ApiError> {
     filters.validate()?;
-    let pool = state.database.pool();
-    let mut tx = crate::persistence::postgres::begin_transaction(pool)
-        .await
-        .map_err(db_error)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    sqlx::query("SET LOCAL statement_timeout='5s'")
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    let total: i64 = filters
-        .sql("SELECT count(*)")
-        .build_query_scalar()
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    let page_size = filters.page_size.unwrap_or(20);
-    let page = filters
-        .page
-        .unwrap_or(1)
-        .min(((total + page_size - 1) / page_size).max(1));
-    let items = filters
-        .sql("SELECT *")
-        .push(" ORDER BY created_at DESC,id DESC LIMIT ")
-        .push_bind(page_size)
-        .push(" OFFSET ")
-        .push_bind((page - 1) * page_size)
-        .build_query_as::<Event>()
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
+    let pool = &state.database;
+    let (items, total, page, page_size) = pool.audit_page(filters, None).await.map_err(db_error)?;
     // Shared facets change rarely. Do not aggregate the entire log for every page/subscriber.
     let mut facets = state.audit.facets.lock().await;
     if facets
         .as_ref()
         .is_none_or(|facets| facets.at.elapsed().as_secs() >= 60)
     {
-        let actions=sqlx::query("SELECT action,max(summary) AS label FROM audit_events GROUP BY action ORDER BY action").fetch_all(pool).await.map_err(db_error)?.into_iter().map(|row|Ok(json!({"value":row.try_get::<String,_>("action")?,"label":row.try_get::<String,_>("label")?}))).collect::<Result<Vec<_>,sqlx::Error>>().map_err(db_error)?;
-        let resources: Vec<String> =
-            sqlx::query_scalar("SELECT DISTINCT resource FROM audit_events ORDER BY resource")
-                .fetch_all(pool)
-                .await
-                .map_err(db_error)?;
+        let actions = pool
+            .query(sql::audit::ACTIONS)
+            .typed_all::<(String, String)>()
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(|(value, label)| json!({ "value": value, "label": label }))
+            .collect();
+        let resources: Vec<String> = pool
+            .query(sql::audit::RESOURCES)
+            .scalar_all()
+            .await
+            .map_err(db_error)?;
         *facets = Some(AuditFacets {
             at: Instant::now(),
             actions: Value::Array(actions),
@@ -285,9 +225,11 @@ async fn detail(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Event>, ApiError> {
-    sqlx::query_as("SELECT * FROM audit_events WHERE id=$1")
+    state
+        .database
+        .query(sql::audit::AUDIT_DETAIL)
         .bind(id)
-        .fetch_optional(state.database.pool())
+        .typed_optional()
         .await
         .map_err(db_error)?
         .map(Json)
@@ -310,27 +252,15 @@ async fn export(
     Query(filters): Query<Filters>,
 ) -> Result<Response, ApiError> {
     filters.validate()?;
-    let pool = state.database.pool();
-    let count: i64 = filters
-        .sql("SELECT count(*)")
-        .build_query_scalar()
-        .fetch_one(pool)
+    let (rows, count, _, _) = state
+        .database
+        .audit_page(&filters, Some(10000))
         .await
         .map_err(db_error)?;
     if count > 10000 {
         return Err(ApiError::bad_request(
             "单次最多导出 10000 条，请缩小时间范围或筛选条件",
         ));
-    }
-    let rows = filters
-        .sql("SELECT *")
-        .push(" ORDER BY created_at DESC,id DESC LIMIT 10001")
-        .build_query_as::<Event>()
-        .fetch_all(pool)
-        .await
-        .map_err(db_error)?;
-    if rows.len() > 10000 {
-        return Err(ApiError::conflict("日志数量已变化，请缩小筛选范围后重试"));
     }
     let mut csv = String::from(
         "\u{feff}时间,操作者,身份,来源,操作,资源,对象,结果,HTTP状态,耗时毫秒,IP,请求ID,方法,路由,详情\r\n",
@@ -393,9 +323,11 @@ pub async fn cleanup(state: &AppState, days: u32) -> Result<u64, ApiError> {
     if !(1..=3650).contains(&days) {
         return Err(ApiError::bad_request("至少保留 1 天，最多 3650 天"));
     }
-    let count = sqlx::query("DELETE FROM audit_events WHERE created_at<$1 AND result<>'pending'")
+    let count = state
+        .database
+        .query(sql::audit::CLEANUP)
         .bind(Utc::now() - chrono::Duration::days(i64::from(days)))
-        .execute(state.database.pool())
+        .execute()
         .await
         .map_err(db_error)?
         .rows_affected();
@@ -954,7 +886,26 @@ async fn begin(
     details: &Value,
 ) -> Result<PendingAudit, ApiError> {
     let id = Uuid::new_v4();
-    let result=sqlx::query("INSERT INTO audit_events(id,request_id,actor_id,actor_name,actor_kind,source,action,summary,resource,target_id,method,route,ip,user_agent,result,details) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'pending',$15)").bind(id).bind(ctx.request_id).bind(ctx.actor.id).bind(&ctx.actor.name).bind(&ctx.actor.kind).bind(&ctx.source).bind(action).bind(summary).bind(resource).bind(target).bind(method).bind(route).bind(&ctx.ip).bind(&ctx.user_agent).bind(details).execute(state.database.pool()).await;
+    let result = state
+        .database
+        .query(sql::audit::START_EVENT)
+        .bind(id)
+        .bind(ctx.request_id)
+        .bind(ctx.actor.id)
+        .bind(&ctx.actor.name)
+        .bind(&ctx.actor.kind)
+        .bind(&ctx.source)
+        .bind(action)
+        .bind(summary)
+        .bind(resource)
+        .bind(target)
+        .bind(method)
+        .bind(route)
+        .bind(&ctx.ip)
+        .bind(&ctx.user_agent)
+        .bind(details)
+        .execute()
+        .await;
     if let Err(error) = result {
         state.audit.failed();
         return Err(db_error(error));
@@ -975,7 +926,19 @@ async fn finish(
     duration: i64,
     details: Option<Value>,
 ) -> Result<(), ApiError> {
-    let update=sqlx::query("UPDATE audit_events SET finished_at=now(),actor_id=$2,actor_name=$3,actor_kind=$4,result=$5,status_code=$6,duration_ms=$7,details=COALESCE($8::jsonb,details),target_id=COALESCE($8::jsonb->>'created_id',target_id) WHERE id=$1").bind(id).bind(actor.id).bind(&actor.name).bind(&actor.kind).bind(result).bind(status.map(i32::from)).bind(duration).bind(details).execute(state.database.pool()).await;
+    let update = state
+        .database
+        .query(sql::audit::FINISH_EVENT)
+        .bind(id)
+        .bind(actor.id)
+        .bind(&actor.name)
+        .bind(&actor.kind)
+        .bind(result)
+        .bind(status.map(i32::from))
+        .bind(duration)
+        .bind(details)
+        .execute()
+        .await;
     if let Err(error) = update {
         state.audit.failed();
         return Err(db_error(error));

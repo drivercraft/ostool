@@ -1,12 +1,13 @@
 # `ostool` 后端服务 API
 
-Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先通过 `GET /api/v1/capabilities` 查询 `mode`、`jobs`、`host_qemu` 和 `lab_admin`。本机默认地址 `local://service/` 由客户端发现，端口动态分配，HTTP 和 WebSocket 都要求当前用户凭证。远端支持受信局域网和 OAuth 网关。下文关于免认证的说明只适用于显式配置的局域网 HTTP 服务。参见[部署与升级](runtime.md)。
+Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先通过 `GET /api/v1/capabilities` 查询 `mode`、`jobs`、`host_qemu`、`site`、`device_connections`、`device_documents`、`force_delete`、`force_end`、`board_recovery`、`power_off_on_release`。页面按服务能力与当前用户权限共同决定可用操作，服务端仍会逐项鉴权。本机默认地址 `local://service/` 由客户端发现，端口动态分配，HTTP 和 WebSocket 都要求当前用户凭证。远端支持受信局域网和 OAuth 网关。下文关于免认证的说明只适用于显式配置的局域网 HTTP 服务。参见[部署与升级](runtime.md)。
 
 | 方法和路径 | 用途 |
 | --- | --- |
 | `GET /api/v1/jobs`、`GET /api/v1/jobs/{id}` | 当前实例中的任务快照，最多 128 条，只淘汰已结束任务 |
 | `DELETE /api/v1/jobs/{id}` | 请求取消，等待终态后再判断是否释放成功 |
 | `GET /api/v1/jobs/{id}/log` | 最近 256 KiB 原始输出。`bytes` 是累计字节数，`log_truncated` 表示前缀缺失 |
+| `GET /api/v1/admin/live?topics=jobs,sessions` | 一次读取已授权的实时资源，供首屏加载或重连时刷新 |
 | `GET /api/v1/admin/events` | SSE 快照与增量，包含任务状态。重连时按实例和修订号恢复，必要时重新获取快照 |
 | `POST /api/v1/sessions/{id}/retain` | Local 显式保留，最后一次心跳后一小时过期。可重连或 DELETE 主动释放 |
 | `GET /api/v1/sessions/{id}/uboot/ws` | U-Boot 控制与 FIT 传输。普通原始串口仍使用 `serial/ws` |
@@ -14,7 +15,7 @@ Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先
 | `GET /api/v1/jobs/{kind}/ws` | Local 的 `qemu` 或 `axloader` 运行连接。Lab 不接受客户端的宿主机参数 |
 | `GET /api/v1/service`、`POST /api/v1/service/stop` | Local 原生客户端查询实例和版本、停止服务 |
 
-公网 Lab 的任务接口需要设备使用权限。普通用户只能查询、读取日志或取消自己会话的任务。系统管理员可以查看所有任务。任务记录和日志保存在内存中，已结束的会话仍可通过 PostgreSQL 租约历史核对任务归属。
+公网 Lab 的任务接口需要设备使用权限。普通用户只能查询、读取日志或取消自己会话的任务。系统管理员可以查看所有任务。任务记录和日志保存在内存中，已结束的会话仍可通过数据库中的租约历史核对任务归属。
 
 当 Lab 返回的 `boot-profile` 包含 `server_side_operations: true` 时，CLI 使用会话下的 `POST uboot/prepare` 提交准备参数，连接 `serial/ws`，通过 `GET uboot/prepare` 读取地址，上传 FIT 后提交 `POST uboot/boot`。设备网络参数和文件地址由服务器解析。其他客户端也可使用下述 `uboot/ws` 控制流。同一会话只能建立一个控制连接。
 
@@ -135,7 +136,7 @@ HTTP 客户端不跟随重定向。认证模式下，绝对 WebSocket URL 必须
 
 ## OAuth Device Authorization API
 
-本节接口只由认证模式下的独立认证后端提供，`ostool-server` 不实现这些路由。所有 OAuth 请求使用 `application/x-www-form-urlencoded`。
+Lab 公网版提供设备授权、令牌刷新和撤销接口。所有 OAuth 请求使用 `application/x-www-form-urlencoded`。
 
 ### 基本原理
 
@@ -256,7 +257,7 @@ token=<refresh_token>
 
 `ostool-server` 的管理页面位于 `/admin`，页面使用同源的 `/api/v1/admin/...` 接口维护开发板、DTB、活动会话、TFTP 和服务器可编辑配置。除 DTB 上传使用原始字节外，请求和响应均使用 JSON。
 
-当前 `ostool-server` 路由本身**没有**为管理页面或 Management API 安装认证、授权或 CSRF 中间件，`ostool` 客户端的 `auth_mode` 也不作用于这些接口。生产部署不得将管理监听地址直接暴露到不可信网络；应通过防火墙、内网隔离或带认证的反向代理保护 `/admin` 和 `/api/v1/admin/...`。这些接口可以持久化电源命令、设备路径和服务配置，应按特权管理入口对待。
+Lab 公网版按登录身份和管理权限校验请求。受信局域网版仅适用于已限制访问范围的网络。Studio 使用当前用户的本机凭证。管理接口可以持久化电源命令、设备路径和服务配置，应按特权管理入口对待。
 
 ### 接口索引
 
@@ -264,6 +265,7 @@ token=<refresh_token>
 | --- | --- |
 | 管理概览 | `GET /api/v1/admin/overview` |
 | 开发板列表与创建 | `GET /api/v1/admin/boards`；`POST /api/v1/admin/boards` |
+| 开发板启停 | `PATCH /api/v1/admin/boards/{board_id}`，请求体为 `{"disabled":true}` 或 `{"disabled":false}` |
 | 单块开发板 | `GET /api/v1/admin/boards/{board_id}`；`PUT /api/v1/admin/boards/{board_id}`；`DELETE /api/v1/admin/boards/{board_id}` |
 | 开发板电源状态 | `GET /api/v1/admin/boards/{board_id}/power-status` |
 | 开发板租约状态 | `GET /api/v1/admin/boards/{board_id}/runtime-status` |
@@ -271,6 +273,7 @@ token=<refresh_token>
 | axloader 设备发现 | `GET /api/v1/admin/loader-devices` |
 | QEMU 虚拟设备 | `GET /api/v1/admin/virtual-devices`；`POST /api/v1/admin/virtual-devices`；`DELETE /api/v1/admin/virtual-devices/{device_id}` |
 | DTB 列表与创建 | `GET /api/v1/admin/dtbs`；`POST /api/v1/admin/dtbs` |
+| DTB 启停 | `PATCH /api/v1/admin/dtbs/{dtb_name}`，请求体与开发板启停相同 |
 | 单个 DTB | `GET /api/v1/admin/dtbs/{dtb_name}`；`PUT /api/v1/admin/dtbs/{dtb_name}`；`DELETE /api/v1/admin/dtbs/{dtb_name}` |
 | 活动会话 | `GET /api/v1/admin/sessions`；`DELETE /api/v1/admin/sessions/{session_id}` |
 | TFTP 配置 | `GET /api/v1/admin/tftp`；`PUT /api/v1/admin/tftp` |
@@ -314,8 +317,6 @@ GET /api/v1/admin/overview
   "server": {
     "listen_addr": "0.0.0.0:2999",
     "data_dir": "/var/lib/ostool-server",
-    "board_dir": "/var/lib/ostool-server/boards",
-    "dtb_dir": "/var/lib/ostool-server/dtbs",
     "http_boot_public_base_url": null,
     "dtb_upload_max_mib": 10
   }
@@ -331,7 +332,7 @@ GET /api/v1/admin/boards
 GET /api/v1/admin/boards/{board_id}
 ```
 
-列表接口返回 `BoardConfig` 数组，单板接口返回一个 `BoardConfig`。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
+列表接口返回 `AdminBoardSummary` 数组，包含创建和更新时间、启动类型、串口及继电器的解析结果。电源命令、复位命令、备注和详细启动参数仅由单板接口返回。编辑和复制时按 ID 获取完整的 `BoardConfig`。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
 
 创建和更新使用相同请求结构：
 
@@ -694,8 +695,6 @@ GET /api/v1/admin/server-config
   "readonly": {
     "listen_addr": "0.0.0.0:2999",
     "data_dir": "/var/lib/ostool-server",
-    "board_dir": "/var/lib/ostool-server/boards",
-    "dtb_dir": "/var/lib/ostool-server/dtbs",
     "http_boot_public_base_url": null,
     "dtb_upload_max_mib": 10
   },
@@ -703,6 +702,7 @@ GET /api/v1/admin/server-config
     "network": {
       "interface": "eth0"
     },
+    "audit_retention_days": 0,
     "upload_limits": {
       "session_file_max_mib": 64
     }
@@ -726,11 +726,11 @@ Content-Type: application/json
 }
 ```
 
-`network.interface` 不能为空，`session_file_max_mib` 必须大于 0。成功后配置立即持久化，并返回与 GET 相同的完整响应。`readonly` 中的监听地址、数据目录、HTTP Boot 公网地址和 DTB 上传上限不能通过此接口修改。
+`network.interface` 不能为空，`session_file_max_mib` 必须大于 0。公网版修改 `audit_retention_days` 需要 `audits.manage` 权限。成功后配置立即持久化，并返回与 GET 相同的完整响应。`readonly` 中的监听地址、数据目录、HTTP Boot 公网地址和 DTB 上传上限不能通过此接口修改。
 
 ## Board REST API
 
-本节定义两种后端共用的开发板服务契约：本地局域网模式由 `ostool-server` 直接提供，认证模式由独立认证后端提供受认证的对应接口。这里覆盖 `ostool-server` 的全部公开、非管理 REST 接口。`ostool` 当前命令会使用会话文件上传；配置宿主 initramfs 时还会调用普通 HTTP Boot 文件上传。它不直接调用会话详情、会话文件列表/查询/删除和显式电源控制；这些仍属于公开 board 服务契约，其中显式电源控制也已有 `BoardServerClient` 方法。
+Local 与 Lab 共用以下开发板和会话接口。Lab 公网版由同一服务校验凭证、权限和租用时段。`ostool` 当前命令会使用会话文件上传；配置宿主 initramfs 时还会调用普通 HTTP Boot 文件上传。它不直接调用会话详情、会话文件列表/查询/删除和显式电源控制；这些仍属于公开 board 服务契约，其中显式电源控制也已有 `BoardServerClient` 方法。
 
 axloader 只接入 v7。UDP announcement 与设备 `GET /api/v1/status` 的 `protocol_version` 必须为 `7`；server→device 的 boot、serial、OTA mutation 统一携带 `X-Axloader-Protocol-Version: 7`。缺失、非数字或不等同于 7 时，设备端在解析请求体、写文件或修改事务前返回 `400`：`{"code":"unsupported_protocol","message":"axloader protocol 7 is required"}`。UART 身份帧仍是独立的 `AXLOADER-SERIAL/1` 格式。旧 poll/status 路由不存在，也不提供用于升级的旧协议桥接。
 
@@ -837,7 +837,7 @@ Content-Type: application/json
 
 `boot_mode` 可为 `uboot`、`pxe` 或 `httpboot`。
 
-实验室服务的默认心跳有效期为 10 秒，本机普通会话为 30 秒，本机显式保留的会话为一小时。每次心跳都会续期。`ostool` 在成功创建会话后每秒发送一次心跳。独立认证后端可以采用不同 TTL，但必须返回真实的 `lease_expires_at` 并在心跳时续租。
+实验室服务的默认心跳有效期为 10 秒，本机普通会话为 30 秒，本机显式保留的会话为一小时。客户端每秒发送一次心跳。会话的有效期以心跳期限和租用截止时间中较早者为准。心跳无法延长租用时段或恢复已过期的会话。
 
 指定类型不存在时返回 `404`。可选字段 `wait_timeout_ms` 指定服务端等待资源的毫秒数。省略或填 `0` 时不排队，资源冲突立即返回 `409 conflict`。正值表示允许等待，超过期限返回 `408 wait_timeout`。`ostool board run` 默认等待 60 秒，可用 `--wait-timeout 0s` 改为立即返回。此时间只限制资源申请，不限制内核启动或测试时长。
 
@@ -1223,13 +1223,13 @@ Board REST 和 Management API 业务处理器产生的错误使用以下格式�
 }
 ```
 
-`details` 是预留 JSON 字段，当前 `ostool-server` 的 `ApiError` 固定返回 `null`。常见 `code` 包括 `bad_request`、`payload_too_large`、`not_found`、`conflict`、`service_unavailable` 和 `internal_server_error`。请求在进入业务处理器前由 Axum 拒绝时不保证使用此结构，例如无法反序列化 JSON 请求体时可能直接返回 `422 Unprocessable Entity`；WebSocket Upgrade 提取失败时也使用框架自身的错误响应。
+`details` 为可选 JSON 字段。限流响应可使用 `details.retry_after_seconds` 和 `Retry-After` 表示重试等待秒数。常见 `code` 包括 `bad_request`、`payload_too_large`、`not_found`、`conflict`、`service_unavailable` 和 `internal_server_error`。请求在进入业务处理器前由 Axum 拒绝时不保证使用此结构，例如无法反序列化 JSON 请求体时可能直接返回 `422 Unprocessable Entity`；WebSocket Upgrade 提取失败时也使用框架自身的错误响应。
 
-`ostool` 客户端只使用 Board REST API 错误中的 `code` 和 `message`。任一 Board REST 请求返回 `401 Unauthorized` 时，客户端删除当前 endpoint 的本地凭据；不会自动刷新并重试该业务请求。WebSocket 握手返回 `401` 时当前不会触发该凭据清理逻辑。Management API 本身当前不会生成认证类错误，反向代理增加的认证错误也不保证使用上述 JSON 格式。
+`ostool` 客户端只使用 Board REST API 错误中的 `code` 和 `message`。任一 Board REST 请求返回 `401 Unauthorized` 时，客户端删除当前 endpoint 的本地凭据；不会自动刷新并重试该业务请求。WebSocket 握手返回 `401` 时当前不会触发该凭据清理逻辑。公网版管理接口会校验登录状态和权限。反向代理返回的错误可能使用不同格式。
 
 ## ostool-server 实时管理接口
 
-管理端新增 `GET /api/v1/admin/events`（SSE）、
+管理端提供 `GET /api/v1/admin/events`（SSE）、
 `POST /api/v1/admin/power-actions` 和
 `GET /api/v1/admin/power-actions/{id}`。快照、重放、错误恢复以及电源请求
 幂等语义见 [管理界面与事件协议](admin-ui.md)。现有 CLI/loader REST 和串口

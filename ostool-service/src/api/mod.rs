@@ -7,3 +7,7 @@ pub mod models;
 pub mod ota;
 #[cfg(feature = "server")]
 pub mod router;
+
+#[cfg(feature = "server")]
+#[derive(Clone)]
+pub struct Target(pub String);

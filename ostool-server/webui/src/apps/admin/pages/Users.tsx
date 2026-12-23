@@ -75,7 +75,7 @@ export default function Users() {
   return (
     <>
       {deployment && !deployment.database_connected && (
-        <Notice>用户管理需要连接 PostgreSQL。</Notice>
+        <Notice>用户管理需要连接数据库。</Notice>
       )}
       {pagination.error && <MessageToast message={pagination.error} />}
       <PagePanel

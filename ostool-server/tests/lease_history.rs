@@ -13,7 +13,9 @@ use ostool_server::{
     config::Edition, persistence::leases::LeaseFilters, session::Session,
     tftp::service::build_tftp_manager,
 };
+use ostool_service::runtime::SessionHost as _;
 use serde_json::{Value, json};
+use test_database::PostgresFixture as _;
 use tower::ServiceExt;
 struct Fixture {
     state: AppState,
@@ -44,7 +46,6 @@ impl Fixture {
         let board = board();
         state.board_store.write_board(&board).await.unwrap();
         state.boards.write().await.insert(board.id.clone(), board);
-        state.sync_board_runtime_states().await;
         Self {
             app: if public {
                 build_router(state.clone())
@@ -129,7 +130,7 @@ async fn local_lease_lifecycle_persists_filters_and_survives_restart() {
     let id = f.create(None).await;
     let first = f
         .state
-        .database
+        .history
         .lease_page(&LeaseFilters::default())
         .await
         .unwrap();
@@ -139,7 +140,7 @@ async fn local_lease_lifecycle_persists_filters_and_survives_restart() {
     let heartbeat = f.state.heartbeat_session(&id).await.unwrap();
     let active = f
         .state
-        .database
+        .history
         .lease_page(&LeaseFilters::default())
         .await
         .unwrap();
@@ -153,7 +154,7 @@ async fn local_lease_lifecycle_persists_filters_and_survives_restart() {
     f.state.cleanup_expired_sessions().await.unwrap();
     let checkpoint = f
         .state
-        .database
+        .history
         .lease_page(&LeaseFilters::default())
         .await
         .unwrap();
@@ -173,7 +174,7 @@ async fn local_lease_lifecycle_persists_filters_and_survives_restart() {
     f.wait_ended(&id).await;
     // Duplicate finalization must not rewrite the original reason/timestamp.
     f.state
-        .database
+        .history
         .finish_lease(&id, "client_released")
         .await
         .unwrap();
@@ -221,7 +222,7 @@ async fn local_lease_lifecycle_persists_filters_and_survives_restart() {
     .await
     .unwrap();
     let saved = restarted
-        .database
+        .history
         .lease_page(&LeaseFilters::default())
         .await
         .unwrap();
@@ -234,7 +235,7 @@ async fn local_lease_lifecycle_persists_filters_and_survives_restart() {
         .unwrap();
     assert_eq!(
         restarted
-            .database
+            .history
             .lease_page(&LeaseFilters::default())
             .await
             .unwrap()
@@ -281,7 +282,9 @@ async fn rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_
         StatusCode::FORBIDDEN
     );
     let id = f.create(Some(&grant.access_token)).await;
-    let record = db
+    let record = f
+        .state
+        .history
         .lease_page(&LeaseFilters::default())
         .await
         .unwrap()
@@ -305,7 +308,9 @@ async fn rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_
         .await
         .unwrap();
     f.wait_ended(&id).await;
-    let record = db
+    let record = f
+        .state
+        .history
         .lease_page(&LeaseFilters::default())
         .await
         .unwrap()
@@ -327,7 +332,7 @@ async fn rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_
 #[ignore = "requires disposable PostgreSQL"]
 async fn interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons() {
     let f = Fixture::new(false).await;
-    let db = &f.state.database;
+    let db = &f.state.history;
     let orphan = Session::new("history-board".into(), Some("crashed-client".into()));
     db.start_lease(&orphan, &board()).await.unwrap();
     db.stopping_lease(&orphan.id, "client_released")
@@ -345,7 +350,9 @@ async fn interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distin
     .await
     .unwrap();
     assert!(restarted.sessions.read().await.is_empty());
-    let record = db
+    let record = f
+        .state
+        .history
         .lease_page(&LeaseFilters::default())
         .await
         .unwrap()
@@ -385,7 +392,9 @@ async fn interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distin
         .await
         .unwrap();
     restarted.shutdown_sessions().await.unwrap();
-    let records = db
+    let records = f
+        .state
+        .history
         .lease_page(&LeaseFilters {
             page_size: Some(2),
             ..Default::default()
@@ -403,7 +412,9 @@ async fn interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distin
         records.items[1].end_reason.as_deref(),
         Some("lease_expired")
     );
-    let page = db
+    let page = f
+        .state
+        .history
         .lease_page(&LeaseFilters {
             page: Some(i64::MAX),
             page_size: Some(2),
@@ -455,7 +466,7 @@ async fn history_deletion_only_removes_ended_records_and_keeps_the_board() {
     assert!(f.state.get_session(&id).await.is_some());
     assert_eq!(
         f.state
-            .database
+            .history
             .lease_page(&LeaseFilters::default())
             .await
             .unwrap()
@@ -480,7 +491,7 @@ async fn history_deletion_only_removes_ended_records_and_keeps_the_board() {
     );
     assert_eq!(
         f.state
-            .database
+            .history
             .lease_page(&LeaseFilters::default())
             .await
             .unwrap()
@@ -523,12 +534,12 @@ async fn history_deletion_requires_session_management_permission() {
         .unwrap();
     let session = Session::new("history-board".into(), None);
     f.state
-        .database
+        .history
         .start_lease(&session, &board())
         .await
         .unwrap();
     f.state
-        .database
+        .history
         .finish_lease(&session.id, "admin_released")
         .await
         .unwrap();
@@ -593,7 +604,7 @@ async fn history_deletion_requires_session_management_permission() {
     );
     assert_eq!(
         f.state
-            .database
+            .history
             .lease_page(&LeaseFilters::default())
             .await
             .unwrap()

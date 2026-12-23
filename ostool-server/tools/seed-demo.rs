@@ -4,7 +4,7 @@ use chrono::{Duration, Utc};
 use clap::Parser;
 use ostool_server::{
     BoardConfig, BoardNetworkIdentity, BoardStore, BootConfig, CustomPowerManagement, DtbStore,
-    PowerManagementConfig, UbootProfile, UefiHttpProfile, persistence::postgres::Database,
+    PowerManagementConfig, UbootProfile, UefiHttpProfile, persistence::Database,
 };
 use rand::RngCore;
 use std::path::PathBuf;
@@ -149,6 +149,9 @@ async fn main() -> anyhow::Result<()> {
     }
     let config = ostool_server::environment::load(cli.env_file.as_deref())?;
     let db = Database::connect(&config.database).await?;
+    let ostool_service::persistence::Database::Postgres(pool) = &*db else {
+        anyhow::bail!("the PostgreSQL demo seed requires a disposable PostgreSQL database")
+    };
     let boards = BoardStore::new(db.clone());
     let dtbs = DtbStore::new(db.clone());
     let existing = boards.load_all().await?;
@@ -169,7 +172,7 @@ async fn main() -> anyhow::Result<()> {
         let connection: Option<String> =
             sqlx::query_scalar("SELECT endpoint FROM device_connections WHERE board_id=$1")
                 .bind(&item.id)
-                .fetch_optional(db.pool())
+                .fetch_optional(pool)
                 .await?;
         let replace_draft = cli.simulate_devices
             && untouched
@@ -178,7 +181,7 @@ async fn main() -> anyhow::Result<()> {
             boards.write_board(&item).await?;
             if cli.simulate_devices {
                 sqlx::query("INSERT INTO device_connections(board_id,endpoint) VALUES($1,$2) ON CONFLICT DO NOTHING")
-                    .bind(&item.id).bind(&endpoint).execute(db.pool()).await?;
+                    .bind(&item.id).bind(&endpoint).execute(pool).await?;
             }
         }
         if !existing.contains_key(&item.id) {
@@ -186,7 +189,7 @@ async fn main() -> anyhow::Result<()> {
                 .bind(&item.id)
                 .bind(Utc::now() - Duration::days(365 - index as i64))
                 .bind(Utc::now() - Duration::days((index % 14) as i64))
-                .execute(db.pool())
+                .execute(pool)
                 .await?;
         }
     }
@@ -197,13 +200,13 @@ async fn main() -> anyhow::Result<()> {
             sqlx::query("UPDATE dtb_records SET updated_at=$2 WHERE name=$1")
                 .bind(&name)
                 .bind(Utc::now() - Duration::days((index % 18 + 1) as i64))
-                .execute(db.pool())
+                .execute(pool)
                 .await?;
         }
     }
     if config.auth.enabled {
         db.bootstrap_admin(&config.auth).await?;
-        seed_identity(&db, cli.simulate_devices).await?;
+        seed_identity(pool, cli.simulate_devices).await?;
     }
     println!("设备、人员、租赁及使用记录已导入；已有记录保持不变。");
     println!("管理员登录信息保持不变。预置人员使用独立随机密码，可在用户管理中设置登录密码。");
@@ -335,7 +338,7 @@ fn password_hash() -> anyhow::Result<String> {
         .to_string())
 }
 
-async fn seed_identity(db: &Database, simulate_devices: bool) -> anyhow::Result<()> {
+async fn seed_identity(pool: &sqlx::PgPool, simulate_devices: bool) -> anyhow::Result<()> {
     let now = Utc::now();
     // 北京时间 09:00，日历中的预约从工作日常用时段开始。
     let day = (now + Duration::hours(8))
@@ -343,7 +346,7 @@ async fn seed_identity(db: &Database, simulate_devices: bool) -> anyhow::Result<
         .and_hms_opt(1, 0, 0)
         .unwrap()
         .and_utc();
-    let mut tx = db.pool().begin().await?;
+    let mut tx = pool.begin().await?;
     for (index, (id, name, description)) in ROLES.iter().enumerate() {
         sqlx::query("INSERT INTO roles(id,code,name,description,administrator,permissions,created_at,updated_at) VALUES($1,$1,$2,$3,$4,CASE WHEN $4 THEN ARRAY['system.admin'] ELSE ARRAY['board.use','rental.request'] END,now()-interval '200 days',now()-interval '30 days') ON CONFLICT DO NOTHING")
             .bind(id).bind(name).bind(description).bind(index == 0).execute(&mut *tx).await?;

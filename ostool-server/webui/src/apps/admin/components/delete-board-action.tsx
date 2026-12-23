@@ -1,0 +1,40 @@
+import type { LucideIcon } from "lucide-react";
+import { api } from "@/api/client";
+import { admin } from "@/api/events";
+import { ConfirmAction } from "@/components/forms";
+import { usePermissions } from "@/components/permissions";
+
+export function DeleteBoardAction({
+  id,
+  icon,
+  busy,
+  onDeleted,
+}: {
+  id: string;
+  icon?: LucideIcon;
+  busy?: boolean;
+  onDeleted?: () => void;
+}) {
+  const { can, local } = usePermissions();
+  const force =
+    !!admin.capabilities.force_delete &&
+    can("sessions.manage") &&
+    (local || can("rentals.manage"));
+  return (
+    <ConfirmAction
+      permission="devices.manage"
+      icon={icon}
+      label={icon ? "删除" : "删除开发板"}
+      description={
+        force
+          ? `删除开发板 ${id}？将强制结束其会话${local ? "" : "并取消未结束的租赁"}，不等待设备恢复。历史记录将保留。`
+          : `删除开发板 ${id} 的配置？`
+      }
+      disabled={!force && busy}
+      action={async () => {
+        await api.deleteBoard(id, force);
+        onDeleted?.();
+      }}
+    />
+  );
+}

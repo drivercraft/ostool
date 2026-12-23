@@ -290,6 +290,7 @@ pub async fn run() -> anyhow::Result<()> {
         SessionPolicy::local(chrono::Duration::seconds(30)),
     )
     .await?;
+    crate::uploads::cleanup_interrupted(&state).await?;
     let (stop, mut stopped) = watch::channel(false);
     let info = Info {
         version: VERSION,

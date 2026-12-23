@@ -1,5 +1,5 @@
+import { DeleteBoardAction } from "../components/delete-board-action";
 import { indexSerialPorts } from "@/apps/admin/serial-owners";
-import { isStudio } from "@/api/studio";
 import { Copy } from "lucide-react";
 import {
   Dialog,
@@ -55,7 +55,6 @@ import {
   SelectField,
   CheckField,
   Notice,
-  ConfirmAction,
   useAction,
 } from "@/components/forms";
 import {
@@ -72,23 +71,9 @@ import {
 import { BoardOta } from "./BoardOta";
 import { DeviceConnection } from "./DeviceConnection";
 
-function useBoardEditor() {
-  const { boardId } = useParams();
-  const [query] = useSearchParams();
-  const data = useResource("board_editor");
-  const boards = useResource("boards");
-  if (!isStudio || !boards) return data;
-  // Local sends the full inventory. Lab sends only the selected editor projection.
-  const id = boardId ?? query.get("copy") ?? "";
-  return {
-    id,
-    board: (boards as BoardConfig[]).find((b) => b.id === id) ?? null,
-  };
-}
-
 export default function BoardEditor() {
   const { boardId } = useParams();
-  const data = useBoardEditor();
+  const data = useResource("board_editor");
   const error = useErrors().board_editor;
   if (boardId && error) return <MessageToast message={error} />;
   if (boardId && (!data || data.id !== boardId))
@@ -103,13 +88,11 @@ export default function BoardEditor() {
   return <Editor key={boardId ?? "new"} board={board} />;
 }
 function Editor({ board }: { board?: BoardConfig }) {
-  const { local, can } = usePermissions();
-  const canForceDelete =
-    !isStudio && can("sessions.manage") && (local || can("rentals.manage"));
+  const { local } = usePermissions();
   const formId = useId();
   const [query, setQuery] = useSearchParams();
   const boards = useList("boards");
-  const source = useBoardEditor();
+  const source = useResource("board_editor");
   const sourceError = useErrors().board_editor;
   const [copyOpen, setCopyOpen] = useState(false);
   const [selectedCopy, setSelectedCopy] = useState("");
@@ -410,17 +393,9 @@ function Editor({ board }: { board?: BoardConfig }) {
             复制已有数据
           </Button>
           {board && (
-            <ConfirmAction
-              label="删除开发板"
-              description={
-                canForceDelete
-                  ? `删除 ${board.id}？将强制结束其会话${local ? "" : "并取消未结束租赁"}，不等待设备恢复；历史记录保留。`
-                  : `删除 ${board.id} 的配置？`
-              }
-              action={async () => {
-                await api.deleteBoard(board.id, canForceDelete);
-                navigate("/boards");
-              }}
+            <DeleteBoardAction
+              id={board.id}
+              onDeleted={() => navigate("/boards")}
             />
           )}
           <Button variant="outline" type="button" asChild>
@@ -1036,7 +1011,7 @@ function Editor({ board }: { board?: BoardConfig }) {
                 : null
           }
         />
-        {!isStudio && (
+        {admin.capabilities.board_recovery && (
           <Section title="设备恢复">
             <TextField
               label="释放后恢复命令"
@@ -1049,7 +1024,7 @@ function Editor({ board }: { board?: BoardConfig }) {
           </Section>
         )}
       </form>
-      {!isStudio &&
+      {admin.capabilities.device_connections &&
         board?.network_identity &&
         board.boot.kind === "httpboot" && (
           <>

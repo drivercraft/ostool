@@ -7,6 +7,7 @@ use axum::{
 };
 use ostool_server::{tftp::service::build_tftp_manager, *};
 use serde_json::{Value, json};
+use test_database::PostgresFixture as _;
 use tower::ServiceExt;
 
 #[cfg(unix)]

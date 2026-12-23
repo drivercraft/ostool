@@ -1,6 +1,7 @@
-//! Public security boundaries with real PostgreSQL; no production bypass switches.
+//! Public security boundaries with PostgreSQL and SQLite; no production bypass switches.
 #[path = "support/database.rs"]
 mod test_database;
+use test_database::PostgresFixture as _;
 #[path = "support/security.rs"]
 mod test_security;
 use axum::{
@@ -15,6 +16,7 @@ use ostool_server::{
     AppState, AuthConfig, BuiltinTftpConfig, ServerConfig, TftpConfig, build_app_state,
     build_router, config::Edition, security::crypto, tftp::service::build_tftp_manager,
 };
+use ostool_service::persistence::query::Statement;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -79,6 +81,9 @@ async fn anonymous_missing_pages_return_html_404_without_bypassing_api_authentic
 
 impl Fixture {
     async fn new(public: bool) -> Self {
+        Self::backend(public, false).await
+    }
+    async fn backend(public: bool, sqlite: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config = ServerConfig {
             edition: if public {
@@ -99,6 +104,12 @@ impl Fixture {
             }),
             ..Default::default()
         };
+        if sqlite {
+            config.database.url = Some(format!(
+                "sqlite://{}",
+                root.path().join("lab.sqlite3").display()
+            ));
+        }
         config.security.mfa_encryption_key = Some(STANDARD.encode([7u8; 32]));
         test_database::prepare(&root.path().join("config.toml"), &mut config)
             .await
@@ -198,14 +209,18 @@ impl Fixture {
             .await;
         assert_eq!(result.status, StatusCode::OK, "{}", result.body);
         let id: Uuid = result.body["id"].as_str().unwrap().parse().unwrap();
-        sqlx::query("UPDATE security_challenges SET secret_hash=$2 WHERE id=$1")
+        self.state
+            .database
+            .query(Statement::common(
+                "UPDATE security_challenges SET secret_hash=$2 WHERE id=$1",
+            ))
             .bind(id)
             .bind(crypto::proof_hash(
                 &format!("captcha:{action}"),
                 id,
                 "AB29Q",
             ))
-            .execute(self.state.database.pool())
+            .execute()
             .await
             .unwrap();
         json!({"captcha_id":id,"captcha_code":"AB29Q"})
@@ -475,7 +490,9 @@ async fn failed_logins_are_bounded_and_forwarded_ip_cannot_bypass_limits() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and Redis"]
 async fn logout_and_refresh_leave_no_active_session_in_the_revoked_family() -> anyhow::Result<()> {
-    let f = Fixture::new(true).await;
+    revocation(Fixture::new(true).await).await
+}
+async fn revocation(f: Fixture) -> anyhow::Result<()> {
     let db = &f.state.database;
     let user = db.find_user("admin@security.test").await?.unwrap();
     let auth = f.state.config.read().await.auth.clone();
@@ -547,7 +564,9 @@ async fn refresh_rotation_preserves_absolute_expiry_and_detects_replay() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn totp_enrollment_login_recovery_codes_and_administrator_requirement() {
-    let f = Fixture::new(true).await;
+    mfa(Fixture::new(true).await).await
+}
+async fn mfa(f: Fixture) {
     let login = f.login(true).await;
     let cookies = test_security::cookie_header(&login.headers);
     let enrollment = f
@@ -566,8 +585,13 @@ async fn totp_enrollment_login_recovery_codes_and_administrator_requirement() {
     assert_eq!(confirmation.status, StatusCode::OK, "{}", confirmation.body);
     let recovery = confirmation.body["recovery_codes"].as_array().unwrap();
     assert_eq!(recovery.len(), 8);
-    let stored: String = sqlx::query_scalar("SELECT secret_ciphertext FROM mfa_credentials")
-        .fetch_one(f.state.database.pool())
+    let stored: String = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT secret_ciphertext FROM mfa_credentials",
+        ))
+        .scalar_one()
         .await
         .unwrap();
     assert!(!stored.contains(enrollment.body["secret"].as_str().unwrap()));
@@ -631,8 +655,13 @@ async fn totp_enrollment_login_recovery_codes_and_administrator_requirement() {
         .status,
         StatusCode::FORBIDDEN
     );
-    let details: Vec<String> = sqlx::query_scalar("SELECT details::text FROM audit_events")
-        .fetch_all(f.state.database.pool())
+    let details: Vec<String> = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT CAST(details AS TEXT) FROM audit_events",
+        ))
+        .scalar_all()
         .await
         .unwrap();
     let text = details.join(" ");
@@ -2636,20 +2665,36 @@ async fn capability_roles_gate_admin_login_http_and_scoped_events_and_prevent_es
 struct ApplicationFixture {
     f: Fixture,
     cookie: String,
-    advanced: ostool_server::persistence::postgres::AccessGrant,
-    normal: ostool_server::persistence::postgres::AccessGrant,
+    advanced: ostool_server::persistence::accounts::AccessGrant,
+    normal: ostool_server::persistence::accounts::AccessGrant,
 }
 impl ApplicationFixture {
     async fn new(concurrent: u32) -> anyhow::Result<Self> {
+        Self::backend(concurrent, false).await
+    }
+    async fn backend(concurrent: u32, sqlite: bool) -> anyhow::Result<Self> {
         use ostool_server::{
             BoardConfig, BootConfig, CustomPowerManagement, PowerManagementConfig,
         };
-        let f = Fixture::new(true).await;
+        let f = Fixture::backend(true, sqlite).await;
         let login = f.login(true).await;
         let cookie = test_security::cookie_header(&login.headers);
-        let policy = json!({"max_duration_minutes":120,"max_concurrent_sessions":concurrent,"min_available_minutes":10,"board_types":["shared-arm"]});
-        sqlx::query("INSERT INTO roles(id,code,name,permissions,allocation_policy) VALUES('application_role','application_role','自动审批角色',ARRAY['board.instant','board.use','rental.request'],$1)")
-            .bind(policy).execute(f.state.database.pool()).await?;
+        let policy = json!({
+            "max_duration_minutes": 120,
+            "max_concurrent_sessions": concurrent,
+            "min_available_minutes": 10,
+            "board_types": ["shared-arm"],
+        });
+        f.state
+            .database
+            .query(Statement::common(
+                "INSERT INTO roles(id, code, name, permissions, allocation_policy)
+                 VALUES('application_role', 'application_role', '自动审批角色', $1, $2)",
+            ))
+            .bind_strings(&["board.instant", "board.use", "rental.request"][..])
+            .bind(policy)
+            .execute()
+            .await?;
         for (id, open, kind) in [
             ("shared-1", true, "shared-arm"),
             ("shared-2", true, "shared-arm"),
@@ -2677,7 +2722,6 @@ impl ApplicationFixture {
             f.state.board_store.write_board(&board).await?;
             f.state.boards.write().await.insert(id.into(), board);
         }
-        f.state.sync_board_runtime_states().await;
         let advanced = f
             .state
             .database
@@ -2685,13 +2729,17 @@ impl ApplicationFixture {
                 "auto_user",
                 "auto@applications.test",
                 "application-password-123",
-                Some("自动用户".into()),
+                Some("自动用户"),
                 false,
             )
             .await?;
-        sqlx::query("UPDATE users SET role_id='application_role' WHERE id=$1")
+        f.state
+            .database
+            .query(Statement::common(
+                "UPDATE users SET role_id='application_role' WHERE id=$1",
+            ))
             .bind(advanced.id)
-            .execute(f.state.database.pool())
+            .execute()
             .await?;
         let advanced = f.state.database.user_by_id(advanced.id).await?.unwrap();
         let normal = f
@@ -2701,7 +2749,7 @@ impl ApplicationFixture {
                 "normal_user",
                 "normal@applications.test",
                 "application-password-123",
-                Some("普通用户".into()),
+                Some("普通用户"),
                 false,
             )
             .await?;
@@ -2909,8 +2957,10 @@ async fn member_rental_requests_recheck_time_after_waiting_for_transaction_locks
 #[ignore = "requires disposable PostgreSQL and Redis"]
 async fn scheduled_rentals_share_one_board_by_time_and_calendar_privacy_is_scoped()
 -> anyhow::Result<()> {
+    rental_calendar(ApplicationFixture::new(1).await?).await
+}
+async fn rental_calendar(f: ApplicationFixture) -> anyhow::Result<()> {
     use chrono::Duration;
-    let f = ApplicationFixture::new(1).await?;
     let start = tomorrow();
     let end = start + Duration::hours(1);
     // An existing active rental must not block a different user's later reservation.
@@ -3160,7 +3210,7 @@ async fn rental_applications_auto_approve_only_within_board_and_role_limits() ->
     // Approval creates a normal reservation: restarts and later permission changes
     // must not shorten a user's already approved time windows.
     assert_eq!(rental["source"], "scheduled");
-    f.f.state.database.recover_interrupted_leases().await?;
+    f.f.state.history.recover_interrupted_leases().await?;
     sqlx::query("UPDATE users SET role_id='member' WHERE id=$1")
         .bind(f.advanced.user.id)
         .execute(f.f.state.database.pool())
@@ -3625,13 +3675,18 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
         .status,
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    f.state
-        .board_runtimes
-        .write()
+    let _held = f
+        .state
+        .scheduler
+        .acquire(
+            "test".into(),
+            vec![ostool_core::resource::board_resources(
+                &f.state.boards.read().await["quick-board"],
+            )],
+            None,
+        )
         .await
-        .get_mut("quick-board")
-        .unwrap()
-        .lease_state = ostool_server::state::BoardLeaseState::Using;
+        .unwrap();
     assert_eq!(
         f.request("PATCH", path, Some(&cookie), json!({"disabled":true}))
             .await
@@ -3858,7 +3913,25 @@ async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board
         .unwrap()
         .unwrap();
     for id in ["force-session", "force-delete"] {
-        let create = f.request("POST", "/api/v1/admin/boards", Some(&cookie), json!({"id":id,"board_type":id,"disabled":false,"boot":{"kind":"pxe"},"power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"false"}})).await;
+        let create = f
+            .request(
+                "POST",
+                "/api/v1/admin/boards",
+                Some(&cookie),
+                json!({
+                    "id": id,
+                    "board_type": id,
+                    "disabled": false,
+                    "boot": {"kind": "pxe"},
+                    "power_management": {
+                        "kind": "custom",
+                        "resource_id": id,
+                        "power_on_cmd": "true",
+                        "power_off_cmd": "false",
+                    },
+                }),
+            )
+            .await;
         assert_eq!(create.status, StatusCode::CREATED, "{}", create.body);
         let allocated = f
             .request(
@@ -3894,6 +3967,7 @@ async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board
         .await
         .unwrap();
         assert!(f.state.get_session(sid).await.is_some());
+        let resources = ostool_core::resource::board_resources(&f.state.boards.read().await[id]);
         if id == "force-session" {
             let path = format!("/api/v1/admin/sessions/{sid}?force=true");
             assert_eq!(
@@ -3912,7 +3986,7 @@ async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board
             assert!(f.state.boards.read().await[id].disabled);
             assert!(
                 f.state
-                    .database
+                    .history
                     .lease_page(&Default::default())
                     .await
                     .unwrap()
@@ -3932,6 +4006,8 @@ async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board
                 .status,
                 StatusCode::NO_CONTENT
             );
+            // Removing the disabled entry must not release the power controller.
+            assert!(f.state.scheduler.busy(&resources));
         } else {
             sqlx::query("INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES($1,$2,now()-interval '1 minute',now()+interval '1 hour')").bind(id).bind(actor.id).execute(f.state.database.pool()).await.unwrap();
             assert_eq!(
@@ -5057,8 +5133,13 @@ async fn runtime_credentials_are_write_only_and_debug_policy_is_persistent_witho
         empty["secrets"]["mail_credentials"]["mailjet"]["password"],
         false
     );
-    let audit: Vec<String> = sqlx::query_scalar("SELECT details::text FROM audit_events")
-        .fetch_all(f.state.database.pool())
+    let audit: Vec<String> = f
+        .state
+        .database
+        .query(Statement::common(
+            "SELECT CAST(details AS TEXT) FROM audit_events",
+        ))
+        .scalar_all()
         .await
         .unwrap();
     assert!(!audit.join(" ").contains("private-mailjet"));
@@ -5760,4 +5841,49 @@ async fn password_reset_links_are_private_single_use_expiring_and_not_consumed_b
             .is_none()
     );
     task.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis"]
+async fn sqlite_public_credentials_and_mfa() -> anyhow::Result<()> {
+    let f = Fixture::backend(true, true).await;
+    let db = &f.state.database;
+    let user = db.find_user("admin@security.test").await?.unwrap();
+    let pat = db
+        .create_personal_access_token(user.id, "contract", None)
+        .await?;
+    assert!(db.authenticate_token(&pat.token).await?.is_some());
+    assert!(db.revoke_personal_access_token(user.id, pat.id).await?);
+    assert!(db.authenticate_token(&pat.token).await?.is_none());
+    revocation(f).await?;
+    mfa(Fixture::backend(true, true).await).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis"]
+async fn sqlite_public_rentals_and_paging() -> anyhow::Result<()> {
+    let f = ApplicationFixture::backend(1, true).await?;
+    let start = tomorrow();
+    let end = start + chrono::Duration::hours(1);
+    let reserve = || f.admin_rental(f.normal.user.id, "shared-3", start, end);
+    let (a, b) = tokio::join!(reserve(), reserve());
+    let mut statuses = [a.status, b.status];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::CONFLICT],
+        "{} {}",
+        a.body,
+        b.body
+    );
+    for path in [
+        "/api/v1/admin/users?page_size=10&q=auto",
+        "/api/v1/admin/rentals?page_size=10&status=scheduled",
+        "/api/v1/admin/audits?page_size=10",
+    ] {
+        let page = f.f.request("GET", path, Some(&f.cookie), Value::Null).await;
+        assert_eq!(page.status, StatusCode::OK, "{path} {}", page.body);
+    }
+    rental_calendar(f).await
 }

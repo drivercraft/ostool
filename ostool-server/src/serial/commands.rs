@@ -5,6 +5,7 @@ use axum::{
     extract::{Path, State},
     routing::post,
 };
+use ostool_service::serial::ManagedSerial;
 use uuid::Uuid;
 
 pub fn routes() -> Router<AppState> {
@@ -29,7 +30,8 @@ async fn register(
         return Err(ApiError::conflict("会话已结束"));
     }
     for command in &templates {
-        expand(&state, &session, command)
+        state
+            .expand(&session, command)
             .await
             .map_err(|_| ApiError::bad_request("共享文件或命令变量无效"))?;
     }
@@ -49,81 +51,77 @@ async fn register(
     }
     Ok(Json(ids))
 }
-pub(super) async fn resolve(
-    state: &AppState,
-    session: &SessionState,
-    id: Uuid,
-) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(
-        !session.is_stop_requested() && session.snapshot().await.expires_at > chrono::Utc::now(),
-        "session ended"
-    );
-    let command = session
-        .shell_commands
-        .read()
-        .await
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("unknown session command"))?;
-    Ok(expand(state, session, &command).await?.into_bytes())
-}
-pub(super) async fn expand(
-    state: &AppState,
-    session: &SessionState,
-    command: &str,
-) -> anyhow::Result<String> {
-    let mut result = String::new();
-    let mut remaining = command;
-    while let Some((head, tail)) = remaining.split_once("${") {
-        result.push_str(head);
-        let Some((name, rest)) = tail.split_once('}') else {
-            result.push_str("${");
-            result.push_str(tail);
-            return Ok(result);
-        };
-        if name == "boardServerIp"
-            || name == "boardServerHttpBaseUrl"
-            || name.starts_with("sessionFile:")
-        {
-            let config = state.config.read().await.clone();
-            let base = if config.http_boot.listen_addr.is_some() {
-                crate::device_network::file_base_url(&config)?
-            } else {
-                crate::api::router::http_boot_public_base_url(&config)
-                    .map_err(|error| anyhow::anyhow!("{}", error.message))?
-            };
-            if name == "boardServerIp" {
-                let network = crate::api::router::resolved_board_network(state, session.board())
-                    .await
-                    .map_err(|error| anyhow::anyhow!("{}", error.message))?;
-                result.push_str(
-                    network
-                        .as_ref()
-                        .and_then(|network| network.server_ip.as_deref())
-                        .or_else(|| base.host_str())
-                        .ok_or_else(|| anyhow::anyhow!("missing device network"))?,
-                );
-            } else if name == "boardServerHttpBaseUrl" {
-                result.push_str(base.as_str());
-            } else {
-                let path = crate::tftp::files::normalize_relative_path(
-                    name.trim_start_matches("sessionFile:"),
-                )?;
-                let id = session.snapshot().await.id;
-                let url = crate::device_security::file_url(state, &id, &path).await?;
-                result.push_str(url.as_str());
-            }
-        } else {
-            anyhow::ensure!(
-                !name.starts_with("boardServer") && !name.starts_with("sessionFile"),
-                "unknown session placeholder"
-            );
-            result.push_str("${");
-            result.push_str(name);
-            result.push('}');
-        }
-        remaining = rest;
+
+#[async_trait::async_trait]
+impl ManagedSerial for AppState {
+    async fn tftp_network(
+        &self,
+        board: &crate::BoardConfig,
+    ) -> anyhow::Result<(std::net::Ipv4Addr, Option<String>)> {
+        let network = ostool_service::api::router::resolved_board_network(self, board)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.message))?
+            .ok_or_else(|| anyhow::anyhow!("TFTP device LAN is unavailable"))?;
+        let server = network
+            .server_ip
+            .ok_or_else(|| anyhow::anyhow!("TFTP server address is unavailable"))?;
+        Ok((server.parse()?, network.netmask))
     }
-    result.push_str(remaining);
-    Ok(result)
+    async fn expand(&self, session: &SessionState, command: &str) -> anyhow::Result<String> {
+        let mut result = String::new();
+        let mut remaining = command;
+        while let Some((head, tail)) = remaining.split_once("${") {
+            result.push_str(head);
+            let Some((name, rest)) = tail.split_once('}') else {
+                result.push_str("${");
+                result.push_str(tail);
+                return Ok(result);
+            };
+            if name == "boardServerIp"
+                || name == "boardServerHttpBaseUrl"
+                || name.starts_with("sessionFile:")
+            {
+                let config = self.config.read().await.clone();
+                let base = if config.http_boot.listen_addr.is_some() {
+                    crate::device_network::file_base_url(&config)?
+                } else {
+                    crate::api::router::http_boot_public_base_url(&config)
+                        .map_err(|error| anyhow::anyhow!("{}", error.message))?
+                };
+                if name == "boardServerIp" {
+                    let network =
+                        ostool_service::api::router::resolved_board_network(self, session.board())
+                            .await
+                            .map_err(|error| anyhow::anyhow!("{}", error.message))?;
+                    result.push_str(
+                        network
+                            .as_ref()
+                            .and_then(|network| network.server_ip.as_deref())
+                            .or_else(|| base.host_str())
+                            .ok_or_else(|| anyhow::anyhow!("missing device network"))?,
+                    );
+                } else if name == "boardServerHttpBaseUrl" {
+                    result.push_str(base.as_str());
+                } else {
+                    let path = crate::tftp::files::normalize_relative_path(
+                        name.trim_start_matches("sessionFile:"),
+                    )?;
+                    let id = session.snapshot().await.id;
+                    let url = crate::device_security::file_url(self, &id, &path).await?;
+                    result.push_str(url.as_str());
+                }
+            } else {
+                anyhow::ensure!(
+                    !name.starts_with("boardServer") && !name.starts_with("sessionFile"),
+                    "unknown session placeholder"
+                );
+                result.push_str("${");
+                result.push_str(name);
+                result.push('}');
+            }
+            remaining = rest;
+        }
+        result.push_str(remaining);
+        Ok(result)
+    }
 }

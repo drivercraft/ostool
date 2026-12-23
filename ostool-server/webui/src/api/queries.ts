@@ -1,4 +1,4 @@
-import { ApiRequestError, readResource } from "./client";
+import { ApiRequestError, readResource, type Capabilities } from "./client";
 import type { Resources } from "./events";
 import type {
   AuditFilters,
@@ -61,6 +61,7 @@ function direct<K extends Topic>(key: K, path: string): Query {
 }
 
 export interface View {
+  capabilities: Partial<Capabilities>;
   scope: Scope;
   topics: string[] | null;
   documentId: string | null;
@@ -80,11 +81,21 @@ export function plan(view: View): Query[] {
   const admin = scope === "admin",
     member = scope === "account";
   const wants = (topic: Topic) => admin && topics?.includes(topic);
-  const queries: Query[] = [direct("site", "site")];
-  if (view.catalog) queries.push(direct("device_catalog", "site/devices"));
-  if (view.summaries || wants("device_documents"))
+  const queries: Query[] = view.capabilities.site
+    ? [direct("site", "site")]
+    : [];
+  if (view.capabilities.site && view.catalog)
+    queries.push(direct("device_catalog", "site/devices"));
+  if (
+    view.capabilities.device_documents &&
+    (view.summaries || wants("device_documents"))
+  )
     queries.push(direct("device_documents", "site/device-documents"));
-  if (documentId && (!admin || wants("device_documents"))) {
+  if (
+    view.capabilities.device_documents &&
+    documentId &&
+    (!admin || wants("device_documents"))
+  ) {
     const path =
       (admin ? "admin" : "site") +
       "/device-documents/" +
@@ -164,10 +175,12 @@ export function plan(view: View): Query[] {
         try {
           const [board, device_connection] = await Promise.all([
             readResource<Resources["board_editor"]["board"]>(path, signal),
-            readResource<Resources["board_editor"]["device_connection"]>(
-              path + "/device-connection",
-              signal,
-            ),
+            !view.capabilities.device_connections
+              ? null
+              : readResource<Resources["board_editor"]["device_connection"]>(
+                  path + "/device-connection",
+                  signal,
+                ),
           ]);
           return { board_editor: { id: boardId, board, device_connection } };
         } catch (error) {

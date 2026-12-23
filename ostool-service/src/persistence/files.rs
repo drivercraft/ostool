@@ -1,11 +1,11 @@
-//! Authoritative, chunked PostgreSQL session artifacts. Disk copies are rebuildable.
+//! Authoritative, chunked session artifacts. Disk copies are rebuildable.
 use super::Database;
+use crate::persistence::sql;
 use crate::tftp::files::{self, TftpFileRef};
 use anyhow::{Context, ensure};
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
@@ -58,28 +58,31 @@ impl SessionFileStore {
     }
     pub async fn get(&self, sid: &str, path: &str) -> anyhow::Result<Option<StoredFile>> {
         let path = files::normalize_relative_path(path)?;
-        sqlx::query("SELECT * FROM session_files WHERE session_id=$1 AND path=$2")
+        self.database
+            .query(sql::files::FILE)
             .bind(sid)
             .bind(path)
-            .fetch_optional(self.database.pool())
+            .fetch_optional()
             .await?
             .as_ref()
             .map(from_row)
             .transpose()
     }
     pub async fn get_by_id(&self, id: Uuid) -> anyhow::Result<Option<StoredFile>> {
-        sqlx::query("SELECT * FROM session_files WHERE id=$1")
+        self.database
+            .query(sql::files::FILE_BY_ID)
             .bind(id)
-            .fetch_optional(self.database.pool())
+            .fetch_optional()
             .await?
             .as_ref()
             .map(from_row)
             .transpose()
     }
     pub async fn list(&self, sid: &str) -> anyhow::Result<Vec<StoredFile>> {
-        sqlx::query(r#"SELECT * FROM session_files WHERE session_id=$1 ORDER BY path COLLATE "C""#)
+        self.database
+            .query(sql::files::LIST_FILES)
             .bind(sid)
-            .fetch_all(self.database.pool())
+            .fetch_all()
             .await?
             .iter()
             .map(from_row)
@@ -91,8 +94,14 @@ impl SessionFileStore {
         path: &str,
         user: Option<Uuid>,
     ) -> anyhow::Result<(u64, u64, u64, u64, u64)> {
-        let row=sqlx::query("SELECT COALESCE(sum(size),0)::bigint AS total,COALESCE(sum(size) FILTER (WHERE session_id=$1),0)::bigint AS own,count(*) FILTER (WHERE session_id=$1) AS count,COALESCE(max(size) FILTER (WHERE session_id=$1 AND path=$2),0) AS old,COALESCE(sum(size) FILTER (WHERE session_id IN (SELECT session_id FROM session_owners WHERE user_id=$3)),0)::bigint AS user_total FROM session_files")
-            .bind(sid).bind(path).bind(user).fetch_one(self.database.pool()).await?;
+        let row = self
+            .database
+            .query(sql::files::USAGE)
+            .bind(sid)
+            .bind(path)
+            .bind(user)
+            .fetch_one()
+            .await?;
         Ok((
             row.try_get::<i64, _>("total")?.try_into()?,
             row.try_get::<i64, _>("own")?.try_into()?,
@@ -101,7 +110,7 @@ impl SessionFileStore {
             row.try_get::<i64, _>("user_total")?.try_into()?,
         ))
     }
-    pub(crate) async fn stage_path(
+    pub async fn stage_path(
         &self,
         sid: &str,
         path: &str,
@@ -130,20 +139,24 @@ impl SessionFileStore {
     ) -> anyhow::Result<StagedFile> {
         let path = files::normalize_relative_path(path)?;
         let mut tx = self.database.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema()||':ostool-session-artifacts',1109))")
-            .execute(&mut *tx)
-            .await?;
-        lock_session(&mut tx, sid).await?;
+        tx.lock_artifacts().await?;
+        tx.lock_session(sid).await?;
         if require_active {
             ensure!(session_active(&mut tx, sid).await?, "session has ended");
         }
-        sqlx::query("DELETE FROM session_files WHERE session_id=$1 AND path=$2")
+        tx.query(sql::files::REMOVE_FILE)
             .bind(sid)
             .bind(&path)
-            .execute(&mut *tx)
+            .execute()
             .await?;
         let id = Uuid::new_v4();
-        let uploaded_at:DateTime<Utc>=sqlx::query_scalar("INSERT INTO session_files(id,session_id,path,size,sha256) VALUES($1,$2,$3,0,'') RETURNING uploaded_at").bind(id).bind(sid).bind(&path).fetch_one(&mut *tx).await?;
+        let uploaded_at: DateTime<Utc> = tx
+            .query(sql::files::NEW_FILE)
+            .bind(id)
+            .bind(sid)
+            .bind(&path)
+            .scalar_one()
+            .await?;
         let mut digest = Sha256::new();
         let mut size = 0u64;
         let mut index = 0i64;
@@ -163,22 +176,20 @@ impl SessionFileStore {
             }
             digest.update(&buffer[..filled]);
             size += filled as u64;
-            sqlx::query(
-                "INSERT INTO session_file_chunks(file_id,chunk_index,content) VALUES($1,$2,$3)",
-            )
-            .bind(id)
-            .bind(index)
-            .bind(&buffer[..filled])
-            .execute(&mut *tx)
-            .await?;
+            tx.query(sql::files::WRITE_CHUNK)
+                .bind(id)
+                .bind(index)
+                .bind(&buffer[..filled])
+                .execute()
+                .await?;
             index += 1;
         }
         let sha256 = format!("{:x}", digest.finalize());
-        sqlx::query("UPDATE session_files SET size=$2,sha256=$3 WHERE id=$1")
+        tx.query(sql::files::SEAL_FILE)
             .bind(id)
             .bind(i64::try_from(size)?)
             .bind(&sha256)
-            .execute(&mut *tx)
+            .execute()
             .await?;
         Ok(StagedFile {
             tx,
@@ -193,29 +204,29 @@ impl SessionFileStore {
         })
     }
     pub async fn chunk(&self, id: Uuid, index: u64) -> anyhow::Result<Vec<u8>> {
-        sqlx::query_scalar(
-            "SELECT content FROM session_file_chunks WHERE file_id=$1 AND chunk_index=$2",
-        )
-        .bind(id)
-        .bind(i64::try_from(index)?)
-        .fetch_optional(self.database.pool())
-        .await?
-        .context("session file chunk not found")
+        self.database
+            .query(sql::files::CHUNK)
+            .bind(id)
+            .bind(i64::try_from(index)?)
+            .scalar_optional()
+            .await?
+            .context("session file chunk not found")
     }
     pub async fn read(&self, file: &StoredFile) -> anyhow::Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(usize::try_from(file.size)?);
-        let mut connection = self.database.pool().acquire().await?;
+        let mut connection = self.database.begin().await?;
         copy_verified(&mut connection, file, &mut bytes).await?;
+        connection.commit().await?;
         Ok(bytes)
     }
     pub async fn materialize(&self, file: &StoredFile, root: &Path) -> anyhow::Result<TftpFileRef> {
         let mut tx = self.database.begin().await?;
-        lock_session(&mut tx, &file.session_id).await?;
-        let present: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_files WHERE id=$1)")
-                .bind(file.id)
-                .fetch_one(&mut *tx)
-                .await?;
+        tx.lock_session(&file.session_id).await?;
+        let present: bool = tx
+            .query(sql::files::FILE_EXISTS)
+            .bind(file.id)
+            .scalar_one()
+            .await?;
         ensure!(
             present && session_active(&mut tx, &file.session_id).await?,
             "session file has ended"
@@ -246,27 +257,31 @@ impl SessionFileStore {
     pub async fn delete(&self, sid: &str, path: &str) -> anyhow::Result<()> {
         let path = files::normalize_relative_path(path)?;
         let mut tx = self.database.begin().await?;
-        lock_session(&mut tx, sid).await?;
-        sqlx::query("DELETE FROM session_files WHERE session_id=$1 AND path=$2")
+        tx.lock_session(sid).await?;
+        tx.query(sql::files::REMOVE_FILE)
             .bind(sid)
             .bind(path)
-            .execute(&mut *tx)
+            .execute()
             .await?;
         tx.commit().await?;
         Ok(())
     }
     pub async fn delete_session(&self, sid: &str) -> anyhow::Result<()> {
         let mut tx = self.database.begin().await?;
-        lock_session(&mut tx, sid).await?;
-        sqlx::query("DELETE FROM session_files WHERE session_id=$1")
+        tx.lock_session(sid).await?;
+        tx.query(sql::files::DELETE_FILES)
             .bind(sid)
-            .execute(&mut *tx)
+            .execute()
             .await?;
         tx.commit().await?;
         Ok(())
     }
     pub async fn cleanup_ended(&self) -> anyhow::Result<()> {
-        let ids:Vec<String>=sqlx::query_scalar("SELECT DISTINCT f.session_id FROM session_files f JOIN session_history h ON h.session_id=f.session_id WHERE h.ended_at IS NOT NULL").fetch_all(self.database.pool()).await?;
+        let ids: Vec<String> = self
+            .database
+            .query(sql::files::ENDED_FILES)
+            .scalar_all()
+            .await?;
         for id in ids {
             self.delete_session(&id).await?;
         }
@@ -276,15 +291,11 @@ impl SessionFileStore {
 // Stream complete artifacts in primary-key order. HTTP range downloads still
 // release the database connection before waiting for the client to consume a chunk.
 async fn copy_verified(
-    connection: &mut sqlx::PgConnection,
+    connection: &mut crate::persistence::query::Transaction,
     file: &StoredFile,
     output: &mut (impl AsyncWrite + Unpin),
 ) -> anyhow::Result<()> {
-    let mut rows = sqlx::query(
-        "SELECT chunk_index,content FROM session_file_chunks WHERE file_id=$1 ORDER BY chunk_index",
-    )
-    .bind(file.id)
-    .fetch(connection);
+    let mut rows = connection.query(sql::files::CHUNKS).bind(file.id).fetch();
     let mut digest = Sha256::new();
     let mut size = 0u64;
     let mut index = 0i64;
@@ -307,7 +318,7 @@ async fn copy_verified(
     Ok(())
 }
 
-fn from_row(row: &sqlx::postgres::PgRow) -> anyhow::Result<StoredFile> {
+fn from_row(row: &crate::persistence::query::Record) -> anyhow::Result<StoredFile> {
     Ok(StoredFile {
         id: row.try_get("id")?,
         session_id: row.try_get("session_id")?,
@@ -319,8 +330,8 @@ fn from_row(row: &sqlx::postgres::PgRow) -> anyhow::Result<StoredFile> {
 }
 
 /// Unpublished transaction; dropping it restores the previous artifact atomically.
-pub(crate) struct StagedFile {
-    pub tx: sqlx::Transaction<'static, sqlx::Postgres>,
+pub struct StagedFile {
+    pub tx: crate::persistence::query::Transaction,
     pub file: StoredFile,
 }
 impl StagedFile {
@@ -328,19 +339,14 @@ impl StagedFile {
         self.tx.commit().await?;
         Ok(self.file)
     }
-    pub async fn credential_active(
-        &mut self,
-        credential: &crate::persistence::postgres::Credential,
-    ) -> anyhow::Result<bool> {
-        if let Some(id) = credential.session_id {
-            Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM oauth_sessions s JOIN users u ON u.id=s.user_id WHERE s.family_id=(SELECT family_id FROM oauth_sessions WHERE id=$1) AND s.revoked_at IS NULL AND s.access_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp() AND s.last_seen_at>clock_timestamp()-interval '1 day' AND s.security_version=u.security_version AND NOT u.disabled AND EXISTS(SELECT 1 FROM roles r WHERE r.id=u.role_id AND r.enabled))").bind(id).fetch_one(&mut *self.tx).await?)
-        } else {
-            Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM personal_access_tokens p JOIN users u ON u.id=p.user_id WHERE p.token_hash=$1 AND (p.expires_at IS NULL OR p.expires_at>clock_timestamp()) AND NOT u.disabled AND EXISTS(SELECT 1 FROM roles r WHERE r.id=u.role_id AND r.enabled))").bind(&credential.token_hash).fetch_one(&mut *self.tx).await?)
-        }
-    }
     pub async fn usage(&mut self, owner: Option<Uuid>) -> anyhow::Result<(u64, u64, u64, u64)> {
-        let row=sqlx::query("SELECT COALESCE(sum(size),0)::bigint AS total,COALESCE(sum(size) FILTER (WHERE session_id=$1),0)::bigint AS own,count(*) FILTER (WHERE session_id=$1) AS count,COALESCE(sum(size) FILTER (WHERE session_id IN (SELECT session_id FROM session_owners WHERE user_id=$2)),0)::bigint AS user_total FROM session_files")
-            .bind(&self.file.session_id).bind(owner).fetch_one(&mut *self.tx).await?;
+        let row = self
+            .tx
+            .query(sql::files::STAGED_USAGE)
+            .bind(&self.file.session_id)
+            .bind(owner)
+            .fetch_one()
+            .await?;
         Ok((
             row.try_get::<i64, _>("total")?.try_into()?,
             row.try_get::<i64, _>("own")?.try_into()?,
@@ -350,16 +356,13 @@ impl StagedFile {
     }
 }
 
-async fn lock_session(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    sid: &str,
-) -> anyhow::Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema()||':ostool-session:'||$1,2999))").bind(sid).execute(&mut **tx).await?;
-    Ok(())
-}
 async fn session_active(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut crate::persistence::query::Transaction,
     sid: &str,
 ) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_history WHERE session_id=$1 AND ended_at IS NULL AND stop_requested_at IS NULL AND expires_at>clock_timestamp())").bind(sid).fetch_one(&mut **tx).await?)
+    Ok(tx
+        .query(sql::files::SESSION_ACTIVE)
+        .bind(sid)
+        .scalar_one()
+        .await?)
 }

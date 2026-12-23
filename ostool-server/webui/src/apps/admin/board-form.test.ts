@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  boardEditorId,
   defaultFormState,
   boardToFormState,
   buildRequestPayload,
@@ -9,6 +10,14 @@ import {
 } from "@/apps/admin/board-form";
 import type { BoardConfig } from "@/types/api";
 describe("board configuration contracts", () => {
+  it("loads a board only when editing or copying it", () => {
+    expect(boardEditorId("/boards", "?copy=old")).toBeNull();
+    expect(boardEditorId("/boards/new", "")).toBeNull();
+    expect(boardEditorId("/boards/%XX", "")).toBeNull();
+    expect(boardEditorId("/boards/new", "?copy=rack%201")).toBe("rack 1");
+    expect(boardEditorId("/boards/rack%202", "?copy=old")).toBe("rack 2");
+  });
+
   it("defaults old relay configurations to switch and serializes only switch fields", () => {
     const form = boardToFormState({
       ...buildRequestPayload(defaultFormState()),

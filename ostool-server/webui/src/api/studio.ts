@@ -16,16 +16,21 @@ export function studioHeaders(headers = new Headers()) {
 // Native EventSource cannot send Authorization. Read the same SSE stream with
 // fetch in Studio and preserve its cursor on reconnect.
 export async function studioEvents(
+  url: string,
   signal: AbortSignal,
   receive: (data: string) => void,
-  disconnected: () => void,
+  disconnected: (expired: boolean) => void,
 ) {
   let cursor = "";
   while (!signal.aborted) {
     try {
       const headers = studioHeaders();
       if (cursor) headers.set("last-event-id", cursor);
-      const response = await fetch("/api/v1/admin/events", { headers, signal });
+      const response = await fetch(url, { headers, signal });
+      if (response.status === 401 || response.status === 403) {
+        disconnected(true);
+        return;
+      }
       if (!response.ok || !response.body) throw new Error("无法订阅服务事件");
       const reader = response.body
         .pipeThrough(new TextDecoderStream())
@@ -55,7 +60,8 @@ export async function studioEvents(
     } catch {
       if (signal.aborted) return;
     }
-    disconnected();
+    if (signal.aborted) return;
+    disconnected(false);
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
 }

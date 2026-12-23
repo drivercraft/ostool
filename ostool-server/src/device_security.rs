@@ -1,4 +1,5 @@
 //! Configured device LAN endpoints and optional encrypted credentials. Discovery never chooses the callback origin.
+use crate::persistence::sql;
 use crate::{AppState, api::error::ApiError, security::crypto};
 use anyhow::{Context, ensure};
 use axum::{
@@ -8,7 +9,6 @@ use axum::{
     routing::get,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ConnectionView {
@@ -23,10 +23,7 @@ pub struct ConnectionInput {
     pub token: Option<String>,
     pub ca_pem: Option<String>,
 }
-pub struct DeviceConnection {
-    pub endpoint: String,
-    pub client: reqwest::Client,
-}
+pub use ostool_service::device::DeviceConnection;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route(
@@ -35,9 +32,11 @@ pub fn routes() -> Router<AppState> {
     )
 }
 pub async fn projection(state: &AppState, id: &str) -> anyhow::Result<Option<ConnectionView>> {
-    let row = sqlx::query("SELECT endpoint,ca_pem FROM device_connections WHERE board_id=$1")
+    let row = state
+        .database
+        .query(sql::devices::CONNECTION_INFO)
         .bind(id)
-        .fetch_optional(state.database.pool())
+        .fetch_optional()
         .await?;
     row.map(|row| {
         Ok(ConnectionView {
@@ -90,11 +89,12 @@ async fn save(
     if !matches!(board.boot, crate::BootConfig::UefiHttp(_)) {
         return Err(ApiError::bad_request("此设备不使用网络装载器"));
     }
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM device_connections WHERE board_id<>$1")
-            .bind(&id)
-            .fetch_one(state.database.pool())
-            .await?;
+    let count: i64 = state
+        .database
+        .query(sql::devices::OTHER_CONNECTIONS)
+        .bind(&id)
+        .scalar_one()
+        .await?;
     if count >= 4096 {
         return Err(ApiError::conflict("设备认证配置数量已达上限"));
     }
@@ -139,16 +139,23 @@ async fn save(
             token.as_bytes(),
         )?)
     } else {
-        sqlx::query_scalar::<_, Option<String>>(
-            "SELECT token_ciphertext FROM device_connections WHERE board_id=$1",
-        )
-        .bind(&id)
-        .fetch_optional(state.database.pool())
-        .await?
-        .flatten()
+        state
+            .database
+            .query(sql::devices::TOKEN)
+            .bind(&id)
+            .scalar_optional::<Option<String>>()
+            .await?
+            .flatten()
     };
-    sqlx::query("INSERT INTO device_connections(board_id,endpoint,ca_pem,token_ciphertext) VALUES($1,$2,$3,$4) ON CONFLICT(board_id) DO UPDATE SET endpoint=excluded.endpoint,ca_pem=excluded.ca_pem,token_ciphertext=excluded.token_ciphertext,updated_at=now()")
-        .bind(&id).bind(&endpoint).bind(&ca_pem).bind(ciphertext).execute(state.database.pool()).await?;
+    state
+        .database
+        .query(sql::devices::UPSERT_CONNECTION)
+        .bind(&id)
+        .bind(&endpoint)
+        .bind(&ca_pem)
+        .bind(ciphertext)
+        .execute()
+        .await?;
     state.admin_events.boards_changed(&[&id]);
     Ok(Json(ConnectionView {
         endpoint,
@@ -178,21 +185,23 @@ async fn remove(
     {
         return Err(ApiError::conflict("请先禁用开发板再移除设备认证"));
     }
-    sqlx::query("DELETE FROM device_connections WHERE board_id=$1")
+    state
+        .database
+        .query(sql::devices::DELETE_CONNECTION)
         .bind(&id)
-        .execute(state.database.pool())
+        .execute()
         .await?;
     state.admin_events.boards_changed(&[&id]);
     Ok(StatusCode::NO_CONTENT)
 }
 pub async fn connection(state: &AppState, id: &str) -> anyhow::Result<DeviceConnection> {
-    let row = sqlx::query(
-        "SELECT endpoint,ca_pem,token_ciphertext FROM device_connections WHERE board_id=$1",
-    )
-    .bind(id)
-    .fetch_optional(state.database.pool())
-    .await?
-    .context("device endpoint is not configured")?;
+    let row = state
+        .database
+        .query(sql::devices::CONNECTION)
+        .bind(id)
+        .fetch_optional()
+        .await?
+        .context("device endpoint is not configured")?;
     let endpoint: String = row.try_get("endpoint")?;
     let url = validate_endpoint(&endpoint)?;
     let mut headers = reqwest::header::HeaderMap::new();
@@ -417,11 +426,18 @@ pub async fn file_url(state: &AppState, sid: &str, path: &str) -> anyhow::Result
         "session ended"
     );
     let token = crypto::random_token();
-    sqlx::query("DELETE FROM device_file_grants WHERE expires_at<=now()")
-        .execute(state.database.pool())
+    state
+        .database
+        .query(sql::devices::PRUNE_GRANTS)
+        .execute()
         .await?;
-    sqlx::query("INSERT INTO device_file_grants(token_hash,file_id,expires_at) VALUES($1,$2,now()+interval '60 seconds')")
-        .bind(crypto::hash(&token)).bind(file.id).execute(state.database.pool()).await?;
+    state
+        .database
+        .query(sql::devices::GRANT_FILE)
+        .bind(crypto::hash(&token))
+        .bind(file.id)
+        .execute()
+        .await?;
     let mut base = crate::device_network::file_base_url(&*state.config.read().await)?;
     base.set_path(&format!("/device-files/{}", file.id));
     base.query_pairs_mut().append_pair("token", &token);
@@ -441,9 +457,15 @@ pub async fn download(
     if query.token.len() > 128 {
         return Err(ApiError::unauthorized("设备文件凭据无效"));
     }
-    let row=sqlx::query("SELECT f.session_id FROM device_file_grants g JOIN session_files f ON f.id=g.file_id WHERE g.file_id=$1 AND g.token_hash=$2 AND g.expires_at>now() AND (NOT $3 OR EXISTS(SELECT 1 FROM session_owners o JOIN users u ON u.id=o.user_id JOIN roles r ON r.id=u.role_id LEFT JOIN board_rentals b ON b.id=o.rental_id WHERE o.session_id=f.session_id AND NOT u.disabled AND r.enabled AND (u.is_admin OR (b.cancelled_at IS NULL AND b.starts_at<=now() AND b.ends_at>now() AND 'board.use'=ANY(r.permissions)))))")
-        .bind(id).bind(crypto::hash(&query.token)).bind(state.config.read().await.edition.is_public()).fetch_optional(state.database.pool()).await?
-        .ok_or_else(||ApiError::unauthorized("设备文件凭据无效或已过期"))?;
+    let row = state
+        .database
+        .query(sql::devices::VERIFY_FILE)
+        .bind(id)
+        .bind(crypto::hash(&query.token))
+        .bind(state.config.read().await.edition.is_public())
+        .fetch_optional()
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("设备文件凭据无效或已过期"))?;
     let sid: String = row.try_get("session_id")?;
     let session = state
         .session_state(&sid)
@@ -462,5 +484,5 @@ pub async fn download(
         .get_by_id(id)
         .await?
         .ok_or_else(|| ApiError::not_found("设备文件已失效"))?;
-    crate::api::router::read_stored_file_response(&state, file, &headers).await
+    ostool_service::uploads::read_stored_file_response(&state, file, &headers).await
 }

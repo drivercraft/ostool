@@ -2,6 +2,7 @@
 #[path = "support/database.rs"]
 mod test_database;
 use ostool_server::ServerConfig;
+use test_database::PostgresFixture as _;
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]

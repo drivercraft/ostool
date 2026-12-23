@@ -284,7 +284,20 @@ export function readResource<T>(path: string, signal: AbortSignal) {
   return request<T>("/api/v1/" + path, { signal, cache: "no-store" });
 }
 
+export type Capabilities = {
+  mode: "local" | "lab";
+  jobs: boolean;
+  host_qemu: boolean;
+  site: boolean;
+  device_connections: boolean;
+  device_documents: boolean;
+  force_delete: boolean;
+  force_end: boolean;
+  board_recovery: boolean;
+  power_off_on_release: boolean;
+};
 export type AuthConfig = {
+  capabilities?: Capabilities;
   site?: import("@/types/api").SiteView;
   edition: "local" | "public";
   enabled: boolean;

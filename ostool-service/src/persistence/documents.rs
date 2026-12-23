@@ -1,8 +1,8 @@
-//! Explicitly public device documentation stored in PostgreSQL.
+//! Explicitly public device documentation stored alongside board inventory.
 use super::Database;
+use crate::persistence::sql;
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -76,9 +76,10 @@ impl DeviceDocument {
 }
 impl Database {
     pub async fn device_document(&self, id: &str) -> anyhow::Result<DocumentView> {
-        let row = sqlx::query("SELECT revision,document FROM device_documents WHERE board_id=$1")
+        let row = self
+            .query(sql::documents::DOCUMENT)
             .bind(id)
-            .fetch_optional(self.pool())
+            .fetch_optional()
             .await?;
         match row {
             Some(row) => Ok(DocumentView {
@@ -96,7 +97,7 @@ impl Database {
     pub async fn device_document_summaries(
         &self,
     ) -> anyhow::Result<BTreeMap<String, DocumentSummary>> {
-        let rows=sqlx::query("SELECT board_id,revision,updated_at,document->>'title' title,document->>'summary' summary,document->>'image_url' image_url FROM device_documents ORDER BY board_id").fetch_all(self.pool()).await?;
+        let rows = self.query(sql::documents::DOCUMENTS).fetch_all().await?;
         rows.iter()
             .map(|row| {
                 Ok((
@@ -121,10 +122,22 @@ impl Database {
     ) -> anyhow::Result<bool> {
         document.validate()?;
         if revision > 0 {
-            return Ok(sqlx::query("UPDATE device_documents SET revision=revision+1,document=$3,updated_at=now() WHERE board_id=$1 AND revision=$2").bind(id).bind(revision).bind(serde_json::to_value(document)?).execute(self.pool()).await?.rows_affected()==1);
+            return Ok(self
+                .query(sql::documents::UPDATE_DOCUMENT)
+                .bind(id)
+                .bind(revision)
+                .bind(serde_json::to_value(document)?)
+                .execute()
+                .await?
+                .rows_affected()
+                == 1);
         }
-        let result=sqlx::query("INSERT INTO device_documents(board_id,revision,document) VALUES($1,1,$2) ON CONFLICT(board_id) DO NOTHING")
-            .bind(id).bind(serde_json::to_value(document)?).execute(self.pool()).await?;
+        let result = self
+            .query(sql::documents::CREATE_DOCUMENT)
+            .bind(id)
+            .bind(serde_json::to_value(document)?)
+            .execute()
+            .await?;
         Ok(result.rows_affected() == 1)
     }
 }

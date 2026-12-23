@@ -2,6 +2,7 @@
 #![cfg(unix)]
 #[path = "support/database.rs"]
 mod test_database;
+use test_database::PostgresFixture as _;
 use test_database::build_test_app_state as build_app_state;
 
 use std::{
@@ -919,13 +920,10 @@ fn public_credential_ending_closes_serial(expire_access: bool) -> Result<()> {
         }
         tokio::time::timeout(Duration::from_secs(8), async {
             while let Some(message) = socket.next().await {
-                match message? {
-                    Message::Close(frame) => {
-                        assert_eq!(frame.as_ref().map(|f| f.code), Some(CloseCode::Normal));
-                        socket.flush().await?;
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                    _ => {}
+                if let Message::Close(frame) = message? {
+                    assert_eq!(frame.as_ref().map(|f| f.code), Some(CloseCode::Normal));
+                    socket.flush().await?;
+                    return Ok::<_, anyhow::Error>(());
                 }
             }
             bail!("serial connection ended without a Close frame")

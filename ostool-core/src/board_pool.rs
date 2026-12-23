@@ -6,10 +6,12 @@ use crate::config::BoardConfig;
 pub enum BoardAllocationStatus {
     BoardTypeNotFound,
     NoAvailableBoard,
+    DatabaseUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoardAllocationWithIdStatus {
+    AccessDenied,
     BoardTypeNotFound,
     BoardNotFound,
     BoardTypeMismatch {
@@ -18,6 +20,7 @@ pub enum BoardAllocationWithIdStatus {
         actual_board_type: String,
     },
     NoAvailableBoard,
+    DatabaseUnavailable,
 }
 
 pub fn candidates(

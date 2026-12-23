@@ -16,6 +16,7 @@ use crate::{
     api::router::board_id_for_mac,
     config::BootConfig,
     ota::{Decision, DeliveryFailure, Job, Phase},
+    runtime::Runtime,
     session::SessionBootCommand,
     state::{AppState, BoardLeaseState},
 };
@@ -25,12 +26,43 @@ pub async fn reconcile(
     announcement: LoaderAnnouncement,
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
+    let connection = DeviceConnection::discovered(peer, announcement.http_port)?;
+    reconcile_connected(state.runtime, announcement, peer, connection).await
+}
+
+pub struct DeviceConnection {
+    pub endpoint: String,
+    pub client: Client,
+}
+impl DeviceConnection {
+    pub fn discovered(peer: SocketAddr, port: u16) -> anyhow::Result<Self> {
+        Ok(Self {
+            endpoint: format!("http://{}", SocketAddr::new(peer.ip(), port)),
+            client: AxloaderClient::http()?,
+        })
+    }
+    pub async fn status(&self) -> anyhow::Result<LoaderDeviceStatus> {
+        get_device_status(&self.client, &self.endpoint, Duration::from_secs(5)).await
+    }
+}
+
+pub async fn reconcile_connected(
+    state: Runtime,
+    announcement: LoaderAnnouncement,
+    peer: SocketAddr,
+    connection: DeviceConnection,
+) -> anyhow::Result<()> {
     require_device_protocol(announcement.protocol_version)?;
     ensure!(announcement.http_port > 0, "missing device HTTP port");
-    let device_addr = SocketAddr::new(peer.ip(), announcement.http_port);
-    let endpoint = format!("http://{device_addr}");
-    let client = AxloaderClient::http()?;
-    let observed = get_device_status(&client, &endpoint, Duration::from_secs(5)).await?;
+    let endpoint = connection.endpoint;
+    let client = connection.client;
+    let response = client
+        .get(format!("{endpoint}/api/v1/status"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
+    let peer = response.remote_addr().unwrap_or(peer);
+    let observed = parse_device_status(response).await?;
     if state
         .loader_registry
         .accept_announcement(&announcement, &observed, peer.ip().to_string())
@@ -54,6 +86,17 @@ pub async fn reconcile(
     };
     let Some(runtime) = state.board_runtime_status(&board_id).await else {
         return Ok(());
+    };
+    // Observe power changes before OTA persistence can suspend reconciliation.
+    // A handoff discovered in this generation must not use a later publication.
+    let handoff = if let Some(session_id) = runtime.active_session_id.as_deref() {
+        state.session_state(session_id).await.map(|session| {
+            let generation = session.subscribe_boot_generation();
+            let shutdown = session.subscribe_shutdown();
+            (session, generation, shutdown)
+        })
+    } else {
+        None
     };
     let idle = runtime.active_session_id.is_none()
         && runtime.lease_state == BoardLeaseState::Idle
@@ -175,14 +218,9 @@ pub async fn reconcile(
     if runtime.lease_state != BoardLeaseState::Using {
         return Ok(());
     }
-    let Some(session_id) = runtime.active_session_id else {
+    let Some((session, mut generation, mut shutdown)) = handoff else {
         return Ok(());
     };
-    let Some(session) = state.session_state(&session_id).await else {
-        return Ok(());
-    };
-    let mut generation = session.subscribe_boot_generation();
-    let mut shutdown = session.subscribe_shutdown();
     // Power changes and shutdown must also cancel a queued handoff.
     let _boot_operation = tokio::select! {
         biased;
@@ -398,7 +436,7 @@ enum DeliveryRecovery {
 }
 
 async fn recover_ota_delivery(
-    state: &AppState,
+    state: &Runtime,
     client: &Client,
     endpoint: &str,
     announcement: &LoaderAnnouncement,
@@ -472,14 +510,14 @@ async fn recover_ota_delivery(
 }
 
 async fn push_ota_image(
-    state: &AppState,
+    state: &Runtime,
     client: &Client,
     endpoint: &str,
     observed: &LoaderDeviceStatus,
     job: &Job,
 ) -> Result<(), DeliveryFailure> {
     let bytes = async {
-        let bytes = tokio::fs::read(state.ota.image_path(&job.image.sha256)?).await?;
+        let bytes = state.ota.image_bytes(&job.image.sha256).await?;
         ensure!(
             bytes.len() as u64 == job.image.size && hex_sha256(&bytes) == job.image.sha256,
             "OTA image changed in storage"
@@ -524,7 +562,7 @@ struct BootRequest<'a> {
 impl<'a> BootRequest<'a> {
     async fn validate_kernel(
         &self,
-        state: &AppState,
+        state: &Runtime,
         session: &crate::session::SessionState,
     ) -> anyhow::Result<()> {
         let session_id = session.snapshot().await.id;
@@ -574,7 +612,7 @@ enum BootPushOutcome {
 }
 
 struct BootPushContext<'a, 'b> {
-    state: &'a AppState,
+    state: &'a Runtime,
     client: &'a Client,
     endpoint: &'a str,
     observed: &'a LoaderDeviceStatus,
@@ -584,7 +622,7 @@ struct BootPushContext<'a, 'b> {
 }
 
 struct StartContext<'a> {
-    state: &'a AppState,
+    state: &'a Runtime,
     client: &'a Client,
     endpoint: &'a str,
     observed: &'a LoaderDeviceStatus,
@@ -758,7 +796,7 @@ async fn push_boot(push: &BootPushContext<'_, '_>) -> anyhow::Result<BootPushOut
 }
 
 struct PushContext<'a> {
-    state: &'a AppState,
+    state: &'a Runtime,
     client: &'a Client,
     session: &'a crate::session::SessionState,
     base: &'a str,
@@ -809,7 +847,7 @@ async fn push_file(
 }
 
 async fn boot_response_error(
-    state: &AppState,
+    state: &Runtime,
     session: &crate::session::SessionState,
     boot_epoch: &str,
     boot_id: &str,
@@ -825,7 +863,7 @@ async fn boot_response_error(
 }
 
 async fn terminate_boot_failure(
-    state: &AppState,
+    state: &Runtime,
     session: &crate::session::SessionState,
     boot_epoch: &str,
     boot_id: &str,
@@ -1043,7 +1081,7 @@ impl StartContext<'_> {
     }
 }
 
-async fn job_digest(state: &AppState, board_id: &str) -> anyhow::Result<String> {
+async fn job_digest(state: &Runtime, board_id: &str) -> anyhow::Result<String> {
     Ok(state
         .ota
         .job(board_id)
@@ -1064,6 +1102,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::runtime::SessionHost;
     use std::{collections::VecDeque, sync::Arc};
 
     use axum::{
@@ -1423,6 +1462,24 @@ mod tests {
         (state, session, fake, port)
     }
 
+    #[tokio::test]
+    async fn boot_push_uses_native_axloader_http_without_tls_or_bearer() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session, fake, port) = boot_test_context(
+            root.path(),
+            "02:00:00:00:00:43".parse().unwrap(),
+            StartMode::Accepted,
+        )
+        .await;
+        assert!(matches!(
+            run_fake_push(&state, &session, port).await.unwrap(),
+            BootPushOutcome::HandedOff
+        ));
+        let device = fake.lock().await;
+        assert_eq!(device.upload_attempts, 1);
+        assert_eq!(device.start_attempts, 1);
+    }
+
     async fn run_fake_push(
         state: &crate::AppState,
         session: &Arc<crate::session::SessionState>,
@@ -1649,6 +1706,128 @@ mod tests {
             serial_id: None,
             serial_ready: false,
         }
+    }
+
+    struct NoSerialPorts;
+
+    impl ostool_serial::SerialBackend for NoSerialPorts {
+        fn ports(&self) -> ostool_serial::BackendFuture<'_, Vec<ostool_serial::PortLocator>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn open(
+            &self,
+            _port: ostool_serial::PortLocator,
+            _parameters: httpboot_protocol::SerialParameters,
+        ) -> ostool_serial::BackendFuture<'_, Box<dyn ostool_serial::SerialIo>> {
+            Box::pin(async { Err(std::io::Error::other("unexpected serial open")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_handoff_cancels_lock_wait_on_power_change() {
+        use crate::serial::runtime::SerialRuntimePhase;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mac = "02:00:00:00:00:03".parse().unwrap();
+        let mut state = ota_test_state(dir.path(), mac).await;
+        state.runtime.serial_manager = ostool_serial::SerialManager::new(Arc::new(NoSerialPorts));
+        let created = state
+            .create_session_with_board_id("x86_64-uefi-http", "board-1", &[], None)
+            .await
+            .unwrap();
+        let session = state.session_state(&created.id).await.unwrap();
+        session.set_serial_connected(true);
+        let _serial = session
+            .serial_runtime
+            .attach(state.runtime.clone(), session.clone())
+            .await
+            .unwrap();
+        let publishing = session.boot_operation.lock().await;
+        let bytes = b"opaque boot image".to_vec();
+        state
+            .tftp_manager
+            .read()
+            .await
+            .clone()
+            .put_session_file(&created.id, "kernel.elf", &bytes)
+            .await
+            .unwrap();
+        let mut event = fake_announcement(mac, "before-power-change", 0);
+        event.serial_id = Some(format!("{:032x}", 2));
+        event.serial_ready = true;
+        let observed = LoaderDeviceStatus {
+            protocol_version: DEVICE_PROTOCOL_VERSION,
+            boot_epoch: event.boot_epoch.clone(),
+            mac_address: mac,
+            current_mac_address: mac,
+            arch: event.arch.clone(),
+            loader_version: event.loader_version.clone(),
+            hardware: LoaderHardwareInfo::default(),
+            boot: None,
+            ota: None,
+            serial: Some(httpboot_protocol::LoaderSerialStatus {
+                serial_id: event.serial_id.clone().unwrap(),
+                ready: true,
+                parameters: Some(Default::default()),
+                binding: None,
+                error: None,
+            }),
+        };
+        let app = Router::new().route(
+            "/api/v1/status",
+            get(move || {
+                let observed = observed.clone();
+                async move { Json(observed) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        event.http_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut operation = Box::pin(reconcile(
+            state.clone(),
+            event,
+            "127.0.0.1:12345".parse().unwrap(),
+        ));
+        // Drive the real HTTP response through discovery before testing the lock wait.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                result = operation.as_mut() => panic!("handoff finished before publication: {result:?}"),
+                _ = async {
+                    while state.loader_registry.snapshots().await.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        }).await.unwrap();
+        assert!(futures_util::poll!(operation.as_mut()).is_pending());
+        session.change_power(false).await;
+        session
+            .publish_boot_command(SessionBootCommand {
+                boot_id: "after-power-change".into(),
+                kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
+                kernel_size: bytes.len() as u64,
+                kernel_sha256: hex_sha256(&bytes),
+                initramfs: None,
+                cmdline: None,
+            })
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), operation.as_mut())
+            .await
+            .expect(
+                "power change must cancel the stale handoff while publication still holds the lock",
+            )
+            .unwrap();
+        drop(publishing);
+        let runtime = session.serial_runtime.snapshot();
+        assert_eq!(runtime.phase, SerialRuntimePhase::WaitingDevice);
+        assert!(runtime.boot_epoch.is_none() && runtime.error.is_none());
+        assert!(!session.is_stop_requested());
+        assert_eq!(
+            *state.serial_manager.subscribe().borrow(),
+            ostool_serial::ManagerSnapshot::default()
+        );
+        server.abort();
     }
 
     #[tokio::test]

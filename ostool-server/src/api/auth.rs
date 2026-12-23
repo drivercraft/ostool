@@ -12,7 +12,11 @@ use uuid::Uuid;
 
 use crate::{
     api::error::ApiError,
-    persistence::postgres::{AccessGrant, Database, DevicePoll, User},
+    persistence::{
+        Database,
+        accounts::{AccessGrant, DevicePoll, User},
+        sql,
+    },
     state::AppState,
 };
 
@@ -216,12 +220,12 @@ pub async fn middleware(
         && access.allows("console.access")
         && credential.client_id == "admin-web"
     {
-        let enrolled: bool = match sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM mfa_credentials WHERE user_id=$1)",
-        )
-        .bind(user.id)
-        .fetch_one(state.database.pool())
-        .await
+        let enrolled: bool = match state
+            .database
+            .query(sql::accounts::HAS_MFA)
+            .bind(user.id)
+            .scalar_one()
+            .await
         {
             Ok(value) => value,
             Err(error) => {
@@ -312,13 +316,13 @@ pub async fn middleware(
             .or_else(|| path.strip_prefix("/boot/sessions/"))
     {
         let session_id = tail.split('/').next().unwrap_or_default();
-        match sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM session_owners s JOIN board_rentals r ON s.rental_id=r.id WHERE s.session_id=$1 AND s.user_id=$2 AND r.cancelled_at IS NULL AND r.starts_at<=now() AND r.ends_at>now())",
-        )
-        .bind(session_id)
-        .bind(user.id)
-        .fetch_one(state.database.pool())
-        .await
+        match state
+            .database
+            .query(sql::accounts::SESSION_ACCESS)
+            .bind(session_id)
+            .bind(user.id)
+            .scalar_one::<bool>()
+            .await
         {
             Ok(true) => {}
             Ok(false) => return ApiError::not_found("session not found").into_response(),
@@ -604,7 +608,7 @@ async fn register(
     {
         return Err(ApiError::bad_request("显示名称不超过 120 个字符"));
     }
-    let email = crate::persistence::postgres::normalize_email(&request.email)
+    let email = crate::persistence::accounts::normalize_email(&request.email)
         .map_err(|_| ApiError::bad_request("邮箱格式无效"))?;
     // Precheck the email proof; account creation consumes it transactionally.
     let verified = crate::security::mail::registration_proof(
@@ -841,17 +845,18 @@ async fn device_status(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (database, _) = database(&state).await?;
-    let status =
-        sqlx::query("SELECT authorized_at,expires_at FROM oauth_device_codes WHERE user_code=$1")
-            .bind(user_code.to_uppercase())
-            .fetch_optional(database.pool())
-            .await?;
+    let status = database
+        .query(sql::accounts::DEVICE_CODE)
+        .bind(user_code.to_uppercase())
+        .fetch_optional()
+        .await?;
     let Some(row) = status else {
         return Err(ApiError::not_found("device code not found"));
     };
-    let expires_at: DateTime<Utc> = sqlx::Row::try_get(&row, "expires_at")?;
-    let authorized =
-        sqlx::Row::try_get::<Option<DateTime<Utc>>, _>(&row, "authorized_at")?.is_some();
+    let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
+    let authorized = row
+        .try_get::<Option<DateTime<Utc>>, _>("authorized_at")?
+        .is_some();
     Ok(Json(
         serde_json::json!({"authorized": authorized, "expired": expires_at <= Utc::now()}),
     ))
@@ -876,7 +881,19 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
 }
 
 pub(crate) fn public_config(config: &crate::ServerConfig) -> serde_json::Value {
-    serde_json::json!({"edition":config.edition,"enabled":config.edition.is_public(),"allow_registration":config.edition.is_public() && config.auth.allow_registration,"database_available":true,"captcha_required":config.edition.is_public(),"registration_email_verification":config.edition.is_public() && config.security.registration_email_verification,"email_security_available":config.edition.is_public() && config.security.smtp_available(),"password_reset_available":config.edition.is_public() && config.security.smtp_available() && config.security.password_reset_enabled})
+    let public = config.edition.is_public();
+    let email = public && config.security.smtp_available();
+    serde_json::json!({
+        "edition":config.edition,
+        "enabled":public,
+        "capabilities":ostool_service::policy::Deployment::Lab.capabilities(),
+        "allow_registration":public && config.auth.allow_registration,
+        "database_available":true,
+        "captcha_required":public,
+        "registration_email_verification":public && config.security.registration_email_verification,
+        "email_security_available":email,
+        "password_reset_available":email && config.security.password_reset_enabled,
+    })
 }
 async fn auth_config(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     let site = super::site::view(&state).await?;

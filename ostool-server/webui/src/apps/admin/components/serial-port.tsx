@@ -1,6 +1,5 @@
 import { Copy } from "lucide-react";
 import { toast } from "sonner";
-import { isStudio } from "@/api/studio";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -48,8 +47,7 @@ export function SerialPort({
   relay?: boolean;
 }) {
   if (key.kind === "qemu") return path || `qemu:${key.value}`;
-  // Studio reports relay configuration without attempting device resolution.
-  const unresolved = !path && !(isStudio && relay);
+  const unresolved = !path;
   const title = path
     ? `当前路径：${path}\n绑定标识：${key.value}`
     : `绑定标识：${key.value}`;

@@ -1,21 +1,13 @@
-//! PostgreSQL authority shared by local and public deployments.
-use std::time::Duration;
-
+//! Authentication and account repository for Lab.
 use anyhow::{Context, bail};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use chrono::{DateTime, Utc};
 use rand::RngCore;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 use uuid::Uuid;
 
-use crate::config::{AuthConfig, DatabaseConfig};
-
-#[derive(Clone, Debug)]
-pub struct Database {
-    pool: PgPool,
-}
+use super::{Database, sql};
+use crate::config::AuthConfig;
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -38,6 +30,16 @@ pub struct AccessGrant {
     pub scope: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct Credential {
+    pub user: User,
+    pub session_id: Option<Uuid>,
+    pub client_id: String,
+    pub scope: String,
+    pub step_up_until: Option<DateTime<Utc>>,
+    pub token_hash: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum DevicePoll {
     Pending,
@@ -54,140 +56,23 @@ pub struct PersonalAccessToken {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
-/// Finish BEGIN even if its caller is cancelled. SQLx 0.8 increments its transaction
-/// depth only after PostgreSQL acknowledges BEGIN; cancelling that exchange can
-/// otherwise return a connection with an untracked open transaction to the pool.
-/// Only connection acquisition and BEGIN run in the worker. If the receiver is
-/// gone, the returned transaction is dropped and SQLx queues its normal rollback.
-pub async fn begin_transaction(
-    pool: &PgPool,
-) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
-    let pool = pool.clone();
-    tokio::spawn(async move { pool.begin().await })
-        .await
-        .map_err(|_| sqlx::Error::Io(std::io::Error::other("transaction worker failed")))?
+#[derive(serde::Serialize, sqlx::FromRow)]
+pub(crate) struct TokenSummary {
+    id: Uuid,
+    name: String,
+    expires_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
 }
 
 impl Database {
-    pub async fn begin(&self) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
-        begin_transaction(&self.pool).await
-    }
-
-    pub async fn record<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn token_summaries(
         &self,
-        name: &str,
-    ) -> anyhow::Result<Option<T>> {
-        let value: Option<Value> =
-            sqlx::query_scalar("SELECT payload FROM server_records WHERE name=$1")
-                .bind(name)
-                .fetch_optional(&self.pool)
-                .await?;
-        value
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(Into::into)
-    }
-    pub async fn initialize_record<T: serde::Serialize + serde::de::DeserializeOwned>(
-        &self,
-        name: &str,
-        initial: &T,
-    ) -> anyhow::Result<T> {
-        sqlx::query(
-            "INSERT INTO server_records (name,payload) VALUES ($1,$2) ON CONFLICT DO NOTHING",
-        )
-        .bind(name)
-        .bind(serde_json::to_value(initial)?)
-        .execute(&self.pool)
-        .await?;
-        self.record(name)
-            .await?
-            .context("missing initialized record")
-    }
-    pub async fn save_record<T: serde::Serialize + ?Sized>(
-        &self,
-        name: &str,
-        value: &T,
-    ) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO server_records (name,payload) VALUES ($1,$2) ON CONFLICT (name) DO UPDATE SET payload=excluded.payload,updated_at=now()")
-            .bind(name).bind(serde_json::to_value(value)?).execute(&self.pool).await?;
-        Ok(())
-    }
-    pub(crate) async fn records_with_prefix<T: serde::de::DeserializeOwned>(
-        &self,
-        prefix: &str,
-    ) -> anyhow::Result<Vec<T>> {
-        let records: Vec<Value> =
-            sqlx::query_scalar("SELECT payload FROM server_records WHERE starts_with(name, $1)")
-                .bind(prefix)
-                .fetch_all(&self.pool)
-                .await?;
-        records
-            .into_iter()
-            .map(|record| serde_json::from_value(record).map_err(Into::into))
-            .collect()
-    }
-
-    pub(crate) async fn delete_record(&self, name: &str) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM server_records WHERE name = $1")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn connect(config: &DatabaseConfig) -> anyhow::Result<Self> {
-        let Some(url) = config.url.as_deref().filter(|url| !url.trim().is_empty()) else {
-            bail!("PostgreSQL is required (OSTOOL_DATABASE_URL)");
-        };
-        if let Some(schema) = &config.schema
-            && (schema.is_empty()
-                || schema.len() > 63
-                || !schema
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-        {
-            bail!("database schema must contain 1..63 ASCII letters, digits or underscores");
-        }
-        anyhow::ensure!(
-            config.max_connections > 0,
-            "database.max_connections must be greater than 0"
-        );
-        let schema = config.schema.clone();
-        let migrate = config.migrate;
-        let pool = PgPoolOptions::new()
-            .max_connections(config.max_connections)
-            .acquire_timeout(Duration::from_secs(10))
-            .after_connect(move |connection, _| {
-                let schema = schema.clone();
-                Box::pin(async move {
-                    if let Some(schema) = schema {
-                        if migrate {
-                            sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\""))
-                                .execute(&mut *connection)
-                                .await?;
-                        }
-                        sqlx::query("SELECT set_config('search_path',$1,false)")
-                            .bind(format!("\"{schema}\",public"))
-                            .execute(connection)
-                            .await?;
-                    }
-                    Ok(())
-                })
-            })
-            .connect(url)
+        user: Uuid,
+    ) -> Result<Vec<TokenSummary>, sqlx::Error> {
+        self.query(sql::accounts::TOKENS)
+            .bind(user)
+            .typed_all()
             .await
-            .context("failed to connect to PostgreSQL")?;
-        if config.migrate {
-            sqlx::migrate!("./migrations")
-                .run(&pool)
-                .await
-                .context("failed to run PostgreSQL migrations")?;
-        }
-        Ok(Self { pool })
-    }
-
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
     }
 
     pub async fn bootstrap_admin(&self, auth: &AuthConfig) -> anyhow::Result<()> {
@@ -195,9 +80,10 @@ impl Database {
             return Ok(());
         };
         let email = normalize_email(email)?;
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE email=$1)")
+        let exists: bool = self
+            .query(sql::credentials::EMAIL_TAKEN)
             .bind(&email)
-            .fetch_one(&self.pool)
+            .scalar_one()
             .await?;
         if !exists {
             self.create_user(
@@ -224,50 +110,47 @@ impl Database {
         let email = normalize_email(email)?;
         crate::security::crypto::validate_password(password)?;
         let password_hash = hash_password_async(password.to_owned()).await?;
-        let row = sqlx::query(
-            "INSERT INTO users (email, password_hash, display_name, is_admin, role_id, username) VALUES ($1,$2,$3,$4,CASE WHEN $4 THEN 'admin' ELSE 'member' END,$5) RETURNING id,username,email,display_name,is_admin,security_version",
-        )
-        .bind(email)
-        .bind(password_hash)
-        .bind(display_name)
-        .bind(is_admin)
-        .bind(username)
-        .fetch_one(&self.pool)
-        .await
-        .context("failed to create user")?;
+        let row = self
+            .query(sql::credentials::CREATE_USER)
+            .bind(email)
+            .bind(password_hash)
+            .bind(display_name)
+            .bind(is_admin)
+            .bind(username)
+            .fetch_one()
+            .await
+            .context("failed to create user")?;
         Ok(user_from_row(&row))
     }
 
     pub async fn find_user(&self, email: &str) -> anyhow::Result<Option<User>> {
         let email = normalize_email(email)?;
-        let row = sqlx::query(
-            "SELECT id,username,email,display_name,is_admin,security_version FROM users WHERE email=$1 AND disabled=false AND EXISTS(SELECT 1 FROM roles r WHERE r.id=users.role_id AND r.enabled)",
-        )
-        .bind(email)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to query user")?;
+        let row = self
+            .query(sql::credentials::USER_BY_EMAIL)
+            .bind(email)
+            .fetch_optional()
+            .await
+            .context("failed to query user")?;
         Ok(row.as_ref().map(user_from_row))
     }
 
     pub async fn user_by_id(&self, id: Uuid) -> anyhow::Result<Option<User>> {
-        let row = sqlx::query(
-            "SELECT id,username,email,display_name,is_admin,security_version FROM users WHERE id=$1 AND disabled=false AND EXISTS(SELECT 1 FROM roles r WHERE r.id=users.role_id AND r.enabled)",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to query user")?;
+        let row = self
+            .query(sql::credentials::USER_BY_ID)
+            .bind(id)
+            .fetch_optional()
+            .await
+            .context("failed to query user")?;
         Ok(row.as_ref().map(user_from_row))
     }
 
     pub async fn login_subject(&self, identifier: &str) -> anyhow::Result<String> {
         let identifier = identifier.trim().to_lowercase();
-        let id: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM users WHERE email=$1 OR lower(username)=$1")
-                .bind(&identifier)
-                .fetch_optional(&self.pool)
-                .await?;
+        let id: Option<Uuid> = self
+            .query(sql::credentials::FIND_LOGIN)
+            .bind(&identifier)
+            .scalar_optional()
+            .await?;
         Ok(id.map_or_else(
             || format!("identifier:{identifier}"),
             |id| format!("user:{id}"),
@@ -284,7 +167,11 @@ impl Database {
             return Ok(None);
         }
         let identifier = email.trim().to_lowercase();
-        let row=sqlx::query("SELECT id,username,email,display_name,is_admin,security_version,password_hash FROM users WHERE (email=$1 OR lower(username)=$1) AND NOT disabled AND EXISTS(SELECT 1 FROM roles r WHERE r.id=users.role_id AND r.enabled)").bind(identifier).fetch_optional(&self.pool).await?;
+        let row = self
+            .query(sql::credentials::LOGIN_USER)
+            .bind(identifier)
+            .fetch_optional()
+            .await?;
         let hash = row
             .as_ref()
             .map(|row| row.try_get::<String, _>("password_hash"))
@@ -316,20 +203,34 @@ impl Database {
         let refresh_expires_at =
             now + chrono::Duration::seconds(auth.refresh_token_ttl_secs as i64);
         let mut tx = self.begin().await?;
-        let exists: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM users WHERE id=$1 AND security_version=$2 AND NOT disabled AND EXISTS(SELECT 1 FROM roles r WHERE r.id=users.role_id AND r.enabled) FOR UPDATE",
-        )
-        .bind(user.id)
-        .bind(user.security_version)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let exists: Option<Uuid> = tx
+            .query(sql::credentials::LOCK_LOGIN)
+            .bind(user.id)
+            .bind(user.security_version)
+            .scalar_optional()
+            .await?;
         anyhow::ensure!(
             exists.is_some(),
             "credentials changed during authentication"
         );
-        sqlx::query("UPDATE oauth_sessions SET revoked_at=now() WHERE id IN (SELECT id FROM oauth_sessions WHERE user_id=$1 AND client_id=$2 AND revoked_at IS NULL AND refresh_expires_at>now() ORDER BY created_at DESC,id OFFSET $3)").bind(user.id).bind(client_id).bind((auth.max_active_sessions - 1) as i64).execute(&mut *tx).await?;
-        let session_id:Uuid=sqlx::query_scalar("INSERT INTO oauth_sessions(user_id,client_id,scope,access_token_hash,refresh_token_hash,access_expires_at,refresh_expires_at,absolute_expires_at,security_version) VALUES($1,$2,$3,$4,$5,$6,$7,$7,$8) RETURNING id")
-            .bind(user.id).bind(client_id).bind(scope).bind(token_hash(&access_token)).bind(token_hash(&refresh_token)).bind(access_expires_at).bind(refresh_expires_at).bind(user.security_version).fetch_one(&mut *tx).await?;
+        tx.query(sql::credentials::REVOKE_CLIENT)
+            .bind(user.id)
+            .bind(client_id)
+            .bind((auth.max_active_sessions - 1) as i64)
+            .execute()
+            .await?;
+        let session_id: Uuid = tx
+            .query(sql::credentials::ISSUE_GRANT)
+            .bind(user.id)
+            .bind(client_id)
+            .bind(scope)
+            .bind(token_hash(&access_token))
+            .bind(token_hash(&refresh_token))
+            .bind(access_expires_at)
+            .bind(refresh_expires_at)
+            .bind(user.security_version)
+            .scalar_one()
+            .await?;
         tx.commit().await?;
         Ok(AccessGrant {
             session_id,
@@ -341,26 +242,36 @@ impl Database {
             scope: scope.to_owned(),
         })
     }
+
     pub async fn authenticate_token(&self, token: &str) -> anyhow::Result<Option<User>> {
         Ok(self
             .authenticate_credential(token)
             .await?
             .map(|credential| credential.user))
     }
+
     pub async fn authenticate_credential(&self, token: &str) -> anyhow::Result<Option<Credential>> {
         if token.len() > 256 {
             return Ok(None);
         }
-        let row=sqlx::query("SELECT u.id,u.username,u.email,u.display_name,u.is_admin,u.security_version,s.id AS session_id,s.client_id,s.scope,s.step_up_until FROM oauth_sessions s JOIN users u ON u.id=s.user_id WHERE s.access_token_hash=$1 AND s.revoked_at IS NULL AND s.access_expires_at>now() AND s.absolute_expires_at>now() AND s.last_seen_at>now()-interval '1 day' AND s.security_version=u.security_version AND NOT u.disabled AND EXISTS(SELECT 1 FROM roles r WHERE r.id=u.role_id AND r.enabled) UNION ALL SELECT u.id,u.username,u.email,u.display_name,u.is_admin,u.security_version,NULL::uuid,'pat','board:operate',NULL::timestamptz FROM personal_access_tokens p JOIN users u ON u.id=p.user_id WHERE p.token_hash=$1 AND (p.expires_at IS NULL OR p.expires_at>now()) AND NOT u.disabled AND EXISTS(SELECT 1 FROM roles r WHERE r.id=u.role_id AND r.enabled) LIMIT 1")
-            .bind(token_hash(token)).fetch_optional(&self.pool).await?;
+        let row = self
+            .query(sql::credentials::CREDENTIAL)
+            .bind(token_hash(token))
+            .fetch_optional()
+            .await?;
         let Some(row) = row else { return Ok(None) };
         let session_id: Option<Uuid> = row.try_get("session_id")?;
         if let Some(id) = session_id {
-            sqlx::query("UPDATE oauth_sessions SET last_seen_at=now() WHERE id=$1 AND last_seen_at<now()-interval '1 minute'").bind(id).execute(&self.pool).await?;
+            self.query(sql::credentials::TOUCH_LOGIN)
+                .bind(id)
+                .execute()
+                .await?;
         }
         if session_id.is_none() {
-            sqlx::query("UPDATE personal_access_tokens SET last_used_at=now() WHERE token_hash=$1 AND (last_used_at IS NULL OR last_used_at<now()-interval '1 minute')")
-                .bind(token_hash(token)).execute(&self.pool).await?;
+            self.query(sql::credentials::TOUCH_PAT)
+                .bind(token_hash(token))
+                .execute()
+                .await?;
         }
         Ok(Some(Credential {
             user: user_from_row(&row),
@@ -377,11 +288,20 @@ impl Database {
             // A rotated family keeps an established socket alive only while its
             // current access grant is valid. An unrefreshed expired token must not
             // become a day-long credential merely by holding a WebSocket open.
-            Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM oauth_sessions s JOIN users u ON u.id=s.user_id WHERE s.family_id=(SELECT family_id FROM oauth_sessions WHERE id=$1) AND s.revoked_at IS NULL AND s.access_expires_at>now() AND s.absolute_expires_at>now() AND s.last_seen_at>now()-interval '1 day' AND s.security_version=u.security_version AND NOT u.disabled AND EXISTS(SELECT 1 FROM roles r WHERE r.id=u.role_id AND r.enabled))").bind(session).fetch_one(&self.pool).await?)
+            Ok(self
+                .query(sql::credentials::VALID_GRANT)
+                .bind(session)
+                .scalar_one()
+                .await?)
         } else {
-            Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM personal_access_tokens p JOIN users u ON u.id=p.user_id WHERE p.token_hash=$1 AND (p.expires_at IS NULL OR p.expires_at>now()) AND NOT u.disabled AND EXISTS(SELECT 1 FROM roles r WHERE r.id=u.role_id AND r.enabled))").bind(&credential.token_hash).fetch_one(&self.pool).await?)
+            Ok(self
+                .query(sql::credentials::VALID_PAT)
+                .bind(&credential.token_hash)
+                .scalar_one()
+                .await?)
         }
     }
+
     pub async fn create_personal_access_token(
         &self,
         user_id: Uuid,
@@ -395,12 +315,13 @@ impl Database {
             bail!("personal access token name must contain 1 to 120 characters");
         }
         let token = format!("ostool_pat_{}", random_token());
-        let row = sqlx::query("INSERT INTO personal_access_tokens (user_id,token_hash,name,expires_at) VALUES ($1,$2,$3,$4) RETURNING id")
+        let row = self
+            .query(sql::credentials::CREATE_TOKEN)
             .bind(user_id)
             .bind(token_hash(&token))
             .bind(name)
             .bind(expires_at)
-            .fetch_one(&self.pool)
+            .fetch_one()
             .await
             .context("failed to create personal access token")?;
         Ok(PersonalAccessToken {
@@ -416,10 +337,11 @@ impl Database {
         user_id: Uuid,
         id: Uuid,
     ) -> anyhow::Result<bool> {
-        let result = sqlx::query("DELETE FROM personal_access_tokens WHERE id=$1 AND user_id=$2")
+        let result = self
+            .query(sql::credentials::DELETE_TOKEN)
             .bind(id)
             .bind(user_id)
-            .execute(&self.pool)
+            .execute()
             .await?;
         Ok(result.rows_affected() == 1)
     }
@@ -431,6 +353,7 @@ impl Database {
     ) -> anyhow::Result<Option<AccessGrant>> {
         self.refresh_for_client(token, auth, None).await
     }
+
     pub async fn refresh_for_client(
         &self,
         token: &str,
@@ -438,21 +361,25 @@ impl Database {
         client: Option<&str>,
     ) -> anyhow::Result<Option<AccessGrant>> {
         let mut tx = self.begin().await?;
-        let owner: Option<Uuid> =
-            sqlx::query_scalar("SELECT user_id FROM oauth_sessions WHERE refresh_token_hash=$1")
-                .bind(token_hash(token))
-                .fetch_optional(&mut *tx)
-                .await?;
+        let owner: Option<Uuid> = tx
+            .query(sql::credentials::REFRESH_OWNER)
+            .bind(token_hash(token))
+            .scalar_optional()
+            .await?;
         let Some(owner) = owner else { return Ok(None) };
-        let alive: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM users WHERE id=$1 AND NOT disabled AND EXISTS(SELECT 1 FROM roles r WHERE r.id=users.role_id AND r.enabled) FOR UPDATE")
-                .bind(owner)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let alive: Option<Uuid> = tx
+            .query(sql::credentials::ACTIVE_USER)
+            .bind(owner)
+            .scalar_optional()
+            .await?;
         if alive.is_none() {
             return Ok(None);
         }
-        let row=sqlx::query("SELECT s.*,u.username,u.email,u.display_name,u.is_admin,u.security_version AS current_version FROM oauth_sessions s JOIN users u ON u.id=s.user_id WHERE s.refresh_token_hash=$1 AND NOT u.disabled AND EXISTS(SELECT 1 FROM roles r WHERE r.id=u.role_id AND r.enabled) FOR UPDATE OF s").bind(token_hash(token)).fetch_optional(&mut *tx).await?;
+        let row = tx
+            .query(sql::credentials::REFRESH_SESSION)
+            .bind(token_hash(token))
+            .fetch_optional()
+            .await?;
         let Some(row) = row else { return Ok(None) };
         if client.is_some_and(|client| {
             row.try_get::<String, _>("client_id")
@@ -491,15 +418,21 @@ impl Database {
         let refresh_token = random_token();
         let access_expires_at = now + chrono::Duration::seconds(auth.access_token_ttl_secs as i64);
         let refresh_expires_at: DateTime<Utc> = row.try_get("absolute_expires_at")?;
-        sqlx::query("UPDATE oauth_sessions SET revoked_at=now() WHERE id=$1")
+        tx.query(sql::credentials::REVOKE)
             .bind(row.try_get::<Uuid, _>("id")?)
-            .execute(&mut *tx)
+            .execute()
             .await?;
-        let session_id:Uuid=sqlx::query_scalar("INSERT INTO oauth_sessions(user_id,client_id,scope,access_token_hash,refresh_token_hash,access_expires_at,refresh_expires_at,absolute_expires_at,family_id,security_version,ip,user_agent,step_up_until,created_at) SELECT user_id,client_id,scope,$1,$2,$3,absolute_expires_at,absolute_expires_at,family_id,security_version,ip,user_agent,step_up_until,created_at FROM oauth_sessions WHERE id=$4 RETURNING id")
-            .bind(token_hash(&access_token)).bind(token_hash(&refresh_token)).bind(access_expires_at).bind(row.try_get::<Uuid,_>("id")?).fetch_one(&mut *tx).await?;
-        sqlx::query("UPDATE oauth_sessions SET last_refreshed_at=now() WHERE id=$1")
+        let session_id: Uuid = tx
+            .query(sql::credentials::ROTATE)
+            .bind(token_hash(&access_token))
+            .bind(token_hash(&refresh_token))
+            .bind(access_expires_at)
+            .bind(row.try_get::<Uuid, _>("id")?)
+            .scalar_one()
+            .await?;
+        tx.query(sql::credentials::SET_REFRESHED)
             .bind(session_id)
-            .execute(&mut *tx)
+            .execute()
             .await?;
         tx.commit().await?;
         Ok(Some(AccessGrant {
@@ -515,14 +448,14 @@ impl Database {
 
     /// The caller holds the owner's row lock, shared with grant issuance and rotation.
     pub(crate) async fn revoke_family(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut ostool_service::persistence::query::Transaction,
         user: Uuid,
         family: Uuid,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE oauth_sessions SET revoked_at=now() WHERE user_id=$1 AND family_id=$2 AND revoked_at IS NULL")
+        tx.query(sql::credentials::REVOKE_FAMILY)
             .bind(user)
             .bind(family)
-            .execute(&mut **tx)
+            .execute()
             .await?;
         Ok(())
     }
@@ -531,13 +464,11 @@ impl Database {
         let mut tx = self.begin().await?;
         // Issue and refresh take the same owner lock. Run the update as a
         // separate statement so it sees any rotation committed while waiting.
-        let session: Option<(Uuid, Uuid)> = sqlx::query_as(
-            "SELECT s.user_id,s.family_id FROM oauth_sessions s JOIN users u ON u.id=s.user_id
-             WHERE s.refresh_token_hash=$1 FOR UPDATE OF u",
-        )
-        .bind(token_hash(token))
-        .fetch_optional(&mut *tx)
-        .await?;
+        let session: Option<(Uuid, Uuid)> = tx
+            .query(sql::credentials::REFRESH_FAMILY)
+            .bind(token_hash(token))
+            .typed_optional()
+            .await?;
         if let Some((user, family)) = session {
             Self::revoke_family(&mut tx, user, family)
                 .await
@@ -546,12 +477,13 @@ impl Database {
         tx.commit().await?;
         Ok(())
     }
+
     pub async fn refresh_owner(&self, token: &str) -> anyhow::Result<Option<User>> {
-        let id: Option<Uuid> =
-            sqlx::query_scalar("SELECT user_id FROM oauth_sessions WHERE refresh_token_hash=$1")
-                .bind(token_hash(token))
-                .fetch_optional(&self.pool)
-                .await?;
+        let id: Option<Uuid> = self
+            .query(sql::credentials::TOKEN_USER)
+            .bind(token_hash(token))
+            .scalar_optional()
+            .await?;
         match id {
             Some(id) => self.user_by_id(id).await,
             None => Ok(None),
@@ -572,8 +504,15 @@ impl Database {
         );
         let expires_at =
             Utc::now() + chrono::Duration::seconds(auth.device_code_ttl_secs.max(60) as i64);
-        sqlx::query("INSERT INTO oauth_device_codes (device_code_hash,user_code,client_id,scope,expires_at,interval_secs) VALUES ($1,$2,$3,$4,$5,5)")
-            .bind(token_hash(&device_code)).bind(&user_code).bind(client_id).bind(scope).bind(expires_at).execute(&self.pool).await.context("failed to create device code")?;
+        self.query(sql::credentials::CREATE_DEVICE_CODE)
+            .bind(token_hash(&device_code))
+            .bind(&user_code)
+            .bind(client_id)
+            .bind(scope)
+            .bind(expires_at)
+            .execute()
+            .await
+            .context("failed to create device code")?;
         Ok((device_code, user_code, expires_at, 5))
     }
 
@@ -582,8 +521,12 @@ impl Database {
         user_code: &str,
         user_id: Uuid,
     ) -> anyhow::Result<bool> {
-        let result = sqlx::query("UPDATE oauth_device_codes SET user_id=$1, authorized_at=now() WHERE user_code=$2 AND authorized_at IS NULL AND denied_at IS NULL AND expires_at > now()")
-            .bind(user_id).bind(user_code.trim().to_uppercase()).execute(&self.pool).await?;
+        let result = self
+            .query(sql::credentials::AUTHORIZE_DEVICE)
+            .bind(user_id)
+            .bind(user_code.trim().to_uppercase())
+            .execute()
+            .await?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -592,8 +535,11 @@ impl Database {
         device_code: &str,
         auth: &AuthConfig,
     ) -> anyhow::Result<DevicePoll> {
-        let row = sqlx::query("SELECT d.*,u.id as uid,u.username,u.email,u.display_name,u.is_admin,u.security_version FROM oauth_device_codes d LEFT JOIN users u ON u.id=d.user_id WHERE d.device_code_hash=$1")
-            .bind(token_hash(device_code)).fetch_optional(&self.pool).await?;
+        let row = self
+            .query(sql::credentials::POLL_DEVICE)
+            .bind(token_hash(device_code))
+            .fetch_optional()
+            .await?;
         let Some(row) = row else {
             return Ok(DevicePoll::Expired);
         };
@@ -616,9 +562,10 @@ impl Database {
         let Some(user_id) = row.try_get::<Option<Uuid>, _>("uid")? else {
             return Ok(DevicePoll::Pending);
         };
-        let consumed = sqlx::query("UPDATE oauth_device_codes SET consumed_at=now() WHERE device_code_hash=$1 AND consumed_at IS NULL")
+        let consumed = self
+            .query(sql::credentials::CONSUME_DEVICE)
             .bind(token_hash(device_code))
-            .execute(&self.pool)
+            .execute()
             .await?;
         if consumed.rows_affected() != 1 {
             return Ok(DevicePoll::Expired);
@@ -639,7 +586,7 @@ impl Database {
     }
 }
 
-fn user_from_row(row: &sqlx::postgres::PgRow) -> User {
+fn user_from_row(row: &ostool_service::persistence::query::Record) -> User {
     User {
         id: row.try_get("id").expect("user id"),
         username: row.try_get("username").expect("username"),
@@ -702,6 +649,7 @@ fn verify_password(password: &str, hash: &str) -> bool {
 fn random_token() -> String {
     crate::security::crypto::random_token()
 }
+
 fn token_hash(token: &str) -> String {
     Sha256::digest(token.as_bytes())
         .iter()
@@ -733,19 +681,27 @@ pub(crate) async fn verify_password_async(password: String, hash: String) -> any
     .map_err(Into::into)
 }
 
-#[derive(Clone, Debug)]
-pub struct Credential {
-    pub user: User,
-    pub session_id: Option<Uuid>,
-    pub client_id: String,
-    pub scope: String,
-    pub step_up_until: Option<DateTime<Utc>>,
-    pub token_hash: String,
-}
 async fn password_slot() -> anyhow::Result<tokio::sync::SemaphorePermit<'static>> {
     static SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
         std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(4));
     Ok(tokio::time::timeout(std::time::Duration::from_secs(3), SLOTS.acquire()).await??)
+}
+
+pub(crate) async fn transaction_credential_active(
+    tx: &mut ostool_service::persistence::query::Transaction,
+    credential: &Credential,
+) -> anyhow::Result<bool> {
+    let query = if let Some(id) = credential.session_id {
+        tx.query(sql::files::ACTIVE_LOGIN).bind(id)
+    } else {
+        tx.query(sql::files::ACTIVE_TOKEN)
+            .bind(&credential.token_hash)
+    };
+    Ok(query
+        .bind(credential.user.id)
+        .bind(credential.user.security_version)
+        .scalar_one()
+        .await?)
 }
 
 #[cfg(test)]

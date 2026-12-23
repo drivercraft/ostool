@@ -1,11 +1,11 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand};
 use log::info;
 use ostool_server::{
     build_app_state, build_router,
-    tftp::service::{BuiltinTftpManager, SystemTftpdHpaManager, TftpManager},
+    tftp::service::build_tftp_manager,
     virtual_lab::{VirtualLabAction, run_virtual_lab},
 };
 use tokio::{sync::watch, task::JoinSet};
@@ -50,14 +50,6 @@ async fn main() -> anyhow::Result<()> {
         "public edition requires OSTOOL_PUBLIC_BASE_URL"
     );
     if cli.check_config {
-        anyhow::ensure!(
-            config
-                .database
-                .url
-                .as_ref()
-                .is_some_and(|url| !url.trim().is_empty()),
-            "missing OSTOOL_DATABASE_URL"
-        );
         config.validate()?;
         println!("配置检查通过");
         return Ok(());
@@ -70,14 +62,6 @@ async fn main() -> anyhow::Result<()> {
         };
         return run_virtual_lab(&config.virtual_qemu, action).await;
     }
-    anyhow::ensure!(
-        config
-            .database
-            .url
-            .as_ref()
-            .is_some_and(|url| !url.trim().is_empty()),
-        "both local and public editions require PostgreSQL (OSTOOL_DATABASE_URL); use scripts/dev.sh for an automatically managed development database"
-    );
     let listen_addr = config.listen_addr;
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await
@@ -108,19 +92,13 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
-    let tftp_manager: Arc<dyn TftpManager> = match &config.tftp {
-        ostool_server::TftpConfig::Builtin(cfg) => Arc::new(BuiltinTftpManager::new(cfg.clone())),
-        ostool_server::TftpConfig::SystemTftpdHpa(cfg) => {
-            Arc::new(SystemTftpdHpaManager::new(cfg.clone()))
-        }
-    };
-
+    let tftp_manager = build_tftp_manager(&config.tftp);
     let state = build_app_state(
         cli.env_file
             .clone()
             .unwrap_or_else(|| PathBuf::from(".env")),
         config,
-        tftp_manager.clone(),
+        tftp_manager,
     )
     .await?;
     let tftp_manager = state.tftp_manager.read().await.clone();

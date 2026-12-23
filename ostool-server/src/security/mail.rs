@@ -5,6 +5,7 @@ use super::{
     crypto,
     store::{self, ClientContext},
 };
+use crate::persistence::sql;
 use crate::{
     AppState,
     api::{auth::CurrentUser, error::ApiError},
@@ -21,10 +22,9 @@ use lettre::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 use uuid::Uuid;
 
-// Debug previews are process-local only. PostgreSQL hashes remain the credential authority.
+// Debug previews are process-local only. Persisted hashes remain the credential authority.
 #[derive(Default)]
 pub(crate) struct DevRegistrationCodes(
     tokio::sync::Mutex<std::collections::BTreeMap<Uuid, DevCode>>,
@@ -248,7 +248,7 @@ async fn issue(
     client: &ClientContext,
     email: &str,
     purpose: &str,
-    user: Option<crate::persistence::postgres::User>,
+    user: Option<crate::persistence::accounts::User>,
 ) -> Result<Json<Value>, ApiError> {
     let config = state.config.read().await.security.clone();
     let registration = purpose == "email:register";
@@ -256,9 +256,11 @@ async fn issue(
         return Err(ApiError::forbidden("注册已关闭"));
     }
     if registration
-        && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM users WHERE email=$1)")
+        && state
+            .database
+            .query(sql::mail::EMAIL_TAKEN)
             .bind(email)
-            .fetch_one(state.database.pool())
+            .scalar_one::<bool>()
             .await?
     {
         return Err(registration_email_used());
@@ -365,9 +367,11 @@ async fn issue(
     // Delivery runs after acceptance, keeping provider latency out of the response.
     let deliver = match purpose {
         "email:register" => {
-            !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM users WHERE email=$1)")
+            !state
+                .database
+                .query(sql::mail::EMAIL_TAKEN)
                 .bind(email)
-                .fetch_one(state.database.pool())
+                .scalar_one::<bool>()
                 .await?
         }
         "email:reset" => user.is_some(),
@@ -377,38 +381,51 @@ async fn issue(
         return Err(registration_email_used());
     }
     let mut tx = state.database.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(29992027)")
-        .execute(&mut *tx)
-        .await?;
-    let active:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM email_verification_tokens WHERE consumed_at IS NULL AND invalidated_at IS NULL AND expires_at>now())+(SELECT count(*) FROM password_reset_tokens WHERE consumed_at IS NULL AND invalidated_at IS NULL AND expires_at>now())")
-        .fetch_one(&mut *tx).await?;
+    tx.lock_proofs().await?;
+    let active: i64 = tx.query(sql::mail::PROOF_COUNT).scalar_one().await?;
     if active >= 10000 {
         return Err(ApiError::service_unavailable("验证服务繁忙，请稍后重试"));
     }
-    sqlx::query(&format!("UPDATE {table} SET invalidated_at=now() WHERE purpose=$1 AND email_hash=$2 AND consumed_at IS NULL AND invalidated_at IS NULL"))
-        .bind(purpose).bind(&subject).execute(&mut *tx).await?;
-    let expires_at: DateTime<Utc> = sqlx::query_scalar(&format!("INSERT INTO {table}(id,purpose,user_id,email_hash,code_hash,security_version,request_ip_hash,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,now()+make_interval(secs=>$8::double precision)) RETURNING expires_at"))
-        .bind(id).bind(purpose).bind(user.as_ref().map(|u|u.id)).bind(&subject)
-        .bind(crypto::proof_hash(purpose,id,&code)).bind(user.as_ref().map(|u|u.security_version))
-        .bind(crypto::hash(&client.ip)).bind(ttl_secs as f64).fetch_one(&mut *tx).await?;
-    let delivery = if deliver {
-        Some(sqlx::query_scalar::<_, Uuid>("INSERT INTO mail_deliveries(challenge_id,user_id,purpose,recipient_email,recipient_hash,transport,status,completed_at) VALUES($1,$2,$3,$4,$5,$6,$7,CASE WHEN $8 THEN now() ELSE NULL END) RETURNING id")
-            .bind(id).bind(user.as_ref().map(|u|u.id)).bind(purpose).bind(email).bind(&subject)
-            .bind(if development { "development" } else { "smtp" }).bind(if development { "sent" } else { "sending" }).bind(development).fetch_one(&mut *tx).await?)
-    } else {
-        sqlx::query(&format!(
-            "UPDATE {table} SET invalidated_at=now() WHERE id=$1"
-        ))
-        .bind(id)
-        .execute(&mut *tx)
+    tx.query(sql::mail::invalidate_old(table))
+        .bind(purpose)
+        .bind(&subject)
+        .execute()
         .await?;
+    let expires_at: DateTime<Utc> = tx
+        .query(sql::mail::create_proof(table))
+        .bind(id)
+        .bind(purpose)
+        .bind(user.as_ref().map(|u| u.id))
+        .bind(&subject)
+        .bind(crypto::proof_hash(purpose, id, &code))
+        .bind(user.as_ref().map(|u| u.security_version))
+        .bind(crypto::hash(&client.ip))
+        .bind(ttl_secs as f64)
+        .scalar_one()
+        .await?;
+    let delivery = if deliver {
+        Some(
+            tx.query(sql::mail::MAIL_START)
+                .bind(id)
+                .bind(user.as_ref().map(|u| u.id))
+                .bind(purpose)
+                .bind(email)
+                .bind(&subject)
+                .bind(if development { "development" } else { "smtp" })
+                .bind(if development { "sent" } else { "sending" })
+                .bind(development)
+                .scalar_one::<Uuid>()
+                .await?,
+        )
+    } else {
+        tx.query(sql::mail::invalidate_proof(table))
+            .bind(id)
+            .execute()
+            .await?;
         None
     };
     if development && deliver {
-        sqlx::query("UPDATE email_verification_tokens SET sent_at=now() WHERE id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        tx.query(sql::mail::EMAIL_SENT).bind(id).execute().await?;
     }
     tx.commit().await?;
     if development && deliver {
@@ -431,15 +448,25 @@ async fn issue(
             let result = send(&config, &email, &code, ttl_secs, reset_link.as_deref()).await;
             let update = async {
                 let mut tx = state.database.begin().await?;
-                sqlx::query("UPDATE mail_deliveries SET status=$2,error_code=$3,completed_at=now() WHERE id=$1")
-                    .bind(delivery).bind(if result.is_ok() { "sent" } else { "failed" })
-                    .bind(if result.is_ok() { None } else { Some("smtp_delivery_failed") })
-                    .execute(&mut *tx).await?;
-                sqlx::query(&format!("UPDATE {table} SET sent_at=CASE WHEN $2 THEN now() ELSE sent_at END,invalidated_at=CASE WHEN NOT $2 THEN now() ELSE invalidated_at END WHERE id=$1"))
-                    .bind(id).bind(result.is_ok()).execute(&mut *tx).await?;
+                tx.query(sql::mail::MAIL_FINISH)
+                    .bind(delivery)
+                    .bind(if result.is_ok() { "sent" } else { "failed" })
+                    .bind(if result.is_ok() {
+                        None
+                    } else {
+                        Some("smtp_delivery_failed")
+                    })
+                    .execute()
+                    .await?;
+                tx.query(sql::mail::mark_sent(table))
+                    .bind(id)
+                    .bind(result.is_ok())
+                    .execute()
+                    .await?;
                 tx.commit().await?;
                 Ok::<_, sqlx::Error>(())
-            }.await;
+            }
+            .await;
             if update.is_err() {
                 log::error!("Failed to record mail delivery outcome: {delivery}");
             }
@@ -469,7 +496,7 @@ async fn request(
         Purpose::PasswordReset => HumanAction::PasswordReset,
     };
     captcha::verify(&state, &client, action, &input.verification).await?;
-    let email = crate::persistence::postgres::normalize_email(&input.email)
+    let email = crate::persistence::accounts::normalize_email(&input.email)
         .map_err(|_| ApiError::bad_request("邮箱格式无效"))?;
     let user = match input.action {
         Purpose::Register => None,
@@ -526,7 +553,7 @@ async fn verify_registration_email(
         900,
     )
     .await?;
-    let email = crate::persistence::postgres::normalize_email(&input.email)
+    let email = crate::persistence::accounts::normalize_email(&input.email)
         .map_err(|_| ApiError::bad_request("邮箱格式无效"))?;
     check(
         &state,
@@ -542,7 +569,7 @@ async fn verify_registration_email(
 }
 /// Final consumption shares the account-creation transaction, so failed account setup can be retried.
 pub async fn consume_registration(
-    connection: &mut sqlx::PgConnection,
+    connection: &mut ostool_service::persistence::query::Transaction,
     email: &str,
     id: Option<Uuid>,
     code: Option<&str>,
@@ -551,9 +578,15 @@ pub async fn consume_registration(
     let (Some(id), Some(code)) = (id, code) else {
         return Err(registration_error());
     };
-    let count = sqlx::query("UPDATE email_verification_tokens SET consumed_at=clock_timestamp() WHERE id=$1 AND purpose='email:register' AND email_hash=$2 AND code_hash=$3 AND consumed_at IS NULL AND invalidated_at IS NULL AND expires_at>clock_timestamp() AND attempts<$4")
-        .bind(id).bind(crypto::hash(email)).bind(crypto::proof_hash("email:register",id,code.trim()))
-        .bind(max_attempts as i32).execute(connection).await?.rows_affected();
+    let count = connection
+        .query(sql::mail::CONSUME_REGISTRATION)
+        .bind(id)
+        .bind(crypto::hash(email))
+        .bind(crypto::proof_hash("email:register", id, code.trim()))
+        .bind(max_attempts as i32)
+        .execute()
+        .await?
+        .rows_affected();
     if count != 1 {
         return Err(registration_error());
     }
@@ -580,9 +613,10 @@ async fn check(
     } as i32;
     let table = proof_table(purpose);
     let mut tx = state.database.begin().await?;
-    let row = sqlx::query(&format!("SELECT * FROM {table} WHERE id=$1 FOR UPDATE"))
+    let row = tx
+        .query(sql::mail::proof_for_update(table))
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional()
         .await?;
     let Some(row) = row else { return Ok(None) };
     let valid_format = if purpose == "email:reset" {
@@ -611,8 +645,13 @@ async fn check(
             &row.try_get::<String, _>("code_hash")?,
             &crypto::proof_hash(purpose, id, code),
         );
-    sqlx::query(&format!("UPDATE {table} SET attempts=LEAST(attempts+CASE WHEN $2 THEN 0 ELSE 1 END,5),consumed_at=CASE WHEN $2 AND $4 THEN now() ELSE consumed_at END,invalidated_at=CASE WHEN NOT $2 AND attempts+1 >= $3 THEN COALESCE(invalidated_at,now()) ELSE invalidated_at END WHERE id=$1"))
-        .bind(id).bind(valid).bind(max_attempts).bind(consume_on_success).execute(&mut *tx).await?;
+    tx.query(sql::mail::check_proof(table))
+        .bind(id)
+        .bind(valid)
+        .bind(max_attempts)
+        .bind(consume_on_success)
+        .execute()
+        .await?;
     tx.commit().await?;
     if purpose == "email:register" && config.dev_registration_codes {
         state.admin_events.invalidate(&["mail_deliveries"]);
@@ -687,38 +726,47 @@ async fn reset(
     let version = proof
         .security_version
         .ok_or_else(|| ApiError::bad_request("重置链接已失效，请重新申请"))?;
-    let hash = crate::persistence::postgres::hash_password_async(input.new_password).await?;
+    let hash = crate::persistence::accounts::hash_password_async(input.new_password).await?;
     let max_attempts = state.config.read().await.security.email_policy.max_attempts as i32;
     let mut tx = state.database.begin().await?;
     // Match account mutations' user-before-proof lock order. A failed password write
     // must leave the link retryable, and concurrent requests must consume it once.
-    let valid: Option<bool> = sqlx::query_scalar(
-        "SELECT NOT disabled AND security_version=$2 FROM users WHERE id=$1 FOR UPDATE",
-    )
-    .bind(user)
-    .bind(version)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let valid: Option<bool> = tx
+        .query(sql::mail::VALIDATE_USER)
+        .bind(user)
+        .bind(version)
+        .scalar_optional()
+        .await?;
     if valid != Some(true) {
         return Err(ApiError::bad_request("重置链接已失效，请重新申请"));
     }
-    let consumed = sqlx::query("UPDATE password_reset_tokens SET consumed_at=now() WHERE id=$1 AND user_id=$2 AND purpose='email:reset' AND code_hash=$3 AND security_version=$4 AND consumed_at IS NULL AND invalidated_at IS NULL AND expires_at>clock_timestamp() AND attempts<$5")
-        .bind(input.challenge_id).bind(user).bind(crypto::proof_hash("email:reset", input.challenge_id, input.code.trim()))
-        .bind(version).bind(max_attempts).execute(&mut *tx).await?.rows_affected();
+    let consumed = tx
+        .query(sql::mail::CONSUME_RESET)
+        .bind(input.challenge_id)
+        .bind(user)
+        .bind(crypto::proof_hash(
+            "email:reset",
+            input.challenge_id,
+            input.code.trim(),
+        ))
+        .bind(version)
+        .bind(max_attempts)
+        .execute()
+        .await?
+        .rows_affected();
     if consumed != 1 {
         return Err(ApiError::bad_request(
             "重置链接无效、已使用或已过期，请重新申请",
         ));
     }
-    let count = sqlx::query(
-        "UPDATE users SET password_hash=$2 WHERE id=$1 AND NOT disabled AND security_version=$3",
-    )
-    .bind(user)
-    .bind(hash)
-    .bind(version)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    let count = tx
+        .query(sql::mail::RESET_PASSWORD)
+        .bind(user)
+        .bind(hash)
+        .bind(version)
+        .execute()
+        .await?
+        .rows_affected();
     if count != 1 {
         return Err(ApiError::bad_request("重置链接已失效，请重新申请"));
     }
@@ -758,13 +806,13 @@ async fn confirm_email(
     if proof.user_id != Some(user.id) || proof.security_version != Some(user.security_version) {
         return Err(ApiError::bad_request("验证码不匹配"));
     }
-    let result = sqlx::query(
-        "UPDATE users SET email_verified_at=now() WHERE id=$1 AND email=$2 AND NOT disabled",
-    )
-    .bind(user.id)
-    .bind(user.email)
-    .execute(state.database.pool())
-    .await?;
+    let result = state
+        .database
+        .query(sql::mail::VERIFY_EMAIL)
+        .bind(user.id)
+        .bind(user.email)
+        .execute()
+        .await?;
     if result.rows_affected() != 1 {
         return Err(ApiError::bad_request("验证码已失效，请重新申请"));
     }

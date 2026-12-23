@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useSiteResource } from "@/api/events";
+import { pageEvents, useSiteResource } from "@/api/events";
 import { api, type AuthConfig } from "@/api/client";
 import { readAuthBootstrap } from "@/auth-session";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -24,7 +24,9 @@ export function EditionProvider({ children }: { children: ReactNode }) {
     void api
       .authConfig()
       .then((value) => {
-        if (active) setConfig(value);
+        if (!active) return;
+        if (value.capabilities) pageEvents().capabilities = value.capabilities;
+        setConfig(value);
       })
       .catch(() => {
         if (active) setError("无法读取站点版本配置，请刷新重试。");

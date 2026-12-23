@@ -17,29 +17,37 @@ ostool-server/
 ├── src/
 │   ├── api/                  # HTTP API, request/response contracts
 │   ├── persistence/
-│   │   ├── postgres.rs       # PostgreSQL pool, migrations and account storage
-│   │   ├── boards.rs         # Development-board repository
-│   │   ├── dtbs.rs           # DTB metadata and binary-content repository
+│   │   ├── accounts.rs       # Database selection and account storage
+│   │   ├── admission.rs      # Session ownership and rental validation
+│   │   ├── pages.rs          # Listing and audit queries
 │   ├── static_assets.rs      # Embedded website/admin document and asset delivery
 │   └── ...                   # Hardware services and application state
-├── migrations/               # SQLx schema migrations, relative to Cargo.toml
+├── migrations/               # PostgreSQL migrations
+├── sqlite/                   # Lab extensions to the shared SQLite schema
 ├── tools/migrate-boards.rs    # Standalone offline board importer
 ├── scripts/migrate-boards.sh  # Manual migration launcher
 ├── tests/                    # Rust integration tests with disposable PostgreSQL
 └── webui/                    # React/Vite website and management console
 ```
 
-Both local and public editions use only PostgreSQL for durable business data.
+Both Lab editions use one database. With no `OSTOOL_DATABASE_URL` the executable
+opens `ostool.sqlite3` under the data directory. Use `sqlite:///absolute/path/lab.sqlite3`
+to choose another file on local disk, or a PostgreSQL URL for a PostgreSQL server.
+Keep an existing deployment's URL and schema to keep its data. Changing the URL
+selects a different database and does not copy records. An invalid or unavailable
+database stops startup. Only PostgreSQL accepts `OSTOOL_DATABASE_SCHEMA`.
+
+Shared SQLite migrations live in `../ostool-service/src/persistence/sqlite/`.
+Lab adds `sqlite/` migrations for account, rental, audit and security data.
 `src/persistence/` contains the database repositories; `migrations/` contains
-SQLx schema history and stays relative to `Cargo.toml`. The service never reads
+PostgreSQL schema history and stays relative to `Cargo.toml`. The service never reads
 old board/DTB/OTA files and has no file backend or old module aliases. Existing
 board inventory can be imported manually with the [offline migration tool](#existing-board-migration).
 
 ## Shared runtime and jobs
 
 Both server editions expose the Lab API. The per-user `ostool service` process uses
-a separate Local inventory. The two services share the hardware scheduler, board
-configuration, serial discovery, power control and job records from `ostool-core`.
+a separate Local inventory. Both use the same `ostool-service` runtime for hardware, sessions, uploads, events and jobs. The scheduler and resource identities come from `ostool-core`.
 Each process keeps its own job history. Use `ostool job --server URL list` or
 open **会话管理 → 会话任务** in the admin console. Select a job to view, copy or
 download its recent output. In the public edition, the console page is restricted
@@ -107,7 +115,7 @@ for deployment or [.env.dev](.env.dev) for local debugging. Both are checked-in 
 with credential placeholders: copy the appropriate file to the ignored `.env`, fill
 its values, and keep real credentials private. Examples are not loaded automatically. No server TOML is generated or loaded. Both React apps read
 runtime configuration through the API and need no separate environment file.
-Editable inventory, users, rentals and business settings remain in PostgreSQL.
+Editable inventory, users, rentals and business settings remain in the database.
 
 Public deployments reject `OSTOOL_ADMIN_PASSWORD` values starting with
 `REPLACE_WITH_`. Changing the bootstrap password does not reset existing accounts.
@@ -214,7 +222,7 @@ re-encryption of existing settings and MFA seeds, not an ordinary settings edit.
 
 ### Local and public editions
 
-Both editions require PostgreSQL. `local` uses anonymous HTTP with exclusive hardware sessions; it has no account, rental or approval workflow and does not require Redis. Set CLI `auth_mode="disabled"`.
+`local` uses anonymous HTTP with exclusive hardware sessions; it has no account, rental or approval workflow and does not require Redis. Set CLI `auth_mode="disabled"`.
 Local serves only the management console: `/` redirects to `/admin/overview`, matching the `main` branch. The website and `/qcl/*` routes are unavailable in local mode; public keeps its website at `/` and console at `/qcl/*`.
 The local console retains device management, sessions/history, audit logs, site branding, network/upload settings and TFTP. Account, role, registration, email, CAPTCHA and legal-policy screens are hidden; their APIs and SSE queries are disabled.
 `public` requires login, permissions, rentals and Redis, with a loopback backend behind Caddy HTTPS. Bootstrap its first administrator through `.env`. Authentication follows the edition: local=false, public=true; a conflicting `OSTOOL_AUTH_ENABLED` is rejected.
@@ -234,7 +242,7 @@ working directory. See the [deployment example](.env.deploy), [local debugging e
 [public deployment](#public-deployment).
 
 Board inventory, DTB content, OTA images/jobs/observations and editable
-network/TFTP/upload settings and chunked session artifacts are stored in PostgreSQL. Deployment addresses,
+network/TFTP/upload settings and chunked session artifacts are stored in the database. Deployment addresses,
 credentials and hardware paths stay in the environment configuration; live hardware
 connections and discovery stay in memory, and session files expire with their
 leases. Restarting does not restore hardware connections. Existing board files
@@ -260,7 +268,7 @@ expired. Normal expiry and explicit revocation still require login.
 
 The current board controller is a single-process service. A restart ends its live
 hardware sessions; it does not automatically reconnect serial handles or restore
-exclusive hardware use. Durable usage history is stored separately in PostgreSQL; multi-controller
+exclusive hardware use. Durable usage history is stored separately in the database. Multi-controller
 scheduling would require distributed ownership and recovery checks. Sharing
 PostgreSQL alone does not make active hardware sessions work across replicas.
 
@@ -454,7 +462,7 @@ in `src/types/api.ts`, and styles under `src/styles/` with `global.css` as the
 entry. API, event-stream, configuration and algorithm tests live beside source;
 component and browser test suites are not maintained. Neither app imports the
 other's private pages. Website and console use independent browser sessions and theme settings,
-sharing PostgreSQL accounts and role checks. `/login` opens `/account/*`, while
+sharing accounts and role checks. `/login` opens `/account/*`, while
 `/qcl/login` rejects non-administrators. Logging out of one does not log out of
 the other. Local edition has no browser login or account/rental features.
 
@@ -480,7 +488,11 @@ Normal release waits for cleanup. Administrators can explicitly force-end a
 disconnected or stuck session from sessions or device lists; this cancels old
 release retries, removes the active session and persistently disables the board.
 History records `admin_forced` and preserves cleanup errors without claiming
-hardware power-off or recovery succeeded. Force-deleting a board also cancels
+hardware power-off or recovery succeeded. The scheduler keeps the affected hardware
+quarantined across restarts. Stop the controller, verify the physical wiring,
+power and pending operations, then archive only the verified records from
+`<data_dir>/recovery/` before restarting. Re-enabling a board alone cannot
+release shared resources. Force-deleting a board also cancels
 unfinished rentals, and requires device, session and rental management permissions.
 
 Operation results and loading errors use the same top-center popup notifications
@@ -528,7 +540,7 @@ minutes from this process. Unavailable host metrics stay unavailable. Local
 edition hides user/rental metrics. The dashboard footer includes connection
 health; the device toolbar opens discovery information.
 
-`/qcl/audits` provides PostgreSQL-backed pagination, filters, details and CSV
+`/qcl/audits` provides database-backed pagination, filters, details and CSV
 export for identity, permissions, settings, board/session/file/power/OTA and
 user/role/rental operations. Mutations record an intent before execution; audit
 storage failure returns 503 without executing the action. If result recording
@@ -543,7 +555,7 @@ System settings manage branding, contacts, filing information, maintenance
 notices, versioned user agreements and privacy policies. Public settings update
 via SSE. Registration requires explicit consent to current legal versions;
 publication preserves immutable history and per-user acceptance records. Database,
-SMTP/Turnstile secrets are encrypted in PostgreSQL; Redis connections and the root encryption key remain in the protected bootstrap file,
+SMTP/Turnstile secrets are encrypted in the database. Redis connections and the root encryption key remain in the protected bootstrap file,
 not browser responses or editable site settings. Logo/favicon settings accept
 same-origin static paths; Caddy can serve those assets. Legal text is escaped
 plain text, not executable HTML.
@@ -588,7 +600,7 @@ Secrets are runtime settings and must never be `VITE_*` build variables. The sam
 embedded website/admin assets work for either edition and deployment domain.
 HTML is not cached; hashed assets remain immutable. The server never creates a
 second configuration file. Data such as editable TFTP/network/upload settings
-are initialized once and subsequently managed by the UI/API in PostgreSQL.
+are initialized once and subsequently managed by the UI/API in the database.
 
 ### Editable account and mail policies
 
@@ -597,7 +609,7 @@ provider and public Turnstile settings, administrator MFA requirements, login
 failure thresholds/cooldowns, per-user/client session limits, token lifetimes,
 SMTP host/port/TLS/account/sender, and email-code expiry, attempts, resend cooldowns
 and per-email/IP rolling-window limits. These settings initialize from deployment
-configuration once, then persist in PostgreSQL `server_records` and apply when
+configuration once, then persist in `server_records` and apply when
 saved. Version checks reject concurrent edits, and SSE updates both the console
 and public registration/recovery availability. New token/code lifetimes apply to
 new issuance; existing absolute expiries are preserved. Session limits apply at
@@ -614,7 +626,7 @@ Registration, member profile edits and administrator user writes enforce the sam
 server policy. Existing names remain valid until changed, so policy updates do not
 lock out administrators or block unrelated profile edits. Trusted deployment admin
 provisioning and offline data imports remain separate from user-facing naming rules.
-Policies persist in PostgreSQL, apply on save and survive restarts; local edition
+Policies persist in the database, apply on save and survive restarts; local edition
 continues to have no identity or account-policy UI. This filtering limits obvious
 impersonation; it is not a full Unicode confusable-identifier implementation.
 
@@ -632,7 +644,7 @@ support email when empty.
 ### Startup configuration and system settings
 
 `.env` contains only dependencies needed before the server can open its runtime
-settings: edition, API listener/data directory, PostgreSQL/Redis connections and
+settings: edition, API listener/data directory, database and Redis connections and
 cache namespace, root encryption key, first-admin bootstrap, external origins and
 trusted proxies, plus separately bound hardware/test listeners and QEMU process
 resources. Container database/serial mount variables also stay in the startup file.
@@ -641,7 +653,7 @@ The root key cannot be stored in the database that it decrypts.
 System settings own mail, CAPTCHA, registration/recovery/MFA policies, session and
 rate limits, administrator network restrictions, local registration previews,
 audit retention, network-interface selection, upload budgets and TFTP configuration.
-Saving updates PostgreSQL and SSE; business values are not imported from or
+Saving commits the settings and invalidates the affected SSE topics; business values are not imported from or
 overridden by `.env`. Retention workers read the latest policy on each hourly run.
 Startup rejects the removed business environment keys by name, without printing
 values. Remove those keys from old deployment files and manage them in the console.
@@ -707,7 +719,7 @@ New/changed passwords require at least 8 characters and at most 1024 bytes;
 Argon2 hashing is concurrency-limited. Login is limited by account and source IP,
 with six failed attempts causing a 15-minute cooldown by default. Auth entrypoints
 also have a per-IP limit; 429 includes `Retry-After`. Redis stores TTL-bound
-counters using atomic operations; PostgreSQL remains authoritative for users,
+counters using atomic operations; the database remains authoritative for users,
 sessions, challenges, email verification/reset proofs and audit. Redis connection
 failure prevents public startup; runtime limiter failure rejects verification
 with 503. Only public edition connects to Redis. Keep Redis private with
@@ -798,7 +810,7 @@ tab; HTTP `Retry-After` updates send/confirmation cooldowns.
 
 For local registration testing, enable **Local debug registration codes** and
 **Registration email verification** under **System settings → Login and security**.
-The setting defaults to false, is stored in PostgreSQL and takes effect without a
+The setting defaults to false, is stored in the database and takes effect without a
 restart, including with the release image used by `scripts/dev.sh`. The API must
 use a loopback listener. Keep the public edition (the local edition has no accounts).
 Registration requests then simulate delivery without requiring or contacting SMTP.
@@ -831,7 +843,7 @@ submission. Registration requests for an already-used email return HTTP 409
 `registration_email_used` after CAPTCHA and IP checks, without issuing a code or
 sending mail. Unknown/disabled recovery accounts and SMTP failures retain the same
 accepted response. Inspect mail history for submission results;
-`sent` means SMTP accepted, not delivery to the inbox. Codes are never returned in public responses or stored in plaintext in PostgreSQL;
+`sent` means SMTP accepted, not delivery to the inbox. Codes are never returned in public responses or stored in plaintext in the database.
 the explicit local development preview above is the only display exception. Delivery is attempted once, with a 15-second overall timeout;
 restart-interrupted sends are not retried automatically. Request another code after
 the cooldown if needed.
@@ -855,7 +867,7 @@ flags; editors start empty, blank submissions retain a value, and explicit clear
 flags remove it. Switching mail providers clears the previous provider credentials;
 enter the new credentials before enabling delivery. Public Turnstile Site Keys remain ordinary editable settings.
 Email verification, password reset, password changes and legal consent have
-separate PostgreSQL records; the [initial migration](migrations/20261022000000_initial_schema.sql)
+separate database records; the [initial migration](migrations/20261022000000_initial_schema.sql)
 is the source of truth for fields, indexes and lifecycle constraints.
 
 For public CLI access, configure `board.server` to the HTTPS site and
@@ -883,7 +895,7 @@ Both editions share board API paths. Public uploads, downloads and serial
 WebSockets check identity, role and rental ownership. Local edition permits anonymous HTTP/WS and shared-file downloads during active sessions. No private-interface anonymous
 download listener is opened. User file URLs use the configured HTTPS origin.
 A device receives a short-lived capability for one immutable file, with only its hash
-stored in PostgreSQL. Capabilities expire after 60 seconds and cannot cross files or outlive a session.
+stored in the database. Capabilities expire after 60 seconds and cannot cross files or outlive a session.
 
 The public user plane and device LAN are separate. Public website, CLI, uploads and
 serial WebSockets retain HTTPS, user authentication and rental checks. Device LAN
@@ -929,7 +941,7 @@ choose a LAN bind address. The optional throughput listener remains authenticate
 behind Caddy; `OSTOOL_NETWORK_TEST_ENABLED` is independent of device boot protocols.
 
 Uploads stream into private temporary files and commit atomically after checking
-the current credential, rental and session. The authoritative commit writes PostgreSQL metadata and 256 KiB content chunks in one transaction; disk copies are disposable UART caches. Release cancels in-flight uploads and
+the current credential, rental and session. The authoritative commit writes file metadata and 256 KiB content chunks in one transaction; disk copies are disposable UART caches. Release cancels in-flight uploads and
 serializes file cleanup with commits. Startup removes interrupted temporary uploads
 and directories whose durable session history confirms an ended lease, preserving
 unmanaged paths. System settings provide single-file (64 MiB), session (512 MiB/128 files),
@@ -1012,8 +1024,10 @@ notes use the same 2000 UTF-16 code-unit limit as browser inputs.
 
 ## Existing board migration
 
-The service only uses PostgreSQL; it has no file backend, startup import or runtime
-legacy-data compatibility. After deploying the new binaries, back up PostgreSQL
+For a SQLite database, including the per-user Local service, use the same
+importer with `--sqlite <state-directory>/ostool.sqlite3` instead of `--env-file`.
+See the [offline import guide](../docs/runtime.md#迁移本机开发板和-dtb).
+Neither service imports legacy inventory on startup. After deploying the new binaries, back up the database
 and the old board/DTB directories, stop the old service, then import manually:
 
 ```bash
@@ -1028,17 +1042,19 @@ An installed `ostool-server-migrate-boards` accepts the same arguments. Install
 and update scripts install the tool but never run it. It reads only target database
 settings from `--env-file` and process variables, without starting
 authentication, network, serial or power services. Process values take precedence.
-Normal import initializes an empty target through SQLx migrations. `--dry-run`
-requires an already initialized schema and changes neither schema nor records.
+Normal import initializes an empty target through SQLx migrations. For PostgreSQL,
+`--dry-run` requires an initialized schema. For Local, it reads an existing SQLite
+database in read-only mode or validates in memory if the file is absent.
 Omit `--dtb-dir` if the boards reference no DTBs.
 
 The tool reads direct `<board-id>.toml` files, validates current board formats and
-imports only referenced DTBs. ID/MAC/DTB conflicts and missing files fail the whole
+imports referenced DTBs. Local also imports standalone `.dtb` files from the supplied
+directory. ID/MAC/DTB conflicts and missing files fail the whole
 operation. Boards, DTBs and the import audit event commit in one transaction;
 identical records are skipped, different existing content is never overwritten.
 Source files are not moved, changed or deleted. OTA/settings/accounts and obsolete
 board formats are not imported. Start/restart the new service after success;
-subsequent board/DTB operations use the UI/API and PostgreSQL.
+subsequent board/DTB operations use the UI/API and the selected database.
 
 ### Database initialization
 
@@ -1143,7 +1159,7 @@ no key is needed for a credential-free HTTP device connection.
 ### Public device documentation
 
 `/qcl/device-documents` is a dedicated editor for public descriptions, images, highlights and specifications.
-Documents are revisioned PostgreSQL records, preserved on board rename and removed on board deletion.
+Documents are revisioned database records, preserved on board rename and removed on board deletion.
 Readers need `devices.read`; publishing needs `devices.manage` in public edition. Local edition retains anonymous administration.
 `/devices/:boardId` presents only this authored content and the public device projection.
 Device cards have parallel detail/application actions. The application owns one viewport with device information on the left and the form/calendar on the right, stacking on mobile with internal scrolling.

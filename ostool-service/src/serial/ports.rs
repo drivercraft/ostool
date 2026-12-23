@@ -1,11 +1,14 @@
-use crate::config::{BoardConfig, PowerManagementConfig, SerialPortKey, SerialPortKeyKind};
+use crate::{
+    api::models::{AdminBoardSummary, AdminPowerSummary},
+    config::{BoardConfig, PowerManagementConfig, SerialConfig, SerialPortKey, SerialPortKeyKind},
+};
 use ostool_core::{
     discovery::{self, SerialPortSummary},
     resource::ResourceId,
     scheduler::Resources,
 };
 
-pub(crate) struct ResolvedPort {
+pub struct ResolvedPort {
     pub current_device_path: String,
     pub usb_path: Option<String>,
     pub usb_id: Option<String>,
@@ -13,12 +16,12 @@ pub(crate) struct ResolvedPort {
 
 /// One lazy enumeration per batch, never shared across requests.
 #[derive(Default)]
-pub(crate) struct BoardPorts {
-    pub(crate) devices: std::cell::OnceCell<Option<Vec<SerialPortSummary>>>,
+pub struct BoardPorts {
+    pub devices: std::cell::OnceCell<Option<Vec<SerialPortSummary>>>,
 }
 
 impl BoardPorts {
-    pub(crate) fn resolve(&self, key: &SerialPortKey) -> Option<ResolvedPort> {
+    pub fn resolve(&self, key: &SerialPortKey) -> Option<ResolvedPort> {
         use SerialPortKeyKind::*;
         let devices = self
             .devices
@@ -77,7 +80,7 @@ impl BoardPorts {
         keys.insert(ResourceId::SerialLocator(name));
     }
 
-    pub(crate) fn board_resources(&self, board: &BoardConfig) -> Resources {
+    pub fn board_resources(&self, board: &BoardConfig) -> Resources {
         let mut keys = self.power_resources(&board.power_management);
         keys.insert(ResourceId::Board(board.id.clone()));
         if let Some(network) = &board.network_identity {
@@ -89,13 +92,41 @@ impl BoardPorts {
         keys
     }
 
-    pub(crate) fn power_resources(&self, power: &PowerManagementConfig) -> Resources {
+    pub fn power_resources(&self, power: &PowerManagementConfig) -> Resources {
         let PowerManagementConfig::ZhongshengRelay(relay) = power else {
             return ostool_core::resource::power_resources(power);
         };
         let mut keys = Resources::new();
         self.add_serial(&mut keys, &relay.key);
         keys
+    }
+}
+
+impl BoardPorts {
+    pub fn resolve_list(&self, boards: &mut [AdminBoardSummary]) {
+        for board in boards {
+            if let Some(serial) = &mut board.serial {
+                self.resolve_serial(serial);
+            }
+            if let AdminPowerSummary::ZhongshengRelay {
+                key,
+                resolved_device_path,
+                ..
+            } = &mut board.power_management
+            {
+                *resolved_device_path = self.resolve(key).map(|port| port.current_device_path);
+            }
+        }
+    }
+
+    pub fn resolve_serial(&self, serial: &mut SerialConfig) {
+        if serial.key.kind == SerialPortKeyKind::Qemu {
+            serial.resolved_device_path = Some(format!("qemu:{}", serial.key.value));
+            serial.resolved_usb_path = None;
+        } else if let Some(port) = self.resolve(&serial.key) {
+            serial.resolved_device_path = Some(port.current_device_path);
+            serial.resolved_usb_path = port.usb_path;
+        }
     }
 }
 

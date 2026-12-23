@@ -7,10 +7,12 @@ use axum::{
     http::{Request, StatusCode},
 };
 use ostool_server::{
-    config::Edition, persistence::postgres::AccessGrant, tftp::service::build_tftp_manager, *,
+    config::Edition, persistence::accounts::AccessGrant, tftp::service::build_tftp_manager, *,
 };
+use ostool_service::persistence::query::Statement;
 use serde_json::{Value, json};
 use std::time::Duration;
+use test_database::PostgresFixture as _;
 use tower::ServiceExt;
 struct Fixture {
     state: AppState,
@@ -21,6 +23,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Result<Self> {
+        Self::backend(false).await
+    }
+    async fn backend(sqlite: bool) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let mut config = ServerConfig {
             edition: Edition::Public,
@@ -33,6 +38,12 @@ impl Fixture {
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
             root.path().join("cache"),
         ));
+        if sqlite {
+            config.database.url = Some(format!(
+                "sqlite://{}",
+                root.path().join("lab.sqlite3").display()
+            ));
+        }
         let db = test_database::prepare(&root.path().join("server.env"), &mut config).await?;
         let admin = db
             .create_user(
@@ -118,7 +129,18 @@ impl Fixture {
         Ok(())
     }
     async fn session(&self, id: &str) -> Result<String> {
-        sqlx::query("INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES($1,$2,now()-interval '1 minute',now()+interval '1 hour')").bind(id).bind(self.member.user.id).execute(self.state.database.pool()).await?;
+        let now = chrono::Utc::now();
+        self.state
+            .database
+            .query(Statement::common(
+                "INSERT INTO board_rentals(board_id,user_id,starts_at,ends_at) VALUES($1,$2,$3,$4)",
+            ))
+            .bind(id)
+            .bind(self.member.user.id)
+            .bind(now - chrono::Duration::minutes(1))
+            .bind(now + chrono::Duration::hours(1))
+            .execute()
+            .await?;
         let (status, body) = self
             .call(
                 "POST",
@@ -1239,5 +1261,65 @@ async fn approval_policy_migration_updates_old_defaults_and_preserves_custom_lim
             .fetch_one(f.state.database.pool())
             .await?;
     assert_eq!(policy, custom);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis"]
+async fn sqlite_public_session_owner_and_artifacts_are_atomic() -> Result<()> {
+    let f = Fixture::backend(true).await?;
+    f.board("contract", false, false).await?;
+    let db = &f.state.database;
+    db.query(Statement::common("CREATE TRIGGER reject_owner BEFORE INSERT ON session_owners BEGIN SELECT RAISE(ABORT,'owner write failed'); END")).execute().await?;
+    let (status, body) = f
+        .call(
+            "POST",
+            "/api/v1/sessions",
+            Some(&f.admin.access_token),
+            json!({"board_id":"contract","board_type":"completion"}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(f.state.sessions.read().await.is_empty());
+    assert_eq!(
+        db.query(Statement::common("SELECT count(*) FROM session_history"))
+            .scalar_one::<i64>()
+            .await?,
+        0
+    );
+    db.query(Statement::common("DROP TRIGGER reject_owner"))
+        .execute()
+        .await?;
+    let sid = f.session("contract").await?;
+    let owner: uuid::Uuid = db
+        .query(Statement::common(
+            "SELECT user_id FROM session_history WHERE session_id=$1",
+        ))
+        .bind(&sid)
+        .scalar_one()
+        .await?;
+    assert_eq!(owner, f.member.user.id);
+    let bytes = vec![0x42; 262145];
+    assert_eq!(
+        f.upload(&sid, "dir/data.bin", bytes.clone()).await?,
+        StatusCode::CREATED
+    );
+    let file = f
+        .state
+        .session_files
+        .get(&sid, "dir/data.bin")
+        .await?
+        .unwrap();
+    assert_eq!(f.state.session_files.read(&file).await?, bytes);
+    f.state
+        .request_session_stop(&sid, session::SessionStopReason::ApiDelete)
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.state.get_session(&sid).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(f.state.session_files.get_by_id(file.id).await?.is_none());
     Ok(())
 }

@@ -48,14 +48,17 @@ pub async fn proof(
         .parse::<uuid::Uuid>()
         .unwrap();
     // Preserve the production purpose, client binding, configuration fingerprint and expiry.
-    let updated = sqlx::query("UPDATE security_challenges SET secret_hash=$2 WHERE id=$1")
+    let updated = database
+        .query(ostool_service::persistence::query::Statement::common(
+            "UPDATE security_challenges SET secret_hash=$2 WHERE id=$1",
+        ))
         .bind(id)
         .bind(crypto::proof_hash(
             &format!("captcha:{}", action.name()),
             id,
             "AB29Q",
         ))
-        .execute(database.pool())
+        .execute()
         .await
         .unwrap();
     assert_eq!(updated.rows_affected(), 1);

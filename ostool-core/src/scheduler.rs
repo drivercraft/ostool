@@ -143,7 +143,10 @@ impl ResourceScheduler {
 
     /// Restore incomplete operations as quarantined sets, never as runnable work.
     pub fn with_recovery(mut self, root: std::path::PathBuf) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(&root)?;
+        if !root.try_exists()? {
+            self.recovery = Some(root);
+            return Ok(self);
+        }
         for entry in std::fs::read_dir(&root)? {
             let path = entry?.path();
             if path.extension().is_none_or(|e| e != "json") {
@@ -201,6 +204,40 @@ impl ResourceScheduler {
             (id, runtime)
         })
         .collect()
+    }
+
+    /// A board sharing hardware is unavailable but does not own the other
+    /// board's session. Never expose that session as a target for commands.
+    pub fn inventory_states(
+        &self,
+        inventory: Vec<(String, Resources)>,
+    ) -> BTreeMap<String, BoardRuntimeState> {
+        let state = self.state.lock().unwrap();
+        inventory
+            .into_iter()
+            .map(|(id, resources)| {
+                let key = ResourceId::Board(id.clone());
+                let runtime = state
+                    .held
+                    .values()
+                    .filter(|hold| !hold.resources.is_disjoint(&resources))
+                    .max_by_key(|hold| {
+                        (
+                            hold.resources.contains(&key),
+                            hold.runtime.lease_state == BoardLeaseState::Error,
+                        )
+                    })
+                    .map(|hold| {
+                        let mut snapshot = hold.runtime.clone();
+                        if !hold.resources.contains(&key) {
+                            snapshot.active_session_id = None;
+                        }
+                        snapshot
+                    })
+                    .unwrap_or_default();
+                (id, runtime)
+            })
+            .collect()
     }
 
     /// Wait for cleanup, including upgraded WebSockets outside the HTTP server.
@@ -358,6 +395,9 @@ struct Recovery {
 }
 impl Recovery {
     fn publish(path: std::path::PathBuf, keys: &Resources) -> std::io::Result<Self> {
+        if let Some(root) = path.parent() {
+            std::fs::create_dir_all(root)?;
+        }
         let temp = path.with_extension("tmp");
         let file = std::fs::File::create_new(&temp)?;
         serde_json::to_writer(&file, keys)?;
@@ -430,6 +470,9 @@ impl Drop for ResourceLease {
                 marker.preserve = true;
             }
             self.quarantine("owner dropped without confirmed cleanup".into());
+            if let Some(held) = self.scheduler.state.lock().unwrap().held.get_mut(&self.id) {
+                held.runtime.active_session_id = None;
+            }
         } else {
             drop(self.marker.take());
             let held = self.scheduler.state.lock().unwrap().held.remove(&self.id);

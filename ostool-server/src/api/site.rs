@@ -1,5 +1,6 @@
 //! Site configuration and versioned legal consent. Public projections contain no secrets.
 use super::{auth::CurrentUser, error::ApiError};
+use crate::persistence::sql;
 use crate::{
     AppState,
     security::{crypto, store::ClientContext},
@@ -11,7 +12,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::Row;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -106,23 +106,27 @@ pub fn routes() -> Router<AppState> {
 pub async fn initialize(database: &crate::persistence::Database) -> anyhow::Result<()> {
     let settings = SiteSettings::default();
     let mut tx = database.begin().await?;
-    sqlx::query("INSERT INTO site_settings(id,content) VALUES(1,$1) ON CONFLICT DO NOTHING")
+    tx.query(sql::site::INITIALIZE_SITE)
         .bind(serde_json::to_value(&settings)?)
-        .execute(&mut *tx)
+        .execute()
         .await?;
     for (kind, title, body) in [
         ("terms", &settings.terms_title, &settings.terms_body),
         ("privacy", &settings.privacy_title, &settings.privacy_body),
     ] {
-        sqlx::query("INSERT INTO legal_document_versions(kind,version,title,body,content_hash) VALUES($1,1,$2,$3,$4) ON CONFLICT DO NOTHING")
-            .bind(kind).bind(title).bind(body).bind(crypto::hash(&format!("{title}\n{body}"))).execute(&mut *tx).await?;
+        tx.query(sql::site::INITIALIZE_LEGAL)
+            .bind(kind)
+            .bind(title)
+            .bind(body)
+            .bind(crypto::hash(&format!("{title}\n{body}")))
+            .execute()
+            .await?;
     }
     tx.commit().await?;
     Ok(())
 }
 pub async fn view(state: &AppState) -> Result<SiteView, ApiError> {
-    let row=sqlx::query("SELECT s.*, (SELECT max(version) FROM legal_document_versions WHERE kind='terms') AS terms_version, (SELECT max(version) FROM legal_document_versions WHERE kind='privacy') AS privacy_version, (SELECT max(published_at) FROM legal_document_versions WHERE kind='terms') AS terms_published_at, (SELECT max(published_at) FROM legal_document_versions WHERE kind='privacy') AS privacy_published_at FROM site_settings s WHERE id=1")
-        .fetch_one(state.database.pool()).await?;
+    let row = state.database.query(sql::site::SITE).fetch_one().await?;
     Ok(SiteView {
         revision: row.try_get("revision")?,
         terms_version: row.try_get("terms_version")?,
@@ -213,7 +217,7 @@ fn validate(s: &SiteSettings) -> Result<(), ApiError> {
     }
     for email in [&s.support_email, &s.privacy_contact_email] {
         if !email.is_empty() {
-            crate::persistence::postgres::normalize_email(email)
+            crate::persistence::accounts::normalize_email(email)
                 .map_err(|_| ApiError::bad_request("邮箱格式无效"))?;
         }
     }
@@ -227,9 +231,7 @@ async fn update(
     validate(&input.settings)?;
     let actor = actor.map(|Extension(CurrentUser(user))| user.id);
     let mut tx = state.database.begin().await?;
-    let row = sqlx::query("SELECT revision,content FROM site_settings WHERE id=1 FOR UPDATE")
-        .fetch_one(&mut *tx)
-        .await?;
+    let row = tx.query(sql::site::SITE_FOR_UPDATE).fetch_one().await?;
     if input.revision != row.try_get::<i64, _>("revision")? {
         return Err(ApiError::conflict(
             "配置已被其他管理员修改，请载入最新版本后重试",
@@ -254,12 +256,21 @@ async fn update(
         ),
     ] {
         if title != old_title || body != old_body {
-            sqlx::query("INSERT INTO legal_document_versions(kind,version,title,body,content_hash,published_by) SELECT $1,max(version)+1,$2,$3,$4,$5 FROM legal_document_versions WHERE kind=$1")
-                .bind(kind).bind(title).bind(body).bind(crypto::hash(&format!("{title}\n{body}"))).bind(actor).execute(&mut *tx).await?;
+            tx.query(sql::site::PUBLISH)
+                .bind(kind)
+                .bind(title)
+                .bind(body)
+                .bind(crypto::hash(&format!("{title}\n{body}")))
+                .bind(actor)
+                .execute()
+                .await?;
         }
     }
-    sqlx::query("UPDATE site_settings SET revision=revision+1,content=$1,updated_at=now(),updated_by=$2 WHERE id=1")
-        .bind(serde_json::to_value(input.settings).map_err(anyhow::Error::from)?).bind(actor).execute(&mut *tx).await?;
+    tx.query(sql::site::UPDATE_SITE)
+        .bind(serde_json::to_value(input.settings).map_err(anyhow::Error::from)?)
+        .bind(actor)
+        .execute()
+        .await?;
     tx.commit().await?;
     state.admin_events.invalidate(&["site", "legal_history"]);
     Ok(Json(json!({"saved":true,"revision":input.revision+1})))
@@ -268,8 +279,14 @@ async fn document(
     State(state): State<AppState>,
     Path((kind, version)): Path<(String, i64)>,
 ) -> Result<Json<Value>, ApiError> {
-    let row=sqlx::query("SELECT kind,version,title,body,content_hash,published_at FROM legal_document_versions WHERE kind=$1 AND version=$2")
-        .bind(kind).bind(version).fetch_optional(state.database.pool()).await?.ok_or_else(||ApiError::not_found("文档版本不存在"))?;
+    let row = state
+        .database
+        .query(sql::site::LEGAL_TEXT)
+        .bind(kind)
+        .bind(version)
+        .fetch_optional()
+        .await?
+        .ok_or_else(|| ApiError::not_found("文档版本不存在"))?;
     Ok(Json(
         json!({"kind":row.try_get::<String,_>("kind")?,"version":row.try_get::<i64,_>("version")?,
         "title":row.try_get::<String,_>("title")?,"body":row.try_get::<String,_>("body")?,
@@ -277,8 +294,11 @@ async fn document(
     ))
 }
 pub async fn history(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let rows=sqlx::query("SELECT kind,version,title,content_hash,published_at FROM (SELECT *,row_number() OVER(PARTITION BY kind ORDER BY version DESC) AS position FROM legal_document_versions) versions WHERE position<=100 ORDER BY published_at DESC,kind")
-        .fetch_all(state.database.pool()).await?;
+    let rows = state
+        .database
+        .query(sql::site::LEGAL_HISTORY)
+        .fetch_all()
+        .await?;
     Ok(Json(Value::Array(rows.into_iter().map(|r|Ok(json!({"kind":r.try_get::<String,_>("kind")?,"version":r.try_get::<i64,_>("version")?,"title":r.try_get::<String,_>("title")?,"content_hash":r.try_get::<String,_>("content_hash")?,"published_at":r.try_get::<chrono::DateTime<chrono::Utc>,_>("published_at")?}))).collect::<Result<Vec<_>,sqlx::Error>>()?)))
 }
 pub async fn mail_deliveries(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -287,8 +307,11 @@ pub async fn mail_deliveries(State(state): State<AppState>) -> Result<Json<Value
     } else {
         Default::default()
     };
-    let rows = sqlx::query("SELECT d.id,d.purpose,d.recipient_email,d.transport,d.status,d.error_code,d.created_at,d.completed_at,t.id AS active_challenge,t.expires_at FROM mail_deliveries d LEFT JOIN email_verification_tokens t ON t.id=d.challenge_id AND d.purpose='email:register' AND d.transport='development' AND t.purpose='email:register' AND t.consumed_at IS NULL AND t.invalidated_at IS NULL AND t.expires_at>now() ORDER BY d.created_at DESC,d.id LIMIT 100")
-        .fetch_all(state.database.pool()).await?;
+    let rows = state
+        .database
+        .query(sql::site::DELIVERIES)
+        .fetch_all()
+        .await?;
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         let mut value = json!({"id":row.try_get::<Uuid,_>("id")?,"purpose":row.try_get::<String,_>("purpose")?,
@@ -310,7 +333,7 @@ pub async fn register(
     client: &ClientContext,
     email: &str,
     verified: bool,
-) -> Result<crate::persistence::postgres::User, ApiError> {
+) -> Result<crate::persistence::accounts::User, ApiError> {
     let consent = &request.legal;
     if !consent.accepted {
         return Err(ApiError::bad_request("请阅读并同意用户协议和隐私政策"));
@@ -324,9 +347,9 @@ pub async fn register(
         .check_change(&request.username, request.display_name.as_deref(), None)?;
     let display_name =
         crate::security::names::normalize_display_name(request.display_name.as_deref())?;
-    let username = crate::persistence::postgres::normalize_username(&request.username)
+    let username = crate::persistence::accounts::normalize_username(&request.username)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let hash = crate::persistence::postgres::hash_password_async(request.password.clone()).await?;
+    let hash = crate::persistence::accounts::hash_password_async(request.password.clone()).await?;
     let max_attempts = state
         .config
         .read()
@@ -335,18 +358,16 @@ pub async fn register(
         .registration_email_policy
         .max_attempts;
     let mut tx = state.database.begin().await?;
-    sqlx::query("SELECT id FROM site_settings WHERE id=1 FOR SHARE")
-        .fetch_one(&mut *tx)
-        .await?;
+    tx.query(sql::site::LOCK_SITE).fetch_one().await?;
     for (kind, version) in [
         ("terms", consent.terms_version),
         ("privacy", consent.privacy_version),
     ] {
-        let latest: i64 =
-            sqlx::query_scalar("SELECT max(version) FROM legal_document_versions WHERE kind=$1")
-                .bind(kind)
-                .fetch_one(&mut *tx)
-                .await?;
+        let latest: i64 = tx
+            .query(sql::site::LATEST_VERSION)
+            .bind(kind)
+            .scalar_one()
+            .await?;
         if latest != version {
             return Err(ApiError::new(
                 axum::http::StatusCode::CONFLICT,
@@ -365,9 +386,20 @@ pub async fn register(
         )
         .await?;
     }
-    let user:Uuid=sqlx::query_scalar("INSERT INTO users(email,password_hash,display_name,email_verified_at,username) VALUES($1,$2,$3,CASE WHEN $4 THEN now() ELSE NULL END,$5) RETURNING id")
-        .bind(email).bind(hash).bind(display_name).bind(verified).bind(username).fetch_one(&mut *tx).await.map_err(|error| {
-            if error.as_database_error().is_some_and(|error| error.is_unique_violation()) {
+    let user: Uuid = tx
+        .query(sql::site::REGISTER_USER)
+        .bind(email)
+        .bind(hash)
+        .bind(display_name)
+        .bind(verified)
+        .bind(username)
+        .scalar_one()
+        .await
+        .map_err(|error| {
+            if error
+                .as_database_error()
+                .is_some_and(|error| error.is_unique_violation())
+            {
                 ApiError::conflict("用户名或邮箱已被使用")
             } else {
                 log::error!("registration failed: {error}");
@@ -378,8 +410,14 @@ pub async fn register(
         ("terms", consent.terms_version),
         ("privacy", consent.privacy_version),
     ] {
-        sqlx::query("INSERT INTO user_legal_acceptances(user_id,kind,version,ip_hash,user_agent_hash) VALUES($1,$2,$3,$4,$5)")
-            .bind(user).bind(kind).bind(version).bind(crypto::hash(&client.ip)).bind(crypto::hash(&client.user_agent)).execute(&mut *tx).await?;
+        tx.query(sql::site::RECORD_CONSENT)
+            .bind(user)
+            .bind(kind)
+            .bind(version)
+            .bind(crypto::hash(&client.ip))
+            .bind(crypto::hash(&client.user_agent))
+            .execute()
+            .await?;
     }
     tx.commit().await?;
     state
@@ -608,11 +646,7 @@ async fn update_account_settings(
 ) -> Result<Json<Value>, ApiError> {
     let mut config = state.config.write().await;
     let mut tx = state.database.begin().await?;
-    let payload: Value = sqlx::query_scalar(
-        "SELECT payload FROM server_records WHERE name='account-settings' FOR UPDATE",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    let payload: Value = tx.query(sql::site::ACCOUNT_SETTINGS).scalar_one().await?;
     let current: AccountSettingsRecord =
         serde_json::from_value(payload).map_err(anyhow::Error::from)?;
     if current.revision != input.revision {
@@ -650,12 +684,10 @@ async fn update_account_settings(
         revision: current.revision + 1,
         settings: crate::security::config::AccountSettings::from_config(&next),
     };
-    sqlx::query(
-        "UPDATE server_records SET payload=$1,updated_at=now() WHERE name='account-settings'",
-    )
-    .bind(serde_json::to_value(&saved).map_err(anyhow::Error::from)?)
-    .execute(&mut *tx)
-    .await?;
+    tx.query(sql::site::SAVE_ACCOUNT_SETTINGS)
+        .bind(serde_json::to_value(&saved).map_err(anyhow::Error::from)?)
+        .execute()
+        .await?;
     tx.commit().await?;
     *config = next;
     drop(config);

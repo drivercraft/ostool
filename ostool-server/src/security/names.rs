@@ -78,7 +78,7 @@ impl NamePolicy {
         display_name: Option<&str>,
         previous: Option<(&str, Option<&str>)>,
     ) -> Result<(), ApiError> {
-        let username = crate::persistence::postgres::normalize_username(username)
+        let username = crate::persistence::accounts::normalize_username(username)
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let display_name = normalize_display_name(display_name)?;
         for (value, words, unchanged, code, message) in [

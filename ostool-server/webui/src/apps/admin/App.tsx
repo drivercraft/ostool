@@ -1,3 +1,4 @@
+import { boardEditorId } from "./board-form";
 import { MessageToast } from "@/components/message-toast";
 import {
   PermissionsProvider,
@@ -601,15 +602,6 @@ function ResourceLoading({ children }: { children: ReactNode }) {
                                     "tftp_status",
                                   ]
                                 : [];
-    const copyId =
-      pathname === "/boards/new"
-        ? new URLSearchParams(search).get("copy")
-        : null;
-    const editing =
-      pathname.startsWith("/boards/") && pathname !== "/boards/new";
-    admin.setBoardEditor(
-      editing ? decodeURIComponent(pathname.slice("/boards/".length)) : copyId,
-    );
     const required: Record<string, string> = {
       boards: "devices.read",
       serial: "devices.read",
@@ -628,14 +620,18 @@ function ResourceLoading({ children }: { children: ReactNode }) {
       mail_deliveries: "security.read",
       rental_editor: "rentals.manage",
     };
-    admin.setTopics([
-      ...common,
-      ...(can(pagePermission(pathname, false, local))
-        ? topics.filter((key) => !required[key] || can(required[key]))
-        : []),
-      ...(!local && pathname.startsWith("/users/roles") ? ["permissions"] : []),
-      ...((editing || copyId) && can("devices.manage") ? ["board_editor"] : []),
-    ]);
+    admin.setTopics(
+      [
+        ...common,
+        ...(can(pagePermission(pathname, false, local))
+          ? topics.filter((key) => !required[key] || can(required[key]))
+          : []),
+        ...(!local && pathname.startsWith("/users/roles")
+          ? ["permissions"]
+          : []),
+      ],
+      can("devices.manage") ? boardEditorId(pathname, search) : null,
+    );
   }, [pathname, search, local, user, topic]);
   if (local && !can(pagePermission(pathname, false, local)))
     return <Navigate replace to={firstPage(can)} />;

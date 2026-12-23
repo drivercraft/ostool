@@ -1,4 +1,4 @@
-//! The deployed migration executable is tested against real PostgreSQL.
+//! The deployed migration executable is tested against SQLite and PostgreSQL.
 #[path = "support/database.rs"]
 mod test_database;
 use ostool_server::{
@@ -7,6 +7,7 @@ use ostool_server::{
 };
 use serde_json::Value;
 use std::process::{Command, Output};
+use test_database::PostgresFixture as _;
 struct Fixture {
     root: tempfile::TempDir,
     database: Database,
@@ -358,4 +359,191 @@ async fn database_write_failure_rolls_back_the_entire_import() {
             .await
             .unwrap();
     assert_eq!(audit_count, 0);
+}
+
+#[tokio::test]
+async fn sqlite_import_is_offline_repeatable_and_preserves_references() {
+    use ostool_service::persistence::{Database, boards::BoardStore, dtbs::DtbStore};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ostool.sqlite3");
+    let source = root.path().join("board-a.toml");
+    let mut first = board("board-a");
+    first.boot = BootConfig::Uboot(UbootProfile {
+        dtb_name: Some("a.dtb".into()),
+        ..Default::default()
+    });
+    let original = toml::to_string(&first).unwrap();
+    std::fs::write(&source, &original).unwrap();
+    let run = |dry| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ostool-server-migrate-boards"));
+        command
+            .arg("--sqlite")
+            .arg(&path)
+            .arg("--board-dir")
+            .arg(root.path())
+            .arg("--dtb-dir")
+            .arg(root.path());
+        if dry {
+            command.arg("--dry-run");
+        }
+        command.output().unwrap()
+    };
+    assert!(!run(false).status.success());
+    assert!(!path.exists());
+    std::fs::write(root.path().join("a.dtb"), b"original").unwrap();
+    std::fs::write(root.path().join("extra.dtb"), b"extra").unwrap();
+    success(&run(true));
+    assert!(!path.exists());
+    success(&run(false));
+    success(&run(true));
+    success(&run(false));
+    let lock = std::fs::File::open(root.path().join("service.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(!run(false).status.success());
+    drop(lock);
+    std::fs::write(
+        root.path().join("board-b.toml"),
+        toml::to_string(&board("board-b")).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(root.path().join("extra.dtb"), b"conflict").unwrap();
+    assert!(!run(true).status.success());
+    assert!(!run(false).status.success());
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+    let db = Database::sqlite(&path).await.unwrap();
+    let boards = BoardStore::new(db.clone());
+    let dtbs = DtbStore::new(db);
+    assert_eq!(boards.load_all().await.unwrap().len(), 1);
+    assert_eq!(dtbs.read("extra.dtb").await.unwrap(), b"extra");
+    assert!(dtbs.delete("a.dtb").await.is_err());
+    assert!(
+        dtbs.rename_with_content("a.dtb", "extra.dtb", Some(b"rollback"))
+            .await
+            .is_err()
+    );
+    assert_eq!(dtbs.read("a.dtb").await.unwrap(), b"original");
+    dtbs.rename_with_content("a.dtb", "b.dtb", Some(b"updated"))
+        .await
+        .unwrap()
+        .unwrap();
+    dtbs.set_disabled("b.dtb", true).await.unwrap();
+    drop((boards, dtbs));
+    let db = Database::sqlite(&path).await.unwrap();
+    let records = BoardStore::new(db.clone()).load_all().await.unwrap();
+    let BootConfig::Uboot(boot) = &records["board-a"].boot else {
+        panic!()
+    };
+    assert_eq!(boot.dtb_name.as_deref(), Some("b.dtb"));
+    let dtbs = DtbStore::new(db);
+    assert!(dtbs.read("b.dtb").await.is_err());
+    dtbs.set_disabled("b.dtb", false).await.unwrap();
+    assert_eq!(dtbs.read("b.dtb").await.unwrap(), b"updated");
+}
+
+#[test]
+fn sqlite_import_accepts_standalone_dtbs_and_dry_run_never_initializes_an_existing_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ostool.sqlite3");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ostool-server-migrate-boards"));
+    command
+        .arg("--sqlite")
+        .arg(&path)
+        .arg("--board-dir")
+        .arg(root.path())
+        .arg("--dtb-dir")
+        .arg(root.path());
+    assert!(!command.output().unwrap().status.success());
+    std::fs::write(root.path().join("orphan.dtb"), b"unused").unwrap();
+    std::fs::write(&path, []).unwrap();
+    let mut dry_run = Command::new(command.get_program());
+    dry_run.args(command.get_args()).arg("--dry-run");
+    assert!(!dry_run.output().unwrap().status.success());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    success(&command.output().unwrap());
+    success(&dry_run.output().unwrap());
+    std::fs::write(root.path().join("orphan.dtb"), b"changed").unwrap();
+    assert!(!dry_run.output().unwrap().status.success());
+}
+
+fn obsolete_httpboot_config(id: &str, kind: &str) -> String {
+    format!(
+        r#"id = "{id}"
+board_type = "uefi"
+
+[power_management]
+kind = "custom"
+power_on_cmd = "true"
+power_off_cmd = "true"
+
+[boot]
+kind = "{kind}"
+boot_arch = "riscv64"
+
+[boot.serial_parameters]
+baud_rate = 115200
+data_bits = 8
+parity = "none"
+stop_bits = "one"
+flow_control = "none"
+
+[network_identity]
+mac_address = "02:00:00:00:00:42"
+"#
+    )
+}
+
+#[test]
+fn obsolete_httpboot_fields_and_invalid_toml_leave_sources_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.toml");
+    let db = dir.path().join("inventory.sqlite3");
+    for original in [
+        obsolete_httpboot_config("legacy", "httpboot"),
+        obsolete_httpboot_config("legacy", "uefi_http"),
+        "invalid = [".into(),
+    ] {
+        std::fs::write(&path, &original).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_ostool-server-migrate-boards"))
+            .arg("--board-dir")
+            .arg(dir.path())
+            .arg("--sqlite")
+            .arg(&db)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(!db.exists());
+    }
+}
+
+#[tokio::test]
+async fn sqlite_import_recognizes_initialized_lab_schema() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ostool.sqlite3");
+    let config = ostool_server::DatabaseConfig::default();
+    let lab = Database::open(&config, root.path()).await.unwrap();
+    lab.close().await;
+    std::fs::write(
+        root.path().join("board-a.toml"),
+        toml::to_string(&board("board-a")).unwrap(),
+    )
+    .unwrap();
+    for dry in [true, false, false] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ostool-server-migrate-boards"));
+        cmd.arg("--sqlite")
+            .arg(&path)
+            .arg("--board-dir")
+            .arg(root.path());
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        success(&cmd.output().unwrap());
+    }
+    let lab = Database::open(&config, root.path()).await.unwrap();
+    let records = ostool_service::persistence::boards::BoardStore::new(lab)
+        .load_all()
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(records.contains_key("board-a"));
 }

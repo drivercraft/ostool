@@ -1,9 +1,10 @@
 use super::crypto;
 use crate::api::error::ApiError;
+use crate::persistence::Database;
+use crate::persistence::sql;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
@@ -53,7 +54,7 @@ pub async fn clear_limit(
         .await
 }
 pub async fn challenge(
-    pool: &PgPool,
+    pool: &Database,
     purpose: &str,
     subject: &str,
     code: &str,
@@ -62,34 +63,43 @@ pub async fn challenge(
     ttl: i64,
 ) -> Result<Uuid, ApiError> {
     let id = Uuid::new_v4();
-    let mut tx = crate::persistence::postgres::begin_transaction(pool).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(29992026)")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM security_challenges WHERE expires_at<=now()")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = pool.begin().await?;
+    tx.lock_challenges().await?;
+    tx.query(sql::sessions::PRUNE_CHALLENGES).execute().await?;
     // Security state is bounded; capacity exhaustion fails closed, never evicts active proofs.
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM security_challenges")
-        .fetch_one(&mut *tx)
+    let count: i64 = tx
+        .query(sql::sessions::CHALLENGE_COUNT)
+        .scalar_one()
         .await?;
     if count >= 10000 {
         return Err(ApiError::service_unavailable("验证服务繁忙，请稍后重试"));
     }
-    sqlx::query("INSERT INTO security_challenges(id,purpose,subject,secret_hash,user_id,payload,expires_at) VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(secs=>$7::double precision))")
-        .bind(id).bind(purpose).bind(subject).bind(crypto::proof_hash(purpose,id,code)).bind(user).bind(payload).bind(ttl as f64).execute(&mut *tx).await?;
+    tx.query(sql::sessions::ADD_CHALLENGE)
+        .bind(id)
+        .bind(purpose)
+        .bind(subject)
+        .bind(crypto::proof_hash(purpose, id, code))
+        .bind(user)
+        .bind(payload)
+        .bind(ttl as f64)
+        .execute()
+        .await?;
     tx.commit().await?;
     Ok(id)
 }
 /// Every CAPTCHA attempt consumes its proof, including wrong action/IP/answer.
 pub async fn consume(
-    pool: &PgPool,
+    pool: &Database,
     id: Uuid,
     purpose: &str,
     subject: &str,
     code: &str,
 ) -> Result<Option<Value>, ApiError> {
-    let row=sqlx::query("DELETE FROM security_challenges WHERE id=$1 RETURNING purpose,subject,secret_hash,payload,expires_at").bind(id).fetch_optional(pool).await?;
+    let row = pool
+        .query(sql::sessions::CONSUME_CHALLENGE)
+        .bind(id)
+        .fetch_optional()
+        .await?;
     let Some(row) = row else { return Ok(None) };
     let expires: DateTime<Utc> = row.try_get("expires_at")?;
     let valid = expires > Utc::now()

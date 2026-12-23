@@ -11,7 +11,7 @@
 - Node.js 或 pnpm 不可用时，说明哪些 web UI 检查无法运行，不要切换包管理器，也不要提交
   生成的依赖输出。
 - 保持 `src/api/` 和 `src/types/` 中的 API client 类型与
-  `ostool-server/src/api/models.rs` 对齐。
+  `ostool-service/src/api/models.rs` 的共享类型及 `ostool-server/src/api/models.rs` 的 Lab 类型对齐。
 - 不要提交 `dist`、`node_modules`、coverage 输出或其他生成的 web 依赖产物。
 - 保持现有的运维型 UI 风格：紧凑的 board/session/server 状态视图、明确的错误状态，以及
   直接映射到服务器动作的控件。

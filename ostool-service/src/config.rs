@@ -305,7 +305,7 @@ impl VirtualQemuConfig {
         }
     }
 
-    fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> anyhow::Result<()> {
         if !self.enabled {
             return Ok(());
         }
@@ -346,15 +346,62 @@ impl Default for HttpBootConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct UploadLimitsConfig {
     pub session_file_max_mib: u32,
+    pub session_total_max_mib: u32,
+    pub session_max_files: u32,
+    pub storage_max_mib: u32,
+    pub max_concurrent_uploads: u32,
+    pub user_max_concurrent_uploads: u32,
+    pub user_total_max_mib: u32,
+    pub upload_timeout_secs: u32,
 }
 
 impl Default for UploadLimitsConfig {
     fn default() -> Self {
         Self {
             session_file_max_mib: 64,
+            session_total_max_mib: 512,
+            session_max_files: 128,
+            storage_max_mib: 4096,
+            max_concurrent_uploads: 4,
+            user_max_concurrent_uploads: 2,
+            user_total_max_mib: 1024,
+            upload_timeout_secs: 300,
         }
+    }
+}
+impl UploadLimitsConfig {
+    pub fn validate(&self, public: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=1024).contains(&self.session_file_max_mib),
+            "单文件上限须为 1–1024 MiB"
+        );
+        anyhow::ensure!(
+            self.session_total_max_mib >= self.session_file_max_mib
+                && self.storage_max_mib >= self.session_total_max_mib,
+            "存储总量必须不小于会话容量，会话容量必须不小于单文件上限"
+        );
+        anyhow::ensure!(
+            (1..=10000).contains(&self.session_max_files),
+            "会话文件数须为 1–10000"
+        );
+        anyhow::ensure!(
+            (1..=32).contains(&self.max_concurrent_uploads),
+            "上传并发须为 1–32"
+        );
+        anyhow::ensure!(
+            !public
+                || ((1..=32).contains(&self.user_max_concurrent_uploads)
+                    && self.user_total_max_mib >= self.session_file_max_mib),
+            "账号上传并发须为 1–32，账号容量须不小于单文件上限"
+        );
+        anyhow::ensure!(
+            (15..=3600).contains(&self.upload_timeout_secs),
+            "上传总时限须为 15–3600 秒"
+        );
+        Ok(())
     }
 }
 
@@ -403,7 +450,7 @@ pub struct BuiltinTftpConfig {
 impl BuiltinTftpConfig {
     pub fn default_with_root(root_dir: PathBuf) -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             root_dir,
             bind_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 69)),
         }
@@ -426,13 +473,13 @@ pub struct SystemTftpdHpaConfig {
 impl Default for SystemTftpdHpaConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             root_dir: PathBuf::from(DEFAULT_SYSTEM_TFTP_ROOT),
             config_path: PathBuf::from("/etc/default/tftpd-hpa"),
             service_name: "tftpd-hpa".to_string(),
             username: Some("tftp".to_string()),
             address: ":69".to_string(),
-            options: "-l -s -c".to_string(),
+            options: "-l -s --map-file /etc/ostool-server-tftp.rules".to_string(),
             manage_config: false,
             reconcile_on_start: true,
         }

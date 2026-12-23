@@ -1,4 +1,4 @@
-//! Disposable PostgreSQL schemas for tests; no alternate storage backend.
+//! Disposable database fixtures. Only PostgreSQL-specific assertions use the pool.
 #![allow(dead_code)]
 use ostool_server::{AppState, ServerConfig, persistence::Database, tftp::service::TftpManager};
 use sha2::{Digest, Sha256};
@@ -150,4 +150,16 @@ pub async fn provision_tls_proxy(
         "could not provision test device authentication"
     );
     Ok(child)
+}
+
+pub trait PostgresFixture {
+    fn pool(&self) -> &sqlx::PgPool;
+}
+impl PostgresFixture for Database {
+    fn pool(&self) -> &sqlx::PgPool {
+        let ostool_service::persistence::Database::Postgres(pool) = &**self else {
+            panic!("expected a disposable PostgreSQL fixture")
+        };
+        pool
+    }
 }

@@ -1,9 +1,9 @@
 //! Server-owned runtime sampling. Browsers consume the shared SSE projection.
+use crate::persistence::sql;
 use crate::{AppState, BoardLeaseState};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
@@ -183,7 +183,7 @@ impl Monitor {
                     matches!(
                         tokio::time::timeout(
                             Duration::from_secs(2),
-                            sqlx::query("SELECT 1").execute(db.pool())
+                            db.query(sql::audit::HEALTH).execute()
                         )
                         .await,
                         Ok(Ok(_))
@@ -194,7 +194,30 @@ impl Monitor {
                     Some(cache) => Some(cache.ping().await.is_ok()),
                     None => None,
                 };
-                let sample = json!({"redis_ok":redis_ok,"ready":true,"sampled_at":Utc::now(),"hostname":raw.hostname,"cpu_percent":cpu,"load_average":raw.load,"memory_total":raw.memory_total,"memory_available":raw.memory_available,"process_rss":raw.rss,"disk_total":raw.disk_total,"disk_available":raw.disk_available,"interface":raw.interface,"rx_bytes":raw.rx,"tx_bytes":raw.tx,"rx_bytes_per_second":rx,"tx_bytes_per_second":tx,"database_ok":database_ok,"database_latency_ms":db_latency,"pool_size":state.database.pool().size(),"pool_idle":state.database.pool().num_idle()});
+                let (pool_size, pool_idle) = state.database.stats();
+                let sample = json!({
+                    "redis_ok": redis_ok,
+                    "ready": true,
+                    "sampled_at": Utc::now(),
+                    "hostname": raw.hostname,
+                    "cpu_percent": cpu,
+                    "load_average": raw.load,
+                    "memory_total": raw.memory_total,
+                    "memory_available": raw.memory_available,
+                    "process_rss": raw.rss,
+                    "disk_total": raw.disk_total,
+                    "disk_available": raw.disk_available,
+                    "interface": raw.interface,
+                    "rx_bytes": raw.rx,
+                    "tx_bytes": raw.tx,
+                    "rx_bytes_per_second": rx,
+                    "tx_bytes_per_second": tx,
+                    "database_backend": state.database.backend_name(),
+                    "database_ok": database_ok,
+                    "database_latency_ms": db_latency,
+                    "pool_size": pool_size,
+                    "pool_idle": pool_idle,
+                });
                 *monitor.0.sample.lock().unwrap() = sample;
                 {
                     let mut history = monitor.0.history.lock().unwrap();
@@ -319,7 +342,7 @@ fn sample_host(path: &std::path::Path, interface: &str) -> Raw {
 
 pub async fn projection(state: &AppState) -> Value {
     let boards = state.boards.read().await;
-    let runtimes = state.board_runtimes.read().await;
+    let runtimes = state.scheduler.board_states(boards.keys().cloned());
     let mut counts = BTreeMap::<&str, usize>::from([
         ("idle", 0),
         ("using", 0),
@@ -361,30 +384,15 @@ pub async fn projection(state: &AppState) -> Value {
         "public": public,
     });
     // Aggregate each table once. The public-only scans are gated by the edition.
-    let counts = sqlx::query(
-        "SELECT (SELECT count(*) FROM dtb_records) AS dtbs,
-                (SELECT count(*) FROM rental_requests WHERE $1 AND status='pending') AS pending_requests,
-                audits.*, accounts.*, rentals.*
-         FROM (
-             SELECT count(*) AS recent_audits,
-                    count(*) FILTER (WHERE result IN ('failed','denied')) AS recent_failures
-             FROM audit_events WHERE created_at > now() - interval '24 hours'
-         ) audits
-         CROSS JOIN (
-             SELECT count(*) AS users, count(*) FILTER (WHERE NOT disabled) AS enabled_users
-             FROM users WHERE $1
-         ) accounts
-         CROSS JOIN (
-             SELECT count(*) FILTER (WHERE cancelled_at IS NULL AND starts_at <= now() AND ends_at > now()) AS active_rentals,
-                    count(*) FILTER (WHERE cancelled_at IS NULL AND starts_at > now()) AS scheduled_rentals,
-                    count(*) FILTER (WHERE cancelled_at IS NOT NULL) AS cancelled_rentals
-             FROM board_rentals WHERE $1
-         ) rentals",
-    ).bind(public).fetch_one(state.database.pool());
+    let counts = state
+        .database
+        .query(sql::audit::DASHBOARD)
+        .bind(public)
+        .fetch_one();
     if let Ok(Ok(row)) = tokio::time::timeout(Duration::from_secs(2), counts).await {
         operations["database_available"] = json!(true);
         for key in ["dtbs", "recent_audits", "recent_failures"] {
-            operations[key] = json!(row.get::<i64, _>(key));
+            operations[key] = json!(row.try_get::<i64, _>(key).ok());
         }
         if public {
             for key in [
@@ -395,7 +403,7 @@ pub async fn projection(state: &AppState) -> Value {
                 "cancelled_rentals",
                 "pending_requests",
             ] {
-                operations[key] = json!(row.get::<i64, _>(key));
+                operations[key] = json!(row.try_get::<i64, _>(key).ok());
             }
         }
     } else {

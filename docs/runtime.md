@@ -48,7 +48,7 @@ flowchart TD
 
 ### 本机与实验室的策略
 
-`ostool service` 启动的 Local 只服务于当前系统用户，使用独立的本机板卡清单。通过 HTTP(S) 访问的 `ostool-server` 都属于 Lab。它的 `local` 和 `public` 两个版本都从环境变量或 `.env` 读取部署配置，并将板卡、DTB 和租约持久化到 PostgreSQL。公网版还需要 Redis。公网用户排队时，服务器在分配前重新核对可用的租用时段。
+`ostool service` 启动的 Local 只服务于当前系统用户，使用独立的本机板卡清单。通过 HTTP(S) 访问的 `ostool-server` 都属于 Lab。它的 `local` 和 `public` 两个版本都从环境变量或 `.env` 读取部署配置，在未设置 `OSTOOL_DATABASE_URL` 时使用数据目录下的 `ostool.sqlite3`。可通过 `sqlite:///绝对路径/ostool.sqlite3` 指定文件，也可通过 PostgreSQL URL 使用已有的 PostgreSQL。数据库连接失败会中止启动。更改 URL 不会搬迁数据，已有部署应保留原连接设置。公网版还需要 Redis。公网用户排队时，服务器在分配前重新核对可用的租用时段。
 
 | 项目 | 本机服务（Local） | 实验室服务（Lab） |
 | --- | --- | --- |
@@ -153,7 +153,24 @@ ostool board run --server local://service/ --board desk-1 --wait-timeout 60s
 
 U-Boot 未配置网络时使用 YMODEM。选择网络接口且未设置 `net.tftp_dir` 时，Local 仅在本次传输期间通过该接口提供当前 FIT，要求 UDP 69 端口空闲且当前用户有权限绑定。使用已有系统 TFTP 服务时显式设置 `net.tftp_dir`。Local 不安装或重配系统服务。
 
+## 迁移本机开发板和 DTB
+
+Local 将开发板、DTB 元数据和内容以及会话历史存入用户状态目录的 `ostool.sqlite3`。首次启动时自动建库。重启时未结束的会话会记为 `server_interrupted`，硬件隔离记录独立保留。若发现旧的板卡 TOML 或 DTB 文件且尚未建库，先执行一次离线导入。项目的 `.board.toml`、`.uboot.toml` 和全局 CLI 配置留在原处，不由导入工具转换。
+
+先结束任务，执行 `ostool service stop` 并备份整个状态目录。以下示例在 Linux 仓库根目录执行。若使用自定义目录，将 `root` 设为同一绝对路径。没有 DTB 目录且没有板卡引用 DTB 时可省略 `--dtb-dir`。Local 会导入该目录下所有 `.dtb` 文件。若只有 DTB，将 `--board-dir` 指向空目录。
+
+```bash
+root="${OSTOOL_SERVICE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ostool/service}"
+cargo build -p ostool-server --bin ostool-server-migrate-boards
+target/debug/ostool-server-migrate-boards --sqlite "$root/ostool.sqlite3" \
+  --board-dir "$root/boards" --dtb-dir "$root/dtbs" --dry-run
+```
+
+试运行以只读方式检查已有库，目标文件不存在时在内存中校验。检查输出后去掉 `--dry-run` 再执行一次。相同记录跳过，ID、MAC、文件内容冲突或引用失效会中止整批导入，源文件保留。用 `ostool board local` 核对清单。后续修改通过 CLI 或 Studio 完成。SQLite 文件应保存在控制器所在主机的本地磁盘上。
+
 ## SDK、TGOSKits 和 Studio
+
+直接在 Rust 中通过 `AppState` 创建会话时，需引入 `ostool_service::SessionHost` 或 `ostool_server::SessionHost`。
 
 只需要客户端时，启用 `ostool-service` 的 `client` 特性，调用 `ostool_service::client::BoardServerClient::connect(endpoint).await`。这种构建不引入 Axum、原生串口驱动、TFTP 服务或 Web UI。使用完整的 ostool 库时，也可从 `ostool::board::client` 访问同一客户端。独立 SDK 程序需要自动启动 Local 时，请将 `ostool` 可执行文件放入 `PATH`。
 
@@ -165,10 +182,10 @@ TGOSKits 的 axbuild 可继续使用 `fetch_board_types_endpoint` 和 `acquire_b
 
 Linux 的状态目录为 `$XDG_STATE_HOME/ostool/service`，默认是 `~/.local/state/ostool/service`。Windows 使用 `%LOCALAPPDATA%\ostool\service`。可通过绝对路径 `OSTOOL_SERVICE_DIR` 隔离实例。目录只允许当前用户访问，Unix 权限为 `0700`。不要分享 `endpoint.json`、浏览器启动文件或浏览器存储内容。
 
-Local 在操作硬件前把资源集合写入状态目录的 `recovery/`，确认清理后移除记录。异常退出后，服务不会自动重试上电、启动或 OTA 操作，也不会重新运行旧 QEMU 任务。
+Local 和 Lab 在操作硬件前把资源集合写入各自数据目录的 `recovery/`，确认清理后移除记录。异常退出后，服务不会自动重试上电、启动或 OTA 操作，也不会重新运行旧 QEMU 任务。
 
 - 重启时，服务重新取得未确认资源的主机锁并隔离这些资源。其他独立设备仍可使用。
-- 服务停机期间无法持锁。如果其他服务已经取得冲突的锁，Local 会拒绝启动并指出恢复文件。先与当前使用者确认设备归属。
+- 服务停机期间无法持锁。如果其他服务已经取得冲突的锁，服务会拒绝启动并指出恢复文件。先与当前使用者确认设备归属。
 - 人工恢复时，先停止服务，核对资源 ID、实际接口、电源状态和未完成的启动操作。仅将已确认安全的记录移出 `recovery/` 并留档，再启动服务。移走记录不会复位设备。
 
 ## 不接实体板如何验证
@@ -194,7 +211,7 @@ python3 tests/uboot_service.py target/debug/ostool target/debug/ostool-server
 ## 继续读源码
 
 - [服务发现与启动](../ostool-service/src/lifecycle.rs)、[部署策略](../ostool-service/src/policy.rs)、[接口装配](../ostool-service/src/api/router.rs)
-- [资源标识](../ostool-core/src/resource.rs)、[调度与租约](../ostool-core/src/scheduler.rs)、[会话释放](../ostool-service/src/state.rs)
+- [资源标识](../ostool-core/src/resource.rs)、[调度与租约](../ostool-core/src/scheduler.rs)、[会话申请](../ostool-service/src/runtime.rs)、[会话释放](../ostool-service/src/release.rs)
 - [QEMU 运行与取消](../ostool-service/src/jobs.rs)、[任务记录](../ostool-core/src/job.rs)、[U-Boot 事务](../ostool-service/src/uboot.rs)、[axloader 启动](../ostool-service/src/axloader.rs)
 
 ## 项目工作台接入

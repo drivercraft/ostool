@@ -10,6 +10,7 @@ use axum::{
 use futures_util::StreamExt;
 use httpboot_protocol::*;
 use ostool_serial::{PortLocator, SerialManager};
+use ostool_service::runtime::SessionHost as _;
 #[path = "support/database.rs"]
 mod test_database;
 use test_database::build_test_app_state as build_app_state;
@@ -251,7 +252,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
     )
     .await
     .unwrap();
-    state.serial_manager = SerialManager::new(backend);
+    state.runtime.serial_manager = SerialManager::new(backend);
     let board = BoardConfig {
         allow_instant_use: false,
         reset_command: None,
@@ -299,7 +300,6 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
         disabled: false,
     };
     state.boards.write().await.insert(relay.id.clone(), relay);
-    state.sync_board_runtime_states().await;
     state.refresh_serial_exclusions().await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = listener.local_addr().unwrap();

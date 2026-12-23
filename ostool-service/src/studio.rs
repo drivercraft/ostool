@@ -102,7 +102,10 @@ async fn index() -> Response {
                 (header::X_FRAME_OPTIONS, "DENY"),
                 (header::CACHE_CONTROL, "no-store"),
             ],
-            Html(page.replacen("<head>", r#"<head><meta name="ostool-studio">"#, 1)),
+            Html(page.replacen("<head>", &format!(
+                r#"<head><meta name="ostool-studio"><script type="application/json" id="ostool-bootstrap">{}</script>"#,
+                serde_json::json!({"edition":"local","enabled":false,"capabilities":crate::policy::Deployment::Local.capabilities()})
+            ), 1)),
         )
             .into_response();
     }

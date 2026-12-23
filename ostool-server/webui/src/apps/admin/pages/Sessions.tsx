@@ -1,4 +1,3 @@
-import { isStudio } from "@/api/studio";
 import { RowAction } from "@/components/row-action";
 import { CircuitBoard, Calendar } from "lucide-react";
 import { ListActions } from "@/components/list-actions";
@@ -9,7 +8,7 @@ import { useListPage } from "@/components/list-pagination";
 import { ListToolbar } from "@/components/list-toolbar";
 import { useEffect, useState } from "react";
 import { formatDateTime, formatLeaseRemaining } from "@/utils/time";
-import { useList, useResource } from "@/api/events";
+import { admin, useList, useResource } from "@/api/events";
 import { api } from "@/api/client";
 import { usePermissions } from "@/components/permissions";
 import {
@@ -160,7 +159,7 @@ function ActiveSessions() {
                       icon={ActionRelease}
                       label="释放会话"
                       description={
-                        isStudio
+                        !admin.capabilities.power_off_on_release
                           ? `请求释放 ${s.board_id} 的会话？本机服务将保持当前电源状态。`
                           : `请求释放 ${s.board_id} 的会话？服务器会停止任务并断电，清理完成后资源才重新可用。`
                       }
@@ -169,7 +168,7 @@ function ActiveSessions() {
                         sessionPresentation(s, runtimes[s.board_id]).releasing
                       }
                     />,
-                    !isStudio && (
+                    admin.capabilities.force_end && (
                       <ForceReleaseAction
                         key="force-release"
                         sessionId={s.id}

@@ -20,6 +20,7 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use serialport::SerialPort;
 use std::{io::Write, path::Path, time::Duration};
+use test_database::PostgresFixture as _;
 use tokio::process::Command;
 
 // Production BoardEndpoint::new requires HTTPS. Only this isolated loopback fixture

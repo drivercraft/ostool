@@ -3,13 +3,9 @@ pub mod artifact;
 #[cfg(feature = "hardware")]
 pub mod board_pool;
 #[cfg(feature = "hardware")]
-pub mod board_store;
-#[cfg(feature = "hardware")]
 pub mod config;
 #[cfg(feature = "hardware")]
 pub mod discovery;
-#[cfg(feature = "hardware")]
-pub mod dtb_store;
 #[cfg(feature = "jobs")]
 pub mod job;
 #[cfg(feature = "hardware")]

@@ -1,8 +1,8 @@
 //! Session-owned UART runtime. Only this task reads a transferred lease.
 use crate::{
     config::{AxloaderSerialParameters, BootConfig},
+    runtime::Runtime,
     session::{SessionState, SessionStopReason},
-    state::AppState,
 };
 use anyhow::Context;
 use httpboot_protocol::{LoaderDeviceStatus, SerialBinding, SerialBindingMode, SerialParameters};
@@ -103,7 +103,7 @@ impl SessionSerialRuntime {
     }
     pub async fn attach(
         self: &Arc<Self>,
-        state: AppState,
+        state: Runtime,
         session: Arc<SessionState>,
     ) -> anyhow::Result<DuplexStream> {
         let commands = self
@@ -126,7 +126,7 @@ impl SessionSerialRuntime {
                     status.error = Some(format!("{error:#}"));
                 }
             });
-            state.admin_events.invalidate(&["sessions"]);
+            state.invalidate(&["sessions"]);
             if result.is_err() {
                 session.request_stop(SessionStopReason::SerialClosed);
             }
@@ -135,7 +135,7 @@ impl SessionSerialRuntime {
     }
     async fn run(
         &self,
-        state: &AppState,
+        state: &Runtime,
         session: &Arc<SessionState>,
         mut commands: mpsc::UnboundedReceiver<Command>,
         io: DuplexStream,
@@ -176,7 +176,7 @@ impl SessionSerialRuntime {
     }
     async fn run_owner(
         &self,
-        state: &AppState,
+        state: &Runtime,
         session: &Arc<SessionState>,
         commands: &mut mpsc::UnboundedReceiver<Command>,
         input: &mut mpsc::Receiver<Vec<u8>>,
@@ -554,7 +554,7 @@ impl SessionSerialRuntime {
     }
     fn reject_bind(
         &self,
-        state: &AppState,
+        state: &Runtime,
         device: &LoaderDeviceStatus,
         reply: Option<oneshot::Sender<anyhow::Result<SerialBinding>>>,
         active: ActiveBindingStatus,
@@ -595,9 +595,9 @@ impl SessionSerialRuntime {
         });
     }
 
-    fn publish(&self, state: &AppState, status: SerialRuntimeStatus) {
+    fn publish(&self, state: &Runtime, status: SerialRuntimeStatus) {
         self.update_status(|current| *current = status);
-        state.admin_events.invalidate(&["sessions"]);
+        state.invalidate(&["sessions"]);
     }
 }
 
@@ -674,7 +674,7 @@ fn effective_parameters(
 }
 
 fn bind_future(
-    state: &AppState,
+    state: &Runtime,
     owner: &str,
     generation: u64,
     c: &BindingAttempt,
@@ -792,7 +792,7 @@ mod tests {
                 runtime.fail("serial cleanup failed".into());
             }
             let mut client = runtime
-                .attach(state.clone(), session.clone())
+                .attach(state.runtime.clone(), session.clone())
                 .await
                 .unwrap();
             let mut byte = [0];

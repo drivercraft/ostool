@@ -274,7 +274,7 @@ it("queries lease pages without reopening the stream or discarding data", () => 
 
 it("discards selected editor details when changing boards or leaving the editor", () => {
   const store = new AdminStore();
-  store.setBoardEditor("one");
+  store.setTopics(["boards"], "one");
   store.apply({
     epoch: "private",
     revision: 1,
@@ -289,7 +289,7 @@ it("discards selected editor details when changing boards or leaving the editor"
   expect(store.get("board_editor")?.board?.reset_command).toBe(
     "private command",
   );
-  store.setBoardEditor("two");
+  store.setTopics(["boards"], "two");
   expect(store.get("board_editor")).toBeUndefined();
   store.apply({
     epoch: "private",
@@ -298,7 +298,7 @@ it("discards selected editor details when changing boards or leaving the editor"
     data: { board_editor: { id: "two", board: { id: "two" } as BoardConfig } },
   });
   expect(store.get("board_editor")?.id).toBe("two");
-  store.setBoardEditor(null);
+  store.setTopics(["boards"]);
   expect(store.get("board_editor")).toBeUndefined();
 });
 
@@ -336,6 +336,20 @@ describe("one event stream per page", () => {
       },
     };
   }
+
+  it("switches topics and the board editor in a single subscription", () => {
+    const { store, sources } = setup();
+    store.setScope("admin", "one");
+    store.setTopics(["boards"]);
+    const count = sources.length;
+    store.setTopics(["boards", "dtbs"], "board A");
+    store.setTopics(["dtbs", "boards"], "board A");
+    expect(sources).toHaveLength(count + 1);
+    const params = sources.at(-1)!.url.searchParams;
+    expect(params.get("topics")).toBe("board_editor,boards,dtbs");
+    expect(params.get("board_editor_id")).toBe("board A");
+    store.disconnect();
+  });
 
   it("loads each resource once when changing topics during a native retry", async () => {
     const requests: string[] = [];
@@ -385,13 +399,14 @@ describe("one event stream per page", () => {
     const boards = store.get("boards");
     show(false);
     expect(sources[1].close).toHaveBeenCalledOnce();
-    store.setTopics(["boards", "site"]);
-    store.setBoardEditor("two");
+    store.setTopics(["boards", "site"], "two");
     expect(sources).toHaveLength(2);
     show(true);
     window.dispatchEvent(new Event("pageshow"));
     expect(sources).toHaveLength(3);
-    expect(sources[2].url.searchParams.get("topics")).toBe("boards,site");
+    expect(sources[2].url.searchParams.get("topics")).toBe(
+      "board_editor,boards,site",
+    );
     expect(sources[2].url.searchParams.get("board_editor_id")).toBe("two");
     expect(store.get("boards")).toBe(boards);
     expect(store.getConnection()).toBe("connecting");
@@ -527,4 +542,58 @@ describe("DTB mutation responses", () => {
     ).rejects.toThrow("cancelled");
     expect(store.get("dtbs")?.[0].size).toBe(5);
   });
+});
+
+it("sends Studio filters and bearer credentials, aborts old streams and stops on expired credentials", async () => {
+  const meta = document.createElement("meta");
+  meta.name = "ostool-studio";
+  document.head.appendChild(meta);
+  vi.resetModules();
+  try {
+    const streams: { url: string; signal: AbortSignal; headers: Headers }[] =
+      [];
+    vi.stubGlobal("sessionStorage", { getItem: () => "tab-proof" });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, options: RequestInit) => {
+        if (url.includes("/admin/events")) {
+          streams.push({
+            url,
+            signal: options.signal!,
+            headers: new Headers(options.headers),
+          });
+          if (streams.length === 2)
+            return Promise.resolve(new Response(null, { status: 401 }));
+        }
+        return new Promise<Response>(() => {});
+      }),
+    );
+    const { admin } = await import("./events");
+    admin.setScope("admin");
+    admin.setTopics(["boards"], "first");
+    admin.connect();
+    try {
+      expect(streams[0].headers.get("authorization")).toBe("Bearer tab-proof");
+      expect(streams[0].url).toBe(
+        "/api/v1/admin/events?topics=board_editor%2Cboards&board_editor_id=first",
+      );
+      admin.apply({
+        epoch: "local",
+        revision: 1,
+        kind: "snapshot",
+        data: { boards: [] },
+      });
+      admin.setTopics(["boards"], "second");
+      expect(streams[0].signal.aborted).toBe(true);
+      expect(streams[1].url).toContain("board_editor_id=second");
+      await vi.waitFor(() => expect(admin.getConnection()).toBe("expired"));
+      expect(streams[1].signal.aborted).toBe(true);
+      expect(admin.get("boards")).toBeUndefined();
+    } finally {
+      admin.disconnect();
+    }
+  } finally {
+    meta.remove();
+    vi.resetModules();
+  }
 });

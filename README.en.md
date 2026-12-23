@@ -18,7 +18,6 @@
 See [docs/axloader-network-control.md](docs/axloader-network-control.md) for axloader network control (the v7-only protocol, serial auto-binding, and reverse OTA), persistent MAC binding, web administration, built-in QEMU virtual boards, and local validation with a real FAT disk image. The complete API contract is documented in [docs/api.md](docs/api.md).
 
 The local edition only serves the console at `/admin/`, with `/` redirecting to `/admin/overview`; the public edition serves its website at `/` and console at `/qcl/`. The management UI uses React + shadcn/ui. In the new-board form, choose a power module and power it on before selecting a discovered MAC or entering one manually; saving completes the binding. All management pages receive SSE updates and preserve displayed data and drafts across reconnects. See [Admin UI and event protocol](docs/admin-ui.md).
-At startup, incompatible board TOML files move into `quarantine/` under the board directory with their original contents and diagnostic metadata; valid boards continue to load.
 
 Zhongsheng relays support default power switching and optional power button mode (50–1000 ms presses, 200 ms by default). Button mode has no physical power feedback; actual power is unknown. The 200 ms setting was validated only on the current SE3588 Linux setup. See [server documentation](ostool-server/README.md#relay-switch-and-power-button-modes) for configuration, operational limits, and rollback precautions.
 
@@ -74,7 +73,7 @@ cargo install --locked --path ostool
 
 ### Local and Lab services
 
-`local://service/` keeps its own inventory. Both the local and public editions of `ostool-server` use PostgreSQL and accept HTTP(S) connections. The public edition checks account permissions and rental windows before assigning a board. See [Lab deployment](ostool-server/README.md).
+`local://service/` stores boards and DTBs in `ostool.sqlite3` in the current user's state directory. Existing file inventories require a [one-time offline import](docs/runtime.md#迁移本机开发板和-dtb). Both Lab editions accept HTTP(S) connections and default to SQLite. A PostgreSQL URL selects PostgreSQL. The public edition checks account permissions and rental windows before assigning a board. See [Lab deployment](ostool-server/README.md).
 
 The first use of local hardware or QEMU starts a per-user service. Build-only commands need no service. The default installation skips the Web UI and requires neither Node, pnpm nor systemd. Existing HTTP(S) endpoints still select the configured lab. Connection failures are reported. To switch to Local, set `server = "local://service/"` in the global configuration below, remove the port override and disable remote OAuth. Local connections always use a private user credential. An explicit `--server local://service/` ignores inherited remote port and OAuth settings without changing saved configuration. Omit `--port` when using Local.
 

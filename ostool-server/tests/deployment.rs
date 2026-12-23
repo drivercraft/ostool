@@ -146,7 +146,7 @@ fn executable_checks_one_env_without_creating_a_toml_or_starting_hardware() {
     );
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     fs::write(&file, "OSTOOL_EDITION=local\n").unwrap();
-    let missing = Command::new(env!("CARGO_BIN_EXE_ostool-server"))
+    let default_db = Command::new(env!("CARGO_BIN_EXE_ostool-server"))
         .current_dir(root.path())
         .args(["--env-file"])
         .arg(&file)
@@ -154,7 +154,21 @@ fn executable_checks_one_env_without_creating_a_toml_or_starting_hardware() {
         .env_remove("OSTOOL_DATABASE_URL")
         .output()
         .unwrap();
-    assert!(!missing.status.success());
+    assert!(
+        default_db.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_db.stderr)
+    );
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    let invalid = Command::new(env!("CARGO_BIN_EXE_ostool-server"))
+        .current_dir(root.path())
+        .arg("--env-file")
+        .arg(&file)
+        .arg("--check-config")
+        .env("OSTOOL_DATABASE_URL", "invalid://localhost")
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
 }
 
 #[cfg(unix)]

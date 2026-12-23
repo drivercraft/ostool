@@ -128,6 +128,21 @@ pub fn power_resources(power: &PowerManagementConfig) -> std::collections::BTree
     }
 }
 
+pub fn board_resources(board: &crate::config::BoardConfig) -> crate::scheduler::Resources {
+    let mut keys = power_resources(&board.power_management);
+    keys.insert(ResourceId::Board(board.id.clone()));
+    if let Some(network) = &board.network_identity {
+        keys.insert(ResourceId::Boot(network.mac_address.to_string()));
+    }
+    if let Some(serial) = &board.serial {
+        keys.insert(ResourceId::Serial(serial.key.clone()));
+        if let Ok(port) = locator_for_key(&serial.key) {
+            keys.insert(ResourceId::SerialLocator(port.name));
+        }
+    }
+    keys
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,19 +196,4 @@ mod tests {
             )]
         );
     }
-}
-
-pub fn board_resources(board: &crate::config::BoardConfig) -> crate::scheduler::Resources {
-    let mut keys = power_resources(&board.power_management);
-    keys.insert(ResourceId::Board(board.id.clone()));
-    if let Some(network) = &board.network_identity {
-        keys.insert(ResourceId::Boot(network.mac_address.to_string()));
-    }
-    if let Some(serial) = &board.serial {
-        keys.insert(ResourceId::Serial(serial.key.clone()));
-        if let Ok(port) = locator_for_key(&serial.key) {
-            keys.insert(ResourceId::SerialLocator(port.name));
-        }
-    }
-    keys
 }

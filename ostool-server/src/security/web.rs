@@ -2,11 +2,12 @@ use super::{
     crypto,
     store::{self, ClientContext},
 };
+use crate::persistence::sql;
 use crate::{
     AppState,
     api::{auth::CurrentUser, error::ApiError},
     config::ServerConfig,
-    persistence::postgres::{AccessGrant, Credential},
+    persistence::accounts::{AccessGrant, Credential},
 };
 use axum::{
     body::Body,
@@ -90,11 +91,20 @@ pub async fn browser_grant(
     surface: Surface,
     client: &ClientContext,
 ) -> Result<Response, ApiError> {
-    sqlx::query("UPDATE oauth_sessions SET ip=$2,user_agent=$3,step_up_until=now()+interval '3 minutes' WHERE id=$1").bind(grant.session_id).bind(&client.ip).bind(&client.user_agent).execute(state.database.pool()).await?;
-    sqlx::query("UPDATE users SET last_login_at=now(),last_login_ip=$2 WHERE id=$1")
+    state
+        .database
+        .query(sql::sessions::SESSION_META)
+        .bind(grant.session_id)
+        .bind(&client.ip)
+        .bind(&client.user_agent)
+        .execute()
+        .await?;
+    state
+        .database
+        .query(sql::sessions::LOGIN_META)
         .bind(grant.user.id)
         .bind(&client.ip)
-        .execute(state.database.pool())
+        .execute()
         .await?;
     cookie_grant(state, grant, surface).await
 }

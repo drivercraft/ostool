@@ -1,11 +1,12 @@
 import { isStudio, studioEvents } from "./studio";
-import { loginUrl, authSurface } from "@/auth-session";
+import { loginUrl, authSurface, readAuthBootstrap } from "@/auth-session";
 import {
   api,
   observeWrites,
   refreshAuth,
   isPublicEdition,
   ApiRequestError,
+  type Capabilities,
 } from "./client";
 import {
   liveTopics,
@@ -55,7 +56,6 @@ export interface Resources {
     bytes: number;
     log_truncated: boolean;
   }[];
-  capabilities: { mode: "local" | "lab"; jobs: boolean; lab_admin: boolean };
 
   listing: import("@/types/api").ListPage<
     | import("@/types/api").ManagedUser
@@ -112,7 +112,8 @@ export interface Envelope {
   data: Partial<Resources>;
   invalidated?: string[];
 }
-export type Connection = "connecting" | "connected" | "reconnecting";
+export type Connection =
+  "connecting" | "connected" | "reconnecting" | "expired";
 const empty: unknown[] = [];
 // Structural reconciliation retains unchanged rows across snapshots and reconnects.
 function reconcile(previous: unknown, next: unknown): unknown {
@@ -150,10 +151,21 @@ function reconcile(previous: unknown, next: unknown): unknown {
 
 export class AdminStore {
   private topics: string[] | null = null;
-  setTopics = (topics: string[]) => {
-    const next = [...new Set(topics)].sort();
-    if (JSON.stringify(next) === JSON.stringify(this.topics)) return;
+  private boardEditorId: string | null = null;
+  setTopics = (topics: string[], boardId: string | null = null) => {
+    const selected = new Set(topics);
+    if (boardId) selected.add("board_editor");
+    const next = [...selected].sort();
+    const editorChanged = this.boardEditorId !== boardId;
+    if (!editorChanged && JSON.stringify(next) === JSON.stringify(this.topics))
+      return;
     this.topics = next;
+    if (editorChanged) {
+      this.boardEditorId = boardId;
+      delete this.data.board_editor;
+      delete this.errors.board_editor;
+      this.emit();
+    }
     this.resubscribe();
   };
   private deviceDocumentId: string | null = null;
@@ -162,32 +174,13 @@ export class AdminStore {
     this.deviceDocumentId = id;
     this.syncQueries();
   };
-  private boardEditorId: string | null = null;
-  setBoardEditor = (id: string | null) => {
-    if (id === this.boardEditorId) return;
-    this.boardEditorId = id;
-    delete this.data.board_editor;
-    delete this.errors.board_editor;
-    this.emit();
-    this.resubscribe();
-  };
   boardSaved(previous: BoardConfig, saved: BoardConfig) {
     if (saved.id !== previous.id) return;
     // Only replace the version we edited. A newer response may already have arrived.
-    if (isStudio) {
-      const boards = this.data.boards;
-      if (!boards?.some((b) => b === previous)) return;
-      this.merge({
-        boards: boards.map((b) =>
-          b === previous ? { ...saved, updated_at: b.updated_at } : b,
-        ) as AdminBoardSummary[],
-      });
-    } else {
-      const editor = this.data.board_editor;
-      if (editor?.board !== previous) return;
-      this.queries.supersede("board_editor");
-      this.merge({ board_editor: { ...editor, board: saved } });
-    }
+    const editor = this.data.board_editor;
+    if (editor?.board !== previous) return;
+    this.queries.supersede("board_editor");
+    this.merge({ board_editor: { ...editor, board: saved } });
     this.emit();
   }
   private listingFilters: import("@/types/api").ListFilters | null = null;
@@ -219,7 +212,11 @@ export class AdminStore {
     this.auditFilters = filters;
     this.syncQueries();
   };
-  constructor(private scope: Scope = "admin") {}
+  constructor(
+    private scope: Scope = "admin",
+    public capabilities: Partial<Capabilities> = readAuthBootstrap()
+      ?.capabilities ?? { site: true },
+  ) {}
   private identity?: string;
   private includeSecurity = false;
   setScope = (scope: Scope, identity?: string) => {
@@ -329,11 +326,12 @@ export class AdminStore {
     this.emit();
   });
   private syncQueries() {
-    if (!this.active || this.suspended || isStudio) return;
+    if (!this.active || this.suspended) return;
     this.queries.sync(
       plan({
         scope: this.scope,
         topics: this.topics,
+        capabilities: this.capabilities,
         boardId: this.boardEditorId,
         documentId: this.deviceDocumentId,
         listing: this.listingFilters,
@@ -447,17 +445,15 @@ export class AdminStore {
   connect = () => {
     if (this.active) return;
     this.active = true;
-    if (!isStudio) {
-      this.unobserve = observeWrites((path) =>
-        this.queries.invalidate(writeTopics(path)),
-      );
-      window.addEventListener("online", this.refresh);
-      window.addEventListener("focus", this.onFocus);
-      document.addEventListener("visibilitychange", this.visibilityChanged);
-      window.addEventListener("pagehide", this.suspend);
-      window.addEventListener("pageshow", this.visibilityChanged);
-      this.visibilityChanged();
-    }
+    this.unobserve = observeWrites((path) =>
+      this.queries.invalidate(writeTopics(path)),
+    );
+    window.addEventListener("online", this.refresh);
+    window.addEventListener("focus", this.onFocus);
+    document.addEventListener("visibilitychange", this.visibilityChanged);
+    window.addEventListener("pagehide", this.suspend);
+    window.addEventListener("pageshow", this.visibilityChanged);
+    this.visibilityChanged();
     this.open();
   };
   disconnect = () => {
@@ -474,7 +470,7 @@ export class AdminStore {
     this.close();
   };
   private resubscribe() {
-    if (!this.source) return this.syncQueries();
+    if (!this.source && !this.stream) return this.syncQueries();
     this.close();
     // Retained queries may have missed updates while the old stream was down.
     if (this.connection === "reconnecting") this.queries.sync([]);
@@ -486,26 +482,7 @@ export class AdminStore {
   }
   private open() {
     if (!this.active || this.suspended || this.source || this.stream) return;
-    if (isStudio) {
-      const stream = (this.stream = new AbortController());
-      void studioEvents(
-        stream.signal,
-        (data) => this.apply(JSON.parse(data)),
-        () => {
-          if (stream.signal.aborted) return;
-          this.connection = "reconnecting";
-          this.emit();
-        },
-      );
-      return;
-    }
-
     this.syncQueries();
-    if (typeof EventSource === "undefined") {
-      this.connection = "reconnecting";
-      this.emit();
-      return;
-    }
     const parameters = new URLSearchParams();
     const privateView = this.scope === "account" || this.scope === "admin";
     if (this.scope === "account" || this.scope === "auth/security")
@@ -520,10 +497,40 @@ export class AdminStore {
       parameters.set("list_view", this.listingFilters.view);
     if (this.scope === "admin" && this.boardEditorId)
       parameters.set("board_editor_id", this.boardEditorId);
-    try {
-      this.source = new EventSource(
-        `/api/v1/${this.scope}/events${parameters.size ? "?" + parameters : ""}`,
+    const url =
+      "/api/v1/" +
+      this.scope +
+      "/events" +
+      (parameters.size ? "?" + parameters : "");
+    if (isStudio) {
+      const stream = (this.stream = new AbortController());
+      void studioEvents(
+        url,
+        stream.signal,
+        (data) => {
+          if (!stream.signal.aborted) this.apply(JSON.parse(data));
+        },
+        (expired) => {
+          if (stream.signal.aborted) return;
+          if (expired) {
+            this.disconnect();
+            this.queries.clearPrivate();
+            this.data = {};
+          }
+          this.connection = expired ? "expired" : "reconnecting";
+          this.emit();
+        },
       );
+      return;
+    }
+
+    if (typeof EventSource === "undefined") {
+      this.connection = "reconnecting";
+      this.emit();
+      return;
+    }
+    try {
+      this.source = new EventSource(url);
     } catch {
       this.connection = "reconnecting";
       this.emit();
@@ -611,7 +618,7 @@ export class AdminStore {
     this.open();
   };
 }
-export const admin = new AdminStore(isStudio ? "admin" : "site");
+export const admin = new AdminStore("site");
 export const account = new AdminStore("site");
 export const pageEvents = () => (authSurface() === "admin" ? admin : account);
 export function useAccountResource<K extends keyof Resources>(topic: K) {

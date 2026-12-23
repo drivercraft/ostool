@@ -12,7 +12,9 @@ use ostool_server::{
     config::{Edition, UbootProfile},
     tftp::service::build_tftp_manager,
 };
+use ostool_service::runtime::SessionHost as _;
 use serde_json::{Value, json};
+use test_database::PostgresFixture as _;
 use tower::ServiceExt;
 struct Fixture {
     state: AppState,
@@ -48,7 +50,6 @@ impl Fixture {
         let board = board();
         state.board_store.write_board(&board).await.unwrap();
         state.boards.write().await.insert(board.id.clone(), board);
-        state.sync_board_runtime_states().await;
         Self {
             app: if public {
                 build_router(state.clone())

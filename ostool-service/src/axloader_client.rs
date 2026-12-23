@@ -65,6 +65,16 @@ pub(crate) async fn get_device_status(
         .timeout(timeout)
         .send()
         .await?;
+    parse_device_status(response).await
+}
+
+pub(crate) async fn parse_device_status(response: Response) -> anyhow::Result<LoaderDeviceStatus> {
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|length| length <= MAX_DEVICE_ERROR_BODY_BYTES as u64),
+        "invalid_device_response: device response too large"
+    );
     let status = response.status();
     if !status.is_success() {
         return Err(anyhow::anyhow!(

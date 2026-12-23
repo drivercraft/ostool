@@ -156,7 +156,7 @@ async fn issue(
         120
     };
     let id = store::challenge(
-        state.database.pool(),
+        &state.database,
         &format!("captcha:{}", action.name()),
         &client.binding(),
         &code,
@@ -197,7 +197,7 @@ pub async fn verify(
         String::new()
     };
     let payload = store::consume(
-        state.database.pool(),
+        &state.database,
         id,
         &format!("captcha:{}", action.name()),
         &client.binding(),

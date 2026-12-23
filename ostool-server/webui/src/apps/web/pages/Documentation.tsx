@@ -307,7 +307,7 @@ export function Documentation() {
         title: "准备运行环境",
         content: (
           <p>
-            服务使用 PostgreSQL 保存业务数据，公网版使用 Redis
+            服务使用 SQLite 或 PostgreSQL 保存业务数据，公网版使用 Redis
             处理限流等短期安全状态。Caddy 提供 HTTPS
             入口；设备侧端口和硬件访问应位于受信任的设备网络。
           </p>
@@ -427,7 +427,7 @@ export function Documentation() {
           <p>
             {publicEdition
               ? "有效登录凭据保存在数据库中，同一访问地址下正常重启不要求重新输入密码。凭据过期、被撤销或账号安全设置改变时，需要重新验证。更换访问域名或 IP 时，浏览器 Cookie 属于不同站点。"
-              : "开发板配置、DTB 和可编辑配置保存在 PostgreSQL。活动串口与硬件占用由当前控制进程持有，重启后需要重新连接设备。"}
+              : "开发板配置、DTB 和可编辑配置保存在数据库中。活动串口与硬件占用由当前控制进程持有，重启后需要重新连接设备。"}
           </p>
         ),
       },

@@ -112,13 +112,12 @@ async fn guard(
     }
     if !matches!(request.uri().path(), "/" | "/pair") {
         let actor = credential(headers)?;
-        if !b
-            .auth
+        if b.auth
             .lock()
             .await
             .tabs
             .get(&actor)
-            .is_some_and(|end| *end > Instant::now())
+            .is_none_or(|end| *end <= Instant::now())
         {
             return Err(Code::UNAUTHORIZED);
         }
