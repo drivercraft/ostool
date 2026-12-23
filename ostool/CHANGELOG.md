@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.2](https://github.com/drivercraft/ostool/compare/ostool-v0.33.1...ostool-v0.33.2) - 2026-12-23
+
+### Added
+
+- *(ostool)* support recorded local and external QEMU consoles ([#240](https://github.com/drivercraft/ostool/pull/240))
+
 ## [0.33.1](https://github.com/drivercraft/ostool/compare/ostool-v0.33.0...ostool-v0.33.1) - 2026-12-16
 
 ### Added
