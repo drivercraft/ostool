@@ -556,8 +556,6 @@ pub(crate) mod mail {
 }
 pub(crate) mod mfa {
     use ostool_service::persistence::query::Statement;
-    pub(crate) const HAS_MFA: Statement<'static> =
-        Statement::common("SELECT EXISTS(SELECT 1 FROM mfa_credentials WHERE user_id=$1)");
     pub(crate) const MFA_FOR_UPDATE: Statement<'static> = Statement::dialect(
         "SELECT secret_ciphertext,last_step,recovery_hashes FROM mfa_credentials WHERE user_id=$1 FOR UPDATE",
         "SELECT secret_ciphertext,last_step,recovery_hashes FROM mfa_credentials WHERE user_id=$1",

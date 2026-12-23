@@ -1,4 +1,4 @@
-use crate::{AppState, api::error::ApiError, persistence::sql, security::web::CurrentCredential};
+use crate::{AppState, api::error::ApiError, security::web::CurrentCredential};
 pub use ostool_service::uploads::cleanup_interrupted;
 use ostool_service::{persistence::query::Transaction, uploads::UploadHost};
 
@@ -24,38 +24,6 @@ impl UploadHost for AppState {
         sid: &str,
         tx: Option<&mut Transaction>,
     ) -> Result<(), ApiError> {
-        if let Some(tx) = tx {
-            if !crate::persistence::accounts::transaction_credential_active(tx, credential).await? {
-                return Err(ApiError::unauthorized("登录已失效，上传已取消"));
-            }
-            if !credential.user.is_admin {
-                let valid: bool = tx
-                    .query(sql::uploads::PUBLISH_AUTHORIZED)
-                    .bind(sid)
-                    .bind(credential.user.id)
-                    .scalar_one()
-                    .await?;
-                if !valid {
-                    return Err(ApiError::forbidden("租赁已结束，上传已取消"));
-                }
-            }
-        } else {
-            if !self.database.credential_active(credential).await? {
-                return Err(ApiError::unauthorized("登录已失效，上传已取消"));
-            }
-            if !credential.user.is_admin {
-                let valid: bool = self
-                    .database
-                    .query(sql::uploads::ALLOWED_UPLOAD)
-                    .bind(sid)
-                    .bind(credential.user.id)
-                    .scalar_one()
-                    .await?;
-                if !valid {
-                    return Err(ApiError::forbidden("租赁已结束，上传已取消"));
-                }
-            }
-        }
-        Ok(())
+        self.database.authorize_upload(credential, sid, tx).await
     }
 }

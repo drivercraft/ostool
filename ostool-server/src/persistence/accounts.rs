@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{Database, sql};
-use crate::{api::error::ApiError, config::AuthConfig};
+use crate::{api::error::ApiError, config::AuthConfig, security::store::ClientContext};
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -356,6 +356,18 @@ impl Database {
         scope: &str,
         auth: &AuthConfig,
     ) -> anyhow::Result<AccessGrant> {
+        self.issue_grant_with_context(user, client_id, scope, auth, None)
+            .await
+    }
+
+    pub(crate) async fn issue_grant_with_context(
+        &self,
+        user: User,
+        client_id: &str,
+        scope: &str,
+        auth: &AuthConfig,
+        client: Option<&ClientContext>,
+    ) -> anyhow::Result<AccessGrant> {
         anyhow::ensure!(
             (1..=100).contains(&auth.max_active_sessions),
             "invalid session limit"
@@ -395,6 +407,20 @@ impl Database {
             .bind(user.security_version)
             .scalar_one()
             .await?;
+        // Browser login metadata and session rotation must succeed together.
+        if let Some(client) = client {
+            tx.query(sql::sessions::LOGIN_META)
+                .bind(user.id)
+                .bind(&client.ip)
+                .execute()
+                .await?;
+            tx.query(sql::sessions::SESSION_META)
+                .bind(session_id)
+                .bind(&client.ip)
+                .bind(&client.user_agent)
+                .execute()
+                .await?;
+        }
         tx.commit().await?;
         Ok(AccessGrant {
             session_id,
@@ -877,6 +903,57 @@ mod tests {
         let password = "existing account password";
         let hash = hash_password(password).unwrap();
         assert!(!verify_password_async(password.into(), hash).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn failed_login_metadata_rolls_back_session_rotation() -> anyhow::Result<()> {
+        use super::{AuthConfig, ClientContext};
+        use ostool_service::persistence::query::Statement;
+
+        let root = tempfile::tempdir()?;
+        let db = crate::test_support::database(root.path()).await?;
+        let auth = AuthConfig {
+            max_active_sessions: 1,
+            ..Default::default()
+        };
+        let user = db
+            .create_user(
+                "member",
+                "member@test.local",
+                "test-password-123",
+                None,
+                false,
+            )
+            .await?;
+        let first = db
+            .issue_grant(user.clone(), "web", "profile", &auth)
+            .await?;
+        db.query(Statement::common(
+            "CREATE TRIGGER fail_meta BEFORE UPDATE OF user_agent ON oauth_sessions
+             BEGIN SELECT RAISE(ABORT, 'metadata unavailable'); END",
+        ))
+        .execute()
+        .await?;
+        let client = ClientContext::new("127.0.0.1".into(), &Default::default());
+        let failed = db
+            .issue_grant_with_context(user.clone(), "web", "profile", &auth, Some(&client))
+            .await;
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .contains("metadata unavailable")
+        );
+        assert!(
+            db.authenticate_credential(&first.access_token)
+                .await?
+                .is_some()
+        );
+        let unchanged: bool = db.query(Statement::common(
+            "SELECT last_login_at IS NULL AND (SELECT count(*) FROM oauth_sessions)=1 FROM users WHERE id=$1",
+        )).bind(user.id).scalar_one().await?;
+        assert!(unchanged);
+        Ok(())
     }
 
     #[test]

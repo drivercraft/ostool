@@ -2,7 +2,6 @@ use super::{
     crypto,
     store::{self, ClientContext},
 };
-use crate::persistence::sql;
 use crate::security::rate_limit::Scope;
 use crate::{
     AppState,
@@ -86,38 +85,7 @@ pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     }
     found
 }
-pub async fn browser_grant(
-    state: &AppState,
-    grant: AccessGrant,
-    surface: Surface,
-    client: &ClientContext,
-) -> Result<Response, ApiError> {
-    state
-        .database
-        .query(sql::sessions::SESSION_META)
-        .bind(grant.session_id)
-        .bind(&client.ip)
-        .bind(&client.user_agent)
-        .execute()
-        .await?;
-    state
-        .database
-        .query(sql::sessions::LOGIN_META)
-        .bind(grant.user.id)
-        .bind(&client.ip)
-        .execute()
-        .await?;
-    cookie_grant(state, grant, surface).await
-}
-pub async fn refreshed_grant(
-    state: &AppState,
-    grant: AccessGrant,
-    surface: Surface,
-    _client: &ClientContext,
-) -> Result<Response, ApiError> {
-    cookie_grant(state, grant, surface).await
-}
-async fn cookie_grant(
+pub(crate) async fn cookie_grant(
     state: &AppState,
     grant: AccessGrant,
     surface: Surface,

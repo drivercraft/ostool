@@ -76,7 +76,7 @@ pub async fn begin_login(
     client: &ClientContext,
 ) -> Result<Response, ApiError> {
     let config = state.config.read().await.clone();
-    if state.database.mfa_enabled(user.id).await? {
+    if state.database.has_mfa(user.id).await? {
         key(&config.security)?;
         let id = store::challenge(
             &state.database,
@@ -101,9 +101,9 @@ pub async fn begin_login(
     };
     let grant = state
         .database
-        .issue_grant(user, surface.client(), scope, &config.auth)
+        .issue_grant_with_context(user, surface.client(), scope, &config.auth, Some(client))
         .await?;
-    web::browser_grant(state, grant, surface, client).await
+    web::cookie_grant(state, grant, surface).await
 }
 pub(crate) struct Verifier<'a> {
     config: &'a super::config::SecurityConfig,
@@ -187,14 +187,15 @@ async fn complete_login(
     }
     let grant = state
         .database
-        .issue_grant(
+        .issue_grant_with_context(
             user,
             surface.client(),
             "board:operate offline_access",
             &config.auth,
+            Some(&client),
         )
         .await?;
-    web::browser_grant(&state, grant, surface, &client).await
+    web::cookie_grant(&state, grant, surface).await
 }
 async fn step_up(
     State(state): State<AppState>,
@@ -256,7 +257,7 @@ async fn enroll(
     Extension(client): Extension<ClientContext>,
 ) -> Result<Json<Value>, ApiError> {
     web::require_step_up(&credential)?;
-    if state.database.mfa_enabled(user.id).await? {
+    if state.database.has_mfa(user.id).await? {
         return Err(ApiError::conflict("双重验证已经启用"));
     }
     let config = state.config.read().await.security.clone();

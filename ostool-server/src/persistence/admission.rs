@@ -1,7 +1,10 @@
 use super::{
+    Database,
     accounts::{Credential, transaction_credential_active},
+    sql,
     sql::rentals,
 };
+use crate::api::error::ApiError;
 use chrono::{DateTime, Utc};
 use ostool_service::{
     persistence::{
@@ -133,6 +136,38 @@ impl LeaseLifecycle for LabLeases {
         )"))
             .execute()
             .await?;
+        Ok(())
+    }
+}
+
+impl Database {
+    pub(crate) async fn authorize_upload(
+        &self,
+        credential: &Credential,
+        sid: &str,
+        mut tx: Option<&mut Transaction>,
+    ) -> Result<(), ApiError> {
+        let active = match tx.as_deref_mut() {
+            Some(transaction) => transaction_credential_active(transaction, credential).await?,
+            None => self.credential_active(credential).await?,
+        };
+        if !active {
+            return Err(ApiError::unauthorized("登录已失效，上传已取消"));
+        }
+        if !credential.user.is_admin {
+            let query = match tx {
+                Some(tx) => tx.query(sql::uploads::PUBLISH_AUTHORIZED),
+                None => self.query(sql::uploads::ALLOWED_UPLOAD),
+            };
+            let valid: bool = query
+                .bind(sid)
+                .bind(credential.user.id)
+                .scalar_one()
+                .await?;
+            if !valid {
+                return Err(ApiError::forbidden("租赁已结束，上传已取消"));
+            }
+        }
         Ok(())
     }
 }

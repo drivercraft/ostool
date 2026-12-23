@@ -730,7 +730,6 @@ async fn admin_login(
 async fn browser_refresh(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Extension(client): Extension<crate::security::store::ClientContext>,
 ) -> Result<Response, ApiError> {
     let config = state.config.read().await.clone();
     let surface = crate::security::web::Surface::from_request(&headers, "", None);
@@ -742,7 +741,7 @@ async fn browser_refresh(
         .refresh_for_client(token, &config.auth, Some(surface.client()))
         .await?
         .ok_or_else(|| ApiError::unauthorized("请重新登录"))?;
-    crate::security::web::refreshed_grant(&state, grant, surface, &client).await
+    crate::security::web::cookie_grant(&state, grant, surface).await
 }
 async fn browser_logout(
     State(state): State<AppState>,

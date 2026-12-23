@@ -1,4 +1,3 @@
-use crate::persistence::sql;
 use crate::{AppState, api::error::ApiError};
 use axum::{
     extract::{Query, State},
@@ -243,11 +242,7 @@ impl Subscription {
         if !self.state.config.read().await.security.require_admin_mfa {
             return Ok(true);
         }
-        Ok(db
-            .query(sql::accounts::HAS_MFA)
-            .bind(identity.user.id)
-            .scalar_one()
-            .await?)
+        Ok(db.has_mfa(identity.user.id).await?)
     }
 }
 

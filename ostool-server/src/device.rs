@@ -1,5 +1,5 @@
 //! Lab policy for discovered and provisioned device endpoints.
-use crate::{AppState, api::router::board_id_for_mac, persistence::sql};
+use crate::{AppState, api::router::board_id_for_mac};
 use anyhow::{Context, ensure};
 use httpboot_protocol::LoaderAnnouncement;
 use ostool_service::device::{DeviceConnection, reconcile_connected};
@@ -88,16 +88,12 @@ pub fn start_authenticated_devices(state: AppState) -> tokio::task::JoinHandle<(
         loop {
             tokio::select! {
                 _=tick.tick()=>{
-                    let rows=state.database.query(sql::devices::CONNECTED_DEVICES).fetch_all().await;
-                    let rows=match rows {Ok(rows)=>rows,Err(error)=>{
+                    let rows=state.database.connected_devices().await;
+                    let provisioned=match rows {Ok(rows)=>rows,Err(error)=>{
                         log::warn!("device identity lookup failed: {error:#}");
                         for (_,(_,handle)) in std::mem::take(&mut active){handle.abort();}
                         continue;
                     }};
-                    let provisioned=rows.into_iter().filter_map(|row| match (row.try_get::<String,_>("board_id"),row.try_get::<chrono::DateTime<chrono::Utc>,_>("updated_at")) {
-                        (Ok(id),Ok(revision))=>Some((id,revision)),
-                        _=>{log::warn!("invalid stored device authentication metadata");None}
-                    }).collect::<std::collections::BTreeMap<_,_>>();
                     let revoked=active.iter().filter(|(id,(revision,_))|provisioned.get(*id)!=Some(revision)).map(|(id,_)|id.clone()).collect::<Vec<_>>();
                     for id in revoked {if let Some((_,handle))=active.remove(&id){handle.abort();}}
                     retry.retain(|id,_|provisioned.contains_key(id));

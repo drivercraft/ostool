@@ -8,13 +8,6 @@ use ostool_service::persistence::query::Transaction;
 use serde_json::Value;
 use uuid::Uuid;
 impl Database {
-    pub(crate) async fn mfa_enabled(&self, user: Uuid) -> Result<bool, ApiError> {
-        Ok(self
-            .query(sql::mfa::HAS_MFA)
-            .bind(user)
-            .scalar_one()
-            .await?)
-    }
     pub(crate) async fn mfa_status(&self, user: Uuid) -> Result<(Option<i32>, bool), sqlx::Error> {
         let row = self
             .query(sql::mfa::MFA_STATUS)
@@ -89,7 +82,7 @@ impl Database {
             .fetch_one()
             .await?;
         let mfa_enabled: bool = tx
-            .query(sql::mfa::HAS_MFA)
+            .query(sql::accounts::HAS_MFA)
             .bind(user.id)
             .scalar_one()
             .await?;

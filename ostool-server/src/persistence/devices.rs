@@ -1,5 +1,7 @@
 use super::{Database, sql::devices};
 use crate::api::error::ApiError;
+use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
@@ -10,6 +12,17 @@ pub(crate) struct DeviceCredentials {
 }
 
 impl Database {
+    pub(crate) async fn connected_devices(
+        &self,
+    ) -> Result<BTreeMap<String, DateTime<Utc>>, sqlx::Error> {
+        Ok(self
+            .query(devices::CONNECTED_DEVICES)
+            .typed_all::<(String, DateTime<Utc>)>()
+            .await?
+            .into_iter()
+            .collect())
+    }
+
     pub(crate) async fn connection_info(
         &self,
         id: &str,
