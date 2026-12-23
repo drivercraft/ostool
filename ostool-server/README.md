@@ -117,8 +117,21 @@ its values, and keep real credentials private. Examples are not loaded automatic
 runtime configuration through the API and need no separate environment file.
 Editable inventory, users, rentals and business settings remain in the database.
 
-Public deployments reject `OSTOOL_ADMIN_PASSWORD` values starting with
-`REPLACE_WITH_`. Changing the bootstrap password does not reset existing accounts.
+For a new public deployment, set `OSTOOL_ADMIN_EMAIL` and `OSTOOL_ADMIN_PASSWORD`.
+The username defaults to `admin`. Set `OSTOOL_ADMIN_USERNAME` only to choose another name.
+After confirming the first login, remove these bootstrap entries from `.env`.
+The server checks for the configured email at each startup and creates the account
+if missing. Changing the bootstrap password never resets an existing account.
+Public deployments reject `OSTOOL_ADMIN_PASSWORD` values starting with `REPLACE_WITH_`.
+
+Both templates leave UDP discovery, HTTP Boot and throughput tests disabled.
+For hardware deployments, see [device networking](#device-networking) and
+[throughput tests](#network-throughput-tests). When updating an existing installation,
+keep its database URL, root key and any listener settings it uses.
+See [startup settings](#startup-configuration-and-system-settings) for optional overrides.
+
+For a new installation, generate a URL-safe database password with `openssl rand -hex 24`
+and the root key with `openssl rand -base64 32`. Back up the key with the database.
 
 Use the unified deployment script from a repository checkout:
 
@@ -335,11 +348,18 @@ for the device protocol and confirmation rules.
 
 ## Network throughput tests
 
-`OSTOOL_NETWORK_TEST_ENABLED=false` is the deployment default. The authenticated listener defaults to `127.0.0.1:3000`; `/v1/tests` is forwarded through HTTPS by the supplied Caddy templates. If its port is changed, update the existing gateway route to match. To enable the
-hardware-network throughput listener, set it to `true`; its address, active test
-limit and duration limit use the `OSTOOL_NETWORK_TEST_*` keys documented in
-the optional comments in `.env.deploy` and `.env.dev`. Keep this listener on loopback behind the authenticated HTTPS gateway. See the
-[API guide](docs/api.md) for transfer semantics and client commands.
+To enable the authenticated throughput listener, add `OSTOOL_NETWORK_TEST_ENABLED=true`.
+The supplied Caddy templates forward `/v1/tests` to the loopback address below.
+Keep the listener on loopback and update the proxy upstream if you change its port.
+These overrides show the built-in defaults.
+
+```dotenv
+OSTOOL_NETWORK_TEST_LISTEN_ADDR=127.0.0.1:3000
+OSTOOL_NETWORK_TEST_MAX_ACTIVE=64
+OSTOOL_NETWORK_TEST_MAX_DURATION_SECS=3600
+```
+
+See the [API guide](docs/api.md) for transfer semantics and client commands.
 
 ## Local development environment
 
@@ -358,12 +378,14 @@ ostool-server/scripts/dev.sh restart
 ostool-server/scripts/dev.sh stop
 ```
 
-The debugging example defaults to the public edition, `https://localhost:8443`,
+The debugging example serves the public edition on `https://localhost:8443` and
+allows `https://127.0.0.1:8443` through `OSTOOL_ALLOWED_ORIGINS`. It uses
 a loopback API on port 3999, PostgreSQL on 54339 and Redis on 56390, with an
 `ostool_dev` schema/cache namespace. This exercises the real login/registration
 flow without a production domain. After first startup, run `scripts/dev.sh cert`
 and trust the exported CA on the browser/CLI machine. For anonymous hardware
-work, change the edition to `local` and the public origin to `http://127.0.0.1:3999`.
+work, change the edition to `local`, set the public origin to `http://127.0.0.1:3999`
+and remove the extra HTTPS origin.
 Business settings remain in the console; enable registration verification and the
 debug registration-code setting there when needed.
 
@@ -396,9 +418,9 @@ its HTTP/HTTPS endpoint or enable UDP discovery; native axloader needs no token 
 Inventory, people, roles, bookings, applications, session history and audits use ordinary business
 names and consistent relationships, without UI fixture labels. Imported members
 have independent random passwords; set a member password in user management when
-login is needed. The public import also creates the administrator configured by
-`OSTOOL_ADMIN_USERNAME`, `OSTOOL_ADMIN_EMAIL` and `OSTOOL_ADMIN_PASSWORD` if absent;
-existing administrator passwords and records are preserved. `cert`
+login is needed. The public import follows the same
+[first administrator setup](#deployment-and-configuration) as normal startup.
+Existing administrator passwords and records are preserved. `cert`
 exports the Docker gateway CA for the client to trust. The Docker project and data
 volumes are shared with `deploy.sh docker`; do not manage the same environment
 concurrently through both commands.
@@ -658,6 +680,13 @@ trusted proxies, plus separately bound hardware/test listeners and QEMU process
 resources. Container database/serial mount variables also stay in the startup file.
 The root key cannot be stored in the database that it decrypts.
 
+| Optional setting | When to set it |
+| --- | --- |
+| `OSTOOL_ALLOWED_ORIGINS` | Add other browser origins as a comma-separated list using the public URL scheme. Omit it for a single origin. |
+| `OSTOOL_POSTGRES_PORT`, `OSTOOL_REDIS_PORT` | Override the Docker host ports 54329 and 56380. Match the ports in both connection URLs. |
+| `OSTOOL_DATABASE_SCHEMA`, `OSTOOL_REDIS_PREFIX` | Isolate environments sharing PostgreSQL or Redis. Keep the existing schema and prefix on upgrades. The default Redis prefix is `ostool`. |
+| `OSTOOL_POSTGRES_PASSWORD` | Required by the bundled Compose database. Omit this variable when using an existing PostgreSQL server with systemd. |
+
 System settings own mail, CAPTCHA, registration/recovery/MFA policies, session and
 rate limits, administrator network restrictions, local registration previews,
 audit retention, network-interface selection, upload budgets and TFTP configuration.
@@ -755,16 +784,10 @@ authorization require identity verification within the last three minutes.
 Account security pages manage current login devices
 and revocation; SSE and serial connections recheck credentials after revocation.
 
-To enable optional TOTP MFA, generate a stable encryption key once:
-
-```bash
-openssl rand -base64 32
-```
-
-Store it as `OSTOOL_MFA_ENCRYPTION_KEY` in the protected environment file and back
-it up with the database. Replacing/losing it prevents decryption of existing MFA
-secrets. TOTP secrets use AES-256-GCM; eight single-use recovery codes are stored
-only as hashes. TOTP uses 30-second steps and rejects replay. Keep clocks in sync.
+TOTP MFA uses the same `OSTOOL_MFA_ENCRYPTION_KEY` as other encrypted settings.
+Losing or replacing this key prevents decryption of existing MFA secrets.
+TOTP secrets use AES-256-GCM. The server stores only hashes of the eight
+single-use recovery codes. TOTP uses 30-second steps and rejects replay. Keep clocks in sync.
 Enable **Require administrator MFA** in system settings to restrict unenrolled admins to enrollment; ordinary
 members use their own MFA preference. Changes revoke other sessions/PATs. Public
 deployments must provide and back up the same stable key through their environment.
@@ -905,11 +928,17 @@ download listener is opened. User file URLs use the configured HTTPS origin.
 A device receives a short-lived capability for one immutable file, with only its hash
 stored in the database. Capabilities expire after 60 seconds and cannot cross files or outlive a session.
 
+### Device networking
+
 The public user plane and device LAN are separate. Public website, CLI, uploads and
 serial WebSockets retain HTTPS, user authentication and rental checks. Device LAN
 services are available in either edition; axloader does not need TLS firmware.
 
+- Set `OSTOOL_HTTP_BOOT_ENABLED=true` to allow HTTP Boot uploads. Configure
+  a fixed device endpoint or enable discovery as described below.
 - Set `OSTOOL_LOADER_NETWORK_ENABLED=true` to receive v7 UDP discovery on port 2998.
+  Set `OSTOOL_LOADER_BIND_ADDR` to the controller's device LAN address, for example
+  `192.168.10.2:2998`. Omitting it binds all IPv4 interfaces when discovery is enabled.
   Only private, link-local or loopback sources are accepted. The server contacts the
   announcement's source IP and advertised port over HTTP, checks MAC/boot epoch,
   and performs boot, serial and OTA using the existing v7 protocol. Old poll APIs

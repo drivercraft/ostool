@@ -357,7 +357,22 @@ fn deployment_and_debug_examples_validate_after_replacing_credentials() {
             .replace("REPLACE_WITH_ADMIN_PASSWORD", "fixture-admin-password-123");
         let file = root.path().join(".env");
         fs::write(&file, configured).unwrap();
+        // Check the templates independently of any overrides in the developer's shell.
+        for entry in dotenvy::from_path_iter(&file).unwrap() {
+            let (key, _) = entry.unwrap();
+            assert!(
+                !matches!(
+                    key.as_str(),
+                    "OSTOOL_LOADER_NETWORK_ENABLED"
+                        | "OSTOOL_HTTP_BOOT_ENABLED"
+                        | "OSTOOL_HTTP_BOOT_LISTEN_ADDR"
+                        | "OSTOOL_NETWORK_TEST_ENABLED"
+                ),
+                "{name} must leave {key} opt-in"
+            );
+        }
         let result = Command::new(env!("CARGO_BIN_EXE_ostool-server"))
+            .env_clear()
             .arg("--env-file")
             .arg(file)
             .arg("--check-config")
