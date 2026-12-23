@@ -12,6 +12,8 @@ pub enum Deployment {
     Local,
     Lab,
 }
+
+#[cfg(any(feature = "server", feature = "client"))]
 impl Deployment {
     /// Feature availability is independent of the caller's grants.
     pub fn capabilities(self) -> serde_json::Value {

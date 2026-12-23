@@ -168,8 +168,7 @@ async fn process_release_job_inner<H: SessionHost>(host: &H, job: ReleaseJob) {
         }
 
         let message = errors.join("; ");
-        session.quarantine(message.clone());
-        host.invalidate(&["runtimes"]);
+        // Readers can query the failure history as soon as the lease enters Error.
         if let Err(error) = host
             .history
             .lease_release_failed(&snapshot.id, &message)
@@ -177,7 +176,8 @@ async fn process_release_job_inner<H: SessionHost>(host: &H, job: ReleaseJob) {
         {
             log::warn!("failed to record lease release error: {error:#}");
         }
-        host.invalidate(&["session_history"]);
+        session.quarantine(message.clone());
+        host.invalidate(&["runtimes", "session_history"]);
         if !failure_audited {
             host.release_failed(&snapshot);
             failure_audited = true;

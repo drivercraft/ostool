@@ -56,7 +56,7 @@ jobs:
         toolchain: ${{ matrix.rust-toolchain }}
         components: clippy, rustfmt, llvm-tools
         targets: ${{ matrix.targets }},aarch64-unknown-none
-    - uses: Swatinem/rust-cache@v2.9.1
+    - uses: Swatinem/rust-cache@v2.9.3
     - name: Install cargo-binutils for comparison tests
       run: cargo install cargo-binutils
     - name: Install qemu
@@ -106,7 +106,7 @@ jobs:
       with:
         components: clippy, rustfmt, llvm-tools
         targets: aarch64-unknown-none
-    - uses: Swatinem/rust-cache@v2.9.1
+    - uses: Swatinem/rust-cache@v2.9.3
     - if: runner.os == 'Linux'
       run: sudo apt-get update && sudo apt-get install -y libudev-dev qemu-system-aarch64 device-tree-compiler
     - if: runner.os == 'Windows'
