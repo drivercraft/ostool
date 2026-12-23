@@ -73,7 +73,7 @@ pub async fn build_app_state(
         None
     };
     let database = Database::open(&config.database, &config.data_dir).await?;
-    crate::api::site::initialize(&database).await?;
+    database.initialize_site().await?;
     {
         let settings = database
             .initialize_record("settings", &StoredSettings::from(&config))

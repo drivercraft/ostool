@@ -1,55 +1,15 @@
 //! Administrator user and role management. Read projections share admin SSE.
 use super::{auth::CurrentUser, error::ApiError};
 use crate::AppState;
-use crate::persistence::sql;
 use axum::{
     Json, Router,
     extract::{Extension, Path, State},
     http::StatusCode,
     routing::{get, put},
 };
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Role {
-    pub revision: i64,
-    pub id: String,
-    pub code: String,
-    pub enabled: bool,
-    pub name: String,
-    pub description: String,
-    pub administrator: bool,
-    pub permissions: Vec<String>,
-    pub allocation_policy: crate::security::permissions::AllocationPolicy,
-    pub builtin: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub user_count: i64,
-}
-#[derive(Deserialize)]
-pub struct UserInput {
-    pub username: String,
-    pub email: String,
-    pub display_name: Option<String>,
-    pub role_id: String,
-    pub disabled: bool,
-    pub password: Option<String>,
-}
-#[derive(Deserialize)]
-pub struct RoleInput {
-    #[serde(default)]
-    pub revision: Option<i64>,
-    pub code: String,
-    pub enabled: bool,
-    pub name: String,
-    pub description: String,
-    pub permissions: Vec<String>,
-    #[serde(default)]
-    pub allocation_policy: crate::security::permissions::AllocationPolicy,
-}
-
+pub use crate::persistence::roles::{Role, RoleInput, UserInput};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/users", get(list_users).post(create_user))
@@ -71,18 +31,6 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-fn sql_error(error: sqlx::Error) -> ApiError {
-    if error
-        .as_database_error()
-        .is_some_and(|e| e.is_unique_violation() || e.is_foreign_key_violation())
-    {
-        ApiError::conflict("用户名、邮箱、角色编码或名称已存在，或该角色仍在使用")
-    } else {
-        log::error!("user management database error: {error}");
-        ApiError::service_unavailable("用户数据库操作失败")
-    }
-}
-
 pub async fn list_users(
     State(state): State<AppState>,
     axum::extract::Query(mut filters): axum::extract::Query<super::listing::Filters>,
@@ -91,34 +39,7 @@ pub async fn list_users(
     super::listing::page(&state, &filters).await.map(Json)
 }
 pub async fn list_roles(State(state): State<AppState>) -> Result<Json<Vec<Role>>, ApiError> {
-    let db = &state.database;
-    let rows = db
-        .query(sql::roles::LIST_ROLES)
-        .fetch_all()
-        .await
-        .map_err(sql_error)?;
-    rows.iter()
-        .map(|r| {
-            Ok(Role {
-                revision: r.try_get("revision")?,
-                id: r.try_get("id")?,
-                code: r.try_get("code")?,
-                enabled: r.try_get("enabled")?,
-                name: r.try_get("name")?,
-                description: r.try_get("description")?,
-                administrator: r.try_get("administrator")?,
-                permissions: r.strings("permissions")?,
-                allocation_policy: serde_json::from_value(r.try_get("allocation_policy")?)
-                    .map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
-                builtin: r.try_get("builtin")?,
-                user_count: r.try_get("user_count")?,
-                created_at: r.try_get("created_at")?,
-                updated_at: r.try_get("updated_at")?,
-            })
-        })
-        .collect::<Result<Vec<_>, sqlx::Error>>()
-        .map(Json)
-        .map_err(sql_error)
+    state.database.list_roles().await.map(Json)
 }
 fn validate(input: &UserInput) -> Result<(), ApiError> {
     crate::persistence::accounts::normalize_username(&input.username)
@@ -152,20 +73,10 @@ async fn create_user(
         .as_deref()
         .ok_or_else(|| ApiError::bad_request("新用户需要初始密码"))?;
     let hash = crate::persistence::accounts::hash_password_async(password.to_owned()).await?;
-    let pool = &state.database;
-    ensure_assignable(&state, &actor, &input.role_id, None).await?;
-    let result = pool
-        .query(sql::roles::ADD_USER)
-        .bind(input.email.trim().to_lowercase())
-        .bind(display_name)
-        .bind(hash)
-        .bind(input.role_id)
-        .bind(input.disabled)
-        .bind(input.username.trim().to_ascii_lowercase())
-        .scalar_optional::<Uuid>()
-        .await
-        .map_err(sql_error)?;
-    let id = result.ok_or_else(|| ApiError::bad_request("角色不存在"))?;
+    let id = state
+        .database
+        .add_user(actor.id, input, display_name, hash)
+        .await?;
     state.admin_events.invalidate(&["users"]);
     Ok((
         StatusCode::CREATED,
@@ -179,67 +90,15 @@ async fn update_user(
     Json(input): Json<UserInput>,
 ) -> Result<StatusCode, ApiError> {
     validate(&input)?;
-    ensure_assignable(&state, &actor, &input.role_id, Some(id)).await?;
     let hash = match input.password {
         Some(ref p) => Some(crate::persistence::accounts::hash_password_async(p.clone()).await?),
         None => None,
     };
-    let mut tx = state.database.begin().await.map_err(sql_error)?;
-    // Serializes changes to administrators, including concurrent demotions.
-    tx.lock_users().await.map_err(sql_error)?;
-    let previous = tx
-        .query(sql::roles::USERNAME)
-        .bind(id)
-        .fetch_optional()
-        .await
-        .map_err(sql_error)?
-        .ok_or_else(|| ApiError::not_found("用户不存在"))?;
-    let previous_username: String = previous.try_get("username").map_err(sql_error)?;
-    let previous_name: Option<String> = previous.try_get("display_name").map_err(sql_error)?;
+    let names = state.config.read().await.security.name_policy.clone();
     state
-        .config
-        .read()
-        .await
-        .security
-        .name_policy
-        .check_change(
-            &input.username,
-            input.display_name.as_deref(),
-            Some((&previous_username, previous_name.as_deref())),
-        )?;
-    let display_name =
-        crate::security::names::normalize_display_name(input.display_name.as_deref())?;
-    let role = tx
-        .query(sql::roles::ROLE_ADMIN)
-        .bind(&input.role_id)
-        .fetch_optional()
-        .await
-        .map_err(sql_error)?
-        .ok_or_else(|| ApiError::bad_request("角色不存在"))?;
-    let administrator: bool = role.try_get("administrator").map_err(sql_error)?;
-    if id == actor.id && (input.disabled || !administrator) {
-        return Err(ApiError::conflict("不能禁用自己或移除自己的管理权限"));
-    }
-    let result = tx
-        .query(sql::roles::EDIT_USER)
-        .bind(input.email.trim().to_lowercase())
-        .bind(display_name)
-        .bind(input.role_id)
-        .bind(administrator)
-        .bind(input.disabled)
-        .bind(hash.as_deref())
-        .bind(id)
-        .bind(input.username.trim().to_ascii_lowercase())
-        .execute()
-        .await
-        .map_err(sql_error)?;
-    if result.rows_affected() != 1 {
-        return Err(ApiError::not_found("用户不存在"));
-    }
-    ensure_admin(&mut tx).await?;
-    // The database trigger revokes credentials for identity, role, status and
-    // password changes. Ordinary display-name edits keep valid sessions alive.
-    tx.commit().await.map_err(sql_error)?;
+        .database
+        .update_user(actor.id, id, input, hash, &names)
+        .await?;
     state.admin_events.invalidate(&["users"]);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -252,38 +111,10 @@ async fn set_user_disabled(
     if id == actor.id && input.disabled {
         return Err(ApiError::conflict("不能禁用当前账号"));
     }
-    let access = crate::security::permissions::access(&state.database, &actor).await?;
-    let mut tx = state.database.begin().await.map_err(sql_error)?;
-    tx.lock_users().await.map_err(sql_error)?;
-    let target = tx
-        .query(sql::roles::USER_ACCESS)
-        .bind(id)
-        .fetch_optional()
-        .await
-        .map_err(sql_error)?
-        .ok_or_else(|| ApiError::not_found("用户不存在"))?;
-    if !access.allows("system.admin") {
-        let permissions: Vec<String> = target.strings("permissions").map_err(sql_error)?;
-        let policy =
-            serde_json::from_value(target.try_get("allocation_policy").map_err(sql_error)?)
-                .map_err(anyhow::Error::from)?;
-        crate::security::permissions::ensure_delegable(&access, &permissions, &policy)?;
-        if target.try_get::<bool, _>("is_admin").map_err(sql_error)? {
-            return Err(ApiError::forbidden("不能维护权限高于自己的用户"));
-        }
-    }
-    let result = tx
-        .query(sql::roles::DISABLE_USER)
-        .bind(id)
-        .bind(input.disabled)
-        .execute()
-        .await
-        .map_err(sql_error)?;
-    if result.rows_affected() != 1 {
-        return Err(ApiError::not_found("用户不存在"));
-    }
-    ensure_admin(&mut tx).await?;
-    tx.commit().await.map_err(sql_error)?;
+    state
+        .database
+        .set_user_disabled(actor.id, id, input.disabled)
+        .await?;
     state.admin_events.invalidate(&["users"]);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -296,85 +127,9 @@ async fn delete_user(
     if id == actor.id {
         return Err(ApiError::conflict("不能删除当前账号"));
     }
-    ensure_assignable(&state, &actor, "member", Some(id)).await?;
-    let mut tx = state.database.begin().await.map_err(sql_error)?;
-    tx.lock_users().await.map_err(sql_error)?;
-    let result = tx
-        .query(sql::roles::DELETE_USER)
-        .bind(id)
-        .execute()
-        .await
-        .map_err(sql_error)?;
-    if result.rows_affected() != 1 {
-        return Err(ApiError::not_found("用户不存在"));
-    }
-    ensure_admin(&mut tx).await?;
-    tx.commit().await.map_err(sql_error)?;
+    state.database.delete_user(actor.id, id).await?;
     state.admin_events.invalidate(&["users"]);
     Ok(StatusCode::NO_CONTENT)
-}
-async fn ensure_assignable(
-    state: &AppState,
-    actor: &crate::persistence::accounts::User,
-    role: &str,
-    target: Option<Uuid>,
-) -> Result<(), ApiError> {
-    let enabled: Option<bool> = state
-        .database
-        .query(sql::roles::ROLE_ENABLED)
-        .bind(role)
-        .scalar_optional()
-        .await?;
-    match enabled {
-        Some(true) => {}
-        Some(false) => return Err(ApiError::conflict("不能分配已停用的角色")),
-        None => return Err(ApiError::bad_request("角色不存在")),
-    }
-    let access = crate::security::permissions::access(&state.database, actor).await?;
-    if access.allows("system.admin") {
-        return Ok(());
-    }
-    let row = state
-        .database
-        .query(sql::roles::ROLE_ACCESS)
-        .bind(role)
-        .fetch_optional()
-        .await?
-        .ok_or_else(|| ApiError::bad_request("角色不存在"))?;
-    let permissions: Vec<String> = row.strings("permissions")?;
-    let policy =
-        serde_json::from_value(row.try_get("allocation_policy")?).map_err(anyhow::Error::from)?;
-    crate::security::permissions::ensure_delegable(&access, &permissions, &policy)?;
-    if let Some(target) = target {
-        let other = state
-            .database
-            .query(sql::roles::USER_ACCESS)
-            .bind(target)
-            .fetch_optional()
-            .await?
-            .ok_or_else(|| ApiError::not_found("用户不存在"))?;
-        let permissions: Vec<String> = other.strings("permissions")?;
-        let policy = serde_json::from_value(other.try_get("allocation_policy")?)
-            .map_err(anyhow::Error::from)?;
-        crate::security::permissions::ensure_delegable(&access, &permissions, &policy)?;
-        if other.try_get::<bool, _>("is_admin")? || permissions.iter().any(|p| !access.allows(p)) {
-            return Err(ApiError::forbidden("不能维护权限高于自己的用户"));
-        }
-    }
-    Ok(())
-}
-async fn ensure_admin(
-    tx: &mut ostool_service::persistence::query::Transaction,
-) -> Result<(), ApiError> {
-    let count: i64 = tx
-        .query(sql::roles::ADMIN_COUNT)
-        .scalar_one()
-        .await
-        .map_err(sql_error)?;
-    if count == 0 {
-        return Err(ApiError::conflict("至少需要保留一位启用的管理员"));
-    }
-    Ok(())
 }
 fn validate_role(input: &RoleInput) -> Result<(), ApiError> {
     let code = input.code.as_bytes();
@@ -403,27 +158,10 @@ async fn create_role(
     validate_role(&input)?;
     input.allocation_policy = input.allocation_policy.normalized()?;
     let permissions = crate::security::permissions::expand(&input.permissions)?;
-    let actor_access = crate::security::permissions::access(&state.database, &actor).await?;
-    crate::security::permissions::ensure_delegable(
-        &actor_access,
-        &permissions,
-        &input.allocation_policy,
-    )?;
-    let id = Uuid::new_v4().to_string();
-    state
+    let id = state
         .database
-        .query(sql::roles::ADD_ROLE)
-        .bind(&id)
-        .bind(input.name.trim())
-        .bind(input.description)
-        .bind(permissions.iter().any(|p| p == "system.admin"))
-        .bind_strings(permissions)
-        .bind(serde_json::to_value(input.allocation_policy).map_err(anyhow::Error::from)?)
-        .bind(input.code)
-        .bind(input.enabled)
-        .execute()
-        .await
-        .map_err(sql_error)?;
+        .create_role(actor.id, input, permissions)
+        .await?;
     state.admin_events.invalidate(&["roles"]);
     Ok((StatusCode::CREATED, Extension(crate::audit::Target(id))))
 }
@@ -436,67 +174,11 @@ async fn update_role(
     validate_role(&input)?;
     input.allocation_policy = input.allocation_policy.normalized()?;
     let permissions = crate::security::permissions::expand(&input.permissions)?;
-    let access = crate::security::permissions::access(&state.database, &actor).await?;
-    crate::security::permissions::ensure_delegable(
-        &access,
-        &permissions,
-        &input.allocation_policy,
-    )?;
     let _gate = state.rental_gate.lock().await;
-    let mut tx = state.database.begin().await?;
-    tx.lock_users().await?;
-    let row = tx
-        .query(sql::roles::ROLE_FOR_UPDATE)
-        .bind(&id)
-        .fetch_optional()
-        .await?
-        .ok_or_else(|| ApiError::not_found("角色不存在"))?;
-    if input.revision != Some(row.try_get::<i64, _>("revision")?) {
-        return Err(ApiError::conflict(
-            "角色已被其他管理员修改，请保留草稿并载入最新版本",
-        ));
-    }
-    if input.code != row.try_get::<String, _>("code")? {
-        return Err(ApiError::conflict("角色编码创建后不可修改"));
-    }
-    let old: Vec<String> = row.strings("permissions")?;
-    let policy: serde_json::Value = row.try_get("allocation_policy")?;
-    let previous_policy = serde_json::from_value(policy.clone()).map_err(anyhow::Error::from)?;
-    crate::security::permissions::ensure_delegable(&access, &old, &previous_policy)?;
-    let new_policy = serde_json::to_value(&input.allocation_policy).map_err(anyhow::Error::from)?;
-    let changed = old != permissions
-        || policy != new_policy
-        || input.enabled != row.try_get::<bool, _>("enabled")?;
-    if changed && row.try_get::<bool, _>("builtin")? {
-        return Err(ApiError::conflict(
-            "内置角色的状态、权限和使用限制不可修改，请创建自定义角色",
-        ));
-    }
-    if !access.allows("system.admin") && old.iter().any(|p| !access.allows(p)) {
-        return Err(ApiError::forbidden("不能编辑权限高于自己的角色"));
-    }
-    let own_role: bool = tx
-        .query(sql::roles::HAS_ROLE)
-        .bind(actor.id)
-        .bind(&id)
-        .scalar_one()
+    state
+        .database
+        .update_role(actor.id, id, input, permissions)
         .await?;
-    if changed && own_role {
-        return Err(ApiError::conflict(
-            "不能修改自己正在使用的角色状态或权限，请使用其他管理员操作",
-        ));
-    }
-    tx.query(sql::roles::EDIT_ROLE)
-        .bind(input.name.trim())
-        .bind(input.description)
-        .bind_strings(permissions)
-        .bind(new_policy)
-        .bind(&id)
-        .bind(input.enabled)
-        .execute()
-        .await?;
-    ensure_admin(&mut tx).await?;
-    tx.commit().await?;
     super::rentals::enforce(&state).await?;
     state
         .admin_events
@@ -509,28 +191,7 @@ async fn delete_role(
     State(state): State<AppState>,
     Extension(CurrentUser(actor)): Extension<CurrentUser>,
 ) -> Result<StatusCode, ApiError> {
-    let actor_access = crate::security::permissions::access(&state.database, &actor).await?;
-    let row = state
-        .database
-        .query(sql::roles::ROLE_ACCESS)
-        .bind(&id)
-        .fetch_optional()
-        .await?
-        .ok_or_else(|| ApiError::not_found("角色不存在"))?;
-    let permissions: Vec<String> = row.strings("permissions")?;
-    let policy =
-        serde_json::from_value(row.try_get("allocation_policy")?).map_err(anyhow::Error::from)?;
-    crate::security::permissions::ensure_delegable(&actor_access, &permissions, &policy)?;
-    let result = state
-        .database
-        .query(sql::roles::DELETE_ROLE)
-        .bind(id)
-        .execute()
-        .await
-        .map_err(sql_error)?;
-    if result.rows_affected() != 1 {
-        return Err(ApiError::conflict("内置角色不能删除，或角色不存在"));
-    }
+    state.database.delete_role(actor.id, id).await?;
     state.admin_events.invalidate(&["roles"]);
     Ok(StatusCode::NO_CONTENT)
 }

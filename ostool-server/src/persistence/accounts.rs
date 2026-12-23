@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{Database, sql};
-use crate::config::AuthConfig;
+use crate::{api::error::ApiError, config::AuthConfig};
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -64,7 +64,171 @@ pub(crate) struct TokenSummary {
     created_at: DateTime<Utc>,
 }
 
+pub(crate) fn db_error(error: sqlx::Error) -> ApiError {
+    if error
+        .as_database_error()
+        .is_some_and(|error| error.is_unique_violation())
+    {
+        return ApiError::conflict("该邮箱已被使用");
+    }
+    log::error!("account database operation failed: {error}");
+    ApiError::service_unavailable("账号数据库暂时不可用")
+}
+
 impl Database {
+    pub(crate) async fn has_mfa(&self, user: Uuid) -> Result<bool, sqlx::Error> {
+        self.query(sql::accounts::HAS_MFA)
+            .bind(user)
+            .scalar_one()
+            .await
+    }
+
+    pub(crate) async fn session_access(
+        &self,
+        user: Uuid,
+        session: &str,
+    ) -> Result<bool, sqlx::Error> {
+        self.query(sql::accounts::SESSION_ACCESS)
+            .bind(session)
+            .bind(user)
+            .scalar_one()
+            .await
+    }
+
+    pub(crate) async fn owned_job_sessions(
+        &self,
+        user: Uuid,
+        sessions: Vec<&str>,
+    ) -> Result<std::collections::BTreeSet<String>, sqlx::Error> {
+        let owned = self
+            .query(sql::accounts::OWNED_JOBS)
+            .bind(user)
+            .bind_strings(sessions)
+            .scalar_all::<String>()
+            .await?;
+        Ok(owned.into_iter().collect())
+    }
+
+    pub(crate) async fn device_code_status(
+        &self,
+        code: &str,
+    ) -> Result<Option<(bool, DateTime<Utc>)>, sqlx::Error> {
+        let Some(row) = self
+            .query(sql::accounts::DEVICE_CODE)
+            .bind(code.to_uppercase())
+            .fetch_optional()
+            .await?
+        else {
+            return Ok(None);
+        };
+        let authorized = row
+            .try_get::<Option<DateTime<Utc>>, _>("authorized_at")?
+            .is_some();
+        Ok(Some((authorized, row.try_get("expires_at")?)))
+    }
+
+    pub(crate) async fn account_totals(
+        &self,
+        user: Uuid,
+    ) -> Result<serde_json::Value, sqlx::Error> {
+        self.query(sql::accounts::ACCOUNT_TOTALS)
+            .bind(user)
+            .scalar_one()
+            .await
+    }
+    pub(crate) async fn update_profile(
+        &self,
+        user: Uuid,
+        email: String,
+        display_name: Option<String>,
+        password: Option<String>,
+        names: &crate::security::names::NamePolicy,
+    ) -> Result<(), ApiError> {
+        let mut tx = self.begin().await.map_err(db_error)?;
+        let current = tx
+            .query(sql::accounts::PROFILE)
+            .bind(user)
+            .fetch_optional()
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| ApiError::unauthorized("账号不可用"))?;
+        let current_username: String = current.try_get("username").map_err(db_error)?;
+        let current_name: Option<String> = current.try_get("display_name").map_err(db_error)?;
+        names.check_change(
+            &current_username,
+            display_name.as_deref(),
+            Some((&current_username, current_name.as_deref())),
+        )?;
+        if email != current.try_get::<String, _>("email").map_err(db_error)? {
+            let hash = current
+                .try_get::<String, _>("password_hash")
+                .map_err(db_error)?;
+            let password = password.unwrap_or_default();
+            if password.len() > 1024
+                || !verify_password_async(password, hash)
+                    .await
+                    .map_err(ApiError::from)?
+            {
+                return Err(ApiError::bad_request("修改邮箱需要正确的当前密码"));
+            }
+        }
+        tx.query(sql::accounts::UPDATE_PROFILE)
+            .bind(user)
+            .bind(email)
+            .bind(display_name)
+            .execute()
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(())
+    }
+    pub(crate) async fn change_password(
+        &self,
+        user: Uuid,
+        current_password: String,
+        new_password: String,
+    ) -> Result<(), ApiError> {
+        let mut tx = self.begin().await.map_err(db_error)?;
+        let hash: String = tx
+            .query(sql::accounts::PASSWORD)
+            .bind(user)
+            .scalar_one()
+            .await
+            .map_err(db_error)?;
+        if !verify_password_async(current_password, hash)
+            .await
+            .map_err(ApiError::from)?
+        {
+            return Err(ApiError::bad_request("当前密码不正确"));
+        }
+        let new_hash = hash_password_async(new_password)
+            .await
+            .map_err(ApiError::from)?;
+        tx.query(sql::accounts::CHANGE_PASSWORD)
+            .bind(user)
+            .bind(new_hash)
+            .execute()
+            .await
+            .map_err(db_error)?;
+        tx.query(sql::accounts::REVOKE_LOGINS)
+            .bind(user)
+            .execute()
+            .await
+            .map_err(db_error)?;
+        tx.query(sql::accounts::DELETE_TOKENS)
+            .bind(user)
+            .execute()
+            .await
+            .map_err(db_error)?;
+        tx.query(sql::accounts::DELETE_CODES)
+            .bind(user)
+            .execute()
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(())
+    }
+
     pub(crate) async fn token_summaries(
         &self,
         user: Uuid,

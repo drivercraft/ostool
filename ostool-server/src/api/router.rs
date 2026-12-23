@@ -21,7 +21,6 @@ use crate::{
         BoardConfig, BootConfig, PowerManagementConfig, SerialPortKey, ServerConfig, TftpConfig,
         UbootNetworkMode,
     },
-    persistence::sql,
     serial::ports::BoardPorts,
     state::AppState,
     static_assets::{serve_admin_asset, serve_page},
@@ -147,13 +146,7 @@ impl ostool_service::api::router::BoardHost for AppState {
             .iter()
             .map(|j| j.session_id.as_str())
             .collect::<Vec<_>>();
-        let owned: Vec<String> = self
-            .database
-            .query(sql::accounts::OWNED_JOBS)
-            .bind(user.id)
-            .bind_strings(sessions)
-            .scalar_all()
-            .await?;
+        let owned = self.database.owned_job_sessions(user.id, sessions).await?;
         jobs.retain(|job| owned.contains(&job.session_id));
         Ok(jobs)
     }

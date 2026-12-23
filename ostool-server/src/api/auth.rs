@@ -15,7 +15,6 @@ use crate::{
     persistence::{
         Database,
         accounts::{AccessGrant, DevicePoll, User},
-        sql,
     },
     state::AppState,
 };
@@ -220,13 +219,7 @@ pub async fn middleware(
         && access.allows("console.access")
         && credential.client_id == "admin-web"
     {
-        let enrolled: bool = match state
-            .database
-            .query(sql::accounts::HAS_MFA)
-            .bind(user.id)
-            .scalar_one()
-            .await
-        {
+        let enrolled = match state.database.has_mfa(user.id).await {
             Ok(value) => value,
             Err(error) => {
                 log::error!("MFA policy lookup failed: {error}");
@@ -316,14 +309,7 @@ pub async fn middleware(
             .or_else(|| path.strip_prefix("/boot/sessions/"))
     {
         let session_id = tail.split('/').next().unwrap_or_default();
-        match state
-            .database
-            .query(sql::accounts::SESSION_ACCESS)
-            .bind(session_id)
-            .bind(user.id)
-            .scalar_one::<bool>()
-            .await
-        {
+        match state.database.session_access(user.id, session_id).await {
             Ok(true) => {}
             Ok(false) => return ApiError::not_found("session not found").into_response(),
             Err(_) => {
@@ -845,18 +831,10 @@ async fn device_status(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (database, _) = database(&state).await?;
-    let status = database
-        .query(sql::accounts::DEVICE_CODE)
-        .bind(user_code.to_uppercase())
-        .fetch_optional()
-        .await?;
-    let Some(row) = status else {
-        return Err(ApiError::not_found("device code not found"));
-    };
-    let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
-    let authorized = row
-        .try_get::<Option<DateTime<Utc>>, _>("authorized_at")?
-        .is_some();
+    let (authorized, expires_at) = database
+        .device_code_status(&user_code)
+        .await?
+        .ok_or_else(|| ApiError::not_found("device code not found"))?;
     Ok(Json(
         serde_json::json!({"authorized": authorized, "expired": expires_at <= Utc::now()}),
     ))

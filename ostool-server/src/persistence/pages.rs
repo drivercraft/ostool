@@ -1,5 +1,6 @@
 //! Matching count and page queries share a single snapshot and the same bound filters.
-use super::Database;
+use super::{Database, sql};
+use crate::api::{error::ApiError, listing::EditorFilters};
 use crate::{
     api::listing::Filters,
     audit::{Event, Filters as AuditFilters},
@@ -54,6 +55,39 @@ struct RequestRow {
 }
 
 impl Database {
+    pub(crate) async fn rental_editor(&self, filters: &EditorFilters) -> Result<Value, ApiError> {
+        let mut tx = self.read_snapshot().await?;
+        let user_rows: Vec<Value> = tx
+            .query(sql::rentals::USER_PICKER)
+            .bind(&filters.q)
+            .bind(filters.user)
+            .scalar_all()
+            .await?;
+        let rental: Option<Value> = tx
+            .query(sql::rentals::RENTAL_DETAIL)
+            .bind(filters.id)
+            .scalar_optional()
+            .await?;
+        let from = filters.from.unwrap_or_else(Utc::now);
+        let to = filters.to.unwrap_or(from + chrono::Duration::days(32));
+        let bookings: Vec<Value> = tx
+            .query(sql::rentals::BOOKINGS)
+            .bind(&filters.board)
+            .bind(from)
+            .bind(to)
+            .scalar_all()
+            .await?;
+        tx.commit().await?;
+        if bookings.len() > 10000 {
+            return Err(ApiError::bad_request(
+                "该日历范围的租赁过多，请缩小时间范围",
+            ));
+        }
+        Ok(
+            json!({"query":filters,"users":user_rows.iter().take(50).collect::<Vec<_>>(),"more_users":user_rows.len()>50,"rental":rental,"bookings":bookings}),
+        )
+    }
+
     pub(crate) async fn list_page(
         &self,
         filters: &Filters,

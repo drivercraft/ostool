@@ -1,7 +1,6 @@
 //! Bounded database-backed management views for REST queries.
 use super::error::ApiError;
 use crate::AppState;
-use crate::persistence::sql;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -104,35 +103,5 @@ pub async fn editor(state: &AppState, filters: &EditorFilters) -> Result<Value, 
             "this feature is unavailable in local edition",
         ));
     }
-    let user_rows: Vec<Value> = state
-        .database
-        .query(sql::rentals::USER_PICKER)
-        .bind(&filters.q)
-        .bind(filters.user)
-        .scalar_all()
-        .await?;
-    let rental: Option<Value> = state
-        .database
-        .query(sql::rentals::RENTAL_DETAIL)
-        .bind(filters.id)
-        .scalar_optional()
-        .await?;
-    let from = filters.from.unwrap_or_else(Utc::now);
-    let to = filters.to.unwrap_or(from + chrono::Duration::days(32));
-    let bookings: Vec<Value> = state
-        .database
-        .query(sql::rentals::BOOKINGS)
-        .bind(&filters.board)
-        .bind(from)
-        .bind(to)
-        .scalar_all()
-        .await?;
-    if bookings.len() > 10000 {
-        return Err(ApiError::bad_request(
-            "该日历范围的租赁过多，请缩小时间范围",
-        ));
-    }
-    Ok(
-        json!({"query":filters,"users":user_rows.iter().take(50).collect::<Vec<_>>(),"more_users":user_rows.len()>50,"rental":rental,"bookings":bookings}),
-    )
+    state.database.rental_editor(filters).await
 }

@@ -1,5 +1,4 @@
 //! One capability catalog for role editing, HTTP authorization and scoped events.
-use crate::persistence::sql;
 use crate::{
     AppState,
     api::error::ApiError,
@@ -350,24 +349,7 @@ pub fn expand(values: &[String]) -> Result<Vec<String>, ApiError> {
     Ok(result.into_iter().collect())
 }
 pub async fn access(db: &Database, user: &User) -> Result<Access, ApiError> {
-    let row = db
-        .query(sql::mfa::PRIVILEGES)
-        .bind(user.id)
-        .fetch_optional()
-        .await?
-        .ok_or_else(|| ApiError::unauthorized("账号或角色不可用"))?;
-    let mut permissions: BTreeSet<String> =
-        expand(&row.strings("permissions")?)?.into_iter().collect();
-    if row.try_get::<bool, _>("is_admin")? {
-        permissions.insert("system.admin".into());
-    }
-    let allocation_policy =
-        serde_json::from_value(row.try_get("allocation_policy")?).map_err(anyhow::Error::from)?;
-    Ok(Access {
-        role_id: row.try_get("role_id")?,
-        permissions,
-        allocation_policy,
-    })
+    db.user_access(user.id).await
 }
 pub fn required(method: &Method, path: &str) -> Option<&'static str> {
     let read = matches!(*method, Method::GET | Method::HEAD);

@@ -6,9 +6,9 @@ use super::{
 };
 use crate::AppState;
 use crate::persistence::{
+    accounts::db_error,
     auto_approval,
     rentals::{ApplicationResult, RequestInput},
-    sql,
 };
 use axum::{
     Json, Router,
@@ -67,17 +67,6 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/v1/admin/rental-requests", get(admin_list))
         .route("/api/v1/admin/rental-requests/{id}/review", post(review))
-}
-
-fn db_error(error: sqlx::Error) -> ApiError {
-    if error
-        .as_database_error()
-        .is_some_and(|error| error.is_unique_violation())
-    {
-        return ApiError::conflict("该邮箱已被使用");
-    }
-    log::error!("account database operation failed: {error}");
-    ApiError::service_unavailable("账号数据库暂时不可用")
 }
 
 async fn admin_list(
@@ -210,12 +199,7 @@ pub(crate) async fn projection(state: &AppState, user: Uuid) -> Result<Value, Ap
         })
         .collect();
     let tokens = db.token_summaries(user).await.map_err(db_error)?;
-    let summary: Value = db
-        .query(sql::accounts::ACCOUNT_TOTALS)
-        .bind(user)
-        .scalar_one()
-        .await
-        .map_err(db_error)?;
+    let summary = db.account_totals(user).await.map_err(db_error)?;
     Ok(json!({
         "profile": {
             "permissions": access.permissions,
@@ -248,49 +232,11 @@ async fn update_profile(
     if input.email.trim().to_lowercase() != user.email {
         crate::security::web::require_step_up(&credential)?;
     }
-    let db = &state.database;
-    let mut tx = db.begin().await.map_err(db_error)?;
-    let current = tx
-        .query(sql::accounts::PROFILE)
-        .bind(user.id)
-        .fetch_optional()
-        .await
-        .map_err(db_error)?
-        .ok_or_else(|| ApiError::unauthorized("账号不可用"))?;
-    let current_username: String = current.try_get("username").map_err(db_error)?;
-    let current_name: Option<String> = current.try_get("display_name").map_err(db_error)?;
+    let names = state.config.read().await.security.name_policy.clone();
     state
-        .config
-        .read()
-        .await
-        .security
-        .name_policy
-        .check_change(
-            &current_username,
-            display_name.as_deref(),
-            Some((&current_username, current_name.as_deref())),
-        )?;
-    if email != current.try_get::<String, _>("email").map_err(db_error)? {
-        let hash = current
-            .try_get::<String, _>("password_hash")
-            .map_err(db_error)?;
-        let password = input.current_password.unwrap_or_default();
-        if password.len() > 1024
-            || !crate::persistence::accounts::verify_password_async(password, hash)
-                .await
-                .map_err(ApiError::from)?
-        {
-            return Err(ApiError::bad_request("修改邮箱需要正确的当前密码"));
-        }
-    }
-    tx.query(sql::accounts::UPDATE_PROFILE)
-        .bind(user.id)
-        .bind(email)
-        .bind(display_name)
-        .execute()
-        .await
-        .map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
+        .database
+        .update_profile(user.id, email, display_name, input.current_password, &names)
+        .await?;
     state.admin_events.invalidate(&["users", "rental_requests"]);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -304,45 +250,10 @@ async fn change_password(
     if input.current_password.len() > 1024 {
         return Err(ApiError::bad_request("当前密码过长"));
     }
-    let db = &state.database;
-    let mut tx = db.begin().await.map_err(db_error)?;
-    let hash: String = tx
-        .query(sql::accounts::PASSWORD)
-        .bind(user.id)
-        .scalar_one()
-        .await
-        .map_err(db_error)?;
-    if !crate::persistence::accounts::verify_password_async(input.current_password, hash)
-        .await
-        .map_err(ApiError::from)?
-    {
-        return Err(ApiError::bad_request("当前密码不正确"));
-    }
-    let new_hash = crate::persistence::accounts::hash_password_async(input.new_password)
-        .await
-        .map_err(ApiError::from)?;
-    tx.query(sql::accounts::CHANGE_PASSWORD)
-        .bind(user.id)
-        .bind(new_hash)
-        .execute()
-        .await
-        .map_err(db_error)?;
-    tx.query(sql::accounts::REVOKE_LOGINS)
-        .bind(user.id)
-        .execute()
-        .await
-        .map_err(db_error)?;
-    tx.query(sql::accounts::DELETE_TOKENS)
-        .bind(user.id)
-        .execute()
-        .await
-        .map_err(db_error)?;
-    tx.query(sql::accounts::DELETE_CODES)
-        .bind(user.id)
-        .execute()
-        .await
-        .map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
+    state
+        .database
+        .change_password(user.id, input.current_password, input.new_password)
+        .await?;
     state.admin_events.invalidate(&["users"]);
     Ok(StatusCode::NO_CONTENT)
 }

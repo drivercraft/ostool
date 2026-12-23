@@ -12,6 +12,8 @@ mod admission;
 pub(crate) mod auto_approval;
 mod pages;
 pub(crate) mod rentals;
+pub(crate) mod roles;
+pub(crate) mod site;
 pub(crate) mod sql;
 
 pub(crate) use admission::SessionAccess;
