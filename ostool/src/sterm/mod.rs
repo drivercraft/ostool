@@ -237,6 +237,63 @@ impl AsyncTerminal {
         .await
     }
 
+    pub(crate) async fn run_console(
+        self,
+        mut inbound: mpsc::Receiver<Vec<u8>>,
+        outbound: mpsc::UnboundedSender<TerminalInput>,
+        console: crate::run::qemu::QemuTerminal,
+    ) -> anyhow::Result<()> {
+        use crate::run::qemu::QemuTerminal;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let enabled = match console {
+            QemuTerminal::Auto => {
+                return self.run_with_write_ack(inbound, outbound, |_, _| {}).await;
+            }
+            QemuTerminal::Local => io::stdin().is_terminal(),
+            QemuTerminal::Disabled => false,
+            QemuTerminal::External(stream) => {
+                let (mut reader, mut writer) = tokio::io::split(stream);
+                let handle = TerminalHandle::new(TerminalOutboundSender::Acknowledged(outbound));
+                let input = async {
+                    let mut buffer = [0; 4096];
+                    loop {
+                        let n = reader.read(&mut buffer).await?;
+                        anyhow::ensure!(n > 0, "external console disconnected");
+                        let (done, flushed) = tokio::sync::oneshot::channel();
+                        handle.send_with_completion(
+                            buffer[..n].to_vec(),
+                            Box::new(move |result| {
+                                let _ = done.send(result);
+                            }),
+                        )?;
+                        flushed.await??;
+                    }
+                };
+                let output = async {
+                    while let Some(chunk) = inbound.recv().await {
+                        write_output(&mut io::stdout(), &chunk)?;
+                        writer.write_all(&chunk).await?;
+                        writer.flush().await?;
+                    }
+                    Ok(())
+                };
+                return tokio::select! {
+                    result = input => result,
+                    result = output => result,
+                };
+            }
+        };
+        self.run_with_output_mode(
+            &mut inbound,
+            TerminalOutboundSender::Acknowledged(outbound),
+            &mut io::stdout(),
+            &mut |_, _| {},
+            enabled,
+        )
+        .await
+    }
+
     async fn run_with_output_sender<W, F>(
         self,
         mut inbound_rx: impl TerminalStream,
@@ -290,7 +347,7 @@ impl AsyncTerminal {
                 debug!("EnableMouseCapture failed: {e}");
             }
         } else {
-            debug!("keyboard input disabled because stdin/stdout are not TTY");
+            debug!("keyboard input disabled by console policy or TTY detection");
         }
 
         let handle = TerminalHandle::new(outbound_tx);
@@ -1482,6 +1539,42 @@ mod tests {
                 "terminal stopped before input was sent".to_string()
             )
         );
+    }
+
+    #[tokio::test]
+    async fn external_console_forwards_raw_bytes_and_waits_for_flush() {
+        use crate::run::qemu::QemuTerminal;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, stream) = tokio::io::duplex(64);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (outbound, mut input) = tokio::sync::mpsc::unbounded_channel();
+        let terminal = super::AsyncTerminal::new(Default::default());
+        let run = terminal.run_console(rx, outbound, QemuTerminal::External(Box::new(stream)));
+        let peer = async {
+            client.write_all(b"\x03\xff").await.unwrap();
+            let first = input.recv().await.unwrap();
+            assert_eq!(first.bytes(), b"\x03\xff");
+            client.write_all(b"x").await.unwrap();
+            tx.send(b"prompt>".to_vec()).await.unwrap();
+            let mut reply = [0; 7];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"prompt>");
+            assert!(input.try_recv().is_err());
+            first.acknowledge_flushed();
+            let second = input.recv().await.unwrap();
+            assert_eq!(second.bytes(), b"x");
+            second.acknowledge_flushed();
+            drop(client);
+            assert!(input.recv().await.is_none());
+            drop(tx);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(run, peer)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().to_string().contains("disconnected"));
     }
 
     #[tokio::test]
