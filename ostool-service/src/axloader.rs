@@ -6,9 +6,9 @@ use crate::{
 use anyhow::{Context, anyhow, bail};
 use axum::extract::ws::{Message, WebSocket};
 use httpboot_protocol::{
-    DEVICE_PROTOCOL_VERSION, DEVICE_PROTOCOL_VERSION_HEADER, DeviceBootImage, DeviceBootJob,
-    DeviceBootStatus, DeviceOperationError, LoaderDeviceStatus, SerialBinding, SerialBindingMode,
-    SerialParameters, device_protocol_version_header_value, validate_device_protocol_version,
+    DEVICE_PROTOCOL_VERSION, DEVICE_PROTOCOL_VERSION_HEADER, DeviceBootJob, DeviceBootStatus,
+    DeviceOperationError, LoaderDeviceStatus, SerialBinding, SerialBindingMode, SerialParameters,
+    device_protocol_version_header_value, validate_device_protocol_version,
 };
 use ostool_core::{
     job::{Job, Phase},
@@ -17,7 +17,6 @@ use ostool_core::{
 use ostool_serial::{BindError, BindRequest};
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{path::PathBuf, time::Duration};
 use tokio::time::timeout;
 use tokio::{
@@ -26,7 +25,7 @@ use tokio::{
 };
 
 use crate::axloader_client::{
-    AxloaderClient, decode_device_failure, get_device_status, read_bounded_body,
+    AxloaderClient, BootArtifact, decode_device_failure, get_device_status, read_bounded_body,
 };
 
 const CLI_BIND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -44,27 +43,12 @@ pub enum Request {
     Continue { device: String },
 }
 const MAX_BOOT_BYTES: u64 = 512 * 1024 * 1024;
-async fn read_artifact(path: PathBuf, limit: u64) -> anyhow::Result<Vec<u8>> {
+async fn read_artifact(path: PathBuf, limit: u64) -> anyhow::Result<BootArtifact> {
     anyhow::ensure!(
         path.is_absolute(),
         "expected an absolute local artifact path"
     );
-    let meta = tokio::fs::metadata(&path).await?;
-    anyhow::ensure!(
-        meta.is_file() && (1..=limit).contains(&meta.len()),
-        "invalid boot artifact or size exceeds remaining limit"
-    );
-    let mut bytes = Vec::new();
-    tokio::fs::File::open(path)
-        .await?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .await?;
-    anyhow::ensure!(
-        bytes.len() as u64 == meta.len(),
-        "artifact length changed while reading"
-    );
-    Ok(bytes)
+    BootArtifact::open(&path, limit).await
 }
 
 // During setup there is no input owner yet. A client close must suppress
@@ -217,7 +201,7 @@ async fn execute(
     };
     let kernel = read_artifact(kernel, MAX_BOOT_BYTES).await?;
     let initramfs = match initramfs {
-        Some(path) => Some(read_artifact(path, MAX_BOOT_BYTES - kernel.len() as u64).await?),
+        Some(path) => Some(read_artifact(path, MAX_BOOT_BYTES - kernel.image.size).await?),
         None => None,
     };
     let manager = &state.serial_manager;
@@ -315,27 +299,24 @@ async fn execute(
     lease.confirm();
     let job = DeviceBootJob {
         boot_id: format!("cli-{}", binding.binding_id),
-        kernel: image(&kernel),
-        initramfs: initramfs.as_deref().map(image),
+        kernel: kernel.image.clone(),
+        initramfs: initramfs.as_ref().map(|file| file.image.clone()),
         cmdline,
     };
     let base = format!("{device}/api/v1/boot/jobs");
     let (notice, mut notices) = tokio::sync::mpsc::channel(1);
     let boot = async {
         create_boot_job(client, &base, &observed.boot_epoch, &job).await?;
-        let mut files = vec![("kernel", kernel.as_slice())];
-        if let Some(bytes) = initramfs.as_deref() {
-            files.push(("initramfs", bytes));
-        }
-        for (kind, bytes) in files {
+        let files =
+            std::iter::once(("kernel", kernel)).chain(initramfs.map(|file| ("initramfs", file)));
+        for (kind, file) in files {
             let response = AxloaderClient::upload(
                 client,
                 &base,
                 &observed.boot_epoch,
                 &job.boot_id,
                 kind,
-                &image(bytes).sha256,
-                bytes.to_vec(),
+                file,
             )
             .send()
             .await?;
@@ -455,16 +436,6 @@ async fn create_boot_job(
     validate_created_status(&status, &job.boot_id)
 }
 
-fn image(bytes: &[u8]) -> DeviceBootImage {
-    DeviceBootImage {
-        size: bytes.len() as u64,
-        sha256: Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -480,6 +451,17 @@ mod tests {
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         sync::oneshot,
     };
+
+    #[tokio::test]
+    async fn boot_artifacts_respect_the_remaining_size_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel");
+        tokio::fs::write(&path, b"kernel").await.unwrap();
+        let file = super::read_artifact(path.clone(), 6).await.unwrap();
+        assert_eq!(file.image.size, 6);
+        assert!(super::read_artifact(path, 5).await.is_err());
+        assert!(super::read_artifact("relative".into(), 6).await.is_err());
+    }
 
     #[test]
     fn canceled_axloader_never_reports_success_to_the_client() {

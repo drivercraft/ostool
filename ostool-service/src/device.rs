@@ -10,7 +10,6 @@ use httpboot_protocol::{
     device_protocol_version_header_value,
 };
 use reqwest::{Client, Response, StatusCode};
-use sha2::{Digest, Sha256};
 
 use crate::{
     api::router::board_id_for_mac,
@@ -345,14 +344,9 @@ pub async fn reconcile_connected(
     }
     let session_id = session.snapshot().await.id;
     let operation = async {
-        let preflight = async {
-            let request = BootRequest::new(&command);
-            request.validate_kernel(&state, &session).await?;
-            Ok::<_, anyhow::Error>(request)
-        }
-        .await;
-        let request = match preflight {
-            Ok(request) => request,
+        let request = BootRequest::new(&command);
+        let files = match request.open_files(&state, &session_id).await {
+            Ok(files) => files,
             Err(error) => {
                 let message = format!("{error:#}");
                 session
@@ -418,7 +412,7 @@ pub async fn reconcile_connected(
             session: &session,
             binding_id: &binding.binding_id,
         };
-        let outcome = push_boot(&push).await?;
+        let outcome = push_boot(&push, files).await?;
         grant.armed = false;
         if outcome == BootPushOutcome::Unconfirmed {
             session
@@ -624,30 +618,37 @@ struct BootRequest<'a> {
 }
 
 impl<'a> BootRequest<'a> {
-    async fn validate_kernel(
+    async fn open_files(
         &self,
         state: &Runtime,
-        session: &crate::session::SessionState,
-    ) -> anyhow::Result<()> {
-        let session_id = session.snapshot().await.id;
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(&'static str, BootArtifact)>> {
         let prefix = format!("/boot/sessions/{session_id}/");
-        let path = self
-            .command
-            .kernel_path
-            .strip_prefix(&prefix)
-            .context("kernel path does not belong to session")?;
         let manager = state.tftp_manager.read().await.clone();
-        let file = manager
-            .get_session_file(&session_id, path)
-            .await?
-            .context("session kernel file missing")?;
-        let bytes = tokio::fs::read(file.disk_path).await?;
-        ensure!(
-            bytes.len() as u64 == self.manifest.kernel.size
-                && hex_sha256(&bytes) == self.manifest.kernel.sha256,
-            "published boot file changed on disk"
-        );
-        Ok(())
+        let mut files = Vec::with_capacity(2);
+        let kernel = ("kernel", &self.command.kernel_path, &self.manifest.kernel);
+        let initramfs = self
+            .command
+            .initramfs
+            .as_ref()
+            .zip(self.manifest.initramfs.as_ref())
+            .map(|(file, image)| ("initramfs", &file.path, image));
+        for (kind, path, expected) in std::iter::once(kernel).chain(initramfs) {
+            let path = path
+                .strip_prefix(&prefix)
+                .with_context(|| format!("{kind} path does not belong to session"))?;
+            let file = manager
+                .get_session_file(session_id, path)
+                .await?
+                .with_context(|| format!("session {kind} file missing"))?;
+            let artifact = BootArtifact::open(&file.disk_path, expected.size).await?;
+            ensure!(
+                &artifact.image == expected,
+                "published boot file changed on disk"
+            );
+            files.push((kind, artifact));
+        }
+        Ok(files)
     }
 
     fn new(command: &'a SessionBootCommand) -> Self {
@@ -695,7 +696,10 @@ struct StartContext<'a> {
     boot_id: &'a str,
 }
 
-async fn push_boot(push: &BootPushContext<'_, '_>) -> anyhow::Result<BootPushOutcome> {
+async fn push_boot(
+    push: &BootPushContext<'_, '_>,
+    files: Vec<(&str, BootArtifact)>,
+) -> anyhow::Result<BootPushOutcome> {
     let state = push.state;
     let client = push.client;
     let endpoint = push.endpoint;
@@ -806,37 +810,22 @@ async fn push_boot(push: &BootPushContext<'_, '_>) -> anyhow::Result<BootPushOut
         )
         .await
         .map_err(|error| anyhow::anyhow!("stale boot session: {error:?}"))?;
-    let session_id = session.snapshot().await.id;
-    let prefix = format!("/boot/sessions/{session_id}/");
-    let push = PushContext {
-        state,
-        client,
-        session,
-        base: &base,
-        boot_epoch,
-        session_id: &session_id,
-        boot_id: &command.boot_id,
-    };
-    push_file(
-        &push,
-        command
-            .kernel_path
-            .strip_prefix(&prefix)
-            .context("kernel path does not belong to session")?,
-        "kernel",
-        &manifest.kernel,
-    )
-    .await?;
-    if let (Some(file), Some(expected)) = (&command.initramfs, &manifest.initramfs) {
-        push_file(
-            &push,
-            file.path
-                .strip_prefix(&prefix)
-                .context("initramfs path does not belong to session")?,
-            "initramfs",
-            expected,
-        )
-        .await?;
+    for (kind, file) in files {
+        let response =
+            AxloaderClient::upload(client, &base, boot_epoch, &command.boot_id, kind, file)
+                .send()
+                .await?;
+        if response.status() != StatusCode::OK {
+            return Err(boot_response_error(
+                state,
+                session,
+                boot_epoch,
+                &command.boot_id,
+                response,
+            )
+            .await);
+        }
+        let _ = read_bounded_body(response).await;
     }
     session
         .update_loader_status(
@@ -857,57 +846,6 @@ async fn push_boot(push: &BootPushContext<'_, '_>) -> anyhow::Result<BootPushOut
     };
     let response = start.send().await;
     finish_start(start, response).await
-}
-
-struct PushContext<'a> {
-    state: &'a Runtime,
-    client: &'a Client,
-    session: &'a crate::session::SessionState,
-    base: &'a str,
-    boot_epoch: &'a str,
-    session_id: &'a str,
-    boot_id: &'a str,
-}
-
-async fn push_file(
-    push: &PushContext<'_>,
-    path: &str,
-    kind: &str,
-    image: &DeviceBootImage,
-) -> anyhow::Result<()> {
-    let manager = push.state.tftp_manager.read().await.clone();
-    let file = manager
-        .get_session_file(push.session_id, path)
-        .await?
-        .context("session file missing")?;
-    let bytes = tokio::fs::read(file.disk_path).await?;
-    ensure!(
-        bytes.len() as u64 == image.size && hex_sha256(&bytes) == image.sha256,
-        "published boot file changed on disk"
-    );
-    let response = AxloaderClient::upload(
-        push.client,
-        push.base,
-        push.boot_epoch,
-        push.boot_id,
-        kind,
-        &image.sha256,
-        bytes,
-    )
-    .send()
-    .await?;
-    if response.status() != StatusCode::OK {
-        return Err(boot_response_error(
-            push.state,
-            push.session,
-            push.boot_epoch,
-            push.boot_id,
-            response,
-        )
-        .await);
-    }
-    let _ = read_bounded_body(response).await;
-    Ok(())
 }
 
 async fn boot_response_error(
@@ -1155,15 +1093,6 @@ async fn job_digest(state: &Runtime, board_id: &str) -> anyhow::Result<String> {
         .sha256)
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut result = String::new();
-    for byte in Sha256::digest(bytes) {
-        write!(result, "{byte:02x}").expect("write to String");
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use crate::runtime::SessionHost;
@@ -1187,13 +1116,18 @@ mod tests {
 
     use super::{
         BootPushContext, BootPushOutcome, BootRequest, StartContext, decode_device_error_body,
-        finish_start, hex_sha256, push_boot, reconcile, require_device_protocol,
+        finish_start, push_boot, reconcile, require_device_protocol,
     };
     use crate::{
         BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
         PowerManagementConfig, ServerConfig, TftpConfig, UefiHttpProfile, build_app_state,
         session::SessionBootCommand, tftp::service::build_tftp_manager,
     };
+
+    fn hex_sha256(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
 
     fn command(initramfs: bool, cmdline: bool) -> SessionBootCommand {
         SessionBootCommand {
@@ -1323,6 +1257,8 @@ mod tests {
         assert_v7(&headers);
         let mut device = device.lock().await;
         device.upload_attempts += 1;
+        assert_eq!(headers["content-length"], body.len().to_string());
+        assert_eq!(headers["X-Image-Sha256"], hex_sha256(&body));
         if let Some((status, failure)) = device.upload_rejection.clone() {
             return device_error(status, &failure.code, &failure.message);
         }
@@ -1535,13 +1471,47 @@ mod tests {
             StartMode::Accepted,
         )
         .await;
+        let sid = session.snapshot().await.id;
+        let bytes = vec![0x53; 512 * 1024 + 17];
+        state
+            .tftp_manager
+            .read()
+            .await
+            .put_session_file(&sid, "initrd", &bytes)
+            .await
+            .unwrap();
+        let mut command = session.boot_command().await.unwrap();
+        command.initramfs = Some(BootFile {
+            path: format!("/boot/sessions/{sid}/initrd"),
+            size: bytes.len() as u64,
+            sha256: hex_sha256(&bytes),
+        });
+        fake.lock().await.initramfs = Some(bytes);
+        session.publish_boot_command(command).await;
         assert!(matches!(
             run_fake_push(&state, &session, port).await.unwrap(),
             BootPushOutcome::HandedOff
         ));
         let device = fake.lock().await;
-        assert_eq!(device.upload_attempts, 1);
+        assert_eq!(device.upload_attempts, 2);
         assert_eq!(device.start_attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn changed_kernel_is_rejected_before_contacting_loader() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session, fake, port) = boot_test_context(
+            root.path(),
+            "02:00:00:00:00:43".parse().unwrap(),
+            StartMode::Accepted,
+        )
+        .await;
+        let mut command = session.boot_command().await.unwrap();
+        command.kernel_sha256 = "00".repeat(32);
+        session.publish_boot_command(command).await;
+        let error = run_fake_push(&state, &session, port).await.unwrap_err();
+        assert!(error.to_string().contains("changed on disk"));
+        assert_eq!(fake.lock().await.create_attempts, 0);
     }
 
     async fn run_fake_push(
@@ -1591,7 +1561,10 @@ mod tests {
             session,
             binding_id: "binding-1",
         };
-        let outcome = push_boot(&push).await?;
+        let files = request
+            .open_files(state, &session.snapshot().await.id)
+            .await?;
+        let outcome = push_boot(&push, files).await?;
         if outcome == BootPushOutcome::Unconfirmed {
             session
                 .mark_handoff_unconfirmed(generation, observed.boot_epoch, command.boot_id)
