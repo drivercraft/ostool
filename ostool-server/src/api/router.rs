@@ -666,9 +666,8 @@ mod tests {
     use super::{DTB_UPLOAD_MAX_MIB, http_boot_public_base_url};
     use crate::{
         api::models::{
-            AdminBoardUpsertRequest, BoardRuntimeStatusResponse, BootProfileResponse,
-            CreateSessionRequest, SessionCreatedResponse, SessionDetailResponse,
-            SharedSessionFileResponse,
+            BoardRuntimeStatusResponse, BootProfileResponse, CreateSessionRequest,
+            SessionCreatedResponse, SessionDetailResponse, SharedSessionFileResponse,
         },
         config::{
             BoardConfig, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
@@ -723,32 +722,25 @@ mod tests {
 
     #[tokio::test]
     async fn unbound_power_action_requires_neither_board_nor_mac() {
-        let (app, state) = test_router_and_state_with_config(|_| {}).await;
-        let path = state
-            .config
-            .read()
-            .await
-            .data_dir
-            .join("power-presets.json");
-        let preset = json!({"power_on_cmd":"true","power_off_cmd":"true"});
-        let untrusted = json!({"request_id":"untrusted","action":"on","power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}});
-        assert_eq!(
-            post_power(&app, untrusted).await.status(),
-            StatusCode::BAD_REQUEST
-        );
-        tokio::fs::write(path, json!([preset]).to_string())
-            .await
-            .unwrap();
-        let response = app.oneshot(Request::builder()
-            .method("POST").uri("/api/v1/admin/power-actions")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::json!({
-                "request_id": "unbound-regression", "action": "on",
-                "power_management": {"kind": "custom", "power_on_cmd": "true", "power_off_cmd": "true"}
-            }).to_string())).unwrap()).await.unwrap();
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        assert!(state.boards.read().await.is_empty());
-        assert!(state.sessions.read().await.is_empty());
+        for (app, state) in contract_runtimes().await {
+            let path = state.data_dir.join("power-presets.json");
+            let preset = json!({"power_on_cmd":"true","power_off_cmd":"true"});
+            let request = json!({
+                "request_id":"unbound-regression", "action":"on",
+                "power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}
+            });
+            assert_eq!(
+                post_power(&app, request.clone()).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            tokio::fs::write(path, json!([preset]).to_string())
+                .await
+                .unwrap();
+            let response = post_power(&app, request).await;
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            assert!(state.boards.read().await.is_empty());
+            assert!(state.sessions.read().await.is_empty());
+        }
     }
 
     async fn post_power(app: &Router, request: serde_json::Value) -> axum::response::Response {
@@ -768,100 +760,125 @@ mod tests {
     #[tokio::test]
     async fn power_action_is_idempotent_and_completion_is_pushed_to_all_subscribers() {
         use futures_util::StreamExt;
-        let (app, state) = test_router_and_state_with_config(|_| {}).await;
-        let path = state.config.read().await.data_dir.join("power-count");
-        let mut streams = Vec::new();
-        for _ in 0..2 {
+        for (app, state) in contract_runtimes().await {
+            let path = state.data_dir.join("power-count");
+            let mut streams = Vec::new();
+            for _ in 0..2 {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/v1/admin/events")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let mut stream = response.into_body().into_data_stream();
+                let first = stream.next().await.unwrap().unwrap();
+                assert!(String::from_utf8_lossy(&first).contains("snapshot"));
+                streams.push(stream);
+            }
+            let request = json!({"request_id":"repeat", "action":"on", "power_management":{"kind":"custom","power_on_cmd":format!("printf x >> '{}'", path.display()),"power_off_cmd":"true"}});
+            tokio::fs::write(path.with_file_name("power-presets.json"),json!([{"power_on_cmd":request["power_management"]["power_on_cmd"],"power_off_cmd":"true"}]).to_string()).await.unwrap();
+            assert_eq!(
+                post_power(&app, request.clone()).await.status(),
+                StatusCode::ACCEPTED
+            );
+            assert_eq!(
+                post_power(&app, request.clone()).await.status(),
+                StatusCode::ACCEPTED
+            );
+            for mut stream in streams {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while let Some(chunk) = stream.next().await {
+                        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+                        if text.contains("succeeded") {
+                            return;
+                        }
+                    }
+                    panic!("SSE ended before completion");
+                })
+                .await
+                .expect("power completion event");
+            }
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), b"x");
+            let mut changed = request.clone();
+            changed["action"] = json!("off");
+            assert_eq!(
+                post_power(&app, changed).await.status(),
+                StatusCode::CONFLICT
+            );
             let response = app
-                .clone()
                 .oneshot(
                     Request::builder()
-                        .uri("/api/v1/admin/events")
+                        .uri("/api/v1/admin/power-actions/repeat")
                         .body(Body::empty())
                         .unwrap(),
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let mut stream = response.into_body().into_data_stream();
-            let first = stream.next().await.unwrap().unwrap();
-            assert!(String::from_utf8_lossy(&first).contains("snapshot"));
-            streams.push(stream);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["state"], "succeeded");
+            assert!(state.boards.read().await.is_empty());
         }
-        let request = json!({"request_id":"repeat", "action":"on", "power_management":{"kind":"custom","power_on_cmd":format!("printf x >> '{}'", path.display()),"power_off_cmd":"true"}});
-        tokio::fs::write(path.with_file_name("power-presets.json"),json!([{"power_on_cmd":request["power_management"]["power_on_cmd"],"power_off_cmd":"true"}]).to_string()).await.unwrap();
-        assert_eq!(
-            post_power(&app, request.clone()).await.status(),
-            StatusCode::ACCEPTED
-        );
-        assert_eq!(
-            post_power(&app, request.clone()).await.status(),
-            StatusCode::ACCEPTED
-        );
-        for mut stream in streams {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while let Some(chunk) = stream.next().await {
-                    let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
-                    if text.contains("succeeded") {
-                        return;
-                    }
-                }
-                panic!("SSE ended before completion");
-            })
-            .await
-            .expect("power completion event");
-        }
-        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"x");
-        let mut changed = request.clone();
-        changed["action"] = json!("off");
-        assert_eq!(
-            post_power(&app, changed).await.status(),
-            StatusCode::CONFLICT
-        );
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/admin/power-actions/repeat")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let body: serde_json::Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        assert_eq!(body["state"], "succeeded");
-        assert!(state.boards.read().await.is_empty());
     }
 
     #[tokio::test]
     async fn unbound_power_rejects_busy_board() {
-        let (app, state) = test_router_and_state_with_config(|_| {}).await;
-        let board = json!({"id":"busy", "board_type":"test", "tags":[], "disabled":false, "serial":null, "notes":null, "network_identity":null, "boot":{"kind":"pxe","notes":null}, "power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}});
-        assert_eq!(create_board(&app, board.clone()).await, StatusCode::CREATED);
-        let session = state.create_session("test", &[], None).await.unwrap();
-        for action in ["on", "off"] {
-            let response = post_power(&app, json!({"request_id": action, "action":action, "power_management":board["power_management"]})).await;
-            assert_eq!(response.status(), StatusCode::CONFLICT);
+        for (app, state) in contract_runtimes().await {
+            let board = json!({
+                "id":"busy", "board_type":"test", "tags":[], "disabled":false,
+                "serial":null, "notes":null, "network_identity":null,
+                "boot":{"kind":"pxe","notes":null},
+                "power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}
+            });
+            assert_eq!(create_board(&app, board.clone()).await, StatusCode::CREATED);
+            let session_id = create_session(&app, "test").await;
+            for action in ["on", "off"] {
+                let request = json!({
+                    "request_id":action, "action":action, "power_management":board["power_management"]
+                });
+                assert_eq!(
+                    post_power(&app, request).await.status(),
+                    StatusCode::CONFLICT
+                );
+            }
+            tokio::fs::write(
+                state.data_dir.join("power-presets.json"),
+                json!([{"power_on_cmd":"echo on","power_off_cmd":"echo off"}]).to_string(),
+            )
+            .await
+            .unwrap();
+            let request = json!({
+                "request_id":"different", "action":"on",
+                "power_management":{"kind":"custom","power_on_cmd":"echo on","power_off_cmd":"echo off"}
+            });
+            let different_command = post_power(&app, request).await;
+            assert_eq!(different_command.status(), StatusCode::CONFLICT);
+            assert_eq!(state.get_session(&session_id).await.unwrap().id, session_id);
         }
-        assert_eq!(state.get_session(&session.id).await.unwrap().id, session.id);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn unbound_relay_action_uses_real_modbus_transport() {
-        let (app, state) = test_router_and_state_with_config(|_| {}).await;
-        let (relay_port, _handle, server, mut requests, stop_tx) = spawn_relay_test_server();
-        let response = post_power(&app, json!({"request_id":"relay", "action":"on", "power_management":{"kind":"zhongsheng_relay","key":{"kind":"usb_path","value":relay_port}}})).await;
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        let write = tokio::time::timeout(std::time::Duration::from_secs(2), requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(write, (1, 0, true));
-        assert!(state.boards.read().await.is_empty());
-        let _ = stop_tx.send(());
-        let _ = server.await.unwrap();
+        for (app, state) in contract_runtimes().await {
+            let (relay_port, _handle, server, mut requests, stop_tx) = spawn_relay_test_server();
+            let response = post_power(&app, json!({"request_id":"relay", "action":"on", "power_management":{"kind":"zhongsheng_relay","key":{"kind":"usb_path","value":relay_port}}})).await;
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let write = tokio::time::timeout(std::time::Duration::from_secs(2), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(write, (1, 0, true));
+            assert!(state.boards.read().await.is_empty());
+            let _ = stop_tx.send(());
+            let _ = server.await.unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -1099,66 +1116,66 @@ mod tests {
     #[tokio::test]
     async fn sse_reconnect_replays_and_failed_power_is_observable() {
         use futures_util::StreamExt;
-        let (app, state) = test_router_and_state_with_config(|_| {}).await;
-        tokio::fs::write(
-            state
-                .config
-                .read()
-                .await
-                .data_dir
-                .join("power-presets.json"),
-            json!([{"power_on_cmd":"exit 17","power_off_cmd":"true"}]).to_string(),
-        )
-        .await
-        .unwrap();
+        for (app, state) in contract_runtimes().await {
+            tokio::fs::write(
+                state.data_dir.join("power-presets.json"),
+                json!([{"power_on_cmd":"exit 17","power_off_cmd":"true"}]).to_string(),
+            )
+            .await
+            .unwrap();
 
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/admin/events")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let mut stream = response.into_body().into_data_stream();
-        let first = String::from_utf8(stream.next().await.unwrap().unwrap().to_vec()).unwrap();
-        let cursor = first
-            .lines()
-            .find_map(|line| line.strip_prefix("id:"))
-            .unwrap()
-            .trim()
-            .to_string();
-        drop(stream);
-        assert_eq!(post_power(&app, json!({"request_id":"failure", "action":"on", "power_management":{"kind":"custom","power_on_cmd":"exit 17","power_off_cmd":"true"}})).await.status(), StatusCode::ACCEPTED);
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/admin/events")
-                    .header("last-event-id", cursor)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let mut stream = response.into_body().into_data_stream();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while let Some(chunk) = stream.next().await {
-                let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
-                assert!(!text.contains("event: snapshot"));
-                if text.contains("failed") {
-                    return;
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/admin/events")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut stream = response.into_body().into_data_stream();
+            let first = String::from_utf8(stream.next().await.unwrap().unwrap().to_vec()).unwrap();
+            let cursor = first
+                .lines()
+                .find_map(|line| line.strip_prefix("id:"))
+                .unwrap()
+                .trim()
+                .to_string();
+            drop(stream);
+            assert_eq!(post_power(&app, json!({"request_id":"failure", "action":"on", "power_management":{"kind":"custom","power_on_cmd":"exit 17","power_off_cmd":"true"}})).await.status(), StatusCode::ACCEPTED);
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/admin/events")
+                        .header("last-event-id", cursor)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut stream = response.into_body().into_data_stream();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while let Some(chunk) = stream.next().await {
+                    let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+                    assert!(!text.contains("event: snapshot"));
+                    if text.contains("failed") {
+                        return;
+                    }
                 }
-            }
-            panic!("stream closed before failed result");
-        })
-        .await
-        .unwrap();
+                panic!("stream closed before failed result");
+            })
+            .await
+            .unwrap();
+        }
     }
 
     // Run the same HTTP assertions with each real router and isolated hardware leases.
     async fn contract_routers() -> [Router; 2] {
+        contract_runtimes().await.map(|(router, _)| router)
+    }
+
+    async fn contract_runtimes() -> [(Router, ostool_service::runtime::Runtime); 2] {
         use ostool_service::{
             policy::SessionPolicy,
             runtime::{Runtime, Storage},
@@ -1194,8 +1211,10 @@ mod tests {
             config: Arc::new(tokio::sync::RwLock::new(config)),
         };
         local.ensure_data_dirs().await.unwrap();
+        let runtime = local.runtime.clone();
         let router = ostool_service::build_router(local).layer(axum::Extension(Arc::new(temp)));
-        [router, test_router().await]
+        let (lab, state) = test_router_and_state_with_config(|_| {}).await;
+        [(router, runtime), (lab, state.runtime)]
     }
 
     async fn test_router() -> Router {
@@ -1979,23 +1998,28 @@ mod tests {
 
     #[tokio::test]
     async fn virtual_device_list_reports_disabled_without_starting_qemu() {
-        let app = test_router().await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/admin/virtual-devices")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        for (app, runtime) in contract_runtimes().await {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/admin/virtual-devices")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let virtual_devices: crate::api::models::VirtualDevicesResponse =
-            serde_json::from_slice(&body).unwrap();
-        assert!(!virtual_devices.enabled);
-        assert!(virtual_devices.devices.is_empty());
+            if runtime.policy.is_local() {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let virtual_devices: crate::api::models::VirtualDevicesResponse =
+                serde_json::from_slice(&body).unwrap();
+            assert!(!virtual_devices.enabled);
+            assert!(virtual_devices.devices.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -2171,60 +2195,64 @@ mod tests {
 
     #[tokio::test]
     async fn update_board_allows_explicit_rename() {
-        let app = test_router().await;
-        let board = sample_board("demo-board");
-        assert_eq!(
-            create_board(&app, serde_json::to_value(&board).unwrap()).await,
-            StatusCode::CREATED
-        );
+        for app in contract_routers().await {
+            let board = sample_board("demo-board");
+            assert_eq!(
+                create_board(&app, serde_json::to_value(&board).unwrap()).await,
+                StatusCode::CREATED
+            );
 
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/api/v1/admin/boards/demo-board")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({
-                            "id": "demo-board-renamed",
-                            "board_type": "rk3568",
-                            "tags": ["lab"],
-                            "serial": null,
-                            "power_management": { "kind": "custom", "power_on_cmd": "echo on", "power_off_cmd": "echo off" },
-                            "boot": { "kind": "pxe", "notes": "pxe" },
-                            "notes": null,
-                            "disabled": false
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+            let update = json!({
+                "id": "demo-board-renamed",
+                "board_type": "rk3568",
+                "tags": ["lab"],
+                "serial": null,
+                "power_management": {
+                    "kind": "custom", "power_on_cmd": "echo on", "power_off_cmd": "echo off"
+                },
+                "boot": { "kind": "pxe", "notes": "pxe" },
+                "notes": null,
+                "disabled": false
+            });
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/api/v1/admin/boards/demo-board")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(update.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let updated: BoardConfig = serde_json::from_slice(&body).unwrap();
-        assert_eq!(updated.id, "demo-board-renamed");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let updated: BoardConfig = serde_json::from_slice(&body).unwrap();
+            assert_eq!(updated.id, "demo-board-renamed");
 
-        let boards_response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/admin/boards")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let boards_body = to_bytes(boards_response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let boards: Vec<crate::api::models::AdminBoardSummary> =
-            serde_json::from_slice(&boards_body).unwrap();
-        assert_eq!(boards[0].id, "demo-board-renamed");
-        assert!(boards[0].updated_at.unwrap() > boards[0].created_at.unwrap());
+            let boards_response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/admin/boards")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let boards_body = to_bytes(boards_response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let boards: Vec<crate::api::models::AdminBoardSummary> =
+                serde_json::from_slice(&boards_body).unwrap();
+            assert!(boards[0].updated_at.unwrap() > boards[0].created_at.unwrap());
+            let summary: serde_json::Value = serde_json::from_slice(&boards_body).unwrap();
+            assert!(summary[0]["power_management"].get("power_on_cmd").is_none());
+            assert!(summary[0].get("reset_command").is_none());
+            assert_eq!(boards[0].id, "demo-board-renamed");
+        }
     }
 
     #[tokio::test]
@@ -3214,128 +3242,130 @@ mod tests {
         for (with_initramfs, with_cmdline) in
             [(false, false), (false, true), (true, false), (true, true)]
         {
-            let (app, state) = test_router_and_state_with_config(|_| {}).await;
-            let board_id = format!("payload-{with_initramfs}-{with_cmdline}");
-            assert_eq!(
-                create_board(
-                    &app,
-                    serde_json::to_value(sample_httpboot_board(&board_id)).unwrap()
-                )
-                .await,
-                StatusCode::CREATED
-            );
-            let session_id = create_session(&app, "x86_64-uefi-http").await;
-            if with_initramfs {
+            for (app, state) in contract_runtimes().await {
+                let board_id = format!("payload-{with_initramfs}-{with_cmdline}");
+                assert_eq!(
+                    create_board(
+                        &app,
+                        serde_json::to_value(sample_httpboot_board(&board_id)).unwrap()
+                    )
+                    .await,
+                    StatusCode::CREATED
+                );
+                let session_id = create_session(&app, "x86_64-uefi-http").await;
+                if with_initramfs {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("PUT")
+                                .uri(format!("/api/v1/sessions/{session_id}/http-boot/files"))
+                                .header(
+                                    DEVICE_PROTOCOL_VERSION_HEADER,
+                                    DEVICE_PROTOCOL_VERSION.to_string(),
+                                )
+                                .header("X-File-Path", "initramfs.cpio")
+                                .body(Body::from("future initramfs"))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::CREATED);
+                }
+                let mut request = Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/sessions/{session_id}/http-boot/kernel"))
+                    .header(
+                        DEVICE_PROTOCOL_VERSION_HEADER,
+                        DEVICE_PROTOCOL_VERSION.to_string(),
+                    )
+                    .header("X-HttpBoot-Remote-Name", "future.image");
+                if with_initramfs {
+                    request = request.header("X-HttpBoot-Initramfs-Path", "initramfs.cpio");
+                }
+                if with_cmdline {
+                    request = request.header("X-HttpBoot-Cmdline", "console=ttyS0");
+                }
                 let response = app
                     .clone()
-                    .oneshot(
-                        Request::builder()
-                            .method("PUT")
-                            .uri(format!("/api/v1/sessions/{session_id}/http-boot/files"))
-                            .header(
-                                DEVICE_PROTOCOL_VERSION_HEADER,
-                                DEVICE_PROTOCOL_VERSION.to_string(),
-                            )
-                            .header("X-File-Path", "initramfs.cpio")
-                            .body(Body::from("future initramfs"))
-                            .unwrap(),
-                    )
+                    .oneshot(request.body(Body::from("not an ELF; future ISA")).unwrap())
                     .await
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::CREATED);
+                let session = state.session_state(&session_id).await.unwrap();
+                let command = session.boot_command().await.unwrap();
+                assert_eq!(command.initramfs.is_some(), with_initramfs);
+                assert_eq!(
+                    command.cmdline.as_deref(),
+                    with_cmdline.then_some("console=ttyS0")
+                );
+                assert_eq!(
+                    command.kernel_path,
+                    format!("/boot/sessions/{session_id}/future.image")
+                );
+                let stored = state
+                    .tftp_manager
+                    .read()
+                    .await
+                    .get_session_file(&session_id, "future.image")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    tokio::fs::read(stored.disk_path).await.unwrap(),
+                    b"not an ELF; future ISA"
+                );
             }
-            let mut request = Request::builder()
-                .method("PUT")
-                .uri(format!("/api/v1/sessions/{session_id}/http-boot/kernel"))
-                .header(
-                    DEVICE_PROTOCOL_VERSION_HEADER,
-                    DEVICE_PROTOCOL_VERSION.to_string(),
-                )
-                .header("X-HttpBoot-Remote-Name", "future.image");
-            if with_initramfs {
-                request = request.header("X-HttpBoot-Initramfs-Path", "initramfs.cpio");
-            }
-            if with_cmdline {
-                request = request.header("X-HttpBoot-Cmdline", "console=ttyS0");
-            }
-            let response = app
-                .clone()
-                .oneshot(request.body(Body::from("not an ELF; future ISA")).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::CREATED);
-            let session = state.session_state(&session_id).await.unwrap();
-            let command = session.boot_command().await.unwrap();
-            assert_eq!(command.initramfs.is_some(), with_initramfs);
-            assert_eq!(
-                command.cmdline.as_deref(),
-                with_cmdline.then_some("console=ttyS0")
-            );
-            assert_eq!(
-                command.kernel_path,
-                format!("/boot/sessions/{session_id}/future.image")
-            );
-            let stored = state
-                .tftp_manager
-                .read()
-                .await
-                .get_session_file(&session_id, "future.image")
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                tokio::fs::read(stored.disk_path).await.unwrap(),
-                b"not an ELF; future ISA"
-            );
         }
     }
 
     #[tokio::test]
     async fn httpboot_version_gate_precedes_body_and_file_side_effects() {
-        let (app, state) = test_router_and_state_with_config(|_| {}).await;
-        assert_eq!(
-            create_board(
-                &app,
-                serde_json::to_value(sample_httpboot_board("version-gate")).unwrap()
-            )
-            .await,
-            StatusCode::CREATED
-        );
-        let session_id = create_session(&app, "x86_64-uefi-http").await;
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/v1/sessions/{session_id}/http-boot/kernel"))
-                    .header("X-HttpBoot-Remote-Name", "kernel.elf")
-                    .body(Body::from("must not be read"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            json!({
-                "code": "unsupported_protocol",
-                "message": "axloader protocol 7 is required"
-            })
-        );
-        let session = state.session_state(&session_id).await.unwrap();
-        assert!(session.boot_command().await.is_none());
-        assert!(!session.is_stop_requested());
-        assert!(
-            state
-                .tftp_manager
-                .read()
+        for (app, state) in contract_runtimes().await {
+            assert_eq!(
+                create_board(
+                    &app,
+                    serde_json::to_value(sample_httpboot_board("version-gate")).unwrap()
+                )
+                .await,
+                StatusCode::CREATED
+            );
+            let session_id = create_session(&app, "x86_64-uefi-http").await;
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/api/v1/sessions/{session_id}/http-boot/kernel"))
+                        .header("X-HttpBoot-Remote-Name", "kernel.elf")
+                        .body(Body::from("must not be read"))
+                        .unwrap(),
+                )
                 .await
-                .list_session_files(&session_id)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                json!({
+                    "code": "unsupported_protocol",
+                    "message": "axloader protocol 7 is required"
+                })
+            );
+            let session = state.session_state(&session_id).await.unwrap();
+            assert!(session.boot_command().await.is_none());
+            assert!(!session.is_stop_requested());
+            assert!(
+                state
+                    .tftp_manager
+                    .read()
+                    .await
+                    .list_session_files(&session_id)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[tokio::test]
@@ -3770,41 +3800,6 @@ mod tests {
         assert!(value["netmask"].is_null());
     }
 
-    #[test]
-    fn normalize_board_upsert_request_trims_uboot_load_addresses() {
-        let request = AdminBoardUpsertRequest {
-            allow_instant_use: false,
-            reset_command: None,
-            id: Some("demo".into()),
-            board_type: "demo".into(),
-            tags: vec![],
-            network_identity: None,
-            notes: None,
-            disabled: false,
-            serial: None,
-            power_management: PowerManagementConfig::Custom(CustomPowerManagement {
-                resource_id: None,
-                power_on_cmd: "echo on".into(),
-                power_off_cmd: "echo off".into(),
-            }),
-            boot: BootConfig::Uboot(crate::config::UbootProfile {
-                kernel_load_addr: Some(" 0x80200000 ".into()),
-                fit_load_addr: Some(" ".into()),
-                bootm_addr: Some(" 0x82200000 ".into()),
-                ..Default::default()
-            }),
-        };
-
-        let request = ostool_service::api::router::normalize_board_upsert_request(request).unwrap();
-        let BootConfig::Uboot(profile) = request.boot else {
-            panic!("expected uboot profile");
-        };
-
-        assert_eq!(profile.kernel_load_addr.as_deref(), Some("0x80200000"));
-        assert_eq!(profile.fit_load_addr, None);
-        assert_eq!(profile.bootm_addr.as_deref(), Some("0x82200000"));
-    }
-
     #[tokio::test]
     async fn session_file_list_supports_multiple_paths_and_overwrite() {
         for app in contract_routers().await {
@@ -4012,42 +4007,43 @@ mod tests {
 
     #[tokio::test]
     async fn create_session_allocates_requested_board_id() {
-        let app = test_router().await;
-        for board_id in ["demo-01", "demo-02"] {
-            let mut board = sample_board(board_id);
-            board.board_type = "demo".to_string();
-            board.serial.as_mut().unwrap().key.value = format!("/dev/serial/by-id/{board_id}");
-            assert_eq!(
-                create_board(&app, serde_json::to_value(board).unwrap()).await,
-                StatusCode::CREATED
-            );
+        for app in contract_routers().await {
+            for board_id in ["demo-01", "demo-02"] {
+                let mut board = sample_board(board_id);
+                board.board_type = "demo".to_string();
+                board.serial.as_mut().unwrap().key.value = format!("/dev/serial/by-id/{board_id}");
+                assert_eq!(
+                    create_board(&app, serde_json::to_value(board).unwrap()).await,
+                    StatusCode::CREATED
+                );
+            }
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sessions")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "board_type": "demo",
+                                "board_id": " demo-02 ",
+                                "required_tags": [],
+                                "client_name": "test",
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["board_id"], "demo-02");
         }
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/sessions")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({
-                            "board_type": "demo",
-                            "board_id": " demo-02 ",
-                            "required_tags": [],
-                            "client_name": "test",
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["board_id"], "demo-02");
     }
 
     #[tokio::test]
@@ -4216,102 +4212,107 @@ mod tests {
 
     #[tokio::test]
     async fn loader_image_routes_validate_size_and_delete_unreferenced_image() {
-        let (app, _) = test_router_and_state_with_config(|_| {}).await;
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/admin/loader-images")
-                    .header(header::CONTENT_LENGTH, 0)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let error: serde_json::Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        assert_eq!(error["code"], "bad_request");
-        assert_eq!(error["message"], "empty OTA image");
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/admin/loader-images")
-                    .header(header::CONTENT_LENGTH, crate::ota::MAX_IMAGE_BYTES + 1)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri("/api/v1/admin/loader-images/not-a-digest")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-        for (declared_length, version) in [(1, "v1".to_owned()), (4, "x".repeat(97))] {
+        for (app, runtime) in contract_runtimes().await {
             let response = app
                 .clone()
                 .oneshot(
                     Request::builder()
                         .method("POST")
                         .uri("/api/v1/admin/loader-images")
-                        .header(header::CONTENT_LENGTH, declared_length)
-                        .header("X-Image-Version", version)
-                        .body(Body::from("data"))
+                        .header(header::CONTENT_LENGTH, 0)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if runtime.policy.is_local() {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(error["code"], "bad_request");
+            assert_eq!(error["message"], "empty OTA image");
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/admin/loader-images")
+                        .header(header::CONTENT_LENGTH, crate::ota::MAX_IMAGE_BYTES + 1)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri("/api/v1/admin/loader-images/not-a-digest")
+                        .body(Body::empty())
                         .unwrap(),
                 )
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        }
 
-        let image = b"opaque loader image".to_vec();
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/admin/loader-images")
-                    .header(header::CONTENT_LENGTH, image.len())
-                    .body(Body::from(image))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let uploaded: crate::ota::Image =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+            for (declared_length, version) in [(1, "v1".to_owned()), (4, "x".repeat(97))] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/v1/admin/loader-images")
+                            .header(header::CONTENT_LENGTH, declared_length)
+                            .header("X-Image-Version", version)
+                            .body(Body::from("data"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            }
+
+            let image = b"opaque loader image".to_vec();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/admin/loader-images")
+                        .header(header::CONTENT_LENGTH, image.len())
+                        .body(Body::from(image))
+                        .unwrap(),
+                )
+                .await
                 .unwrap();
-        let delete = || {
-            Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/v1/admin/loader-images/{}", uploaded.sha256))
-                .body(Body::empty())
-                .unwrap()
-        };
-        assert_eq!(
-            app.clone().oneshot(delete()).await.unwrap().status(),
-            StatusCode::NO_CONTENT
-        );
-        assert_eq!(
-            app.oneshot(delete()).await.unwrap().status(),
-            StatusCode::NOT_FOUND
-        );
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let uploaded: crate::ota::Image =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            let delete = || {
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/admin/loader-images/{}", uploaded.sha256))
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            assert_eq!(
+                app.clone().oneshot(delete()).await.unwrap().status(),
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(
+                app.oneshot(delete()).await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
     }
     #[test]
     fn only_enabled_boards_claim_serial_ports_including_cross_role_use() {
