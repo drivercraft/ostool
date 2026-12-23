@@ -40,6 +40,7 @@ const boardLabels: Record<string, string> = {
   error: "恢复或释放失败",
   disabled: "已禁用",
   dtb_disabled: "DTB 已禁用",
+  dtb_unknown: "DTB 状态未知",
 };
 export default function Boards() {
   const { can } = usePermissions();
@@ -99,7 +100,9 @@ export default function Boards() {
   function boardStatus(b: (typeof boards)[number]) {
     if (b.disabled) return "disabled";
     const state = runtimes[b.id]?.lease_state ?? "idle";
-    return state === "idle" && b.dtb_disabled ? "dtb_disabled" : state;
+    if (state !== "idle") return state;
+    if (b.dtb_disabled === null) return "dtb_unknown";
+    return b.dtb_disabled ? "dtb_disabled" : "idle";
   }
   const filtered = boards.filter(
     (b) =>

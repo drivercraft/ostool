@@ -6,7 +6,17 @@ use super::{
 use crate::config::BoardConfig;
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct BoardRecord {
+    pub id: String,
+    #[sqlx(json, rename = "payload")]
+    pub config: BoardConfig,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub dtb_disabled: Option<bool>,
+}
 
 #[derive(Debug, Clone)]
 pub struct BoardStore {
@@ -20,33 +30,29 @@ impl BoardStore {
         }
     }
 
-    pub async fn timestamps(
-        &self,
-    ) -> Result<HashMap<String, (DateTime<Utc>, DateTime<Utc>)>, sqlx::Error> {
-        let rows = self
-            .database
-            .query(Statement::common(
-                "SELECT id,created_at,updated_at FROM board_records",
+    /// Read configuration, timestamps and DTB availability from one committed snapshot.
+    pub(crate) async fn records(&self) -> Result<Vec<BoardRecord>, sqlx::Error> {
+        self.database
+            .query(Statement::dialect(
+                "SELECT b.id,b.payload,b.created_at,b.updated_at,d.disabled AS dtb_disabled
+                 FROM board_records b LEFT JOIN dtb_records d
+                   ON b.boot_kind='uboot' AND d.name=b.payload#>>'{boot,dtb_name}'
+                 ORDER BY b.id",
+                "SELECT b.id,b.payload,b.created_at,b.updated_at,d.disabled AS dtb_disabled
+                 FROM board_records b LEFT JOIN dtb_records d ON d.name=b.dtb_name
+                 ORDER BY b.id",
             ))
-            .typed_all::<(String, DateTime<Utc>, DateTime<Utc>)>()
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, created, updated)| (id, (created, updated)))
-            .collect())
+            .typed_all()
+            .await
     }
 
     pub async fn load_all(&self) -> anyhow::Result<BTreeMap<String, BoardConfig>> {
         let mut boards = BTreeMap::new();
         let mut macs = BTreeSet::new();
-        let rows = self
-            .database
-            .query(Statement::common(
-                "SELECT id,payload FROM board_records ORDER BY id",
-            ))
-            .typed_all::<(String, sqlx::types::Json<BoardConfig>)>()
-            .await?;
-        for (id, sqlx::types::Json(board)) in rows {
+        for BoardRecord {
+            id, config: board, ..
+        } in self.records().await?
+        {
             board
                 .validate()
                 .with_context(|| format!("invalid board record `{id}`"))?;

@@ -569,34 +569,30 @@ impl Runtime {
         &self,
     ) -> anyhow::Result<Vec<crate::api::models::AdminBoardSummary>> {
         use crate::api::models::AdminBoardSummary;
-        let inventory = self
-            .boards
-            .read()
-            .await
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        // Keep inventory visible if the metadata query times out.
-        let metadata = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::try_join!(self.board_store.timestamps(), self.dtb_blocked(&inventory))
-        })
-        .await;
-        let (timestamps, blocked) = match metadata {
-            Ok(Ok(metadata)) => metadata,
-            error => {
-                log::warn!("failed to load inventory metadata: {error:?}");
-                Default::default()
-            }
-        };
-        let mut boards = inventory
-            .iter()
-            .map(|board| {
-                let mut summary =
-                    AdminBoardSummary::from_board(board, timestamps.get(&board.id).copied());
-                summary.dtb_disabled = blocked.contains(&board.id);
-                summary
-            })
-            .collect::<Vec<_>>();
+        let mut boards: Vec<_> =
+            match tokio::time::timeout(Duration::from_secs(2), self.board_store.records()).await {
+                Ok(Ok(records)) => records
+                    .into_iter()
+                    .map(|record| {
+                        let mut summary = AdminBoardSummary::from_board(
+                            &record.config,
+                            Some((record.created_at, record.updated_at)),
+                        );
+                        summary.dtb_disabled = record.dtb_disabled.or(summary.dtb_disabled);
+                        summary
+                    })
+                    .collect(),
+                error => {
+                    log::warn!("failed to load inventory metadata: {error:?}");
+                    // Keep the inventory visible, but never report an unverified DTB as enabled.
+                    self.boards
+                        .read()
+                        .await
+                        .values()
+                        .map(|board| AdminBoardSummary::from_board(board, None))
+                        .collect()
+                }
+            };
         let boards = tokio::task::spawn_blocking(move || {
             BoardPorts::default().resolve_list(&mut boards);
             boards

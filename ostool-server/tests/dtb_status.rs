@@ -130,6 +130,9 @@ async fn disabled_dtbs_cannot_be_selected_allocated_or_read_and_status_survives_
     let (status, file) = f.call("PATCH", path, None, json!({"disabled":true})).await;
     assert_eq!(status, StatusCode::OK, "{file}");
     assert_eq!(file["disabled"], true);
+    let boards = f.state.board_summaries().await.unwrap();
+    assert_eq!(boards[0].dtb_disabled, Some(true));
+    assert!(boards[0].created_at.is_some() && boards[0].updated_at.is_some());
     assert!(f.state.dtb_store.read("board.dtb").await.is_err());
     assert!(
         f.state

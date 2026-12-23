@@ -334,7 +334,7 @@ GET /api/v1/admin/boards
 GET /api/v1/admin/boards/{board_id}
 ```
 
-列表接口返回 `AdminBoardSummary` 数组，包含创建和更新时间、启动类型、串口及继电器的解析结果。电源命令、复位命令、备注和详细启动参数仅由单板接口返回。编辑和复制时按 ID 获取完整的 `BoardConfig`。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
+列表接口返回 `AdminBoardSummary` 数组，包含创建和更新时间、启动类型、串口及继电器的解析结果。未绑定预设 DTB 时，`dtb_disabled` 为 `false`。已绑定但无法确认状态时返回 `null`，管理页面显示“DTB 状态未知”。电源命令、复位命令、备注和详细启动参数仅由单板接口返回。编辑和复制时按 ID 获取完整的 `BoardConfig`。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
 
 创建和更新使用相同请求结构：
 

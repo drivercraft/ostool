@@ -3848,9 +3848,18 @@ mod tests {
             assert_eq!(overview.board_count_available, usize::from(!disabled));
             assert_eq!(overview.board_types[0].available, usize::from(!disabled));
             let boards = state.board_summaries().await.unwrap();
-            assert_eq!(boards[0].dtb_disabled, disabled);
+            assert_eq!(boards[0].dtb_disabled, Some(disabled));
             assert!(!boards[0].disabled);
         }
+        state.database.close().await;
+        let boards = state.board_summaries().await.unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0].dtb_disabled, None);
+        assert!(
+            super::get_admin_overview(axum::extract::State(state))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

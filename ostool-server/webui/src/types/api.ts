@@ -190,7 +190,7 @@ export type AdminPowerSummary =
     }
   | { kind: "qemu"; virtual_device_id: string };
 export interface AdminBoardSummary {
-  dtb_disabled?: boolean;
+  dtb_disabled?: boolean | null;
   created_at?: string | null;
   updated_at?: string | null;
   power_management: AdminPowerSummary;

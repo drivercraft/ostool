@@ -45,8 +45,7 @@ pub struct AdminBoardSummary {
     pub board_type: String,
     pub tags: Vec<String>,
     pub disabled: bool,
-    #[serde(default)]
-    pub dtb_disabled: bool,
+    pub dtb_disabled: Option<bool>,
     pub serial: Option<SerialConfig>,
     pub network_identity: Option<BoardNetworkIdentity>,
     pub boot: AdminBootSummary,
@@ -101,7 +100,9 @@ impl AdminBoardSummary {
             board_type: board.board_type.clone(),
             tags: board.tags.clone(),
             disabled: board.disabled,
-            dtb_disabled: false,
+            dtb_disabled: crate::persistence::dtbs::board_preset_dtb_name(board)
+                .is_none()
+                .then_some(false),
             serial: board.serial.clone(),
             network_identity: board.network_identity.clone(),
             boot: AdminBootSummary {
