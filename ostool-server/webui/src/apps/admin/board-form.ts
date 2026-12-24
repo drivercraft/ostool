@@ -274,8 +274,10 @@ export function buildPowerManagementConfig(
 
 export function buildRequestPayload(
   form: BoardEditorFormState,
+  expectedRevision?: number,
 ): AdminBoardUpsertRequest {
   return {
+    expected_revision: expectedRevision,
     id: trimToNull(form.id),
     reset_command: trimToNull(form.reset_command),
     board_type: form.board_type.trim(),

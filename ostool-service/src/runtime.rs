@@ -325,10 +325,24 @@ impl Runtime {
         board: &BoardConfig,
         previous: Option<&str>,
     ) -> anyhow::Result<()> {
+        self.save_board_locked_with_revision(board, previous, None)
+            .await
+    }
+
+    pub async fn save_board_locked_with_revision(
+        &self,
+        board: &BoardConfig,
+        previous: Option<&str>,
+        expected_revision: Option<i64>,
+    ) -> anyhow::Result<()> {
         self.prepare_board_serial_exclusions(board, previous)
             .await?;
         let result = match previous {
-            Some(id) => self.board_store.replace_board(id, board).await,
+            Some(id) => {
+                self.board_store
+                    .replace_board_if_revision(id, board, expected_revision)
+                    .await
+            }
             None => self.board_store.insert_board(board).await,
         };
         if let Err(error) = result {

@@ -85,7 +85,7 @@ impl BoardStore {
         self.database
             .query(Statement::common(
                 "INSERT INTO board_records(id,payload) VALUES($1,$2)
-             ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated_at=$3",
+             ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,revision=board_records.revision+1,updated_at=$3",
             ))
             .bind(&board.id)
             .bind(sqlx::types::Json(board))
@@ -100,6 +100,16 @@ impl BoardStore {
         &self,
         previous_id: &str,
         board: &BoardConfig,
+    ) -> anyhow::Result<()> {
+        self.replace_board_if_revision(previous_id, board, None)
+            .await
+    }
+
+    pub async fn replace_board_if_revision(
+        &self,
+        previous_id: &str,
+        board: &BoardConfig,
+        expected_revision: Option<i64>,
     ) -> anyhow::Result<()> {
         let mut tx = self.database.begin().await?;
         if previous_id != board.id {
@@ -121,21 +131,49 @@ impl BoardStore {
         }
         // Updating in place keeps the MAC unique throughout the rename.
         let updated = tx
-            .query(Statement::common(
-                "UPDATE board_records SET id=$2,payload=$3,updated_at=$4 WHERE id=$1",
-            ))
+            .query(Statement::common(if expected_revision.is_some() {
+                "UPDATE board_records SET id=$2,payload=$3,revision=revision+1,updated_at=$4 WHERE id=$1 AND revision=$5"
+            } else {
+                "UPDATE board_records SET id=$2,payload=$3,revision=revision+1,updated_at=$4 WHERE id=$1"
+            }))
             .bind(previous_id)
             .bind(&board.id)
             .bind(sqlx::types::Json(board))
-            .bind(Utc::now())
-            .execute()
-            .await?;
+            .bind(Utc::now());
+        let updated = if let Some(revision) = expected_revision {
+            updated.bind(revision).execute().await?
+        } else {
+            updated.execute().await?
+        };
+        if updated.rows_affected() == 0 && expected_revision.is_some() {
+            let exists: Option<(i64,)> = tx
+                .query(Statement::common(
+                    "SELECT revision FROM board_records WHERE id=$1",
+                ))
+                .bind(previous_id)
+                .typed_optional()
+                .await?;
+            if exists.is_some() {
+                anyhow::bail!("board revision conflict: {previous_id}");
+            }
+        }
         anyhow::ensure!(
             updated.rows_affected() == 1,
             "board not found: {previous_id}"
         );
         tx.commit().await?;
         Ok(())
+    }
+
+    pub async fn revision(&self, id: &str) -> Result<Option<i64>, sqlx::Error> {
+        self.database
+            .query(Statement::common(
+                "SELECT revision FROM board_records WHERE id=$1",
+            ))
+            .bind(id)
+            .typed_optional::<(i64,)>()
+            .await
+            .map(|row| row.map(|(revision,)| revision))
     }
 
     pub async fn delete_board(&self, id: &str) -> anyhow::Result<()> {

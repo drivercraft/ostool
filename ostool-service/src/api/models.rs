@@ -144,6 +144,8 @@ pub struct SetDisabledRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminBoardUpsertRequest {
     #[serde(default)]
+    pub expected_revision: Option<i64>,
+    #[serde(default)]
     pub allow_instant_use: bool,
     #[serde(default)]
     pub reset_command: Option<String>,

@@ -17,6 +17,7 @@ use httpboot_protocol::{
     MacAddress, UNSUPPORTED_PROTOCOL_CODE, UNSUPPORTED_PROTOCOL_MESSAGE, valid_host_cmdline,
     validate_device_protocol_version_header,
 };
+use serde::Serialize;
 use url::Url;
 
 use crate::{
@@ -61,6 +62,33 @@ use crate::{
 use ostool_core::resource::{BoardOperation, BoardRuntimeState, board_operation_denial};
 
 pub const DTB_UPLOAD_MAX_MIB: u32 = 10;
+
+#[derive(Debug, Serialize)]
+pub struct BoardConfigResponse {
+    #[serde(flatten)]
+    board: BoardConfig,
+    revision: i64,
+}
+
+impl BoardConfigResponse {
+    fn new(board: BoardConfig, revision: i64) -> Self {
+        Self { board, revision }
+    }
+}
+
+impl std::ops::Deref for BoardConfigResponse {
+    type Target = BoardConfig;
+
+    fn deref(&self) -> &Self::Target {
+        &self.board
+    }
+}
+
+impl std::ops::DerefMut for BoardConfigResponse {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.board
+    }
+}
 
 fn require_board_operation(
     runtime: &BoardRuntimeState,
@@ -333,12 +361,17 @@ pub async fn list_serial_ports() -> Result<axum::Json<Vec<SerialPortSummary>>, A
 pub async fn get_board<T: crate::runtime::SessionHost>(
     Path(board_id): Path<String>,
     State(state): State<T>,
-) -> Result<axum::Json<BoardConfig>, ApiError> {
-    state
+) -> Result<axum::Json<BoardConfigResponse>, ApiError> {
+    let board = state
         .board_detail(&board_id)
         .await?
-        .map(axum::Json)
-        .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))
+        .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
+    let revision = state
+        .board_store
+        .revision(&board_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
+    Ok(axum::Json(BoardConfigResponse::new(board, revision)))
 }
 
 pub async fn get_board_power_status<T: crate::runtime::SessionHost>(
@@ -712,7 +745,7 @@ pub async fn create_board<T: BoardHost>(
     (
         StatusCode,
         axum::extract::Extension<crate::api::Target>,
-        axum::Json<BoardConfig>,
+        axum::Json<BoardConfigResponse>,
     ),
     ApiError,
 > {
@@ -744,10 +777,16 @@ pub async fn create_board<T: BoardHost>(
             .await
             .map_err(serial_exclusion_error)?;
         state.admin_events.boards_changed(&[&board.id]);
+        let revision = state
+            .board_store
+            .revision(&board.id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found(format!("board `{}` not found", board.id)))?;
         Ok((
             StatusCode::CREATED,
             axum::extract::Extension(crate::api::Target(board.id.clone())),
-            axum::Json(board),
+            axum::Json(BoardConfigResponse::new(board, revision)),
         ))
     })
     .await
@@ -757,7 +796,7 @@ pub async fn update_board<T: BoardHost>(
     Path(board_id): Path<String>,
     State(state): State<T>,
     axum::Json(request): axum::Json<AdminBoardUpsertRequest>,
-) -> Result<axum::Json<BoardConfig>, ApiError> {
+) -> Result<axum::Json<BoardConfigResponse>, ApiError> {
     let guard = state.board_inventory_gate.clone().lock_owned().await;
     update_board_locked(state, guard, board_id, request).await
 }
@@ -766,7 +805,7 @@ pub async fn set_board_disabled<T: BoardHost>(
     Path(board_id): Path<String>,
     State(state): State<T>,
     axum::Json(request): axum::Json<super::models::SetDisabledRequest>,
-) -> Result<axum::Json<BoardConfig>, ApiError> {
+) -> Result<axum::Json<BoardConfigResponse>, ApiError> {
     let guard = state.board_inventory_gate.clone().lock_owned().await;
     let board = state
         .boards
@@ -776,6 +815,13 @@ pub async fn set_board_disabled<T: BoardHost>(
         .cloned()
         .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
     let request = AdminBoardUpsertRequest {
+        expected_revision: Some(
+            state
+                .board_store
+                .revision(&board_id)
+                .await?
+                .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?,
+        ),
         id: Some(board.id),
         board_type: board.board_type,
         tags: board.tags,
@@ -797,7 +843,8 @@ async fn update_board_locked<T: BoardHost>(
     guard: tokio::sync::OwnedMutexGuard<()>,
     board_id: String,
     request: AdminBoardUpsertRequest,
-) -> Result<axum::Json<BoardConfig>, ApiError> {
+) -> Result<axum::Json<BoardConfigResponse>, ApiError> {
+    let expected_revision = request.expected_revision;
     let mut board = build_board_config_for_update(&state, &board_id, request).await?;
     state.validate_edit(&mut board, Some(&board_id)).await?;
     validate_board_config(&board)?;
@@ -840,12 +887,28 @@ async fn update_board_locked<T: BoardHost>(
 
     commit_inventory(guard, async move {
         state
-            .save_board_locked(&board, Some(&board_id))
+            .save_board_locked_with_revision(&board, Some(&board_id), expected_revision)
             .await
-            .map_err(serial_exclusion_error)?;
+            .map_err(|error| {
+                if error.to_string().contains("board revision conflict") {
+                    ApiError::new(
+                        StatusCode::CONFLICT,
+                        "board_revision_conflict",
+                        "开发板配置已被其他操作修改，请刷新后重试",
+                    )
+                } else {
+                    serial_exclusion_error(error)
+                }
+            })?;
         state.admin_events.boards_changed(&[&board_id, &board.id]);
+        let revision = state
+            .board_store
+            .revision(&board.id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found(format!("board `{}` not found", board.id)))?;
 
-        Ok(axum::Json(board))
+        Ok(axum::Json(BoardConfigResponse::new(board, revision)))
     })
     .await
 }
@@ -3650,6 +3713,7 @@ mod tests {
     #[test]
     fn normalize_board_upsert_request_trims_uboot_load_addresses() {
         let request = AdminBoardUpsertRequest {
+            expected_revision: None,
             allow_instant_use: false,
             reset_command: None,
             id: Some("demo".into()),

@@ -1,0 +1,1 @@
+ALTER TABLE board_records ADD COLUMN revision BIGINT NOT NULL DEFAULT 1;

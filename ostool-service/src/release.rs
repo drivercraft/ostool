@@ -340,6 +340,18 @@ async fn reconcile(
     record: &Completion,
     timeout: Duration,
 ) -> anyhow::Result<()> {
+    // A recovery path can be replaced while a retry is sleeping. Never apply
+    // an older record to the newer marker that now occupies that path.
+    let bytes = tokio::fs::read(path).await?;
+    let current: Completion = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid recovery marker `{}`", path.display()))?;
+    anyhow::ensure!(
+        current.session_id == record.session_id
+            && current.board_id == record.board_id
+            && current.generation == record.generation
+            && current.ended_at == record.ended_at,
+        "recovery marker changed while reconciliation was pending"
+    );
     tokio::time::timeout(timeout, history.reconcile(record)).await??;
     if let Err(error) = tokio::fs::remove_file(path).await
         && error.kind() != std::io::ErrorKind::NotFound

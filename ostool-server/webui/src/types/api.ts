@@ -166,6 +166,7 @@ export interface AxloaderSerialParameters {
 export type BootConfig = UbootProfile | PxeProfile | UefiHttpProfile;
 
 export interface BoardConfig {
+  revision?: number;
   allow_instant_use?: boolean;
   reset_command?: string | null;
   id: string;
@@ -204,6 +205,7 @@ export interface AdminBoardSummary {
   boot: { kind: BootConfig["kind"] };
 }
 export interface AdminBoardUpsertRequest {
+  expected_revision?: number;
   allow_instant_use?: boolean;
   reset_command?: string | null;
   id: string | null;

@@ -371,7 +371,7 @@ GET /api/v1/admin/boards/{board_id}
 `created_at` 和 `updated_at`，不包含电源/恢复命令、备注和完整启动网络配置。
 列表从同一数据库快照读取板卡、时间和预设 DTB 状态。查询失败或超时时回退到内存清单，两个时间字段均为 `null`。正常时间采用 RFC 3339，重命名保留创建时间。
 `dtb_disabled` 为 `true` 表示预设已禁用，为 `false` 表示预设已启用或未绑定，为 `null` 表示已绑定但暂时无法确认。选择不存在的 DTB 返回 404，新增禁用引用或删除仍被引用的 DTB 返回 409。
-单板接口返回一个 `BoardConfig`，仅供已授权管理员维护当前设备。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
+单板接口返回一个带 `revision` 的 `BoardConfig`，仅供已授权管理员维护当前设备。`revision` 从 1 开始递增，用于防止并发编辑覆盖。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
 
 `GET /api/v1/admin/events?topics=board_editor&board_editor_id={board_id}` 订阅当前设备的变更通知。
 收到 `board_editor` 时通过单板接口读取配置。完整配置不会进入事件缓存或历史重放。
@@ -382,7 +382,7 @@ GET /api/v1/admin/boards/{board_id}
 需要 `devices.manage`；服务端在库存锁内读取原配置，只变更状态并沿用完整更新的
 空闲状态、串口、设备认证和资源校验，不需要客户端提交或重新获取完整配置。
 
-创建和更新使用相同请求结构：
+创建和更新使用相同请求结构。创建时忽略 `expected_revision`，更新时应提交详情响应中的 `revision`。版本不一致返回 `409 Conflict` 和 `board_revision_conflict`，客户端应刷新详情并保留本地草稿。
 
 ```http
 POST /api/v1/admin/boards
@@ -391,6 +391,7 @@ Content-Type: application/json
 
 {
   "id": null,
+  "expected_revision": 3,
   "board_type": "OrangePi-5-Plus",
   "tags": ["arm64", "lab"],
   "notes": "RK3588 development board",

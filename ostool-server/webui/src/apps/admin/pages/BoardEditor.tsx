@@ -71,6 +71,7 @@ import { BoardOta } from "./BoardOta";
 import { DeviceConnection } from "./DeviceConnection";
 import { getBoardActions } from "../board-status";
 import { usePermissions } from "@/components/permissions";
+import { useEditableResource } from "../hooks/use-editable-resource";
 
 export default function BoardEditor() {
   const { boardId } = useParams();
@@ -148,10 +149,6 @@ function Editor({
     setCopiedId(pendingCopy);
     toast.success("已复制开发板配置，请确认设备绑定后保存");
   }, [pendingCopy, source, sourceError, requiresConnection, query]);
-  const [baseline, setBaseline] = useState(() =>
-    JSON.stringify(board ? boardToFormState(board) : null),
-  );
-  const [previousSource, setPreviousSource] = useState<string | null>(null);
   const save = useAction();
   const power = useAction();
   const serial = useList("serial"),
@@ -182,10 +179,12 @@ function Editor({
       ? result.action
       : undefined;
   const live = JSON.stringify(board ? boardToFormState(board) : null);
-  const conflict = !!board && live !== baseline && live !== previousSource;
-  useEffect(() => {
-    if (live === baseline) setPreviousSource(null);
-  }, [live, baseline]);
+  const editable = useEditableResource({
+    source: live,
+    draft: JSON.stringify(form),
+    enabled: !!board,
+  });
+  const { conflict } = editable;
   function set<K extends keyof BoardEditorFormState>(
     key: K,
     value: BoardEditorFormState[K],
@@ -341,7 +340,7 @@ function Editor({
     if (error || conflict) return;
     const submitted = JSON.stringify(form);
     await save.run(async () => {
-      const payload = buildRequestPayload(form);
+      const payload = buildRequestPayload(form, board?.revision);
       const saved = board
         ? await api.updateBoard(board.id, payload)
         : await api.createBoard(payload);
@@ -368,13 +367,13 @@ function Editor({
       if (draftChanged) {
         // Keep edits made while the request was in flight. The saved response
         // becomes the new baseline so the remaining draft can be submitted.
-        setPreviousSource(null);
-        setBaseline(JSON.stringify(savedState));
+        editable.setPreviousSource(null);
+        editable.setBaseline(JSON.stringify(savedState));
         return;
       }
-      setPreviousSource(live);
+      editable.setPreviousSource(live);
       setForm(savedState);
-      setBaseline(JSON.stringify(savedState));
+      editable.setBaseline(JSON.stringify(savedState));
       navigate(`/boards/${encodeURIComponent(saved.id)}`);
     }, "已保存开发板");
   }
@@ -412,7 +411,7 @@ function Editor({
               ? "正在保存…"
               : conflict
                 ? "服务器配置已更新，草稿已保留"
-                : JSON.stringify(form) !== baseline
+                : editable.dirty
                   ? "存在未保存的修改"
                   : ""
           }
@@ -462,7 +461,7 @@ function Editor({
         <ReloadNotice
           onReload={() => {
             setForm(boardToFormState(board!));
-            setBaseline(live);
+            editable.setBaseline(live);
           }}
         >
           服务器配置已被其他操作修改。你的草稿已保留，请载入最新配置后重新编辑。
