@@ -3992,8 +3992,10 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
             .request("PATCH", path, Some(&cookie), json!({"disabled":disabled}))
             .await;
         assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        let before = expected["revision"].as_i64().unwrap();
         expected["disabled"] = json!(disabled);
-        expected["revision"] = changed.body["revision"].clone();
+        assert_eq!(changed.body["revision"].as_i64(), Some(before + 1));
+        expected["revision"] = json!(before + 1);
         assert_eq!(changed.body, expected);
     }
     assert_eq!(
