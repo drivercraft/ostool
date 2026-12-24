@@ -73,7 +73,7 @@ test_database::contracts! {
     role_codes_are_unique_immutable_and_disabling_revokes_all_credentials,
     quick_status_board_patch_preserves_configuration_and_activation_guards,
     quick_status_user_patch_preserves_identity_and_revokes_credentials,
-    force_release_admin_ends_disconnected_session_and_can_delete_busy_board,
+    force_release_admin_ends_disconnected_session_and_requires_recovery_before_delete,
     force_release_requires_explicit_session_and_rental_management_permissions,
     mail_limits_share_cooldowns_and_enforce_site_budget,
     malformed_mail_codes_exhaust_attempts_and_reset_cannot_replay,
@@ -3993,6 +3993,7 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
             .await;
         assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
         expected["disabled"] = json!(disabled);
+        expected["revision"] = changed.body["revision"].clone();
         assert_eq!(changed.body, expected);
     }
     assert_eq!(
@@ -4246,7 +4247,7 @@ async fn quick_status_user_patch_preserves_identity_and_revokes_credentials(
     Ok(())
 }
 
-async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board(
+async fn force_release_admin_ends_disconnected_session_and_requires_recovery_before_delete(
     sqlite: bool,
 ) -> anyhow::Result<()> {
     let f = Fixture::new(true, sqlite).await;
@@ -4377,29 +4378,18 @@ async fn force_release_admin_ends_disconnected_session_and_can_delete_busy_board
                     Value::Null,
                 )
                 .await;
-            assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
-            assert!(f.state.get_session(sid).await.is_none());
-            assert!(!f.state.boards.read().await.contains_key(id));
+            assert_eq!(deleted.status, StatusCode::CONFLICT, "{}", deleted.body);
+            assert_eq!(deleted.body["code"], "board_recovery_required");
+            assert!(f.state.get_session(sid).await.is_some());
+            assert!(f.state.boards.read().await.contains_key(id));
             assert!(
-                !f.state
+                f.state
                     .board_store
                     .load_all()
                     .await
                     .unwrap()
                     .contains_key(id)
             );
-            let active: bool = f
-                .state
-                .database
-                .query(Statement::common(
-                    "SELECT EXISTS(SELECT 1 FROM board_rentals
-                     WHERE board_id=$1 AND cancelled_at IS NULL)",
-                ))
-                .bind(id)
-                .scalar_one()
-                .await
-                .unwrap();
-            assert!(!active);
         }
     }
     Ok(())
