@@ -625,7 +625,10 @@ impl<'a> BootRequest<'a> {
     ) -> anyhow::Result<Vec<(&'static str, BootArtifact)>> {
         let prefix = format!("/boot/sessions/{session_id}/");
         let manager = state.tftp_manager.read().await.clone();
-        let mut files = Vec::with_capacity(2);
+        let mut files = Vec::with_capacity(3);
+        if let (Some(bytes), Some(image)) = (&self.command.dtb, &self.manifest.dtb) {
+            files.push(("dtb", BootArtifact::snapshot(image.clone(), bytes)));
+        }
         let kernel = ("kernel", &self.command.kernel_path, &self.manifest.kernel);
         let initramfs = self
             .command
@@ -655,6 +658,10 @@ impl<'a> BootRequest<'a> {
         Self {
             command,
             manifest: DeviceBootJob {
+                dtb: command.dtb.as_deref().map(|bytes| DeviceBootImage {
+                    size: bytes.len() as u64,
+                    sha256: format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes)),
+                }),
                 boot_id: command.boot_id.clone(),
                 kernel: DeviceBootImage {
                     size: command.kernel_size,
@@ -1131,6 +1138,7 @@ mod tests {
 
     fn command(initramfs: bool, cmdline: bool) -> SessionBootCommand {
         SessionBootCommand {
+            dtb: None,
             boot_id: "boot-1".into(),
             kernel_path: "/boot/sessions/session-1/kernel.elf".into(),
             kernel_size: 12,
@@ -1247,6 +1255,23 @@ mod tests {
                 (StatusCode::CREATED, Json(status)).into_response()
             }
         }
+    }
+
+    async fn fake_put_dtb(
+        State(device): State<FakeBootState>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        assert_v7(&headers);
+        let mut device = device.lock().await;
+        assert_eq!(device.upload_attempts, 0);
+        assert_eq!(body.as_ref(), b"board tree");
+        let image = device.manifest.as_ref().unwrap().dtb.as_ref().unwrap();
+        assert_eq!(image.size, body.len() as u64);
+        assert_eq!(image.sha256, hex_sha256(&body));
+        assert_eq!(headers["x-image-sha256"], image.sha256);
+        device.upload_attempts += 1;
+        Json(device.status.boot.clone().unwrap()).into_response()
     }
 
     async fn fake_put_payload(
@@ -1384,6 +1409,7 @@ mod tests {
                 power_off_cmd: "true".into(),
             }),
             boot: BootConfig::UefiHttp(UefiHttpProfile {
+                dtb_name: None,
                 serial_parameters: None,
             }),
             network_identity: Some(BoardNetworkIdentity { mac_address: mac }),
@@ -1412,6 +1438,7 @@ mod tests {
         let session = state.session_state(&created.id).await.unwrap();
         session
             .publish_boot_command(SessionBootCommand {
+                dtb: None,
                 boot_id: "boot-1".into(),
                 kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
                 kernel_size: kernel.len() as u64,
@@ -1450,6 +1477,7 @@ mod tests {
             .route("/api/v1/status", get(fake_status))
             .route("/api/v1/boot/jobs", post(fake_create))
             .route("/api/v1/boot/jobs/{id}", delete(fake_delete))
+            .route("/api/v1/boot/jobs/{id}/dtb", put(fake_put_dtb))
             .route("/api/v1/boot/jobs/{id}/kernel", put(fake_put_payload))
             .route("/api/v1/boot/jobs/{id}/initramfs", put(fake_put_payload))
             .route("/api/v1/boot/jobs/{id}/start", post(fake_start))
@@ -1681,6 +1709,7 @@ mod tests {
                     power_off_cmd: "true".into(),
                 }),
                 boot: BootConfig::UefiHttp(UefiHttpProfile {
+                    dtb_name: None,
                     serial_parameters: None,
                 }),
                 network_identity: Some(BoardNetworkIdentity { mac_address: mac }),
@@ -1837,6 +1866,7 @@ mod tests {
         session.change_power(false).await;
         session
             .publish_boot_command(SessionBootCommand {
+                dtb: None,
                 boot_id: "after-power-change".into(),
                 kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
                 kernel_size: bytes.len() as u64,
@@ -1893,6 +1923,21 @@ mod tests {
             crate::serial::runtime::SerialRuntimePhase::Failed
         );
         assert!(session.is_stop_requested());
+    }
+
+    #[tokio::test]
+    async fn preset_dtb_is_verified_and_sent_before_kernel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mac = "02:00:00:00:00:42".parse().unwrap();
+        let (state, session, fake, port) =
+            boot_test_context(dir.path(), mac, StartMode::Accepted).await;
+        let mut command = session.boot_command().await.unwrap();
+        command.dtb = Some(Arc::from(b"board tree".as_slice()));
+        session.publish_boot_command(command).await;
+        run_fake_push(&state, &session, port).await.unwrap();
+        let device = fake.lock().await;
+        assert_eq!(device.upload_attempts, 2);
+        assert_eq!(device.start_attempts, 1);
     }
 
     #[tokio::test]

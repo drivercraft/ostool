@@ -244,6 +244,7 @@ impl<T: UploadHost> PendingUpload<T> {
         if let Some(c) = &credential {
             state.authorize_upload(c, sid, None).await?;
         }
+        crate::api::router::ensure_session_file_writable(session.board(), path)?;
         let owner = credential.as_ref().map(T::user_id);
         let exists = state.session_files.get(sid, path).await?.is_some();
         let (total, own, count, old, user_total) =

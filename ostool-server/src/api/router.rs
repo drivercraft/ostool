@@ -186,7 +186,10 @@ impl ostool_service::api::router::BoardHost for AppState {
     async fn boot_profile(&self, board: BoardConfig) -> Result<BootProfileResponse, ApiError> {
         let mut boot = board.boot;
         match &mut boot {
-            BootConfig::UefiHttp(profile) => profile.serial_parameters = None,
+            BootConfig::UefiHttp(profile) => {
+                profile.serial_parameters = None;
+                profile.dtb_name = None;
+            }
             BootConfig::Uboot(profile) => {
                 profile.server_ip = None;
                 profile.board_ip = None;
@@ -1327,6 +1330,7 @@ mod tests {
         board.board_type = "x86_64-uefi-http".into();
         board.tags = vec!["uefi-http".into()];
         board.boot = BootConfig::UefiHttp(UefiHttpProfile {
+            dtb_name: None,
             serial_parameters: None,
         });
         board.network_identity = Some(crate::config::BoardNetworkIdentity {
@@ -2684,6 +2688,10 @@ mod tests {
                 assert_eq!(create_board(&app, second).await, StatusCode::CREATED);
             }
 
+            let mut http = sample_httpboot_board("http-dtb");
+            *http.boot.dtb_name_mut().unwrap() = Some("board.dtb".into());
+            assert_eq!(create_board(&app, http).await, StatusCode::CREATED);
+
             let delete_referenced = app
                 .clone()
                 .oneshot(
@@ -2741,7 +2749,7 @@ mod tests {
             }
             assert!(state.dtb_store.get("board.dtb").await.unwrap().is_none());
             let stored = state.board_store.load_all().await.unwrap();
-            assert_eq!(stored.len(), if local { 1 } else { 2 });
+            assert_eq!(stored.len(), if local { 2 } else { 3 });
             for id in stored.keys() {
                 assert_eq!(
                     crate::persistence::dtbs::board_preset_dtb_name(&stored[id]),
@@ -2829,6 +2837,27 @@ mod tests {
         );
             let session_id = create_session(&app, "rk3568").await;
 
+            let files = format!("/api/v1/sessions/{session_id}/files");
+            let preset = "boot/dtb/board.dtb";
+            let upload = |path: &str| {
+                app.clone().oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(&files)
+                        .header("X-File-Path", path)
+                        .body(Body::from("session data"))
+                        .unwrap(),
+                )
+            };
+            assert_eq!(
+                upload("boot/dtb/other.dtb").await.unwrap().status(),
+                StatusCode::CREATED
+            );
+            assert_eq!(
+                upload(preset).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+
             let dtb_response = app
                 .clone()
                 .oneshot(
@@ -2851,6 +2880,23 @@ mod tests {
                 Some(format!("ostool/sessions/{session_id}/boot/dtb/board.dtb").as_str())
             );
             assert_eq!(dtb.session_file_path.as_deref(), Some("boot/dtb/board.dtb"));
+
+            assert_eq!(
+                upload("boot//dtb/board.dtb").await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+            let delete = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("{files}/{preset}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(delete.status(), StatusCode::FORBIDDEN);
 
             let download_response = app
                 .clone()
@@ -2987,15 +3033,35 @@ mod tests {
         {
             for (app, state) in contract_runtimes().await {
                 let board_id = format!("payload-{with_initramfs}-{with_cmdline}");
-                assert_eq!(
-                    create_board(
-                        &app,
-                        serde_json::to_value(sample_httpboot_board(&board_id)).unwrap()
-                    )
-                    .await,
-                    StatusCode::CREATED
-                );
+                let mut board = serde_json::to_value(sample_httpboot_board(&board_id)).unwrap();
+                let with_dtb = with_initramfs && with_cmdline;
+                if with_dtb {
+                    assert_eq!(
+                        upload_dtb(&app, "board.dtb", "preset tree").await,
+                        StatusCode::CREATED
+                    );
+                    board["boot"]["dtb_name"] = "board.dtb".into();
+                }
+                assert_eq!(create_board(&app, board).await, StatusCode::CREATED);
                 let session_id = create_session(&app, "x86_64-uefi-http").await;
+                if with_dtb {
+                    // Existing session clients reject unknown HTTP Boot fields.
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/v1/sessions/{session_id}/boot-profile"))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                    let profile: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(profile["boot"]["kind"], "httpboot");
+                    assert!(profile["boot"].get("dtb_name").is_none(), "{profile}");
+                }
                 if with_initramfs {
                     let response = app
                         .clone()
@@ -3037,6 +3103,10 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::CREATED);
                 let session = state.session_state(&session_id).await.unwrap();
                 let command = session.boot_command().await.unwrap();
+                assert_eq!(
+                    command.dtb.as_deref(),
+                    with_dtb.then_some(b"preset tree".as_slice())
+                );
                 assert_eq!(command.initramfs.is_some(), with_initramfs);
                 assert_eq!(
                     command.cmdline.as_deref(),

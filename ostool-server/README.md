@@ -336,6 +336,10 @@ For UEFI HTTP Boot boards, configure `boot.kind = "httpboot"` and
 `public_base_url` are rejected or require manual deployment cleanup. The server
 does not migrate board files.
 
+For a compatible RISC-V EFI loader, set `boot.dtb_name` to a preset from the DTB library. Leave it unset for older loaders. The server reads the enabled preset at kernel submission and binds its bytes to that boot ID. Admin uploads are limited to 10 MiB. A missing, disabled, empty or oversized tree (over the 16 MiB loader limit) prevents submission. Session uploads cannot replace the preset.
+
+The optional v7 manifest field `dtb` carries `size` and `sha256`. The server uploads it with `PUT /api/v1/boot/jobs/{id}/dtb` and waits for acceptance before sending the kernel and optional initramfs. A rejection stops the job. Without a preset, the field and request are both omitted.
+
 Both HTTP Boot upload endpoints require
 `X-Axloader-Protocol-Version: 7` before reading the body or touching session
 files. The kernel is transferred as opaque bytes with length and SHA-256;
@@ -985,6 +989,10 @@ services are available in either edition; axloader does not need TLS firmware.
 - Set `OSTOOL_LOADER_NETWORK_ENABLED=true` to receive v7 UDP discovery on port 2998.
   Set `OSTOOL_LOADER_BIND_ADDR` to the controller's device LAN address, for example
   `192.168.10.2:2998`. Discovery requires an explicit LAN address and a nonzero port.
+  On Linux, the server also listens for IPv4 subnet broadcasts and
+  `255.255.255.255` on the interface owning that address, using the same port.
+  Keep the unicast LAN address in the configuration. Restart discovery after
+  changing the interface address or subnet mask.
   Only private, link-local or loopback sources are accepted. The server contacts the
   announcement's source IP and advertised port over HTTP, checks MAC/boot epoch,
   and performs boot, serial and OTA using the existing v7 protocol. Old poll APIs

@@ -801,14 +801,14 @@ function Editor({
         <div className="board-editor-columns">
           <div>
             <Section
-              title="U-Boot 启动"
+              title="设备树与 U-Boot 启动"
               columns={3}
-              hint="仅 U-Boot 启动使用这些配置；加载地址留空时使用默认值。"
+              hint="HTTP Boot 可选预设 DTB，先于内核下发。其余配置仅用于 U-Boot。"
             >
               <div className="board-inline-field" data-slot="field">
                 <SelectField
                   label="预设 DTB"
-                  disabled={form.boot_kind !== "uboot"}
+                  disabled={form.boot_kind === "pxe"}
                   value={form.dtb_name}
                   onValue={(v) => set("dtb_name", v)}
                   options={[
@@ -821,7 +821,7 @@ function Editor({
                   ]}
                 />
                 <DtbUpload
-                  disabled={form.boot_kind !== "uboot"}
+                  disabled={form.boot_kind === "pxe"}
                   onUploaded={(name) => set("dtb_name", name)}
                 />
               </div>

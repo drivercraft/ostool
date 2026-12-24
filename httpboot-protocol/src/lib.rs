@@ -17,6 +17,7 @@ pub const DEVICE_PROTOCOL_VERSION_HEADER: &str = "X-Axloader-Protocol-Version";
 pub const UNSUPPORTED_PROTOCOL_CODE: &str = "unsupported_protocol";
 pub const UNSUPPORTED_PROTOCOL_MESSAGE: &str = "axloader protocol 7 is required";
 pub const MAX_HOST_CMDLINE_BYTES: usize = 4095;
+pub const MAX_HTTP_BOOT_DTB_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HTTP_BOOT_INITRAMFS_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn valid_host_cmdline(value: &str) -> bool {
@@ -168,6 +169,12 @@ pub struct LoaderAnnouncement {
 pub struct DeviceBootJob {
     pub boot_id: String,
     pub kernel: DeviceBootImage,
+    /// Present only when the caller supplies a tree before any other payload.
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub dtb: Option<DeviceBootImage>,
     pub initramfs: Option<DeviceBootImage>,
     pub cmdline: Option<String>,
 }
@@ -421,6 +428,7 @@ mod tests {
         let base = DeviceBootJob {
             boot_id: "boot-1".into(),
             kernel: kernel.clone(),
+            dtb: None,
             initramfs: None,
             cmdline: None,
         };
@@ -451,6 +459,12 @@ mod tests {
             let decoded: DeviceBootJob = serde_json::from_value(value).unwrap();
             assert_eq!(decoded.kernel, base.kernel);
         }
+
+        let mut with_dtb = serde_json::to_value(&base).unwrap();
+        assert!(with_dtb.get("dtb").is_none());
+        with_dtb["dtb"] = serde_json::json!({"size": 128, "sha256": "22".repeat(32)});
+        let decoded: DeviceBootJob = serde_json::from_value(with_dtb.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), with_dtb);
 
         for field in ["arch", "image_format", "entry_symbol"] {
             let mut value = serde_json::to_value(&base).unwrap();

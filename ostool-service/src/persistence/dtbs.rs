@@ -1,6 +1,6 @@
 //! Shared DTB metadata and binary-content repository.
 use super::{Database, query::Statement};
-use crate::config::{BoardConfig, BootConfig};
+use crate::config::BoardConfig;
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -176,7 +176,7 @@ impl DtbStore {
             tx.query(Statement::dialect(
                 "UPDATE board_records
                  SET payload=jsonb_set(payload,'{boot,dtb_name}',to_jsonb($2::text)),revision=revision+1,updated_at=$3
-                 WHERE boot_kind='uboot' AND payload#>>'{boot,dtb_name}'=$1",
+                 WHERE dtb_name=$1",
                 "UPDATE board_records
                  SET payload=json_set(payload,'$.boot.dtb_name',$2),revision=revision+1,updated_at=$3 WHERE dtb_name=$1",
             )).bind(current_name).bind(new_name).bind(now).execute().await?;
@@ -203,10 +203,7 @@ impl DtbStore {
 }
 
 pub fn board_preset_dtb_name(board: &BoardConfig) -> Option<&str> {
-    let BootConfig::Uboot(profile) = &board.boot else {
-        return None;
-    };
-    profile.dtb_name.as_deref()
+    board.boot.dtb_name()
 }
 
 pub fn normalize_dtb_name(name: &str) -> anyhow::Result<String> {

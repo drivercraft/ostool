@@ -1181,9 +1181,7 @@ pub fn normalize_board_upsert_request(
             "board id must not contain path separators",
         ));
     }
-    if let BootConfig::Uboot(profile) = &request.boot
-        && let Some(dtb_name) = profile.dtb_name.as_deref()
-    {
+    if let Some(dtb_name) = request.boot.dtb_name() {
         normalize_dtb_name(dtb_name).map_err(|err| ApiError::bad_request(err.to_string()))?;
     }
 
@@ -1278,9 +1276,11 @@ fn normalize_power_management_config(
 }
 
 fn normalize_boot_config(boot: &mut BootConfig) -> Result<(), ApiError> {
+    if let Some(name) = boot.dtb_name_mut() {
+        normalize_optional_string(name);
+    }
     match boot {
         BootConfig::Uboot(profile) => {
-            normalize_optional_string(&mut profile.dtb_name);
             normalize_optional_string(&mut profile.kernel_load_addr);
             normalize_optional_string(&mut profile.fit_load_addr);
             normalize_optional_string(&mut profile.bootm_addr);
@@ -2194,6 +2194,21 @@ pub async fn put_http_boot_kernel<T: UploadHost>(
         })
         .await??;
 
+    // Snapshot the board preset before publishing, independently of session uploads.
+    let dtb = if let Some(name) = board.boot.dtb_name() {
+        let bytes = upload
+            .within_deadline(state.dtb_store.read(name))
+            .await?
+            .map_err(|_| ApiError::conflict(format!("preset DTB `{name}` is unavailable")))?;
+        if bytes.is_empty() || bytes.len() > httpboot_protocol::MAX_HTTP_BOOT_DTB_BYTES {
+            return Err(ApiError::bad_request(
+                "preset DTB is empty or exceeds the loader limit",
+            ));
+        }
+        Some(bytes.into())
+    } else {
+        None
+    };
     let (_, kernel_size, kernel_sha256) = upload.commit(&state, &session_id, &remote_name).await?;
     let response = publish_kernel(KernelPublishInput {
         kernel_url: kernel_url.to_string(),
@@ -2203,6 +2218,7 @@ pub async fn put_http_boot_kernel<T: UploadHost>(
     let kernel_path = kernel_url.path().to_string();
     session
         .publish_boot_command(SessionBootCommand {
+            dtb,
             boot_id: response.boot_id.clone(),
             kernel_path,
             kernel_size,
@@ -2307,6 +2323,7 @@ pub async fn delete_session_file<T: FileHost>(
     if session.is_stop_requested() {
         return Err(ApiError::conflict("会话已结束"));
     }
+    ensure_session_file_writable(session.board(), &relative_path)?;
     let manager = state.tftp_manager.read().await.clone();
     manager
         .remove_session_file(&session_id, &relative_path)
@@ -2902,8 +2919,14 @@ fn boot_profile_with_resolved_network(
     boot: BootConfig,
     network: Option<&ResolvedNetwork>,
 ) -> BootConfig {
-    let BootConfig::Uboot(mut profile) = boot else {
-        return boot;
+    let mut profile = match boot {
+        BootConfig::Uboot(profile) => profile,
+        BootConfig::UefiHttp(mut profile) => {
+            // The service sends the preset. Older session clients reject new fields.
+            profile.dtb_name = None;
+            return BootConfig::UefiHttp(profile);
+        }
+        BootConfig::Pxe(_) => return boot,
     };
     if profile.network_mode == UbootNetworkMode::StaticIp {
         if profile.server_ip.is_none() {
@@ -2926,6 +2949,19 @@ fn dtb_name_header(headers: &HeaderMap, name: &str) -> Result<String, ApiError> 
 
 pub fn session_dtb_file_path(dtb_name: &str) -> String {
     format!("boot/dtb/{dtb_name}")
+}
+
+/// Reserve the preset even before the first DTB request stages it.
+pub(crate) fn ensure_session_file_writable(
+    board: &BoardConfig,
+    path: &str,
+) -> Result<(), ApiError> {
+    if let Some(name) = board_preset_dtb_name(board)
+        && path == parse_relative_path(&session_dtb_file_path(name))?
+    {
+        return Err(ApiError::forbidden("the board preset DTB is read-only"));
+    }
+    Ok(())
 }
 
 pub fn session_dtb_relative_path(session_id: &str, dtb_name: &str) -> String {

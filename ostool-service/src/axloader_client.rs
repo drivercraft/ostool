@@ -15,10 +15,17 @@ use tokio::{
 
 pub(crate) struct BootArtifact {
     pub image: DeviceBootImage,
-    file: File,
+    body: reqwest::Body,
 }
 
 impl BootArtifact {
+    pub fn snapshot(image: DeviceBootImage, bytes: &[u8]) -> Self {
+        Self {
+            image,
+            body: bytes.to_vec().into(),
+        }
+    }
+
     /// Hash the opened file in bounded chunks and send from the same descriptor.
     pub async fn open(path: &Path, limit: u64) -> anyhow::Result<Self> {
         let meta = tokio::fs::metadata(path).await?;
@@ -46,7 +53,7 @@ impl BootArtifact {
                 size,
                 sha256: format!("{:x}", digest.finalize()),
             },
-            file,
+            body: file.into(),
         })
     }
 }
@@ -90,7 +97,7 @@ impl AxloaderClient<'_> {
             .header("X-Boot-Epoch", epoch)
             .header("X-Image-Sha256", artifact.image.sha256)
             .header("Content-Length", artifact.image.size)
-            .body(artifact.file)
+            .body(artifact.body)
     }
 }
 pub(crate) async fn require_status(response: Response, expected: u16) -> anyhow::Result<()> {
