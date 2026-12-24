@@ -416,6 +416,7 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
         )
         .await
         .body;
+    detail["expected_revision"] = detail["revision"].clone();
     detail["notes"] = json!("changed editor notes");
     assert_eq!(
         f.request(
