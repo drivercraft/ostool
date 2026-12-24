@@ -207,6 +207,34 @@ impl AsyncTerminal {
         .await
     }
 
+    /// A recorder may own stdout while the user still owns the terminal on stdin.
+    /// Automated checks always have exclusive input, including over HTTP Boot.
+    pub(crate) async fn run_board<F>(
+        self,
+        mut inbound: impl TerminalStream,
+        outbound: mpsc::UnboundedSender<TerminalInput>,
+        automated: bool,
+        mut on_chunk: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(&TerminalHandle, &[u8]) + Send,
+    {
+        let keyboard = !automated
+            && io::stdin().is_terminal()
+            && match std::env::var_os("OSTOOL_BOARD_KEYBOARD") {
+                Some(value) => value == "1",
+                None => io::stdout().is_terminal(),
+            };
+        self.run_with_output_mode(
+            &mut inbound,
+            TerminalOutboundSender::Acknowledged(outbound),
+            &mut io::stdout(),
+            &mut on_chunk,
+            keyboard,
+        )
+        .await
+    }
+
     async fn run_with_output<W, F>(
         self,
         inbound_rx: mpsc::UnboundedReceiver<Vec<u8>>,
