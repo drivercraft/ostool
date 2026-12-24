@@ -172,6 +172,7 @@ describe("board configuration contracts", () => {
   });
   it("round trips all existing U-Boot and power fields", () => {
     const b: BoardConfig = {
+      revision: 1,
       reset_command: "restore-board --baseline",
       id: "a",
       board_type: "arm",

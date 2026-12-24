@@ -166,7 +166,7 @@ export interface AxloaderSerialParameters {
 export type BootConfig = UbootProfile | PxeProfile | UefiHttpProfile;
 
 export interface BoardConfig {
-  revision?: number;
+  revision: number;
   allow_instant_use?: boolean;
   reset_command?: string | null;
   id: string;

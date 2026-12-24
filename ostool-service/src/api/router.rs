@@ -844,7 +844,9 @@ async fn update_board_locked<T: BoardHost>(
     board_id: String,
     request: AdminBoardUpsertRequest,
 ) -> Result<axum::Json<BoardConfigResponse>, ApiError> {
-    let expected_revision = request.expected_revision;
+    let expected_revision = request
+        .expected_revision
+        .ok_or_else(|| ApiError::bad_request("expected_revision is required for board updates"))?;
     let mut board = build_board_config_for_update(&state, &board_id, request).await?;
     state.validate_edit(&mut board, Some(&board_id)).await?;
     validate_board_config(&board)?;
@@ -887,7 +889,7 @@ async fn update_board_locked<T: BoardHost>(
 
     commit_inventory(guard, async move {
         state
-            .save_board_locked_with_revision(&board, Some(&board_id), expected_revision)
+            .save_board_locked_with_revision(&board, Some(&board_id), Some(expected_revision))
             .await
             .map_err(|error| {
                 if error.to_string().contains("board revision conflict") {

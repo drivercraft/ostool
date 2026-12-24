@@ -382,7 +382,7 @@ GET /api/v1/admin/boards/{board_id}
 需要 `devices.manage`；服务端在库存锁内读取原配置，只变更状态并沿用完整更新的
 空闲状态、串口、设备认证和资源校验，不需要客户端提交或重新获取完整配置。
 
-创建和更新使用相同请求结构。创建时忽略 `expected_revision`，更新时应提交详情响应中的 `revision`。版本不一致返回 `409 Conflict` 和 `board_revision_conflict`，客户端应刷新详情并保留本地草稿。
+创建和更新使用相同请求结构。创建时忽略 `expected_revision`，更新时必须提交详情响应中的 `revision`。缺少版本号返回 `400 Bad Request`，版本不一致返回 `409 Conflict` 和 `board_revision_conflict`，客户端应刷新详情并保留本地草稿。
 
 ```http
 POST /api/v1/admin/boards
