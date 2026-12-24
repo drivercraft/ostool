@@ -221,6 +221,7 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
         original.revision
     );
     state.board_store.delete_board("occupied").await?;
+    board["expected_revision"] = json!(1);
     board["id"] = json!("renamed-doc-board");
     assert_eq!(
         call(
