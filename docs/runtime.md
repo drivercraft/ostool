@@ -200,3 +200,19 @@ python3 tests/uboot_service.py target/debug/ostool target/debug/ostool-server
 `ostool board schema` 返回实体板的 JSON Schema，`ostool board local` 只查询当前用户的本机服务。登记时用 `ostool board local --create` 从标准输入读取一份 JSON 配置，更新时用 `ostool board local --update ID`，板卡 ID 必须与原记录一致。两种写入都经过现有服务的权限与资源检查。
 
 `ostool board types` 使用已有服务配置列出板型、标签、总数和空闲数。可用 `--server` 显式选择服务。项目工作台不需要读取租约人员信息。
+
+### 交互式 QEMU 桌面
+
+工作台先按原流程配对，读取作业的 `streams` 字段。服务端提供三种 WebSocket，路径是 `/jobs/{id}/stream/{kind}`。连接由已配对的本机代理发起，沿用工作区和会话有效期。浏览器无需获取 ostool 的配对凭据。
+
+| kind | 内容 | 使用条件 |
+| --- | --- | --- |
+| `rfb` | 只读 RFB 3.8，供 noVNC 增量显示 | 默认可用，仅连接作业私有 Unix 套接字 |
+| `input` | 按顺序传送原有 JSON 控制动作，断开后释放按键 | 先发送 `claim`，后续动作携带返回的 token |
+| `rtc` | 浏览器发送仅接收视频的 SDP offer，服务返回 answer，连接持续到观看结束 | 显式配置内网地址和可用的 H.264 VAAPI 编码器 |
+
+需要视频时，在启动本机服务前设置 `OSTOOL_RTC_IP` 为宿主指定的 RFC 1918 IPv4 地址。服务只在收到配对请求后绑定该地址上的临时 UDP 端口，最多同时四路。使用 ICE Lite，无公共 STUN 或 TURN。请在受信任的内网使用。SSH 转发承载网页、信令、输入和 RFB。WebRTC 视频直达浏览器，不经过 SSH。停止观看后对应套接字和 FFmpeg 子进程随连接释放。未设置地址时无 UDP 监听。
+
+编码要求 FFmpeg 支持 `h264_vaapi` 及 `h264_metadata`，服务用户需要能访问 `OSTOOL_RENDER_NODE` 指定的渲染设备，默认路径为 `/dev/dri/renderD128`。协商、编码或网络失败时，工作台可直接切换到 RFB。旧客户端仍可按需读取 PNG 快照。
+
+`manual_desktop_v1` 表示服务允许交互式 x86_64 UEFI 图形方案省略启动检查。首帧后允许接管，保留失败日志匹配、显式停止和五分钟无人观察清理。工作台持续观察期间无固定半小时上限。带启动检查的作业继续等待检查通过，并沿用原超时。

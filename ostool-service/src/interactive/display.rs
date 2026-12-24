@@ -24,7 +24,22 @@ fn encode(w: u16, h: u16, rgba: &[u8]) -> Result<Vec<u8>> {
     encoder.write_header()?.write_image_data(rgba)?;
     Ok(out)
 }
-pub(super) async fn read(mut s: UnixStream, view: View) -> Result<()> {
+pub(super) async fn snapshot(view: &View) -> Result<Bytes, Code> {
+    let ((w, h), frame) = {
+        let state = view.lock().await;
+        (state.size, state.frame.clone())
+    };
+    if frame.is_empty() {
+        return Err(Code::TOO_EARLY);
+    }
+    tokio::task::spawn_blocking(move || encode(w, h, &frame))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(Bytes::from)
+        .ok_or(Code::INTERNAL_SERVER_ERROR)
+}
+pub(super) async fn read(mut s: UnixStream, view: View, manual: bool) -> Result<()> {
     let mut version = [0; 12];
     s.read_exact(&mut version).await?;
     ensure!(&version == b"RFB 003.008\n", "expected RFB 3.8");
@@ -98,21 +113,16 @@ pub(super) async fn read(mut s: UnixStream, view: View) -> Result<()> {
             }
         }
         if !resize {
-            let (p, png) = tokio::task::spawn_blocking(move || {
-                let data = encode(w, h, &pixels);
-                (pixels, data)
-            })
-            .await?;
-            pixels = p;
+            let frame = Bytes::copy_from_slice(&pixels);
             let mut state = view.lock().await;
             if state.size != (w, h) {
                 state.generation += 1;
                 state.size = (w, h);
             }
-            state.frame = png?.into();
+            state.frame = frame;
+            state.ready |= manual;
             state.sequence += 1;
         }
-        tokio::time::sleep(Duration::from_millis(70)).await;
         request(&mut s, w, h, !resize).await?;
     }
 }

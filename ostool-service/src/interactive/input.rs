@@ -237,6 +237,21 @@ fn valid_key(key: &str) -> bool {
                 | "dot"
                 | "kp_multiply"
                 | "kp_enter"
+                | "shift_r"
+                | "ctrl_r"
+                | "alt_r"
+                | "comma"
+                | "grave_accent"
+                | "semicolon"
+                | "apostrophe"
+                | "bracket_left"
+                | "bracket_right"
+                | "backslash"
+                | "delete"
+                | "home"
+                | "end"
+                | "pgup"
+                | "pgdn"
         )
 }
 
