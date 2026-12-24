@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.3](https://github.com/drivercraft/ostool/compare/ostool-v0.33.2...ostool-v0.33.3) - 2026-12-24
+
+### Added
+
+- *(ostool-service)* stream interactive QEMU desktops over WebRTC and read-only RFB ([#242](https://github.com/drivercraft/ostool/pull/242))
+
 ## [0.33.2](https://github.com/drivercraft/ostool/compare/ostool-v0.33.1...ostool-v0.33.2) - 2026-12-23
 
 ### Added
