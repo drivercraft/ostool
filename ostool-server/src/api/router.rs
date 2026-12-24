@@ -1586,13 +1586,29 @@ mod tests {
     }
 
     async fn put_board(app: &Router, id: &str, board: &BoardConfig) -> StatusCode {
+        let current = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/admin/boards/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(current.status(), StatusCode::OK);
+        let current: serde_json::Value =
+            serde_json::from_slice(&to_bytes(current.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let mut request = serde_json::to_value(board).unwrap();
+        request["expected_revision"] = current["revision"].clone();
         app.clone()
             .oneshot(
                 Request::builder()
                     .method("PUT")
                     .uri(format!("/api/v1/admin/boards/{id}"))
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_vec(board).unwrap()))
+                    .body(Body::from(serde_json::to_vec(&request).unwrap()))
                     .unwrap(),
             )
             .await
@@ -1754,7 +1770,11 @@ mod tests {
                 .is_err()
         );
         saved.disabled = false;
-        let request = || serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        let request = || {
+            let mut value = serde_json::to_value(&saved).unwrap();
+            value["expected_revision"] = json!(1);
+            serde_json::from_value(value).unwrap()
+        };
         assert!(
             ostool_service::api::router::update_board(
                 Path(saved.id.clone()),
@@ -1990,13 +2010,15 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
 
+        let mut update = board.clone();
+        update["expected_revision"] = json!(1);
         let response = app
             .oneshot(
                 Request::builder()
                     .method("PUT")
                     .uri("/api/v1/admin/boards/qemu-discovery-test")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_vec(&board).unwrap()))
+                    .body(Body::from(serde_json::to_vec(&update).unwrap()))
                     .unwrap(),
             )
             .await
@@ -2083,6 +2105,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({
+                            "expected_revision": 1,
                             "id": " ",
                             "board_type": "rk3568",
                             "tags": ["usb"],
@@ -2118,6 +2141,7 @@ mod tests {
             );
 
             let update = json!({
+                "expected_revision": 1,
                 "id": "demo-board-renamed",
                 "board_type": "rk3568",
                 "tags": ["lab"],
