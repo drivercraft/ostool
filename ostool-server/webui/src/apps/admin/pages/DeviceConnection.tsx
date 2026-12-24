@@ -3,6 +3,7 @@ import { useResource } from "@/api/events";
 import { api } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import { usePermissions } from "@/components/permissions";
+import { useEditableResource } from "../hooks/use-editable-resource";
 import {
   TextField,
   ReloadNotice,
@@ -36,9 +37,16 @@ function Editor({ id, source }: { id: string; source: Connection | null }) {
   const [endpoint, setEndpoint] = useState(source?.endpoint ?? "");
   const [ca, setCa] = useState(source?.ca_pem ?? "");
   const [token, setToken] = useState("");
-  const [baseline, setBaseline] = useState(sourceKey(source));
+  const editable = useEditableResource({
+    source: sourceKey(source),
+    draft: sourceKey(
+      endpoint || ca
+        ? { endpoint, ca_pem: ca, configured: source?.configured ?? false }
+        : null,
+    ),
+  });
   const task = useAction();
-  const conflict = sourceKey(source) !== baseline;
+  const { conflict } = editable;
   return (
     <Section
       title="设备认证"
@@ -57,7 +65,7 @@ function Editor({ id, source }: { id: string; source: Connection | null }) {
             setEndpoint(source?.endpoint ?? "");
             setCa(source?.ca_pem ?? "");
             setToken("");
-            setBaseline(sourceKey(source));
+            editable.setBaseline(sourceKey(source));
           }}
           label="载入最新配置"
         >
@@ -96,7 +104,8 @@ function Editor({ id, source }: { id: string; source: Connection | null }) {
               ca_pem: ca || null,
             });
             setToken("");
-            setBaseline(sourceKey(saved));
+            editable.setBaseline(sourceKey(saved));
+            editable.setPreviousSource(sourceKey(source));
           }, "设备认证配置已保存")
         }
       >
@@ -112,7 +121,8 @@ function Editor({ id, source }: { id: string; source: Connection | null }) {
             setEndpoint("");
             setCa("");
             setToken("");
-            setBaseline("null");
+            editable.setBaseline("null");
+            editable.setPreviousSource(sourceKey(source));
           }}
         />
       )}

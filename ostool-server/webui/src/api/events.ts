@@ -9,13 +9,7 @@ import {
   type Capabilities,
   type InvalidationTopic,
 } from "./client";
-import {
-  liveTopics,
-  plan,
-  QueryCache,
-  writeTopics,
-  type Scope,
-} from "./queries";
+import { liveTopics, plan, QueryCache, type Scope } from "./queries";
 import { useEffect, useSyncExternalStore } from "react";
 import type {
   AdminServerConfigResponse,
@@ -450,10 +444,8 @@ export class AdminStore {
     if (this.active) return;
     this.active = true;
     this.unobserve = observeWrites(
-      (path: string, invalidates?: readonly InvalidationTopic[]) =>
-        this.queries.invalidate(
-          invalidates ? [...invalidates] : writeTopics(path),
-        ),
+      (invalidates?: readonly InvalidationTopic[]) =>
+        this.queries.invalidate(invalidates ? [...invalidates] : []),
     );
     window.addEventListener("online", this.refresh);
     window.addEventListener("focus", this.onFocus);

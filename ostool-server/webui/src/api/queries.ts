@@ -1,9 +1,4 @@
-import {
-  ApiRequestError,
-  readResource,
-  type Capabilities,
-  type InvalidationTopic,
-} from "./client";
+import { ApiRequestError, readResource, type Capabilities } from "./client";
 import type { Resources } from "./events";
 import type {
   AuditFilters,
@@ -225,47 +220,6 @@ export function plan(view: View): Query[] {
     });
   }
   return queries;
-}
-
-// Mutations with a response body for DTBs are applied directly by the store.
-// The other writes only invalidate currently mounted queries, even without SSE.
-const changes: Record<string, InvalidationTopic[]> = {
-  users: ["listing", "roles", "rental_editor"],
-  roles: ["roles", "listing", "rental_editor"],
-  rentals: ["listing", "rental_editor", "profile", "availability"],
-  "rental-requests": ["listing", "rental_editor", "profile", "availability"],
-  "session-history": ["session_history"],
-  audits: ["audit"],
-  "site-settings": ["site", "legal_history"],
-  "account-settings": [
-    "account_settings",
-    "site",
-    "deployment",
-    "mail_deliveries",
-  ],
-  "server-config": ["server", "network"],
-  tftp: ["tftp", "live"],
-  boards: ["boards", "board_editor", "device_documents", "live"],
-  "device-documents": ["device_documents"],
-  profile: ["profile", "security"],
-  password: ["profile", "security"],
-  "personal-access-tokens": ["profile"],
-  security: ["security", "profile"],
-  sessions: ["live", "session_history"],
-  jobs: ["live"],
-  "virtual-devices": ["live"],
-  "loader-images": ["live"],
-  "power-actions": ["live"],
-};
-export function writeTopics(path: string): InvalidationTopic[] {
-  const [, api, version, scope, resource] = path.split("/");
-  if (
-    api !== "api" ||
-    version !== "v1" ||
-    !["admin", "account", "auth"].includes(scope)
-  )
-    return [];
-  return changes[resource] ?? [];
 }
 
 interface Entry {

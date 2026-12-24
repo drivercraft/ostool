@@ -41,7 +41,7 @@ describe("api client", () => {
 
   it("publishes explicit invalidations for live task cancellation", async () => {
     const received: string[][] = [];
-    const stop = observeWrites((_path, topics) => {
+    const stop = observeWrites((topics) => {
       received.push([...(topics ?? [])]);
     });
     vi.stubGlobal(

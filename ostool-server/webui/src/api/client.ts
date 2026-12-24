@@ -44,6 +44,13 @@ export type InvalidationTopic =
   | "boards"
   | "security"
   | "security_sessions"
+  | "sessions"
+  | "runtimes"
+  | "virtual"
+  | "ota"
+  | "power_actions"
+  | "tftp_status"
+  | "device_document"
   | "live";
 
 type RequestOptions = RequestInit & {
@@ -291,20 +298,27 @@ async function request<T>(
   path: string,
   options: RequestOptions = {},
 ): Promise<T> {
+  if (
+    options.method &&
+    options.method !== "GET" &&
+    options.invalidates === undefined
+  ) {
+    throw new Error(
+      `missing invalidation declaration for ${options.method} ${path}`,
+    );
+  }
   const result = (await readJsonBody<T>(
     await requestResponse(path, options),
   )) as T;
   if (options.method && options.method !== "GET" && !options.signal?.aborted) {
-    for (const listener of writes) listener(path, options.invalidates);
+    for (const listener of writes) listener(options.invalidates);
   }
   return result;
 }
 
-const writes = new Set<
-  (path: string, invalidates?: readonly InvalidationTopic[]) => void
->();
+const writes = new Set<(invalidates?: readonly InvalidationTopic[]) => void>();
 export function observeWrites(
-  listener: (path: string, invalidates?: readonly InvalidationTopic[]) => void,
+  listener: (invalidates?: readonly InvalidationTopic[]) => void,
 ) {
   writes.add(listener);
   return () => writes.delete(listener);
@@ -368,7 +382,11 @@ export const api = {
   ) =>
     request<import("@/types/api").DeviceDocumentView>(
       `/api/v1/admin/device-documents/${encodeURIComponent(id)}`,
-      { method: "PUT", bodyJson: { revision, document } },
+      {
+        method: "PUT",
+        bodyJson: { revision, document },
+        invalidates: ["device_documents", "device_document"],
+      },
     ),
   legalVersion(kind: "terms" | "privacy", version: number) {
     return request<import("@/types/api").LegalDocument>(
@@ -383,12 +401,20 @@ export const api = {
     return request<void>("/api/v1/admin/account-settings", {
       method: "PUT",
       bodyJson: { revision, settings, secret_updates },
+      invalidates: [
+        "account_settings",
+        "site",
+        "deployment",
+        "mail_deliveries",
+        "security",
+      ],
     });
   },
   updateSite(revision: number, settings: import("@/types/api").SiteSettings) {
     return request<void>("/api/v1/admin/site-settings", {
       method: "PUT",
       bodyJson: { revision, settings },
+      invalidates: ["site", "legal_history", "deployment"],
     });
   },
   auditDetail(id: string) {
@@ -409,6 +435,7 @@ export const api = {
     return request<{ deleted: number }>("/api/v1/admin/audits/cleanup", {
       method: "POST",
       bodyJson: { keep_days },
+      invalidates: ["audit"],
     });
   },
   updateProfile(payload: {
@@ -419,12 +446,14 @@ export const api = {
     return request<void>("/api/v1/account/profile", {
       method: "PUT",
       bodyJson: payload,
+      invalidates: ["profile", "security"],
     });
   },
   changePassword(current_password: string, new_password: string) {
     return request<void>("/api/v1/account/password", {
       method: "POST",
       bodyJson: { current_password, new_password },
+      invalidates: ["profile", "security"],
     });
   },
   removeDeviceConnection(id: string) {
@@ -455,18 +484,23 @@ export const api = {
       {
         method: "POST",
         bodyJson: payload,
+        invalidates: ["listing", "rental_editor", "profile", "availability"],
       },
     );
   },
   releaseRental(id: string) {
     return request<void>(`/api/v1/account/rentals/${encodeURIComponent(id)}`, {
       method: "DELETE",
+      invalidates: ["listing", "rental_editor", "profile", "availability"],
     });
   },
   withdrawRentalRequest(id: string) {
     return request<void>(
       `/api/v1/account/rental-requests/${encodeURIComponent(id)}`,
-      { method: "DELETE" },
+      {
+        method: "DELETE",
+        invalidates: ["listing", "rental_editor", "profile", "availability"],
+      },
     );
   },
   reviewRentalRequest(
@@ -476,23 +510,32 @@ export const api = {
   ) {
     return request<void>(
       `/api/v1/admin/rental-requests/${encodeURIComponent(id)}/review`,
-      { method: "POST", bodyJson: { decision, note } },
+      {
+        method: "POST",
+        bodyJson: { decision, note },
+        invalidates: ["listing", "rental_editor"],
+      },
     );
   },
   createRental(payload: import("@/types/api").RentalInput) {
     return request<void>("/api/v1/admin/rentals", {
       method: "POST",
       bodyJson: payload,
+      invalidates: ["listing", "rental_editor"],
     });
   },
   updateRental(id: string, payload: import("@/types/api").RentalInput) {
     return request<void>(`/api/v1/admin/rentals/${id}`, {
       method: "PUT",
       bodyJson: payload,
+      invalidates: ["listing", "rental_editor"],
     });
   },
   cancelRental(id: string) {
-    return request<void>(`/api/v1/admin/rentals/${id}`, { method: "DELETE" });
+    return request<void>(`/api/v1/admin/rentals/${id}`, {
+      method: "DELETE",
+      invalidates: ["listing", "rental_editor"],
+    });
   },
   authConfig() {
     // StrictMode mounts effects twice; share the in-flight bootstrap request.
@@ -509,37 +552,48 @@ export const api = {
     return request<void>("/api/v1/admin/users", {
       method: "POST",
       bodyJson: payload,
+      invalidates: ["listing", "roles", "rental_editor", "security"],
     });
   },
   updateUser(id: string, payload: UserInput) {
     return request<void>(`/api/v1/admin/users/${id}`, {
       method: "PUT",
       bodyJson: payload,
+      invalidates: ["listing", "roles", "rental_editor", "security"],
     });
   },
   setUserDisabled(id: string, disabled: boolean) {
     return request<void>(`/api/v1/admin/users/${encodeURIComponent(id)}`, {
       method: "PATCH",
       bodyJson: { disabled },
+      invalidates: ["listing", "roles", "rental_editor", "security"],
     });
   },
   deleteUser(id: string) {
-    return request<void>(`/api/v1/admin/users/${id}`, { method: "DELETE" });
+    return request<void>(`/api/v1/admin/users/${id}`, {
+      method: "DELETE",
+      invalidates: ["listing", "roles", "rental_editor", "security"],
+    });
   },
   createRole(payload: RoleInput) {
     return request<void>("/api/v1/admin/roles", {
       method: "POST",
       bodyJson: payload,
+      invalidates: ["roles", "listing", "rental_editor"],
     });
   },
   updateRole(id: string, payload: RoleInput) {
     return request<void>(`/api/v1/admin/roles/${id}`, {
       method: "PUT",
       bodyJson: payload,
+      invalidates: ["roles", "listing", "rental_editor"],
     });
   },
   deleteRole(id: string) {
-    return request<void>(`/api/v1/admin/roles/${id}`, { method: "DELETE" });
+    return request<void>(`/api/v1/admin/roles/${id}`, {
+      method: "DELETE",
+      invalidates: ["roles", "listing", "rental_editor"],
+    });
   },
   async logout() {
     try {
@@ -556,12 +610,14 @@ export const api = {
     return request<LoginResult>("/api/v1/admin/auth/login", {
       method: "POST",
       bodyJson: { email, password, verification },
+      invalidates: [],
     });
   },
   login(email: string, password: string, verification: HumanProof) {
     return request<LoginResult>("/api/v1/auth/login", {
       method: "POST",
       bodyJson: { email, password, verification },
+      invalidates: [],
     });
   },
   register(
@@ -585,6 +641,7 @@ export const api = {
         email_challenge_id: emailChallenge?.id,
         email_code: emailChallenge?.code,
       },
+      invalidates: [],
     });
   },
   async captcha(action: Exclude<HumanAction, "configuration_test">) {
@@ -602,19 +659,25 @@ export const api = {
   verifyConfigurationCaptcha(verification: HumanProof) {
     return request<{ verified: boolean }>(
       "/api/v1/admin/account-settings/captcha/verify",
-      { method: "POST", bodyJson: verification },
+      {
+        method: "POST",
+        bodyJson: verification,
+        invalidates: ["account_settings", "security"],
+      },
     );
   },
   verifyMfa(challenge_id: string, code: string) {
     return request<LoginResult>("/api/v1/auth/mfa/verify", {
       method: "POST",
       bodyJson: { challenge_id, code },
+      invalidates: ["security", "profile"],
     });
   },
   stepUp(password: string, code: string) {
     return request<void>("/api/v1/auth/step-up", {
       method: "POST",
       bodyJson: { password, code },
+      invalidates: [],
     });
   },
   securityStatus() {
@@ -623,32 +686,41 @@ export const api = {
   enrollMfa() {
     return request<MfaEnrollment>("/api/v1/auth/security/enrollment", {
       method: "POST",
+      invalidates: ["security", "profile"],
     });
   },
   confirmMfa(challenge_id: string, code: string) {
     return request<{ recovery_codes: string[] }>(
       "/api/v1/auth/security/confirm",
-      { method: "POST", bodyJson: { challenge_id, code } },
+      {
+        method: "POST",
+        bodyJson: { challenge_id, code },
+        invalidates: ["security", "profile"],
+      },
     );
   },
   disableMfa() {
-    return request<void>("/api/v1/auth/security/mfa", { method: "DELETE" });
+    return request<void>("/api/v1/auth/security/mfa", {
+      method: "DELETE",
+      invalidates: ["security", "profile"],
+    });
   },
   regenerateRecoveryCodes() {
     return request<{ recovery_codes: string[] }>(
       "/api/v1/auth/security/recovery-codes",
-      { method: "POST" },
+      { method: "POST", invalidates: ["security", "profile"] },
     );
   },
   revokeSession(id: string) {
     return request<{ current: boolean }>(
       `/api/v1/auth/security/sessions/${id}`,
-      { method: "DELETE" },
+      { method: "DELETE", invalidates: ["security", "security_sessions"] },
     );
   },
   revokeOtherSessions() {
     return request<void>("/api/v1/auth/security/sessions/others", {
       method: "POST",
+      invalidates: ["security", "security_sessions"],
     });
   },
   testMailConnection(
@@ -658,7 +730,11 @@ export const api = {
   ) {
     return request<{ message: string }>(
       "/api/v1/admin/account-settings/mail/test",
-      { method: "POST", bodyJson: { revision, settings, secret_updates } },
+      {
+        method: "POST",
+        bodyJson: { revision, settings, secret_updates },
+        invalidates: ["mail_deliveries"],
+      },
     );
   },
   emailCode(
@@ -669,6 +745,7 @@ export const api = {
     return request<EmailChallenge>("/api/v1/auth/email-code", {
       method: "POST",
       bodyJson: { email, action, verification },
+      invalidates: ["profile", "security"],
     });
   },
   verifyRegistrationEmail(email: string, challenge_id: string, code: string) {
@@ -677,6 +754,7 @@ export const api = {
       {
         method: "POST",
         bodyJson: { email, challenge_id, code },
+        invalidates: ["profile", "security"],
       },
     );
   },
@@ -684,23 +762,27 @@ export const api = {
     return request<void>("/api/v1/auth/password-reset", {
       method: "POST",
       bodyJson: { challenge_id, code, new_password },
+      invalidates: ["profile", "security"],
     });
   },
   verifyEmailSend() {
     return request<EmailChallenge>("/api/v1/auth/security/email", {
       method: "POST",
+      invalidates: ["security", "profile"],
     });
   },
   verifyEmailConfirm(challenge_id: string, code: string) {
     return request<void>("/api/v1/auth/security/email/confirm", {
       method: "POST",
       bodyJson: { challenge_id, code },
+      invalidates: ["security", "profile"],
     });
   },
   authorizeDevice(user_code: string) {
     return request<void>("/api/v1/auth/device/authorize", {
       method: "POST",
       bodyJson: { user_code },
+      invalidates: ["security"],
     });
   },
   me() {
@@ -710,12 +792,13 @@ export const api = {
     return request<PersonalAccessToken>("/api/v1/auth/personal-access-tokens", {
       method: "POST",
       bodyJson: { name, expires_in_days: expiresInDays || null },
+      invalidates: ["profile", "security"],
     });
   },
   revokePersonalAccessToken(id: string) {
     return request<void>(
       `/api/v1/auth/personal-access-tokens/${encodeURIComponent(id)}`,
-      { method: "DELETE" },
+      { method: "DELETE", invalidates: ["profile", "security"] },
     );
   },
   uploadLoaderImage(
@@ -728,24 +811,29 @@ export const api = {
       headers: version ? { "X-Image-Version": version } : undefined,
       body: file,
       uploadProgress,
+      invalidates: ["live"],
     });
   },
   deleteLoaderImage(imageSha256: string) {
     return request<void>(
       `/api/v1/admin/loader-images/${encodeURIComponent(imageSha256)}`,
-      { method: "DELETE" },
+      { method: "DELETE", invalidates: ["live"] },
     );
   },
   queueLoaderUpdate(boardId: string, imageSha256: string) {
     return request<LoaderUpdateJob>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}/loader-updates`,
-      { method: "POST", bodyJson: { image_sha256: imageSha256 } },
+      {
+        method: "POST",
+        bodyJson: { image_sha256: imageSha256 },
+        invalidates: ["ota", "live"],
+      },
     );
   },
   cancelLoaderUpdate(boardId: string, updateId: string) {
     return request<LoaderUpdateJob>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}/loader-updates/${encodeURIComponent(updateId)}`,
-      { method: "DELETE" },
+      { method: "DELETE", invalidates: ["ota", "live"] },
     );
   },
   powerAction(payload: {
@@ -766,13 +854,14 @@ export const api = {
   recoverPowerAction(id: string) {
     return request<import("./events").PowerResult>(
       `/api/v1/admin/power-actions/${encodeURIComponent(id)}/recover`,
-      { method: "POST" },
+      { method: "POST", invalidates: ["power_actions", "live"] },
     );
   },
   createVirtualDevice(macAddress?: string) {
     return request<VirtualDeviceSummary>("/api/v1/admin/virtual-devices", {
       method: "POST",
       bodyJson: { mac_address: macAddress || null },
+      invalidates: ["virtual", "live"],
     });
   },
   deleteVirtualDevice(deviceId: string) {
@@ -780,6 +869,7 @@ export const api = {
       `/api/v1/admin/virtual-devices/${encodeURIComponent(deviceId)}`,
       {
         method: "DELETE",
+        invalidates: ["virtual", "live"],
       },
     );
   },
@@ -867,7 +957,7 @@ export const api = {
   deleteSessionHistory(sessionId: string) {
     return request<void>(
       `/api/v1/admin/session-history/${encodeURIComponent(sessionId)}`,
-      { method: "DELETE" },
+      { method: "DELETE", invalidates: ["session_history"] },
     );
   },
   deleteSession(sessionId: string, force = false) {
@@ -875,6 +965,7 @@ export const api = {
       `/api/v1/admin/sessions/${encodeURIComponent(sessionId)}${force ? "?force=true" : ""}`,
       {
         method: "DELETE",
+        invalidates: ["sessions", "runtimes", "live", "session_history"],
       },
     );
   },
@@ -882,17 +973,20 @@ export const api = {
     return request<AdminTftpConfigResponse>("/api/v1/admin/tftp", {
       method: "PUT",
       bodyJson: tftp,
+      invalidates: ["tftp", "tftp_status", "live"],
     });
   },
   reconcileTftp() {
     return request<AdminTftpStatusResponse>("/api/v1/admin/tftp/reconcile", {
       method: "POST",
+      invalidates: ["tftp_status", "live"],
     });
   },
   updateServerConfig(payload: UpdateServerConfigRequest) {
     return request<AdminServerConfigResponse>("/api/v1/admin/server-config", {
       method: "PUT",
       bodyJson: payload,
+      invalidates: ["server", "network", "deployment", "live"],
     });
   },
 };

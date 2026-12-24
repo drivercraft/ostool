@@ -276,8 +276,7 @@ export function buildRequestPayload(
   form: BoardEditorFormState,
   expectedRevision?: number,
 ): AdminBoardUpsertRequest {
-  return {
-    expected_revision: expectedRevision,
+  const payload: AdminBoardUpsertRequest = {
     id: trimToNull(form.id),
     reset_command: trimToNull(form.reset_command),
     board_type: form.board_type.trim(),
@@ -302,6 +301,9 @@ export function buildRequestPayload(
         ? { mac_address: form.network_mac.trim() }
         : null,
   };
+  return expectedRevision === undefined
+    ? payload
+    : { ...payload, expected_revision: expectedRevision };
 }
 
 export function validateForm(form: BoardEditorFormState): string {

@@ -124,6 +124,7 @@ describe("board configuration contracts", () => {
   });
   it("serializes only the current HTTPboot profile shape", () => {
     const current = {
+      revision: 1,
       id: "current",
       board_type: "firmware-board",
       tags: [],
@@ -199,8 +200,9 @@ describe("board configuration contracts", () => {
         gatewayip: "10.0.0.1",
       },
     };
+    const { revision: _revision, ...request } = b;
     expect(buildRequestPayload(boardToFormState(b))).toEqual({
-      ...b,
+      ...request,
       power_management: { ...b.power_management, control: { mode: "switch" } },
       reset_command: b.reset_command,
       allow_instant_use: false,

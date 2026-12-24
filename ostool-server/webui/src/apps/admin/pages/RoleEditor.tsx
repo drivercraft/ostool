@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
 import { usePermissions } from "@/components/permissions";
+import { useEditableResource } from "../hooks/use-editable-resource";
 export default function RoleEditor() {
   const { roleId } = useParams();
   const [query] = useSearchParams();
@@ -79,13 +80,17 @@ function Editor({
       },
   });
   const [draft, setDraft] = useState<RoleInput>(initial),
-    [baseline, setBaseline] = useState(() => JSON.stringify(initial())),
     [search, setSearch] = useState("");
   const [types, setTypes] = useState(() =>
     initial().allocation_policy.board_types.join(", "),
   );
   const current = JSON.stringify(initial()),
-    conflict = !!role && current !== baseline;
+    editable = useEditableResource({
+      source: current,
+      draft: JSON.stringify(draft),
+      enabled: !!role,
+    }),
+    { conflict } = editable;
   const readonly = !can("roles.manage"),
     fixed =
       readonly || !!role?.builtin || (!!role && role.id === user?.role_id);
@@ -155,7 +160,7 @@ function Editor({
                 ? "角色已被其他人更新，草稿已保留"
                 : readonly
                   ? "只读权限"
-                  : JSON.stringify(draft) !== baseline
+                  : editable.dirty
                     ? "尚未保存"
                     : ""
           }
@@ -176,7 +181,7 @@ function Editor({
           onReload={() => {
             setDraft(initial());
             setTypes(initial().allocation_policy.board_types.join(", "));
-            setBaseline(current);
+            editable.setBaseline(current);
           }}
         >
           角色配置已更新，草稿已保留。
