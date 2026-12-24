@@ -13,20 +13,35 @@ impl Database {
         seconds: i64,
     ) -> Result<WindowResult, Error> {
         let mut tx = self.begin().await?;
-        // BEGIN IMMEDIATE already serializes SQLite writers. Serialize capacity
-        // checks with inserts and clears in the current PostgreSQL schema.
-        tx.postgres_only("LOCK TABLE risk_windows IN SHARE ROW EXCLUSIVE MODE")
-            .await?;
         let now = chrono::Utc::now().timestamp_millis();
         let expires = now + seconds * 1000;
-        let current: Option<(i32, i64)> = tx
-            .query(Statement::common(
+        let mut current: Option<(i32, i64)> = tx
+            .query(Statement::dialect(
+                "SELECT count,expires_at FROM risk_windows WHERE scope=$1 AND identity_hash=$2 FOR UPDATE",
                 "SELECT count,expires_at FROM risk_windows WHERE scope=$1 AND identity_hash=$2",
             ))
             .bind(scope)
             .bind(hash)
             .typed_optional()
             .await?;
+        if current.is_none() {
+            // Only new-key capacity checks need a shared PostgreSQL lock. Existing
+            // keys are protected by their unique row lock above, avoiding a table
+            // lock on every request.
+            tx.postgres_only(
+                "SELECT pg_advisory_xact_lock(hashtext('ostool:risk_windows:capacity'))",
+            )
+            .await?;
+            current = tx
+                .query(Statement::dialect(
+                    "SELECT count,expires_at FROM risk_windows WHERE scope=$1 AND identity_hash=$2 FOR UPDATE",
+                    "SELECT count,expires_at FROM risk_windows WHERE scope=$1 AND identity_hash=$2",
+                ))
+                .bind(scope)
+                .bind(hash)
+                .typed_optional()
+                .await?;
+        }
         let mut window = if let Some((count, expires)) = current {
             Window { count, expires }
         } else {
@@ -60,13 +75,19 @@ impl Database {
         Ok(WindowResult::Allowed)
     }
     pub(crate) async fn clear_risk_window(&self, scope: &str, hash: &str) -> Result<(), Error> {
-        self.query(Statement::common(
+        let mut tx = self.begin().await?;
+        // Coordinate explicit clears with the new-key capacity check. Existing
+        // key updates still use their row lock and never need this global lock.
+        tx.postgres_only("SELECT pg_advisory_xact_lock(hashtext('ostool:risk_windows:capacity'))")
+            .await?;
+        tx.query(Statement::common(
             "DELETE FROM risk_windows WHERE scope=$1 AND identity_hash=$2",
         ))
         .bind(scope)
         .bind(hash)
         .execute()
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 }

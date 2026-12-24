@@ -8,6 +8,7 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
+use ostool_core::resource::{BoardOperation, board_operation_denial};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -100,12 +101,14 @@ async fn save(
         reqwest::Certificate::from_pem(ca.as_bytes())
             .map_err(|_| ApiError::bad_request("设备 CA 证书无效"))?;
     }
-    if state
+    let runtime = state
         .board_runtime_status(&id)
         .await
-        .is_some_and(|r| r.lease_state != crate::BoardLeaseState::Idle)
+        .ok_or_else(|| ApiError::not_found("开发板不存在"))?;
+    if let Some((code, message)) =
+        board_operation_denial(&runtime, BoardOperation::DeviceConnection)
     {
-        return Err(ApiError::conflict("请先释放设备再修改认证配置"));
+        return Err(ApiError::new(StatusCode::CONFLICT, code, message));
     }
     let ciphertext = if let Some(token) = input.token.filter(|v| !v.is_empty()) {
         if token.len() < 32 || token.len() > 512 || !token.bytes().all(|b| b.is_ascii_graphic()) {
@@ -143,12 +146,14 @@ async fn remove(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let _inventory = state.board_inventory_gate.lock().await;
-    if state
+    let runtime = state
         .board_runtime_status(&id)
         .await
-        .is_some_and(|r| r.lease_state != crate::BoardLeaseState::Idle)
+        .ok_or_else(|| ApiError::not_found("开发板不存在"))?;
+    if let Some((code, message)) =
+        board_operation_denial(&runtime, BoardOperation::DeviceConnection)
     {
-        return Err(ApiError::conflict("请先释放设备再移除认证配置"));
+        return Err(ApiError::new(StatusCode::CONFLICT, code, message));
     }
     if state.config.read().await.edition.is_public()
         && state

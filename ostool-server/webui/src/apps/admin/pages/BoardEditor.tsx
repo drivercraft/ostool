@@ -13,7 +13,7 @@ import {
 import { MessageToast } from "@/components/message-toast";
 import { toast } from "sonner";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Link,
   useNavigate,
@@ -69,12 +69,15 @@ import {
 } from "@/apps/admin/components/serial-runtime";
 import { BoardOta } from "./BoardOta";
 import { DeviceConnection } from "./DeviceConnection";
+import { getBoardActions } from "../board-status";
 
 export default function BoardEditor() {
   const { boardId } = useParams();
   const data = useResource("board_editor");
   const error = useErrors().board_editor;
-  if (boardId && error) return <MessageToast message={error} />;
+  // Keep the editor mounted when a background refresh fails so its draft stays intact.
+  if (boardId && error && (!data || data.id !== boardId))
+    return <MessageToast message={error} />;
   if (boardId && (!data || data.id !== boardId))
     return <Skeleton className="h-40 w-full" />;
   const board = boardId ? (data?.board ?? undefined) : undefined;
@@ -84,9 +87,17 @@ export default function BoardEditor() {
         开发板不存在或已被删除。<Link to="/boards">返回开发板</Link>
       </Notice>
     );
-  return <Editor key={boardId ?? "new"} board={board} />;
+  return (
+    <Editor key={boardId ?? "new"} board={board} backgroundError={error} />
+  );
 }
-function Editor({ board }: { board?: BoardConfig }) {
+function Editor({
+  board,
+  backgroundError,
+}: {
+  board?: BoardConfig;
+  backgroundError?: string;
+}) {
   const { http_boot_requires_connection: requiresConnection, rentals } =
     admin.capabilities;
   const formId = useId();
@@ -114,6 +125,10 @@ function Editor({ board }: { board?: BoardConfig }) {
       f.disabled = true;
     return f;
   });
+  const formRef = useRef(form);
+  useEffect(() => {
+    formRef.current = form;
+  }, [form]);
   useEffect(() => {
     if (
       !pendingCopy ||
@@ -146,6 +161,12 @@ function Editor({ board }: { board?: BoardConfig }) {
     sessions = useList("sessions"),
     runtimes = useResource("runtimes"),
     serialManager = useResource("serial_manager");
+  const boardActions = board
+    ? getBoardActions(
+        { disabled: board.disabled, dtb_disabled: false },
+        runtimes?.[board.id],
+      )
+    : undefined;
   const storageKey = `ostool-power:${board?.id ?? "new"}`;
   const [actionId, setActionId] = useState(() => readPowerActionId(storageKey));
   const [accepted, setAccepted] = useState<PowerResult>();
@@ -315,32 +336,42 @@ function Editor({ board }: { board?: BoardConfig }) {
     const error = validateForm(form);
     if (error) toast.error(error);
     if (error || conflict) return;
+    const submitted = JSON.stringify(form);
     await save.run(async () => {
       const payload = buildRequestPayload(form);
       const saved = board
         ? await api.updateBoard(board.id, payload)
         : await api.createBoard(payload);
       if (board) admin.boardSaved(board, saved);
-      setPreviousSource(live);
-      setForm((draft) => ({
+      const savedState = {
         ...boardToFormState(saved),
         ...(saved.boot.kind === "httpboot"
           ? {
-              serial_enabled: draft.serial_enabled,
-              serial_key_kind: draft.serial_key_kind,
-              serial_key_value: draft.serial_key_value,
-              serial_baud_rate: draft.serial_baud_rate,
+              serial_enabled: form.serial_enabled,
+              serial_key_kind: form.serial_key_kind,
+              serial_key_value: form.serial_key_value,
+              serial_baud_rate: form.serial_baud_rate,
               axloader_serial_parameters_enabled:
-                draft.axloader_serial_parameters_enabled,
-              axloader_baud_rate: draft.axloader_baud_rate,
-              axloader_data_bits: draft.axloader_data_bits,
-              axloader_parity: draft.axloader_parity,
-              axloader_stop_bits: draft.axloader_stop_bits,
-              axloader_flow_control: draft.axloader_flow_control,
+                form.axloader_serial_parameters_enabled,
+              axloader_baud_rate: form.axloader_baud_rate,
+              axloader_data_bits: form.axloader_data_bits,
+              axloader_parity: form.axloader_parity,
+              axloader_stop_bits: form.axloader_stop_bits,
+              axloader_flow_control: form.axloader_flow_control,
             }
           : {}),
-      }));
-      setBaseline(JSON.stringify(boardToFormState(saved)));
+      };
+      const draftChanged = JSON.stringify(formRef.current) !== submitted;
+      if (draftChanged) {
+        // Keep edits made while the request was in flight. The saved response
+        // becomes the new baseline so the remaining draft can be submitted.
+        setPreviousSource(null);
+        setBaseline(JSON.stringify(savedState));
+        return;
+      }
+      setPreviousSource(live);
+      setForm(savedState);
+      setBaseline(JSON.stringify(savedState));
       navigate(`/boards/${encodeURIComponent(saved.id)}`);
     }, "已保存开发板");
   }
@@ -408,13 +439,22 @@ function Editor({ board }: { board?: BoardConfig }) {
           <Button
             type="submit"
             form={formId}
-            disabled={save.pending || conflict}
+            disabled={
+              save.pending ||
+              conflict ||
+              (!!boardActions && !boardActions.edit.allowed)
+            }
           >
             {save.pending ? "保存中…" : "保存开发板"}
           </Button>
         </EditorFooter>
       }
     >
+      {backgroundError && (
+        <Notice>
+          {backgroundError}。当前草稿仍保留，网络恢复后可重试读取。
+        </Notice>
+      )}
       {conflict && (
         <ReloadNotice
           onReload={() => {
@@ -966,7 +1006,11 @@ function Editor({ board }: { board?: BoardConfig }) {
                 permission="devices.power"
                 type="button"
                 variant="outline"
-                disabled={powerBusy || form.power_management_kind === "manual"}
+                disabled={
+                  powerBusy ||
+                  form.power_management_kind === "manual" ||
+                  (!!boardActions && !boardActions.power.allowed)
+                }
                 onClick={() => void sendPower("on")}
               >
                 {activeAction === "on"
@@ -993,7 +1037,11 @@ function Editor({ board }: { board?: BoardConfig }) {
                 permission="devices.power"
                 type="button"
                 variant="outline"
-                disabled={powerBusy || form.power_management_kind === "manual"}
+                disabled={
+                  powerBusy ||
+                  form.power_management_kind === "manual" ||
+                  (!!boardActions && !boardActions.power.allowed)
+                }
                 onClick={() => void sendPower("off")}
               >
                 {activeAction === "off"

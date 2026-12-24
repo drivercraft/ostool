@@ -7,10 +7,12 @@ use crate::{
     session::{Session, SessionState, SessionStopReason},
 };
 use anyhow::Context;
+use futures_util::future::join_all;
 use std::{sync::Arc, time::Duration};
 pub const RELEASE_RETRY_ATTEMPTS: usize = 3;
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_millis(250);
 const RELEASE_RETRY_DELAY: Duration = Duration::from_millis(200);
+const RECONCILE_CONCURRENCY: usize = 4;
 pub const RELEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const RELEASE_COMPLETION_TIMEOUT: Duration = Duration::from_secs(20);
 pub const ZHONGSHENG_RELEASE_SETTLE_DELAY: Duration = Duration::from_secs(10);
@@ -348,6 +350,18 @@ async fn reconcile(
     Ok(())
 }
 
+async fn reconcile_batch(
+    history: &LeaseStore,
+    entries: Vec<(String, PathBuf, Completion)>,
+    timeout: Duration,
+) -> Vec<(String, PathBuf, Completion, anyhow::Result<()>)> {
+    join_all(entries.into_iter().map(|(id, path, record)| async move {
+        let result = reconcile(history, &path, &record, timeout).await;
+        (id, path, record, result)
+    }))
+    .await
+}
+
 impl Completions {
     pub(crate) async fn start(
         history: LeaseStore,
@@ -356,10 +370,29 @@ impl Completions {
     ) -> anyhow::Result<Self> {
         let mut backlog = Backlog::new();
         let saved = tokio::task::spawn_blocking(move || Completion::pending(&root)).await??;
+        let mut batch = Vec::with_capacity(RECONCILE_CONCURRENCY);
         for (path, record) in saved {
-            if let Err(error) = reconcile(&history, &path, &record, CHECKPOINT_TIMEOUT).await {
-                log::warn!("session {} recovery pending: {error:#}", record.session_id);
-                backlog.insert(record.session_id.clone(), (Some(path), record));
+            batch.push((record.session_id.clone(), path, record));
+            if batch.len() < RECONCILE_CONCURRENCY {
+                continue;
+            }
+            for (id, path, record, result) in
+                reconcile_batch(&history, std::mem::take(&mut batch), CHECKPOINT_TIMEOUT).await
+            {
+                if let Err(error) = result {
+                    log::warn!("session {} recovery pending: {error:#}", record.session_id);
+                    backlog.insert(id, (Some(path), record));
+                }
+            }
+        }
+        if !batch.is_empty() {
+            for (id, path, record, result) in
+                reconcile_batch(&history, batch, CHECKPOINT_TIMEOUT).await
+            {
+                if let Err(error) = result {
+                    log::warn!("session {} recovery pending: {error:#}", record.session_id);
+                    backlog.insert(id, (Some(path), record));
+                }
             }
         }
         // Never reclassify a confirmed cleanup as an interrupted lease.
@@ -378,12 +411,14 @@ impl Completions {
                     return;
                 }
                 let work = receiver.borrow_and_update().clone();
-                for (id, (path, record)) in work {
-                    let Some(path) = path else { continue };
-                    if weak.upgrade().is_none() {
-                        return;
-                    }
-                    match reconcile(&history, &path, &record, Duration::from_secs(5)).await {
+                let entries = work
+                    .into_iter()
+                    .filter_map(|(id, (path, record))| path.map(|path| (id, path, record)))
+                    .collect();
+                for (id, _path, record, result) in
+                    reconcile_batch(&history, entries, Duration::from_secs(5)).await
+                {
+                    match result {
                         Ok(()) => {
                             let Some(sender) = weak.upgrade() else { return };
                             sender.send_modify(|entries| {

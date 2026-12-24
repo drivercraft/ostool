@@ -478,10 +478,11 @@ export class AdminStore {
     this.close();
     // Retained queries may have missed updates while the old stream was down.
     if (this.connection === "reconnecting") this.queries.sync([]);
-    if (this.connection !== "connecting") {
-      this.connection = "connecting";
-      this.emit();
-    }
+    // A replacement stream always starts a fresh snapshot. Mark it connecting
+    // even when the previous stream was already recovering so snapshot invalidations
+    // are not mistaken for updates on the old connection.
+    this.connection = "connecting";
+    this.emit();
     this.open();
   }
   private open(cursor = "") {

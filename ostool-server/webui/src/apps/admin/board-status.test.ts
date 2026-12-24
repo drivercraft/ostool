@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { Runtime } from "@/api/events";
-import { boardStatus, canDeleteBoard } from "./board-status";
+import { boardStatus, canDeleteBoard, getBoardActions } from "./board-status";
 
 const board = { disabled: false, dtb_disabled: false };
 const idle: Runtime = {
@@ -22,7 +22,10 @@ it("distinguishes shared resources, maintenance and lease cleanup", () => {
   const busy = { ...idle, lease_state: "using" as const };
   expect(boardStatus(board, busy)).toBe("using");
   expect(canDeleteBoard(busy, false)).toBe(false);
-  expect(canDeleteBoard(busy, true)).toBe(true);
+  expect(canDeleteBoard(busy, true)).toBe(false);
+  expect(canDeleteBoard({ ...busy, active_session_id: "session" }, true)).toBe(
+    true,
+  );
   expect(boardStatus(board, { ...busy, shared_resource_busy: true })).toBe(
     "shared",
   );
@@ -42,4 +45,13 @@ it("distinguishes shared resources, maintenance and lease cleanup", () => {
   expect(boardStatus({ ...board, dtb_disabled: true }, idle)).toBe(
     "dtb_disabled",
   );
+});
+
+it("blocks every destructive action while completion is pending", () => {
+  const actions = getBoardActions(board, {
+    ...idle,
+    persistence_pending: true,
+  });
+  expect(Object.values(actions).every(({ allowed }) => !allowed)).toBe(true);
+  expect(actions.edit.reason).toContain("同步");
 });

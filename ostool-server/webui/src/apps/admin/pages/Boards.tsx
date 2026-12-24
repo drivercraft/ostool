@@ -33,7 +33,7 @@ import {
   TextField,
   useAction,
 } from "@/components/forms";
-import { boardLabels, boardStatus } from "../board-status";
+import { boardLabels, boardStatus, getBoardActions } from "../board-status";
 export default function Boards() {
   const { can } = usePermissions();
   const navigate = useNavigate();
@@ -334,7 +334,11 @@ export default function Boards() {
                               navigate(`/boards/${encodeURIComponent(b.id)}`);
                           }}
                           permission="devices.manage"
-                          disabled={runtimes[b.id]?.lease_state !== "idle"}
+                          disabled={
+                            !getBoardActions(b, runtimes[b.id], {
+                              canForceDelete: admin.capabilities.force_end,
+                            }).enable.allowed
+                          }
                           action={(enabled) =>
                             api.setBoardDisabled(b.id, !enabled)
                           }

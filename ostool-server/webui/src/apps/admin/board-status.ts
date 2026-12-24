@@ -14,6 +14,81 @@ export const boardLabels = {
   dtb_unknown: "DTB 状态未知",
 };
 
+export type BoardAction =
+  | "edit"
+  | "delete"
+  | "forceDelete"
+  | "enable"
+  | "allocate"
+  | "power"
+  | "recover";
+
+export type BoardActionState = {
+  allowed: boolean;
+  reason?: string;
+};
+
+const boardActions: BoardAction[] = [
+  "edit",
+  "delete",
+  "forceDelete",
+  "enable",
+  "allocate",
+  "power",
+  "recover",
+];
+
+const pendingReason = "会话记录仍在同步，请等待补偿完成";
+
+export function getBoardActions(
+  board: Pick<AdminBoardSummary, "disabled" | "dtb_disabled">,
+  runtime: Runtime | undefined,
+  options: { canForceDelete?: boolean } = {},
+): Record<BoardAction, BoardActionState> {
+  const action = (allowed: boolean, reason?: string): BoardActionState =>
+    allowed ? { allowed: true } : { allowed: false, reason };
+  if (!runtime)
+    return Object.fromEntries(
+      boardActions.map((key) => [key, action(false, "正在读取开发板状态")]),
+    ) as Record<BoardAction, BoardActionState>;
+  if (runtime.persistence_pending || runtime.persistence_error) {
+    return {
+      edit: action(false, pendingReason),
+      delete: action(false, pendingReason),
+      forceDelete: action(false, pendingReason),
+      enable: action(false, pendingReason),
+      allocate: action(false, pendingReason),
+      power: action(false, pendingReason),
+      recover: action(false, "请先检查服务器存储并完成补偿"),
+    };
+  }
+  if (runtime.shared_resource_busy)
+    return {
+      edit: action(false, "共享资源正在被其他开发板占用"),
+      delete: action(false, "共享资源正在被其他开发板占用"),
+      forceDelete: action(false, "共享资源正在被其他开发板占用"),
+      enable: action(false, "共享资源正在被其他开发板占用"),
+      allocate: action(false, "共享资源正在被其他开发板占用"),
+      power: action(false, "共享资源正在被其他开发板占用"),
+      recover: action(false, "共享资源正在被其他开发板占用"),
+    };
+  const idle = runtime.lease_state === "idle";
+  const active = runtime.lease_state === "using" && !!runtime.active_session_id;
+  const recovery = runtime.lease_state === "error";
+  return {
+    edit: action(idle, idle ? undefined : "开发板当前不可编辑"),
+    delete: action(idle || recovery, idle ? undefined : "开发板当前不可删除"),
+    forceDelete: action(
+      (active || recovery) && !!options.canForceDelete,
+      active ? undefined : "开发板当前没有可强制结束的会话",
+    ),
+    enable: action(idle, idle ? undefined : "开发板当前不可启停用"),
+    allocate: action(idle && !board.disabled, "开发板当前不可分配"),
+    power: action(idle, idle ? undefined : "开发板当前不可执行电源操作"),
+    recover: action(recovery, recovery ? undefined : "开发板不需要恢复"),
+  };
+}
+
 export function boardStatus(
   board: Pick<AdminBoardSummary, "disabled" | "dtb_disabled">,
   runtime?: Runtime,
@@ -29,5 +104,7 @@ export function boardStatus(
 }
 
 export function canDeleteBoard(runtime: Runtime | undefined, force: boolean) {
-  return !!runtime && (force || runtime.lease_state === "idle");
+  return getBoardActions({ disabled: false, dtb_disabled: false }, runtime, {
+    canForceDelete: force,
+  })[force ? "forceDelete" : "delete"].allowed;
 }

@@ -58,8 +58,19 @@ use crate::{
     },
     uploads::{UploadHost, read_session_file_response},
 };
+use ostool_core::resource::{BoardOperation, BoardRuntimeState, board_operation_denial};
 
 pub const DTB_UPLOAD_MAX_MIB: u32 = 10;
+
+fn require_board_operation(
+    runtime: &BoardRuntimeState,
+    operation: BoardOperation,
+) -> Result<(), ApiError> {
+    if let Some((code, message)) = board_operation_denial(runtime, operation) {
+        return Err(ApiError::new(StatusCode::CONFLICT, code, message));
+    }
+    Ok(())
+}
 
 pub fn shared_routes<T: BoardHost + FileHost + SerialHost + crate::admin_power::PowerHost>()
 -> Router<T> {
@@ -825,11 +836,7 @@ async fn update_board_locked<T: BoardHost>(
         .board_runtime_status(&board_id)
         .await
         .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
-    if runtime.lease_state != BoardLeaseState::Idle {
-        return Err(ApiError::conflict(format!(
-            "board `{board_id}` is not idle"
-        )));
-    }
+    require_board_operation(&runtime, BoardOperation::Edit)?;
 
     commit_inventory(guard, async move {
         state
@@ -1404,6 +1411,11 @@ async fn delete_board<T: BoardHost>(
     let mut expected = None;
     if options.force {
         state.authorize_force_delete(actor.map(|v| v.0)).await?;
+        let runtime = state
+            .board_runtime_status(&board_id)
+            .await
+            .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
+        require_board_operation(&runtime, BoardOperation::ForceDelete)?;
         if let Some(id) = state
             .board_runtime_status(&board_id)
             .await
@@ -1437,6 +1449,14 @@ async fn delete_board<T: BoardHost>(
             .board_runtime_status(&board_id)
             .await
             .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
+        require_board_operation(
+            &runtime,
+            if options.force {
+                BoardOperation::ForceDelete
+            } else {
+                BoardOperation::Delete
+            },
+        )?;
         if runtime.lease_state == BoardLeaseState::Using && runtime.active_session_id.is_none() {
             return Err(ApiError::conflict("board is undergoing maintenance"));
         }

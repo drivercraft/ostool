@@ -173,15 +173,23 @@ export function plan(view: View): Query[] {
       path,
       load: async (signal) => {
         try {
-          const [board, device_connection] = await Promise.all([
-            readResource<Resources["board_editor"]["board"]>(path, signal),
-            !view.capabilities.device_connections
-              ? null
-              : readResource<Resources["board_editor"]["device_connection"]>(
-                  path + "/device-connection",
-                  signal,
-                ),
-          ]);
+          const board = await readResource<Resources["board_editor"]["board"]>(
+            path,
+            signal,
+          );
+          let device_connection: Resources["board_editor"]["device_connection"] =
+            null;
+          if (view.capabilities.device_connections) {
+            try {
+              device_connection = await readResource<
+                Resources["board_editor"]["device_connection"]
+              >(path + "/device-connection", signal);
+            } catch (error) {
+              // An optional connection can disappear independently of its board.
+              if (!(error instanceof ApiRequestError && error.status === 404))
+                throw error;
+            }
+          }
           return { board_editor: { id: boardId, board, device_connection } };
         } catch (error) {
           if (error instanceof ApiRequestError && error.status === 404)
@@ -239,6 +247,7 @@ const changes: Record<string, string[]> = {
   "personal-access-tokens": ["profile"],
   security: ["security", "profile"],
   sessions: ["live", "session_history"],
+  jobs: ["live"],
   "virtual-devices": ["live"],
   "loader-images": ["live"],
   "power-actions": ["live"],

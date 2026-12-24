@@ -85,6 +85,62 @@ impl Default for BoardRuntimeState {
 
 pub type BoardRuntimeStatusSnapshot = BoardRuntimeState;
 
+/// Mutations which require a board to be in a safe, authoritative runtime state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardOperation {
+    Edit,
+    Delete,
+    ForceDelete,
+    DeviceConnection,
+    Power,
+}
+
+/// Returns a stable API code and user-facing explanation for a blocked mutation.
+/// The scheduler and completion tracker remain the source of truth for this decision.
+pub fn board_operation_denial(
+    state: &BoardRuntimeState,
+    operation: BoardOperation,
+) -> Option<(&'static str, &'static str)> {
+    if state.persistence_pending {
+        return Some((
+            "board_persistence_pending",
+            "开发板会话记录仍在同步，请等待补偿完成后再操作",
+        ));
+    }
+    if state.persistence_error.is_some() {
+        return Some((
+            "board_persistence_error",
+            "开发板释放凭据未能保存，请先恢复服务器存储",
+        ));
+    }
+    if state.shared_resource_busy {
+        return Some((
+            "board_shared_resource_busy",
+            "开发板共享资源正在被其他设备占用",
+        ));
+    }
+    match state.lease_state {
+        BoardLeaseState::Idle => None,
+        BoardLeaseState::Using
+            if operation == BoardOperation::ForceDelete && state.active_session_id.is_some() =>
+        {
+            None
+        }
+        BoardLeaseState::Error
+            if matches!(
+                operation,
+                BoardOperation::Delete | BoardOperation::ForceDelete
+            ) && state.active_session_id.is_none() =>
+        {
+            // Deleting the inventory record does not delete the physical recovery marker.
+            None
+        }
+        BoardLeaseState::Using => Some(("board_in_use", "开发板正在使用中，请先释放会话")),
+        BoardLeaseState::Releasing => Some(("board_releasing", "开发板正在释放，请稍后重试")),
+        BoardLeaseState::Error => Some(("board_recovery_required", "开发板需要先完成恢复确认")),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BoardPowerStatusSnapshot {
     pub available: bool,
@@ -154,6 +210,44 @@ pub fn board_resources(board: &crate::config::BoardConfig) -> crate::scheduler::
 mod tests {
     use super::*;
     use crate::config::CustomPowerManagement;
+
+    #[test]
+    fn pending_completion_blocks_every_mutation_including_force_delete() {
+        let state = BoardRuntimeState {
+            persistence_pending: true,
+            ..Default::default()
+        };
+        for operation in [
+            BoardOperation::Edit,
+            BoardOperation::Delete,
+            BoardOperation::ForceDelete,
+            BoardOperation::DeviceConnection,
+            BoardOperation::Power,
+        ] {
+            assert_eq!(
+                board_operation_denial(&state, operation).map(|(code, _)| code),
+                Some("board_persistence_pending")
+            );
+        }
+    }
+
+    #[test]
+    fn force_delete_only_bypasses_an_active_session() {
+        let active = BoardRuntimeState {
+            lease_state: BoardLeaseState::Using,
+            active_session_id: Some("session".into()),
+            ..Default::default()
+        };
+        assert!(board_operation_denial(&active, BoardOperation::ForceDelete).is_none());
+        let maintenance = BoardRuntimeState {
+            lease_state: BoardLeaseState::Using,
+            ..Default::default()
+        };
+        assert_eq!(
+            board_operation_denial(&maintenance, BoardOperation::ForceDelete).map(|(code, _)| code),
+            Some("board_in_use")
+        );
+    }
 
     #[test]
     fn different_commands_cannot_prove_independent_controllers() {
