@@ -16,7 +16,10 @@ export type {
   Runtime,
 } from "./contracts";
 import { useEffect, useSyncExternalStore } from "react";
-const empty: unknown[] = [];
+
+type ArrayResourceKey = {
+  [K in keyof Resources]: Resources[K] extends readonly unknown[] ? K : never;
+}[keyof Resources];
 
 export const admin = new AdminStore("site");
 export const account = new AdminStore("site");
@@ -33,8 +36,8 @@ export function useAccountErrors() {
 export function useResource<K extends keyof Resources>(topic: K) {
   return useSyncExternalStore(admin.subscribe, () => admin.get(topic));
 }
-export function useList<K extends keyof Resources>(topic: K): Resources[K] {
-  return (useResource(topic) ?? empty) as Resources[K];
+export function useList<K extends ArrayResourceKey>(topic: K): Resources[K] {
+  return useResource(topic) ?? [];
 }
 export function useConnection() {
   return useSyncExternalStore(admin.subscribe, admin.getConnection);
