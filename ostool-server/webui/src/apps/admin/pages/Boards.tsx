@@ -341,7 +341,7 @@ export default function Boards() {
                             }).enable.allowed
                           }
                           action={(enabled) =>
-                            api.setBoardDisabled(b.id, !enabled)
+                            api.setBoardDisabled(b.id, !enabled, b.revision)
                           }
                         />
                       }

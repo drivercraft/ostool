@@ -712,12 +712,12 @@ export const api = {
       },
     );
   },
-  setBoardDisabled(boardId: string, disabled: boolean) {
+  setBoardDisabled(boardId: string, disabled: boolean, expectedRevision: number) {
     return request<BoardConfig>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}`,
       {
         method: "PATCH",
-        bodyJson: { disabled },
+        bodyJson: { disabled, expected_revision: expectedRevision },
         invalidates: ["boards", "board_editor", "live"],
       },
     );

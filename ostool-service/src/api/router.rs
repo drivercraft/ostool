@@ -362,13 +362,8 @@ pub async fn get_board<T: crate::runtime::SessionHost>(
     Path(board_id): Path<String>,
     State(state): State<T>,
 ) -> Result<axum::Json<BoardConfigResponse>, ApiError> {
-    let board = state
+    let (board, revision) = state
         .board_detail(&board_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
-    let revision = state
-        .board_store
-        .revision(&board_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
     Ok(axum::Json(BoardConfigResponse::new(board, revision)))
@@ -772,17 +767,11 @@ pub async fn create_board<T: BoardHost>(
     }
 
     commit_inventory(guard, async move {
-        state
+        let revision = state
             .save_board_locked(&board, None)
             .await
             .map_err(serial_exclusion_error)?;
         state.admin_events.boards_changed(&[&board.id]);
-        let revision = state
-            .board_store
-            .revision(&board.id)
-            .await
-            .map_err(ApiError::from)?
-            .ok_or_else(|| ApiError::not_found(format!("board `{}` not found", board.id)))?;
         Ok((
             StatusCode::CREATED,
             axum::extract::Extension(crate::api::Target(board.id.clone())),
@@ -815,13 +804,7 @@ pub async fn set_board_disabled<T: BoardHost>(
         .cloned()
         .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
     let request = AdminBoardUpsertRequest {
-        expected_revision: Some(
-            state
-                .board_store
-                .revision(&board_id)
-                .await?
-                .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?,
-        ),
+        expected_revision: request.expected_revision,
         id: Some(board.id),
         board_type: board.board_type,
         tags: board.tags,
@@ -888,11 +871,19 @@ async fn update_board_locked<T: BoardHost>(
     require_board_operation(&runtime, BoardOperation::Edit)?;
 
     commit_inventory(guard, async move {
-        state
+        let revision = state
             .save_board_locked_with_revision(&board, Some(&board_id), Some(expected_revision))
             .await
             .map_err(|error| {
-                if error.to_string().contains("board revision conflict") {
+                if error
+                    .downcast_ref::<crate::persistence::boards::BoardWriteError>()
+                    .is_some_and(|error| {
+                        matches!(
+                            error,
+                            crate::persistence::boards::BoardWriteError::RevisionConflict(_)
+                        )
+                    })
+                {
                     ApiError::new(
                         StatusCode::CONFLICT,
                         "board_revision_conflict",
@@ -903,12 +894,6 @@ async fn update_board_locked<T: BoardHost>(
                 }
             })?;
         state.admin_events.boards_changed(&[&board_id, &board.id]);
-        let revision = state
-            .board_store
-            .revision(&board.id)
-            .await
-            .map_err(ApiError::from)?
-            .ok_or_else(|| ApiError::not_found(format!("board `{}` not found", board.id)))?;
 
         Ok(axum::Json(BoardConfigResponse::new(board, revision)))
     })

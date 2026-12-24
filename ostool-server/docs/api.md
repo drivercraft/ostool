@@ -366,7 +366,7 @@ GET /api/v1/admin/boards
 GET /api/v1/admin/boards/{board_id}
 ```
 
-列表接口返回 `AdminBoardSummary` 数组，包含 `id`、`board_type`、`tags`、`disabled`、
+列表接口返回 `AdminBoardSummary` 数组，包含 `id`、`revision`、`board_type`、`tags`、`disabled`、
 `allow_instant_use`、`serial`、`network_identity`、`boot.kind`、`power_management` 摘要、
 `created_at` 和 `updated_at`，不包含电源/恢复命令、备注和完整启动网络配置。
 列表从同一数据库快照读取板卡、时间和预设 DTB 状态。查询失败或超时时回退到内存清单，两个时间字段均为 `null`。正常时间采用 RFC 3339，重命名保留创建时间。
@@ -377,10 +377,10 @@ GET /api/v1/admin/boards/{board_id}
 收到 `board_editor` 时通过单板接口读取配置。完整配置不会进入事件缓存或历史重放。
 创建和更新响应仍提供当前设备配置，以便保留编辑和保存行为。
 
-快捷启用/禁用使用 `PATCH /api/v1/admin/boards/{board_id}`，请求体仅允许
-`{"disabled": true}` 或 `{"disabled": false}`，成功返回 `200` 和更新后的 `BoardConfig`。
-需要 `devices.manage`；服务端在库存锁内读取原配置，只变更状态并沿用完整更新的
-空闲状态、串口、设备认证和资源校验，不需要客户端提交或重新获取完整配置。
+快捷启用/禁用使用 `PATCH /api/v1/admin/boards/{board_id}`，请求体包含
+`{"disabled": true, "expected_revision": 3}`，其中版本来自列表或详情响应。
+成功返回 `200` 和更新后的 `BoardConfig`。需要 `devices.manage`，服务端在库存锁内
+校验调用方版本，只变更状态并沿用完整更新的空闲状态、串口、设备认证和资源校验。
 
 创建和更新使用相同请求结构。创建时忽略 `expected_revision`，更新时必须提交详情响应中的 `revision`。缺少版本号返回 `400 Bad Request`，版本不一致返回 `409 Conflict` 和 `board_revision_conflict`，客户端应刷新详情并保留本地草稿。
 
@@ -639,7 +639,9 @@ DELETE /api/v1/admin/dtbs/{dtb_name}
 DTB 默认启用，既有记录迁移后也保持启用。`PATCH /api/v1/admin/dtbs/{dtb_name}` 接收 `{ "disabled": true | false }`，要求 `dtbs.manage`，返回更新后的元数据；不存在返回 `404`。
 禁用后不能在开发板表单中选用，服务端拒绝新绑定或启用仍引用该 DTB 的开发板（`409`），会话分配跳过引用禁用 DTB 的开发板；DTB 下载与缓存加载同样拒绝禁用文件（`409`）。
 已有开发板引用保留，可将板卡禁用或改选其他 DTB。活动会话正在引用该 DTB 时不允许禁用或重命名，须先释放会话（`409`）。
-重命名和替换内容保留禁用状态，重新启用后可继续使用。管理界面直接合并操作结果，其他页面收到 `dtbs` 变更通知后刷新列表。
+重命名和替换内容保留禁用状态，重新启用后可继续使用。DTB 重命名会递增所有引用开发板的
+`revision`，旧版本的板卡保存返回 `409 board_revision_conflict`。管理界面直接合并操作结果，
+其他页面收到 `dtbs` 变更通知后刷新列表。
 
 ### 活动会话管理
 

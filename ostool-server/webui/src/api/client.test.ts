@@ -350,12 +350,15 @@ describe("api client", () => {
       .fn()
       .mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetch);
-    await api.setBoardDisabled("board/id", true);
+    await api.setBoardDisabled("board/id", true, 3);
     await api.setUserDisabled("user-id", false);
     expect(fetch).toHaveBeenNthCalledWith(
       1,
       "/api/v1/admin/boards/board%2Fid",
-      expect.objectContaining({ method: "PATCH", body: '{"disabled":true}' }),
+      expect.objectContaining({
+        method: "PATCH",
+        body: '{"disabled":true,"expected_revision":3}',
+      }),
     );
     expect(fetch).toHaveBeenNthCalledWith(
       2,

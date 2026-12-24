@@ -13,6 +13,7 @@ pub(crate) struct BoardRecord {
     pub id: String,
     #[sqlx(json, rename = "payload")]
     pub config: BoardConfig,
+    pub revision: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub dtb_disabled: Option<bool>,
@@ -35,14 +36,31 @@ impl BoardStore {
         self.database
             .query(Statement::dialect(
                 "SELECT b.id,b.payload,b.created_at,b.updated_at,d.disabled AS dtb_disabled
+                 ,b.revision
                  FROM board_records b LEFT JOIN dtb_records d
                    ON b.boot_kind='uboot' AND d.name=b.payload#>>'{boot,dtb_name}'
                  ORDER BY b.id",
-                "SELECT b.id,b.payload,b.created_at,b.updated_at,d.disabled AS dtb_disabled
+                "SELECT b.id,b.payload,b.revision,b.created_at,b.updated_at,d.disabled AS dtb_disabled
                  FROM board_records b LEFT JOIN dtb_records d ON d.name=b.dtb_name
                  ORDER BY b.id",
             ))
             .typed_all()
+            .await
+    }
+
+    pub(crate) async fn record(&self, id: &str) -> Result<Option<BoardRecord>, sqlx::Error> {
+        self.database
+            .query(Statement::dialect(
+                "SELECT b.id,b.payload,b.revision,b.created_at,b.updated_at,d.disabled AS dtb_disabled
+                 FROM board_records b LEFT JOIN dtb_records d
+                   ON b.boot_kind='uboot' AND d.name=b.payload#>>'{boot,dtb_name}'
+                 WHERE b.id=$1",
+                "SELECT b.id,b.payload,b.revision,b.created_at,b.updated_at,d.disabled AS dtb_disabled
+                 FROM board_records b LEFT JOIN dtb_records d ON d.name=b.dtb_name
+                 WHERE b.id=$1",
+            ))
+            .bind(id)
+            .typed_optional()
             .await
     }
 
@@ -69,16 +87,16 @@ impl BoardStore {
         Ok(boards)
     }
 
-    pub async fn insert_board(&self, board: &BoardConfig) -> anyhow::Result<()> {
+    pub async fn insert_board(&self, board: &BoardConfig) -> anyhow::Result<i64> {
         self.database
             .query(Statement::common(
-                "INSERT INTO board_records(id,payload) VALUES($1,$2)",
+                "INSERT INTO board_records(id,payload) VALUES($1,$2) RETURNING revision",
             ))
             .bind(&board.id)
             .bind(sqlx::types::Json(board))
-            .execute()
-            .await?;
-        Ok(())
+            .scalar_one()
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn write_board(&self, board: &BoardConfig) -> anyhow::Result<()> {
@@ -103,6 +121,7 @@ impl BoardStore {
     ) -> anyhow::Result<()> {
         self.replace_board_if_revision(previous_id, board, None)
             .await
+            .map(|_| ())
     }
 
     pub async fn replace_board_if_revision(
@@ -110,7 +129,7 @@ impl BoardStore {
         previous_id: &str,
         board: &BoardConfig,
         expected_revision: Option<i64>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<i64> {
         let mut tx = self.database.begin().await?;
         if previous_id != board.id {
             // Credentials are bound to the old ID. Documents follow the ID
@@ -132,37 +151,36 @@ impl BoardStore {
         // Updating in place keeps the MAC unique throughout the rename.
         let updated = tx
             .query(Statement::common(if expected_revision.is_some() {
-                "UPDATE board_records SET id=$2,payload=$3,revision=revision+1,updated_at=$4 WHERE id=$1 AND revision=$5"
+                "UPDATE board_records SET id=$2,payload=$3,revision=revision+1,updated_at=$4 WHERE id=$1 AND revision=$5 RETURNING revision"
             } else {
-                "UPDATE board_records SET id=$2,payload=$3,revision=revision+1,updated_at=$4 WHERE id=$1"
+                "UPDATE board_records SET id=$2,payload=$3,revision=revision+1,updated_at=$4 WHERE id=$1 RETURNING revision"
             }))
             .bind(previous_id)
             .bind(&board.id)
             .bind(sqlx::types::Json(board))
             .bind(Utc::now());
-        let updated = if let Some(revision) = expected_revision {
-            updated.bind(revision).execute().await?
+        let updated: Option<(i64,)> = if let Some(revision) = expected_revision {
+            updated.bind(revision).typed_optional().await?
         } else {
-            updated.execute().await?
+            updated.typed_optional().await?
         };
-        if updated.rows_affected() == 0 && expected_revision.is_some() {
-            let exists: Option<(i64,)> = tx
-                .query(Statement::common(
-                    "SELECT revision FROM board_records WHERE id=$1",
-                ))
-                .bind(previous_id)
-                .typed_optional()
-                .await?;
-            if exists.is_some() {
-                anyhow::bail!("board revision conflict: {previous_id}");
+        let Some((revision,)) = updated else {
+            if expected_revision.is_some() {
+                let exists: Option<(i64,)> = tx
+                    .query(Statement::common(
+                        "SELECT revision FROM board_records WHERE id=$1",
+                    ))
+                    .bind(previous_id)
+                    .typed_optional()
+                    .await?;
+                if exists.is_some() {
+                    return Err(BoardWriteError::RevisionConflict(previous_id.to_owned()).into());
+                }
             }
-        }
-        anyhow::ensure!(
-            updated.rows_affected() == 1,
-            "board not found: {previous_id}"
-        );
+            return Err(BoardWriteError::NotFound(previous_id.to_owned()).into());
+        };
         tx.commit().await?;
-        Ok(())
+        Ok(revision)
     }
 
     pub async fn revision(&self, id: &str) -> Result<Option<i64>, sqlx::Error> {
@@ -192,4 +210,12 @@ impl BoardStore {
         anyhow::ensure!(deleted.rows_affected() == 1, "board not found: {id}");
         Ok(())
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BoardWriteError {
+    #[error("board `{0}` not found")]
+    NotFound(String),
+    #[error("board revision conflict: {0}")]
+    RevisionConflict(String),
 }

@@ -40,6 +40,7 @@ impl From<&BoardConfig> for PublicDevice {
 pub struct AdminBoardSummary {
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
+    pub revision: i64,
     pub allow_instant_use: bool,
     pub id: String,
     pub board_type: String,
@@ -94,6 +95,7 @@ impl AdminBoardSummary {
         Self {
             created_at,
             updated_at,
+            revision: 0,
             power_management: AdminPowerSummary::from(&board.power_management),
             allow_instant_use: board.allow_instant_use,
             id: board.id.clone(),
@@ -139,6 +141,8 @@ pub use ostool_core::discovery::SerialPortSummary;
 #[serde(deny_unknown_fields)]
 pub struct SetDisabledRequest {
     pub disabled: bool,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

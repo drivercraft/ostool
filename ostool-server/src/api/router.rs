@@ -2697,6 +2697,24 @@ mod tests {
                 .unwrap();
             assert_eq!(delete_referenced.status(), StatusCode::CONFLICT);
 
+            let initial_response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/admin/boards/rk3568-dtb")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let initial: serde_json::Value = serde_json::from_slice(
+                &to_bytes(initial_response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let initial_revision = initial["revision"].as_i64().unwrap();
+
             let rename_response = app
                 .clone()
                 .oneshot(
@@ -2744,7 +2762,31 @@ mod tests {
             let board_body = to_bytes(board_response.into_body(), usize::MAX)
                 .await
                 .unwrap();
-            let board: BoardConfig = serde_json::from_slice(&board_body).unwrap();
+            let board_value: serde_json::Value = serde_json::from_slice(&board_body).unwrap();
+            assert_eq!(board_value["revision"].as_i64(), Some(initial_revision + 1));
+            let mut stale_update = board_value.clone();
+            stale_update["expected_revision"] = json!(initial_revision);
+            let stale_response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/api/v1/admin/boards/rk3568-dtb")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&stale_update).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(stale_response.status(), StatusCode::CONFLICT);
+            let stale_body: serde_json::Value = serde_json::from_slice(
+                &to_bytes(stale_response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(stale_body["code"], "board_revision_conflict");
+            let board: BoardConfig = serde_json::from_value(board_value).unwrap();
             match board.boot {
                 BootConfig::Uboot(profile) => {
                     assert_eq!(profile.dtb_name.as_deref(), Some("board-renamed.dtb"))
@@ -4087,7 +4129,7 @@ mod tests {
                 .method("PATCH")
                 .uri("/api/v1/admin/boards/port-draft")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"disabled":false}"#))
+                .body(Body::from(r#"{"disabled":false,"expected_revision":1}"#))
                 .unwrap()
         };
         let response = app.clone().oneshot(enable()).await.unwrap();

@@ -194,6 +194,7 @@ export interface AdminBoardSummary {
   dtb_disabled?: boolean | null;
   created_at?: string | null;
   updated_at?: string | null;
+  revision: number;
   power_management: AdminPowerSummary;
   allow_instant_use?: boolean;
   id: string;

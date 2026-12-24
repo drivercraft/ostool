@@ -324,7 +324,7 @@ impl Runtime {
         &self,
         board: &BoardConfig,
         previous: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<i64> {
         self.save_board_locked_with_revision(board, previous, None)
             .await
     }
@@ -334,7 +334,7 @@ impl Runtime {
         board: &BoardConfig,
         previous: Option<&str>,
         expected_revision: Option<i64>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<i64> {
         self.prepare_board_serial_exclusions(board, previous)
             .await?;
         let result = match previous {
@@ -345,16 +345,19 @@ impl Runtime {
             }
             None => self.board_store.insert_board(board).await,
         };
-        if let Err(error) = result {
-            self.refresh_serial_exclusions().await?;
-            return Err(error);
-        }
+        let revision = match result {
+            Ok(revision) => revision,
+            Err(error) => {
+                self.refresh_serial_exclusions().await?;
+                return Err(error);
+            }
+        };
         let mut boards = self.boards.write().await;
         if let Some(id) = previous {
             boards.remove(id);
         }
         boards.insert(board.id.clone(), board.clone());
-        Ok(())
+        Ok(revision)
     }
 
     pub async fn dtb_in_use(&self, name: &str) -> bool {
@@ -622,6 +625,7 @@ impl Runtime {
                             &record.config,
                             Some((record.created_at, record.updated_at)),
                         );
+                        summary.revision = record.revision;
                         summary.dtb_disabled = record.dtb_disabled.or(summary.dtb_disabled);
                         summary
                     })
@@ -646,10 +650,11 @@ impl Runtime {
         Ok(boards)
     }
 
-    pub async fn board_detail(&self, board_id: &str) -> anyhow::Result<Option<BoardConfig>> {
-        let Some(mut board) = self.boards.read().await.get(board_id).cloned() else {
+    pub async fn board_detail(&self, board_id: &str) -> anyhow::Result<Option<(BoardConfig, i64)>> {
+        let Some(record) = self.board_store.record(board_id).await? else {
             return Ok(None);
         };
+        let mut board = record.config;
         if let Some(mut serial) = board.serial {
             let resolved = tokio::task::spawn_blocking(move || {
                 BoardPorts::default().resolve_serial(&mut serial);
@@ -659,7 +664,7 @@ impl Runtime {
             .map_err(anyhow::Error::from)?;
             board.serial = Some(resolved);
         }
-        Ok(Some(board))
+        Ok(Some((board, record.revision)))
     }
 
     pub async fn get_session(&self, session_id: &str) -> Option<Session> {

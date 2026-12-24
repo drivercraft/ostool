@@ -17,6 +17,7 @@ const usb: SerialPortKey = { kind: "usb_id", value: "id0" };
 function board(id: string, key = usb): AdminBoardSummary {
   return {
     id,
+    revision: 1,
     board_type: "demo",
     tags: [],
     disabled: false,

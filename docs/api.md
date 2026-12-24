@@ -266,7 +266,7 @@ Lab 公网版按登录身份和管理权限校验请求。受信局域网版仅�
 | --- | --- |
 | 管理概览 | `GET /api/v1/admin/overview` |
 | 开发板列表与创建 | `GET /api/v1/admin/boards`；`POST /api/v1/admin/boards` |
-| 开发板启停 | `PATCH /api/v1/admin/boards/{board_id}`，请求体为 `{"disabled":true}` 或 `{"disabled":false}` |
+| 开发板启停 | `PATCH /api/v1/admin/boards/{board_id}`，请求体包含 `disabled` 和详情响应中的 `expected_revision` |
 | 单块开发板 | `GET /api/v1/admin/boards/{board_id}`；`PUT /api/v1/admin/boards/{board_id}`；`DELETE /api/v1/admin/boards/{board_id}` |
 | 开发板电源状态 | `GET /api/v1/admin/boards/{board_id}/power-status` |
 | 开发板租约状态 | `GET /api/v1/admin/boards/{board_id}/runtime-status` |

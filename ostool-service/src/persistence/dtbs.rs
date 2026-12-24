@@ -175,10 +175,10 @@ impl DtbStore {
         if row.is_some() && current_name != new_name {
             tx.query(Statement::dialect(
                 "UPDATE board_records
-                 SET payload=jsonb_set(payload,'{boot,dtb_name}',to_jsonb($2::text)),updated_at=$3
+                 SET payload=jsonb_set(payload,'{boot,dtb_name}',to_jsonb($2::text)),revision=revision+1,updated_at=$3
                  WHERE boot_kind='uboot' AND payload#>>'{boot,dtb_name}'=$1",
                 "UPDATE board_records
-                 SET payload=json_set(payload,'$.boot.dtb_name',$2),updated_at=$3 WHERE dtb_name=$1",
+                 SET payload=json_set(payload,'$.boot.dtb_name',$2),revision=revision+1,updated_at=$3 WHERE dtb_name=$1",
             )).bind(current_name).bind(new_name).bind(now).execute().await?;
         }
         tx.commit().await?;
