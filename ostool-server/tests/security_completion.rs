@@ -448,12 +448,20 @@ async fn kernel_upload_admission_and_timeout_cover_receiving_the_request_body(
     );
     let mut board = f.state.boards.read().await.get("kernel").cloned().unwrap();
     board.disabled = false;
+    let mut board_request = serde_json::to_value(board)?;
+    board_request["expected_revision"] = json!(
+        f.state
+            .board_store
+            .revision("kernel")
+            .await?
+            .expect("fixture board revision")
+    );
     assert_eq!(
         f.call(
             "PUT",
             "/api/v1/admin/boards/kernel",
             Some(&f.admin.access_token),
-            serde_json::to_value(board)?
+            board_request
         )
         .await?
         .0,
@@ -892,12 +900,20 @@ async fn removing_device_credentials_cancels_a_pending_authenticated_callback(
         .cloned()
         .unwrap();
     board.disabled = false;
+    let mut board_request = serde_json::to_value(&board)?;
+    board_request["expected_revision"] = json!(
+        f.state
+            .board_store
+            .revision("revoked-device")
+            .await?
+            .expect("fixture board revision")
+    );
     assert_eq!(
         f.call(
             "PUT",
             "/api/v1/admin/boards/revoked-device",
             Some(&f.admin.access_token),
-            serde_json::to_value(&board)?
+            board_request
         )
         .await?
         .0,
@@ -914,12 +930,20 @@ async fn removing_device_credentials_cancels_a_pending_authenticated_callback(
         StatusCode::CONFLICT
     );
     board.disabled = true;
+    let mut board_request = serde_json::to_value(&board)?;
+    board_request["expected_revision"] = json!(
+        f.state
+            .board_store
+            .revision("revoked-device")
+            .await?
+            .expect("fixture board revision")
+    );
     assert_eq!(
         f.call(
             "PUT",
             "/api/v1/admin/boards/revoked-device",
             Some(&f.admin.access_token),
-            serde_json::to_value(&board)?
+            board_request
         )
         .await?
         .0,
