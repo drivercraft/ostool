@@ -44,6 +44,7 @@ function Editor({ id, source }: { id: string; source: Connection | null }) {
         ? { endpoint, ca_pem: ca, configured: source?.configured ?? false }
         : null,
     ),
+    resourceKey: id,
   });
   const task = useAction();
   const { conflict } = editable;

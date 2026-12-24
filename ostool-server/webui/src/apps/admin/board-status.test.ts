@@ -26,6 +26,25 @@ it("distinguishes shared resources, maintenance and lease cleanup", () => {
   expect(canDeleteBoard({ ...busy, active_session_id: "session" }, true)).toBe(
     true,
   );
+  const failedWithSession = {
+    ...busy,
+    lease_state: "error" as const,
+    active_session_id: "session",
+  };
+  expect(canDeleteBoard(failedWithSession, false)).toBe(false);
+  expect(canDeleteBoard(failedWithSession, true)).toBe(false);
+  expect(
+    getBoardActions(board, {
+      ...failedWithSession,
+      active_session_id: null,
+    }).forceDelete.allowed,
+  ).toBe(false);
+  expect(
+    getBoardActions(board, {
+      ...failedWithSession,
+      active_session_id: null,
+    }).delete.allowed,
+  ).toBe(true);
   expect(boardStatus(board, { ...busy, shared_resource_busy: true })).toBe(
     "shared",
   );

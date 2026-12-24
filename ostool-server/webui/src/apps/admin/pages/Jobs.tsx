@@ -11,7 +11,7 @@ import { Link, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { ArrowLeft, CircleStop, Copy, Download, Terminal } from "lucide-react";
 import { api } from "@/api/client";
-import { useErrors, useResource, type Resources } from "@/api/events";
+import { admin, useErrors, useResource, type Resources } from "@/api/events";
 import {
   Cell,
   ConfirmAction,
@@ -75,6 +75,13 @@ function JobStatus({ job }: { job: Job }) {
 }
 
 function CancelJob({ job, compact = false }: { job: Job; compact?: boolean }) {
+  useEffect(() => {
+    if (job.phase !== "canceling") return;
+    const timers = [250, 750, 1500, 3000].map((delay) =>
+      setTimeout(() => admin.refresh(["live"]), delay),
+    );
+    return () => timers.forEach(clearTimeout);
+  }, [job.phase]);
   if (job.phase !== "running" && job.phase !== "queued") return null;
   return (
     <ConfirmAction

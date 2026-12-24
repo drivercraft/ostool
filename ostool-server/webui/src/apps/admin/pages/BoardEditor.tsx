@@ -182,6 +182,7 @@ function Editor({
   const editable = useEditableResource({
     source: live,
     draft: JSON.stringify(form),
+    resourceKey: board?.id ?? "new",
     enabled: !!board,
   });
   const { conflict } = editable;

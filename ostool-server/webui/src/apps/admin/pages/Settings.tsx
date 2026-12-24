@@ -35,6 +35,7 @@ import {
   Notice,
   useAction,
 } from "@/components/forms";
+import { useEditableResource } from "../hooks/use-editable-resource";
 export { Server, Tftp, TftpState } from "./SettingsServices";
 // 可编辑业务策略与部署密钥分开；页面始终通过 SSE 接收保存结果。
 type PolicyField = {
@@ -239,7 +240,7 @@ function AccountForm({
     ...(dirty || awaiting > source.revision ? draft : {}),
   };
   const secretDirty = Object.keys(secretDraft).length > 0;
-  const conflict =
+  const policyConflict =
     (secretDirty && source.revision !== baselineRevision) ||
     (dirty &&
       (Object.keys(draft) as (keyof typeof draft)[]).some(
@@ -247,6 +248,15 @@ function AccountForm({
           JSON.stringify(source.settings[key]) !==
           JSON.stringify(baseline[key]),
       ));
+  const editable = useEditableResource({
+    source: JSON.stringify({
+      revision: source.revision,
+      settings: source.settings,
+    }),
+    draft: JSON.stringify({ settings: current, secret_updates: secretDraft }),
+    resourceKey: "account-settings",
+  });
+  const conflict = policyConflict || editable.conflict;
   useEffect(() => {
     if (awaiting && source.revision >= awaiting) {
       setBaselineRevision(source.revision);

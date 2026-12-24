@@ -34,6 +34,7 @@ import type {
   SiteView,
   LegalDocument,
 } from "@/types/api";
+import { useEditableResource } from "../hooks/use-editable-resource";
 
 type Field = {
   key: keyof Settings;
@@ -253,6 +254,15 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
     (Object.keys(draft) as (keyof Settings)[]).some(
       (key) => source.settings[key] !== baseline[key],
     );
+  const editable = useEditableResource({
+    source: JSON.stringify({
+      revision: source.revision,
+      settings: source.settings,
+    }),
+    draft: JSON.stringify({ settings: current }),
+    resourceKey: `site-settings:${group}`,
+  });
+  const resourceConflict = conflict || editable.conflict;
   useEffect(() => {
     if (awaiting && source.revision >= awaiting) {
       setDraft({});
@@ -321,14 +331,14 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
             permission="site.manage"
             type="submit"
             form={id}
-            disabled={!dirty || task.pending || conflict}
+            disabled={!dirty || task.pending || resourceConflict}
           >
             {task.pending ? "保存中…" : legal ? "发布协议" : "保存配置"}
           </Button>
         </EditorFooter>
       }
     >
-      {conflict && (
+      {resourceConflict && (
         <Notice>
           当前配置已在其他窗口更新，草稿已保留；请先复制草稿，再取消以载入最新版本。
         </Notice>
@@ -338,7 +348,7 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
         className={legal ? "legal-editor-form" : "settings-form"}
         onSubmit={(event) => {
           event.preventDefault();
-          if (conflict) return;
+          if (resourceConflict) return;
           if (
             legal &&
             new TextEncoder().encode(current[bodyKey]).length > 100000

@@ -88,6 +88,7 @@ function Editor({
     editable = useEditableResource({
       source: current,
       draft: JSON.stringify(draft),
+      resourceKey: role?.id ?? "new",
       enabled: !!role,
     }),
     { conflict } = editable;

@@ -10,7 +10,7 @@ import { loginUrl } from "@/auth-session";
 import { NotFound } from "@/components/not-found";
 import { SecuritySettings } from "@/components/security-settings";
 import { PagePanel } from "@/components/page-panel";
-import AdminLogin from "@/apps/admin/pages/AdminLogin";
+import AdminLogin from "@/apps/admin/features/auth";
 import { Suspense, useEffect, useState, type ReactNode } from "react";
 import {
   BrowserRouter,

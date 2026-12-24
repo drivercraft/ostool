@@ -7,7 +7,7 @@ use crate::{
     session::{Session, SessionState, SessionStopReason},
 };
 use anyhow::Context;
-use futures_util::future::join_all;
+use futures_util::{StreamExt, stream};
 use std::{sync::Arc, time::Duration};
 pub const RELEASE_RETRY_ATTEMPTS: usize = 3;
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -365,12 +365,16 @@ async fn reconcile_batch(
     history: &LeaseStore,
     entries: Vec<(String, PathBuf, Completion)>,
     timeout: Duration,
+    concurrency: usize,
 ) -> Vec<(String, PathBuf, Completion, anyhow::Result<()>)> {
-    join_all(entries.into_iter().map(|(id, path, record)| async move {
-        let result = reconcile(history, &path, &record, timeout).await;
-        (id, path, record, result)
-    }))
-    .await
+    stream::iter(entries)
+        .map(|(id, path, record)| async move {
+            let result = reconcile(history, &path, &record, timeout).await;
+            (id, path, record, result)
+        })
+        .buffer_unordered(concurrency.max(1))
+        .collect()
+        .await
 }
 
 impl Completions {
@@ -388,8 +392,13 @@ impl Completions {
             if batch.len() < reconcile_concurrency {
                 continue;
             }
-            for (id, path, record, result) in
-                reconcile_batch(&history, std::mem::take(&mut batch), CHECKPOINT_TIMEOUT).await
+            for (id, path, record, result) in reconcile_batch(
+                &history,
+                std::mem::take(&mut batch),
+                CHECKPOINT_TIMEOUT,
+                reconcile_concurrency,
+            )
+            .await
             {
                 if let Err(error) = result {
                     log::warn!("session {} recovery pending: {error:#}", record.session_id);
@@ -399,7 +408,7 @@ impl Completions {
         }
         if !batch.is_empty() {
             for (id, path, record, result) in
-                reconcile_batch(&history, batch, CHECKPOINT_TIMEOUT).await
+                reconcile_batch(&history, batch, CHECKPOINT_TIMEOUT, reconcile_concurrency).await
             {
                 if let Err(error) = result {
                     log::warn!("session {} recovery pending: {error:#}", record.session_id);
@@ -427,8 +436,13 @@ impl Completions {
                     .into_iter()
                     .filter_map(|(id, (path, record))| path.map(|path| (id, path, record)))
                     .collect();
-                for (id, _path, record, result) in
-                    reconcile_batch(&history, entries, Duration::from_secs(5)).await
+                for (id, _path, record, result) in reconcile_batch(
+                    &history,
+                    entries,
+                    Duration::from_secs(5),
+                    history.reconcile_concurrency(),
+                )
+                .await
                 {
                     match result {
                         Ok(()) => {

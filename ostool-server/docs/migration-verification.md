@@ -51,7 +51,14 @@
 - 未设置测试数据库连接变量时，`cargo test --locked -p ostool-server` 通过 303 项，含 11 项 WebSocket 生命周期测试。默认跳过 130 项，其中 128 项由 PostgreSQL 专项命令执行，另有网关子进程探针和单独的固件验收。计数按测试目标汇总，子进程输出只计入所属目标。
 - PostgreSQL 16 专项覆盖 CI 现有的 15 个测试目标，128 项通过。其中 120 项通过 `test_database::contracts!` 分别在 SQLite 和 PostgreSQL 上执行相同断言，覆盖账号、认证、权限、租赁、审计、历史、DTB、设备文档、串口、文件、限流、导入和重启。另有 6 项验证 PostgreSQL 特有的锁、连接或 schema 行为，2 项是内部子进程探针。
 - 并行运行两组测试曾因模拟电源共用机器级资源锁而返回 409。为独立模拟设备分配各自的资源标识后并行复测。共享通道测试仍使用相同标识验证互斥。
-- 前端通过 148 项 Vitest 测试及 TypeScript 与 Vite 构建。新增用例验证运行状态缺失时的操作限制、共享资源占用、会话记录待同步及错误状态优先级。未做人工浏览器视觉验收。
+- 前端通过 151 项 Vitest 测试及 TypeScript 与 Vite 构建。新增用例验证运行状态缺失时的操作限制、共享资源占用、会话记录待同步及错误状态优先级。登录流程、REST transport、SSE transport、QueryCache、资源失效和编辑器草稿状态分别在 API、事件和业务算法测试中覆盖。项目当前不维护浏览器级视觉验收，真实浏览器手动验证仍未执行。
+
+## 本轮架构收尾
+
+- 设备操作判定由共享 `board_operation_denial` 提供。REST、设备认证、电源操作和 Web `getBoardActions` 使用同一组 pending、恢复、共享资源和会话限制。强删只允许结束仍拥有活动会话的 `using` 状态，孤立 `error` 记录可以移除清单但保留恢复 marker。
+- 会话补偿启动和后台重试均使用不超过数据库可用连接数且最多 4 个并发。SQLite 单写事务仍保持串行语义，PostgreSQL 风险窗口只在新 key 的容量检查时获取 advisory lock。
+- Web 写入按 `api/transport`、`api/resources`、`api/store`、`api/contracts` 分层。所有写操作显式声明失效主题，取消任务只对可见的 `canceling` 状态进行四次有限重查，不启动全局轮询。
+- 公共登录、后台登录共用 `apps/auth/use-login-flow`，网站的登录、设备、文档和关于页面位于 `apps/web/pages/PublicPages.tsx`。编辑页面使用带资源 key 的 `useEditableResource`，切换资源时会重置基线，后台刷新失败保留草稿。
 
 ### 此前验证
 

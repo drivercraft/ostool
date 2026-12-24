@@ -79,7 +79,11 @@ export function getBoardActions(
     };
   const idle = runtime.lease_state === "idle";
   const active = runtime.lease_state === "using" && !!runtime.active_session_id;
-  const recovery = runtime.lease_state === "error";
+  // The backend only permits recovery deletion for an abandoned error state.
+  // An error that still owns a session must be recovered through the session
+  // lifecycle first, so exposing force delete here would produce a 409.
+  const recovery =
+    runtime.lease_state === "error" && !runtime.active_session_id;
   const permitted = (key: BoardAction, allowed: boolean, reason?: string) => {
     const permission =
       key === "allocate"
@@ -101,7 +105,7 @@ export function getBoardActions(
     ),
     forceDelete: permitted(
       "forceDelete",
-      (active || recovery) && !!options.canForceDelete,
+      active && !!options.canForceDelete,
       active ? undefined : "开发板当前没有可强制结束的会话",
     ),
     enable: permitted(

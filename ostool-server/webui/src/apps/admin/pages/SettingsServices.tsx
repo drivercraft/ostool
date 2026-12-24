@@ -70,6 +70,7 @@ function TftpForm({
   const editable = useEditableResource({
     source: live,
     draft: JSON.stringify(config),
+    resourceKey: "tftp",
   });
   const { conflict } = editable;
   const patch = (key: string, value: unknown) =>
@@ -277,6 +278,7 @@ function ServerForm({ source }: { source: AdminServerConfigResponse }) {
   const editable = useEditableResource({
     source: live,
     draft: JSON.stringify(config),
+    resourceKey: "server",
   });
   const { conflict } = editable;
   return (

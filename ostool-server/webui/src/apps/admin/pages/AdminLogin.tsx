@@ -3,7 +3,7 @@ import { firstPage } from "../lab-routes";
 import { hasPermission } from "@/components/permissions";
 import { AuthLegal } from "@/components/auth-legal";
 import { useSiteSettings } from "@/components/site-settings";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState } from "react";
 import {
   CircuitBoard,
   ArrowRight,
@@ -11,65 +11,55 @@ import {
   CalendarClock,
   ScrollText,
 } from "lucide-react";
-import { api, notifyAuthChanged, type HumanProof } from "@/api/client";
+import { api, notifyAuthChanged } from "@/api/client";
 import { HumanVerification } from "@/components/human-verification";
 import { safeAdminRedirect } from "@/auth-session";
 import { ThemeMenu } from "@/components/theme-menu";
 import { Button } from "@/components/ui/button";
 import { AccountPasswordField, TextField } from "@/components/forms";
+import { useLoginFlow } from "@/apps/auth/use-login-flow";
 
 export default function AdminLogin() {
-  const [email, setEmail] = useState(""),
-    [password, setPassword] = useState("");
   const { settings, terms_version, privacy_version } = useSiteSettings();
   const [accepted, setAccepted] = useState(false);
   useEffect(() => setAccepted(false), [terms_version, privacy_version]);
-  const [proof, setProof] = useState<HumanProof>();
-  const [refreshKey, setRefreshKey] = useState(0);
-  const [challenge, setChallenge] = useState<string>();
-  const [code, setCode] = useState("");
-  const [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
-  useEffect(() => {
-    document.title = "后台登录 · " + settings.name;
-  }, [settings.name]);
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!accepted) {
-      setError("请阅读并同意用户协议和隐私政策");
-      return;
-    }
-    setBusy(true);
-    setError("");
-    try {
-      const result = challenge
-        ? await api.verifyMfa(challenge, code)
-        : await api.adminLogin(email, password, proof ?? {});
-      if (result.mfa_required) {
-        setChallenge(result.challenge_id);
-        setPassword("");
-        setCode("");
-        return;
-      }
+  const [error, setError] = useState("");
+  const flow = useLoginFlow({
+    login: api.adminLogin,
+    onAuthenticated: async () => {
       notifyAuthChanged();
       const user = await api.me();
       const redirect = new URLSearchParams(window.location.search).get(
         "redirect",
       );
-      const allowed = (code: string) => hasPermission(user, undefined, code);
+      const allowed = (permission: string) =>
+        hasPermission(user, undefined, permission);
       const target = safeAdminRedirect(redirect);
       window.location.replace(
         target === "/qcl/overview" && !allowed("dashboard.read")
           ? "/qcl" + firstPage(allowed)
           : target,
       );
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "后台登录失败");
-      if (!challenge) setRefreshKey((value) => value + 1);
-    } finally {
-      setBusy(false);
-    }
-  }
+    },
+    onError: (failure) =>
+      setError(failure instanceof Error ? failure.message : "后台登录失败"),
+  });
+  const {
+    email,
+    setEmail,
+    password,
+    setPassword,
+    proof,
+    setProof,
+    refreshKey,
+    challenge,
+    otp: code,
+    setOtp: setCode,
+    busy,
+  } = flow;
+  useEffect(() => {
+    document.title = "后台登录 · " + settings.name;
+  }, [settings.name]);
   return (
     <div className="auth-page auth-page-split auth-page-fullscreen admin-login-page">
       <main className="auth-shell">
@@ -151,7 +141,13 @@ export default function AdminLogin() {
             <ThemeMenu label="切换后台主题" />
           </div>
           <div className="auth-form-scroll">
-            <form className="auth-card admin-login-card" onSubmit={submit}>
+            <form
+              className="auth-card admin-login-card"
+              onSubmit={(event) => {
+                setError("");
+                void flow.submit(event, accepted);
+              }}
+            >
               <div className="auth-card-heading">
                 <span className="auth-card-icon" aria-hidden="true">
                   <ShieldCheck size={25} />
@@ -218,9 +214,7 @@ export default function AdminLogin() {
                   type="button"
                   variant="outline"
                   onClick={() => {
-                    setChallenge(undefined);
-                    setRefreshKey((v) => v + 1);
-                    setCode("");
+                    flow.restart();
                   }}
                 >
                   重新登录

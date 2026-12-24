@@ -680,9 +680,14 @@ DELETE /api/v1/admin/sessions/{session_id}
 历史以 `admin_forced` 结束并保留清理错误，开发板持久化为禁用，断电和恢复不视为已确认。
 需要 `sessions.manage`；普通客户端 DELETE 的行为保持不变。
 
-`DELETE /api/v1/admin/boards/{board_id}?force=true` 可强制结束开发板现有会话、
-取消未结束租赁后删除设备清单，历史记录保留；除 `devices.manage` 外，公网版还要求
-`sessions.manage` 和 `rentals.manage`。强制释放后会再次核对设备和租约，若期间设备发生变更则返回 `409`。未带 `force` 的删除仍要求设备空闲且无未结束租赁。
+`DELETE /api/v1/admin/boards/{board_id}?force=true` 只允许强制结束仍处于 `using`
+且拥有活动会话的开发板。释放完成后服务会再次核对设备、租约代次和持久化状态，若
+期间设备发生变更则返回 `409`。处于 `error` 且没有活动会话的开发板可以删除清单，
+但恢复 marker 会保留。待会话记录补偿、凭据写入失败、共享资源占用、释放中或恢复中
+均拒绝删除，响应会带稳定的 `code`，例如 `board_persistence_pending`、
+`board_persistence_error`、`board_shared_resource_busy`、`board_releasing` 和
+`board_recovery_required`。除 `devices.manage` 外，公网版强删还要求
+`sessions.manage` 和 `rentals.manage`。未带 `force` 的删除仍要求设备空闲且无未结束租赁。
 
 
 ### 硬件会话历史

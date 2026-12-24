@@ -5,11 +5,17 @@ import { admin, type Resources } from "@/api/events";
 import type { Capabilities } from "@/api/client";
 import { boardEditorId } from "./board-form";
 
-const DocumentEditor = lazy(() => import("./pages/DeviceDocuments"));
-const BoardEditor = lazy(() => import("./pages/BoardEditor"));
-const Settings = lazy(() => import("./pages/SystemSettings"));
+const DocumentEditor = lazy(() =>
+  import("./features/boards").then(({ DeviceDocuments }) => ({ default: DeviceDocuments })),
+);
+const BoardEditor = lazy(() =>
+  import("./features/boards").then(({ BoardEditor }) => ({ default: BoardEditor })),
+);
+const Settings = lazy(() =>
+  import("./features/settings").then(({ Settings }) => ({ default: Settings })),
+);
 const RuntimeSettings = lazy(() =>
-  import("./pages/Settings").then(({ Server }) => ({ default: Server })),
+  import("./features/settings").then(({ Server }) => ({ default: Server })),
 );
 
 type Capability = keyof Capabilities;
@@ -38,7 +44,9 @@ export const sharedRoutes: Entry[] = [
     permission: "devices.read",
     label: "设备列表",
     group: "boards",
-    component: lazy(() => import("./pages/Boards")),
+    component: lazy(() =>
+      import("./features/boards").then(({ Boards }) => ({ default: Boards })),
+    ),
     topic: "boards",
     topics: ["boards", "loaders", "virtual"],
   },
