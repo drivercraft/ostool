@@ -23,11 +23,26 @@ pub(super) fn address() -> Option<Ipv4Addr> {
         .filter(Ipv4Addr::is_private)
 }
 
+const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(8);
+
 pub(super) async fn serve(mut ws: WebSocket, view: &View) -> Result<()> {
+    // Signalling, the UDP socket and the encoder all belong to this viewer.
     let _permit = ENCODERS.try_acquire()?;
-    let offer = timeout(Duration::from_secs(5), ws.recv())
-        .await?
-        .context("missing offer")??;
+    let (rtc, socket) = timeout(Duration::from_secs(5), negotiate(&mut ws)).await??;
+    tokio::select! {
+        result = wait_for_close(&mut ws) => result,
+        result = send_video(rtc, socket, view) => result,
+    }
+}
+
+async fn negotiate(ws: &mut WebSocket) -> Result<(Rtc, UdpSocket)> {
+    let offer = loop {
+        match ws.recv().await.transpose()? {
+            Some(Message::Text(offer)) => break offer,
+            Some(Message::Ping(_) | Message::Pong(_)) => continue,
+            _ => bail!("expected SDP offer"),
+        }
+    };
     let socket = UdpSocket::bind((address().context("RTC disabled")?, 0)).await?;
     let mut rtc = RtcConfig::new()
         .set_crypto_provider(str0m::crypto::from_feature_flags().into())
@@ -36,30 +51,38 @@ pub(super) async fn serve(mut ws: WebSocket, view: &View) -> Result<()> {
         .set_ice_lite(true)
         .build(Clock::now());
     rtc.add_local_candidate(Candidate::host(socket.local_addr()?, "udp")?);
-    let answer = rtc
-        .sdp_api()
-        .accept_offer(serde_json::from_str(offer.to_text()?)?)?;
+    let answer = rtc.sdp_api().accept_offer(serde_json::from_str(&offer)?)?;
     ws.send(Message::Text(serde_json::to_string(&answer)?.into()))
         .await?;
-    let (tx, rx) = mpsc::channel(1);
-    tokio::select! {
-        _ = ws.recv() => Ok(()),
-        r = encode(view, tx) => r,
-        r = send_video(rtc, socket, rx) => r,
-    }
+    Ok((rtc, socket))
 }
 
-async fn send_video(
-    mut rtc: Rtc,
-    socket: UdpSocket,
-    mut frames: mpsc::Receiver<Vec<u8>>,
-) -> Result<()> {
+async fn wait_for_close(ws: &mut WebSocket) -> Result<()> {
+    while let Some(message) = ws.recv().await {
+        if matches!(message?, Message::Close(_)) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn send_video(mut rtc: Rtc, socket: UdpSocket, view: &View) -> Result<()> {
+    let (tx, mut frames) = mpsc::channel(1);
+    // Do not start FFmpeg until the peer has a working transport and video track.
+    let encoder = encode(view, tx);
+    tokio::pin!(encoder);
+    let expires = Instant::now() + NEGOTIATION_TIMEOUT;
     let destination = socket.local_addr()?;
     let mut buf = [0u8; 2048];
     let start = Clock::now();
     let mut video = None;
     let mut connected = false;
-    loop {
+    while rtc.is_alive() {
+        let streaming = connected && video.is_some();
+        ensure!(
+            streaming || Instant::now() < expires,
+            "WebRTC negotiation timed out"
+        );
         let deadline = match rtc.poll_output()? {
             Output::Timeout(deadline) => deadline,
             Output::Transmit(packet) => {
@@ -79,6 +102,8 @@ async fn send_video(
             }
         };
         tokio::select! {
+            _ = tokio::time::sleep_until(expires), if !streaming => bail!("WebRTC negotiation timed out"),
+            result = &mut encoder, if streaming => return result,
             _ = tokio::time::sleep_until(deadline.into()) => {
                 rtc.handle_input(Input::Timeout(Clock::now()))?;
             }
@@ -89,7 +114,7 @@ async fn send_video(
                     rtc.handle_input(Input::Receive(Clock::now(), packet))?;
                 }
             }
-            frame = frames.recv(), if connected && video.is_some() => {
+            frame = frames.recv(), if streaming => {
                 let writer = rtc.writer(video.context("no video track")?).context("missing writer")?;
                 let pt = writer.payload_params().next().context("no H264")?.pt();
                 let time = MediaTime::from_micros(start.elapsed().as_micros() as u64);
@@ -97,6 +122,7 @@ async fn send_video(
             }
         }
     }
+    Ok(())
 }
 
 async fn encode(view: &View, tx: mpsc::Sender<Vec<u8>>) -> Result<()> {
@@ -232,5 +258,40 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap(), [0, 0, 0, 1, 9, 16, 1]);
         assert_eq!(rx.recv().await.unwrap(), [0, 0, 1, 9, 18, 2]);
         assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_peer_has_a_bounded_negotiation() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let rtc = RtcConfig::new()
+            .set_crypto_provider(str0m::crypto::from_feature_flags().into())
+            .build(Clock::now());
+        let view = View::default();
+        let result = timeout(Duration::from_secs(12), send_video(rtc, socket, &view))
+            .await
+            .expect("negotiation did not end");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("negotiation timed out")
+        );
+        // A concurrently spawned process can hold a copy between fork and exec.
+        // Require the same port to become reusable without racing its exec.
+        tokio::time::resume();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                match UdpSocket::bind(addr).await {
+                    Ok(_) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(e) => panic!("failed to bind released video port: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the UDP port must be reusable after timeout");
     }
 }

@@ -2,38 +2,79 @@
 use super::*;
 use axum::extract::ws::{Message, WebSocket};
 
-pub(super) async fn serve(socket: WebSocket, session: &Session, kind: &str) -> Result<()> {
-    match kind {
-        "input" => control(socket, session).await,
-        "rtc" => rtc::serve(socket, &session.view).await,
-        _ => rfb(socket, UnixStream::connect(&session.rfb).await?).await,
-    }
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Kind {
+    Input,
+    Rtc,
+    Rfb,
 }
 
-async fn control(mut socket: WebSocket, s: &Session) -> Result<()> {
-    // Each connection owns a distinct lease, even for a reconnecting tab.
-    let actor = Uuid::new_v4();
-    let mut lease = None;
-    let result = async {
-        while let Some(message) = socket.recv().await {
-            let Message::Text(text) = message? else { break };
-            let action = serde_json::from_str(&text)?;
-            let reply = input::dispatch(s, actor, action)
-                .await
-                .map_err(|_| anyhow::anyhow!("input rejected"))?
-                .0;
-            if let Some(token) = reply.get("token") {
-                lease = Some(serde_json::from_value(token.clone())?)
+pub(super) async fn serve(
+    socket: WebSocket,
+    session: &Session,
+    kind: Kind,
+    expires: Instant,
+) -> Result<()> {
+    // Scope the observer to the upgraded connection, including quiet desktops.
+    // The lease belongs to this socket, not to all connections from one tab.
+    let mut owner = None;
+    let result = {
+        let stream = async {
+            match kind {
+                Kind::Input => control(socket, session, &mut owner).await,
+                Kind::Rtc => rtc::serve(socket, &session.view).await,
+                Kind::Rfb => rfb(socket, UnixStream::connect(&session.rfb).await?).await,
             }
-            socket.send(Message::Text(reply.to_string().into())).await?;
+        };
+        tokio::pin!(stream);
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(expires) => break Ok(()),
+                _ = session.tx.closed() => break Ok(()),
+                result = &mut stream => break result,
+                _ = heartbeat.tick() => session.observe().await,
+            }
         }
-        Ok(())
-    }
-    .await;
-    if let Some(token) = lease {
-        let _ = input::dispatch(s, actor, input::Action::Release { token }).await;
+    };
+    session.observe().await;
+    if let Some((actor, token)) = owner {
+        let _ = input::dispatch(session, actor, input::Action::Release { token }).await;
     }
     result
+}
+
+async fn control(
+    mut socket: WebSocket,
+    session: &Session,
+    owner: &mut Option<(Uuid, Uuid)>,
+) -> Result<()> {
+    let actor = Uuid::new_v4();
+    while let Some(message) = socket.recv().await {
+        let text = match message? {
+            Message::Text(text) => text,
+            Message::Close(_) => break,
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Binary(_) => bail!("expected JSON input"),
+        };
+        let action = serde_json::from_str(&text)?;
+        let releasing = matches!(action, input::Action::Release { .. });
+        let reply = match input::dispatch(session, actor, action).await {
+            Ok(reply) => {
+                if let input::Reply::Claimed(token) = reply {
+                    *owner = Some((actor, token));
+                } else if releasing {
+                    *owner = None;
+                }
+                reply.json()
+            }
+            Err(error) => error.json(),
+        };
+        socket.send(Message::Text(reply.to_string().into())).await?;
+    }
+    Ok(())
 }
 
 async fn rfb(mut socket: WebSocket, mut qemu: UnixStream) -> Result<()> {
@@ -48,7 +89,11 @@ async fn rfb(mut socket: WebSocket, mut qemu: UnixStream) -> Result<()> {
                 socket.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await?;
             }
             msg = socket.recv() => {
-                let Some(Message::Binary(data)) = msg.transpose()? else { return Ok(()) };
+                let data = match msg.transpose()? {
+                    Some(Message::Binary(data)) => data,
+                    Some(Message::Ping(_) | Message::Pong(_)) => continue,
+                    _ => return Ok(()),
+                };
                 client.extend_from_slice(&data);
                 let mut offset = 0;
                 while let Some((n, packet)) = readonly(&client[offset..], &mut step)? {
@@ -127,5 +172,89 @@ mod tests {
         for tag in [5, 6, 150, 251, 255] {
             assert!(readonly(&[tag], &mut step).is_err())
         }
+    }
+
+    #[tokio::test]
+    async fn idle_stream_survives_without_polling_and_reclaims_input_after_expiry() {
+        use axum::extract::WebSocketUpgrade;
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
+        let (tx, mut rx) = mpsc::channel(4);
+        let s = Session {
+            job: ostool_core::job::Jobs::default()
+                .submit("demo".into(), "interactive")
+                .unwrap(),
+            view: Default::default(),
+            tx,
+            seen: Arc::new(Mutex::new(Instant::now())),
+            project: Value::Null,
+            rfb: Default::default(),
+        };
+        let (qmp, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"{}\n{\"return\":{}}\n").await.unwrap();
+        let mut console = input::Console::new(qmp).await.unwrap();
+        let view = s.view.clone();
+        view.lock().await.frame = Bytes::from_static(&[0; 4]);
+        view.lock().await.ready = true;
+        let actor = tokio::spawn(async move { console.serve(&mut rx, &view).await });
+        let session = s.clone();
+        let app = Router::new().route(
+            "/",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |socket| async move {
+                    serve(
+                        socket,
+                        &session,
+                        Kind::Input,
+                        Instant::now() + Duration::from_secs(600),
+                    )
+                    .await
+                    .unwrap();
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let (mut ws, _) = connect_async(format!("ws://{addr}/")).await.unwrap();
+        let claim = Frame::text(r#"{"type":"claim"}"#);
+        ws.send(claim.clone()).await.unwrap();
+        let first: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(first["lease_ms"], 5000);
+        let token = first["token"].as_str().unwrap();
+        // Neither status calls nor control heartbeats are sent during the idle period.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(301)).await;
+        tokio::time::resume();
+        timeout(Duration::from_secs(2), async {
+            while s.seen.lock().await.elapsed() >= Duration::from_secs(300) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the open stream must keep the job observed");
+        ws.send(Frame::text(
+            json!({"type":"heartbeat","token":token}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let refusal: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(refusal, json!({"error":"control_lost","status":409}));
+        ws.send(claim).await.unwrap();
+        let second: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_ne!(second["token"].as_str().unwrap(), token);
+        ws.close(None).await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while s.view.lock().await.controlled {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        actor.abort();
+        server.abort();
     }
 }

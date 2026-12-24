@@ -211,7 +211,28 @@ python3 tests/uboot_service.py target/debug/ostool target/debug/ostool-server
 | `input` | 按顺序传送原有 JSON 控制动作，断开后释放按键 | 先发送 `claim`，后续动作携带返回的 token |
 | `rtc` | 浏览器发送仅接收视频的 SDP offer，服务返回 answer，连接持续到观看结束 | 显式配置内网地址和可用的 H.264 VAAPI 编码器 |
 
+任一已授权的流保持连接时，服务都会计入观察时间，即使桌面静止也无需额外轮询。连接随作业结束或配对会话到期关闭。最后一条流关闭后，如果没有其他观察请求，五分钟后清理作业。观看不会续订键鼠控制权。
+
+#### 接管与交还
+
+1. 发送 `{"type":"claim"}`。成功时返回 `token` 和有效期 `lease_ms`，当前为 5000 毫秒。令牌仅属于本次连接，重连要重新接管。
+2. 操作和续约均携带令牌。无操作时建议每 1.5 秒发送一次 `{"type":"heartbeat","token":"<token>"}`。成功响应为 `{"ok":true}`。
+3. 离开页面或切换设备时发送 `{"type":"release","token":"<token>"}`。断开、到期或画面尺寸改变时服务也会释放按住的键和鼠标按钮。
+
+输入被拒时，同一连接可以继续使用。服务按发送顺序逐条应答，例如 `{"error":"control_lost","status":409}`。内置控制台使用相同的错误代码显示原因。
+
+| 错误代码 | 客户端处理 |
+| --- | --- |
+| `control_busy`、`display_not_ready` | 留在旁观模式，待其他人交还或画面就绪后再接管 |
+| `control_lost`、`display_changed` | 丢弃旧令牌和排队的输入，刷新画面尺寸与 generation，重新接管 |
+| `invalid_input`、`input_busy` | 检查按键和按钮名称，合并高频移动，避免重放按键 |
+| `session_ended` | 关闭连接并刷新作业列表 |
+
+#### 视频连接
+
 需要视频时，在启动本机服务前设置 `OSTOOL_RTC_IP` 为宿主指定的 RFC 1918 IPv4 地址。服务只在收到配对请求后绑定该地址上的临时 UDP 端口，最多同时四路。使用 ICE Lite，无公共 STUN 或 TURN。请在受信任的内网使用。SSH 转发承载网页、信令、输入和 RFB。WebRTC 视频直达浏览器，不经过 SSH。停止观看后对应套接字和 FFmpeg 子进程随连接释放。未设置地址时无 UDP 监听。
+
+客户端应在 5 秒内完成 offer 与 answer 交换。服务随后最多等待 8 秒建立传输和视频轨道，成功后才启动 FFmpeg。信令 WebSocket 在观看期间保持打开，额外消息不会启动新一轮协商。连接断开、协商超时或编码器退出时释放资源。
 
 编码要求 FFmpeg 支持 `h264_vaapi` 及 `h264_metadata`，服务用户需要能访问 `OSTOOL_RENDER_NODE` 指定的渲染设备，默认路径为 `/dev/dri/renderD128`。协商、编码或网络失败时，工作台可直接切换到 RFB。旧客户端仍可按需读取 PNG 快照。
 

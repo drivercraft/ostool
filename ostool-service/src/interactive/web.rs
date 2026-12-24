@@ -1,7 +1,7 @@
 use super::*;
 use axum::{
     http::{HeaderMap, header},
-    response::Html,
+    response::{Html, IntoResponse},
 };
 use std::net::SocketAddr;
 #[derive(Clone)]
@@ -168,10 +168,11 @@ impl Browser {
             .is_none_or(|w| s.project["workspace"] == *w)
     }
     async fn session(&self, id: &str) -> Result<Session, Code> {
-        let s = self.hub.lookup(id).await?;
+        let s = self.hub.find(id).await?;
         if !self.permits(&s) {
             return Err(Code::FORBIDDEN);
         }
+        s.observe().await;
         Ok(s)
     }
 }
@@ -202,8 +203,13 @@ async fn send(
     Path(id): Path<String>,
     axum::Extension(actor): axum::Extension<Uuid>,
     Json(action): Json<input::Action>,
-) -> Result<Json<Value>, Code> {
-    input::dispatch(&b.session(&id).await?, actor, action).await
+) -> Result<impl IntoResponse, Code> {
+    Ok(
+        match input::dispatch(&b.session(&id).await?, actor, action).await {
+            Ok(reply) => (Code::OK, Json(reply.json())),
+            Err(error) => (error.status(), Json(error.json())),
+        },
+    )
 }
 async fn cancel(State(b): State<Browser>, Path(id): Path<String>) -> Result<Code, Code> {
     b.session(&id).await?.job.cancel();
@@ -211,7 +217,7 @@ async fn cancel(State(b): State<Browser>, Path(id): Path<String>) -> Result<Code
 }
 async fn stream(
     State(b): State<Browser>,
-    Path((id, kind)): Path<(String, String)>,
+    Path((id, kind)): Path<(String, streams::Kind)>,
     axum::Extension(actor): axum::Extension<Uuid>,
     ws: axum::extract::WebSocketUpgrade,
 ) -> Result<axum::response::Response, Code> {
@@ -223,20 +229,13 @@ async fn stream(
         .tabs
         .get(&actor)
         .ok_or(Code::UNAUTHORIZED)?;
-    if !matches!(kind.as_str(), "input" | "rfb" | "rtc") {
-        return Err(Code::NOT_FOUND);
-    }
     Ok(ws
         .max_message_size(65536)
         .max_frame_size(65536)
         .on_upgrade(move |socket| async move {
-            let result = tokio::select! {
-                _ = tokio::time::sleep_until(end) => return,
-                _ = session.tx.closed() => return,
-                r = streams::serve(socket, &session, &kind) => r,
-            };
+            let result = streams::serve(socket, &session, kind, end).await;
             if let Err(error) = result {
-                log::debug!("desktop {kind}: {error}");
+                log::debug!("desktop {kind:?}: {error}");
             }
         }))
 }

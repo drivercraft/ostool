@@ -78,21 +78,38 @@ async fn capabilities(State(h): State<Hub>) -> Json<Value> {
 }
 impl Hub {
     async fn lookup(&self, id: &str) -> Result<Session, Code> {
-        let s = self
-            .sessions
+        let s = self.find(id).await?;
+        s.observe().await;
+        Ok(s)
+    }
+
+    async fn find(&self, id: &str) -> Result<Session, Code> {
+        self.sessions
             .lock()
             .await
             .get(id)
             .cloned()
-            .ok_or(Code::NOT_FOUND)?;
-        *s.seen.lock().await = Instant::now();
-        Ok(s)
+            .ok_or(Code::NOT_FOUND)
     }
 }
 impl Session {
+    async fn observe(&self) {
+        *self.seen.lock().await = Instant::now();
+    }
+
     async fn info(&self) -> Value {
         let screen = self.view.lock().await;
-        json!({"job":self.job.snapshot(),"ready":screen.ready,"size":screen.size,"sequence":screen.sequence,"generation":screen.generation,"controlled":screen.controlled,"intervened":screen.intervened,"project":self.project,"streams":{"rfb":true,"input":true,"rtc":rtc::address().is_some()}})
+        json!({
+            "job": self.job.snapshot(),
+            "ready": screen.ready,
+            "size": screen.size,
+            "sequence": screen.sequence,
+            "generation": screen.generation,
+            "controlled": screen.controlled,
+            "intervened": screen.intervened,
+            "project": self.project,
+            "streams": {"rfb":true, "input":true, "rtc":rtc::address().is_some()},
+        })
     }
 }
 async fn status(State(h): State<Hub>, Path(id): Path<String>) -> Result<Json<Value>, Code> {

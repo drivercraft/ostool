@@ -93,6 +93,7 @@ server = [
 ]
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 serde_json.workspace = true
 nix = {version="0.30", features=["term"]}
 tempfile = "3"
