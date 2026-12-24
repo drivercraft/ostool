@@ -12,7 +12,6 @@ use std::{sync::Arc, time::Duration};
 pub const RELEASE_RETRY_ATTEMPTS: usize = 3;
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_millis(250);
 const RELEASE_RETRY_DELAY: Duration = Duration::from_millis(200);
-const RECONCILE_CONCURRENCY: usize = 4;
 pub const RELEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const RELEASE_COMPLETION_TIMEOUT: Duration = Duration::from_secs(20);
 pub const ZHONGSHENG_RELEASE_SETTLE_DELAY: Duration = Duration::from_secs(10);
@@ -370,10 +369,11 @@ impl Completions {
     ) -> anyhow::Result<Self> {
         let mut backlog = Backlog::new();
         let saved = tokio::task::spawn_blocking(move || Completion::pending(&root)).await??;
-        let mut batch = Vec::with_capacity(RECONCILE_CONCURRENCY);
+        let reconcile_concurrency = history.reconcile_concurrency();
+        let mut batch = Vec::with_capacity(reconcile_concurrency);
         for (path, record) in saved {
             batch.push((record.session_id.clone(), path, record));
-            if batch.len() < RECONCILE_CONCURRENCY {
+            if batch.len() < reconcile_concurrency {
                 continue;
             }
             for (id, path, record, result) in

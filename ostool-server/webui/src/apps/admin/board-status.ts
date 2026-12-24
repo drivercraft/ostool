@@ -28,6 +28,11 @@ export type BoardActionState = {
   reason?: string;
 };
 
+type BoardActionOptions = {
+  canForceDelete?: boolean;
+  can?: (permission: string) => boolean;
+};
+
 const boardActions: BoardAction[] = [
   "edit",
   "delete",
@@ -43,7 +48,7 @@ const pendingReason = "会话记录仍在同步，请等待补偿完成";
 export function getBoardActions(
   board: Pick<AdminBoardSummary, "disabled" | "dtb_disabled">,
   runtime: Runtime | undefined,
-  options: { canForceDelete?: boolean } = {},
+  options: BoardActionOptions = {},
 ): Record<BoardAction, BoardActionState> {
   const action = (allowed: boolean, reason?: string): BoardActionState =>
     allowed ? { allowed: true } : { allowed: false, reason };
@@ -75,17 +80,50 @@ export function getBoardActions(
   const idle = runtime.lease_state === "idle";
   const active = runtime.lease_state === "using" && !!runtime.active_session_id;
   const recovery = runtime.lease_state === "error";
+  const permitted = (key: BoardAction, allowed: boolean, reason?: string) => {
+    const permission =
+      key === "allocate"
+        ? "sessions.manage"
+        : key === "power"
+          ? "devices.power"
+          : "devices.manage";
+    return action(
+      allowed && (options.can?.(permission) ?? true),
+      options.can?.(permission) === false ? "当前账号没有此操作权限" : reason,
+    );
+  };
   return {
-    edit: action(idle, idle ? undefined : "开发板当前不可编辑"),
-    delete: action(idle || recovery, idle ? undefined : "开发板当前不可删除"),
-    forceDelete: action(
+    edit: permitted("edit", idle, idle ? undefined : "开发板当前不可编辑"),
+    delete: permitted(
+      "delete",
+      idle || recovery,
+      idle ? undefined : "开发板当前不可删除",
+    ),
+    forceDelete: permitted(
+      "forceDelete",
       (active || recovery) && !!options.canForceDelete,
       active ? undefined : "开发板当前没有可强制结束的会话",
     ),
-    enable: action(idle, idle ? undefined : "开发板当前不可启停用"),
-    allocate: action(idle && !board.disabled, "开发板当前不可分配"),
-    power: action(idle, idle ? undefined : "开发板当前不可执行电源操作"),
-    recover: action(recovery, recovery ? undefined : "开发板不需要恢复"),
+    enable: permitted(
+      "enable",
+      idle,
+      idle ? undefined : "开发板当前不可启停用",
+    ),
+    allocate: permitted(
+      "allocate",
+      idle && !board.disabled,
+      "开发板当前不可分配",
+    ),
+    power: permitted(
+      "power",
+      idle,
+      idle ? undefined : "开发板当前不可执行电源操作",
+    ),
+    recover: permitted(
+      "recover",
+      recovery,
+      recovery ? undefined : "开发板不需要恢复",
+    ),
   };
 }
 
@@ -103,8 +141,13 @@ export function boardStatus(
   return board.dtb_disabled ? "dtb_disabled" : "idle";
 }
 
-export function canDeleteBoard(runtime: Runtime | undefined, force: boolean) {
+export function canDeleteBoard(
+  runtime: Runtime | undefined,
+  force: boolean,
+  can?: (permission: string) => boolean,
+) {
   return getBoardActions({ disabled: false, dtb_disabled: false }, runtime, {
     canForceDelete: force,
+    can,
   })[force ? "forceDelete" : "delete"].allowed;
 }

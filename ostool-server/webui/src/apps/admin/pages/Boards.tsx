@@ -337,6 +337,7 @@ export default function Boards() {
                           disabled={
                             !getBoardActions(b, runtimes[b.id], {
                               canForceDelete: admin.capabilities.force_end,
+                              can,
                             }).enable.allowed
                           }
                           action={(enabled) =>

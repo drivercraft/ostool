@@ -32,7 +32,7 @@ export function DeleteBoardAction({
           ? `删除开发板 ${id}？将强制结束其会话${rentals ? "并取消未结束的租赁" : ""}，不等待设备恢复。历史记录将保留。`
           : `删除开发板 ${id} 的配置？`
       }
-      disabled={!canDeleteBoard(runtime, force)}
+      disabled={!canDeleteBoard(runtime, force, can)}
       action={async () => {
         await api.deleteBoard(id, force);
         onDeleted?.();

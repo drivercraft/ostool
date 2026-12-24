@@ -70,6 +70,7 @@ import {
 import { BoardOta } from "./BoardOta";
 import { DeviceConnection } from "./DeviceConnection";
 import { getBoardActions } from "../board-status";
+import { usePermissions } from "@/components/permissions";
 
 export default function BoardEditor() {
   const { boardId } = useParams();
@@ -98,6 +99,7 @@ function Editor({
   board?: BoardConfig;
   backgroundError?: string;
 }) {
+  const { can } = usePermissions();
   const { http_boot_requires_connection: requiresConnection, rentals } =
     admin.capabilities;
   const formId = useId();
@@ -165,6 +167,7 @@ function Editor({
     ? getBoardActions(
         { disabled: board.disabled, dtb_disabled: false },
         runtimes?.[board.id],
+        { can },
       )
     : undefined;
   const storageKey = `ostool-power:${board?.id ?? "new"}`;

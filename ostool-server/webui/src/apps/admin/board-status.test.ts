@@ -55,3 +55,13 @@ it("blocks every destructive action while completion is pending", () => {
   expect(Object.values(actions).every(({ allowed }) => !allowed)).toBe(true);
   expect(actions.edit.reason).toContain("同步");
 });
+
+it("intersects runtime actions with the current permission set", () => {
+  const actions = getBoardActions(board, idle, {
+    can: (permission) => permission === "devices.manage",
+  });
+  expect(actions.edit.allowed).toBe(true);
+  expect(actions.allocate.allowed).toBe(false);
+  expect(actions.allocate.reason).toContain("权限");
+  expect(actions.power.allowed).toBe(false);
+});

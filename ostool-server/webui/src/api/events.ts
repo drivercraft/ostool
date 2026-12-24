@@ -7,6 +7,7 @@ import {
   isPublicEdition,
   ApiRequestError,
   type Capabilities,
+  type InvalidationTopic,
 } from "./client";
 import {
   liveTopics,
@@ -448,8 +449,11 @@ export class AdminStore {
   connect = () => {
     if (this.active) return;
     this.active = true;
-    this.unobserve = observeWrites((path) =>
-      this.queries.invalidate(writeTopics(path)),
+    this.unobserve = observeWrites(
+      (path: string, invalidates?: readonly InvalidationTopic[]) =>
+        this.queries.invalidate(
+          invalidates ? [...invalidates] : writeTopics(path),
+        ),
     );
     window.addEventListener("online", this.refresh);
     window.addEventListener("focus", this.onFocus);

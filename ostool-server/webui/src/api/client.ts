@@ -22,9 +22,34 @@ import type {
   VirtualDeviceSummary,
 } from "@/types/api";
 
+export type InvalidationTopic =
+  | "listing"
+  | "roles"
+  | "rental_editor"
+  | "profile"
+  | "availability"
+  | "session_history"
+  | "audit"
+  | "site"
+  | "legal_history"
+  | "account_settings"
+  | "deployment"
+  | "mail_deliveries"
+  | "server"
+  | "network"
+  | "tftp"
+  | "dtbs"
+  | "device_documents"
+  | "board_editor"
+  | "boards"
+  | "security"
+  | "security_sessions"
+  | "live";
+
 type RequestOptions = RequestInit & {
   bodyJson?: unknown;
   uploadProgress?: (loaded: number, total: number) => void;
+  invalidates?: readonly InvalidationTopic[];
 };
 
 const NETWORK_ERROR_MESSAGE =
@@ -270,13 +295,17 @@ async function request<T>(
     await requestResponse(path, options),
   )) as T;
   if (options.method && options.method !== "GET" && !options.signal?.aborted) {
-    for (const listener of writes) listener(path);
+    for (const listener of writes) listener(path, options.invalidates);
   }
   return result;
 }
 
-const writes = new Set<(path: string) => void>();
-export function observeWrites(listener: (path: string) => void) {
+const writes = new Set<
+  (path: string, invalidates?: readonly InvalidationTopic[]) => void
+>();
+export function observeWrites(
+  listener: (path: string, invalidates?: readonly InvalidationTopic[]) => void,
+) {
   writes.add(listener);
   return () => writes.delete(listener);
 }
@@ -319,6 +348,7 @@ export const api = {
   cancelJob(id: string) {
     return request<void>("/api/v1/jobs/" + encodeURIComponent(id), {
       method: "DELETE",
+      invalidates: ["live"],
     });
   },
   async jobLog(id: string, offset: number, signal: AbortSignal) {
@@ -400,7 +430,10 @@ export const api = {
   removeDeviceConnection(id: string) {
     return request<void>(
       `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection`,
-      { method: "DELETE" },
+      {
+        method: "DELETE",
+        invalidates: ["boards", "board_editor", "live"],
+      },
     );
   },
   saveDeviceConnection(
@@ -409,7 +442,11 @@ export const api = {
   ) {
     return request<import("@/types/api").DeviceConnection>(
       `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection`,
-      { method: "PUT", bodyJson: input },
+      {
+        method: "PUT",
+        bodyJson: input,
+        invalidates: ["boards", "board_editor", "live"],
+      },
     );
   },
   applyRental(payload: import("@/types/api").RentalApplication) {
@@ -718,7 +755,7 @@ export const api = {
   }) {
     return request<import("./events").PowerResult>(
       "/api/v1/admin/power-actions",
-      { method: "POST", bodyJson: payload },
+      { method: "POST", bodyJson: payload, invalidates: ["live"] },
     );
   },
   getPowerAction(id: string) {
@@ -750,6 +787,7 @@ export const api = {
     return writeDtb("/api/v1/admin/dtbs", {
       ...options,
       method: "POST",
+      invalidates: ["dtbs", "boards", "board_editor", "live"],
       headers: {
         "X-Dtb-Name": dtbName,
       },
@@ -769,6 +807,7 @@ export const api = {
     return writeDtb(`/api/v1/admin/dtbs/${encodeURIComponent(currentName)}`, {
       ...options,
       method: "PUT",
+      invalidates: ["dtbs", "boards", "board_editor", "live"],
       headers,
       body: file ?? undefined,
     });
@@ -776,18 +815,24 @@ export const api = {
   setDtbDisabled(name: string, disabled: boolean) {
     return request<DtbFileResponse>(
       `/api/v1/admin/dtbs/${encodeURIComponent(name)}`,
-      { method: "PATCH", bodyJson: { disabled } },
+      {
+        method: "PATCH",
+        bodyJson: { disabled },
+        invalidates: ["dtbs", "boards", "board_editor", "live"],
+      },
     );
   },
   deleteDtb(dtbName: string) {
     return request<void>(`/api/v1/admin/dtbs/${encodeURIComponent(dtbName)}`, {
       method: "DELETE",
+      invalidates: ["dtbs", "boards", "board_editor", "live"],
     });
   },
   createBoard(payload: AdminBoardUpsertRequest) {
     return request<BoardConfig>("/api/v1/admin/boards", {
       method: "POST",
       bodyJson: payload,
+      invalidates: ["boards", "board_editor", "device_documents", "live"],
     });
   },
   updateBoard(boardId: string, payload: AdminBoardUpsertRequest) {
@@ -796,6 +841,7 @@ export const api = {
       {
         method: "PUT",
         bodyJson: payload,
+        invalidates: ["boards", "board_editor", "device_documents", "live"],
       },
     );
   },
@@ -805,6 +851,7 @@ export const api = {
       {
         method: "PATCH",
         bodyJson: { disabled },
+        invalidates: ["boards", "board_editor", "live"],
       },
     );
   },
@@ -813,6 +860,7 @@ export const api = {
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}${force ? "?force=true" : ""}`,
       {
         method: "DELETE",
+        invalidates: ["boards", "board_editor", "device_documents", "live"],
       },
     );
   },

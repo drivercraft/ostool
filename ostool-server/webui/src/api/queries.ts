@@ -1,4 +1,9 @@
-import { ApiRequestError, readResource, type Capabilities } from "./client";
+import {
+  ApiRequestError,
+  readResource,
+  type Capabilities,
+  type InvalidationTopic,
+} from "./client";
 import type { Resources } from "./events";
 import type {
   AuditFilters,
@@ -224,7 +229,7 @@ export function plan(view: View): Query[] {
 
 // Mutations with a response body for DTBs are applied directly by the store.
 // The other writes only invalidate currently mounted queries, even without SSE.
-const changes: Record<string, string[]> = {
+const changes: Record<string, InvalidationTopic[]> = {
   users: ["listing", "roles", "rental_editor"],
   roles: ["roles", "listing", "rental_editor"],
   rentals: ["listing", "rental_editor", "profile", "availability"],
@@ -252,7 +257,7 @@ const changes: Record<string, string[]> = {
   "loader-images": ["live"],
   "power-actions": ["live"],
 };
-export function writeTopics(path: string) {
+export function writeTopics(path: string): InvalidationTopic[] {
   const [, api, version, scope, resource] = path.split("/");
   if (
     api !== "api" ||

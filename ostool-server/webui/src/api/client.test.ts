@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { api, refreshAuth, ApiRequestError } from "./client";
+import { api, refreshAuth, ApiRequestError, observeWrites } from "./client";
 
 class UploadRequest {
   static requests: UploadRequest[] = [];
@@ -37,6 +37,20 @@ class UploadRequest {
 describe("api client", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("publishes explicit invalidations for live task cancellation", async () => {
+    const received: string[][] = [];
+    const stop = observeWrites((_path, topics) => {
+      received.push([...(topics ?? [])]);
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response(null, { status: 204 }))),
+    );
+    await api.cancelJob("job-1");
+    stop();
+    expect(received).toEqual([["live"]]);
   });
 
   it("preserves terminal colors for the job log viewer", async () => {

@@ -49,6 +49,15 @@ impl LeaseStore {
         }
     }
 
+    pub(crate) fn reconcile_concurrency(&self) -> usize {
+        let connections = self.database.stats().0 as usize;
+        if connections <= 1 {
+            1
+        } else {
+            (connections - 1).min(4)
+        }
+    }
+
     pub async fn start_lease(&self, session: &Session, board: &BoardConfig) -> anyhow::Result<()> {
         self.admit(session, board, None).await?;
         Ok(())

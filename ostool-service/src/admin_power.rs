@@ -16,6 +16,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use ostool_core::resource::{BoardOperation, board_operation_denial};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -381,22 +382,27 @@ pub async fn create<T: PowerHost>(
     if let Some(path) = resolved_path {
         resource_keys.insert(format!("relay:{path}"));
     }
-    let boards = state.boards.read().await;
-    let runtimes = state.scheduler.board_states(boards.keys().cloned());
-    for board in boards.values() {
-        if runtimes
-            .get(&board.id)
-            .is_some_and(|r| r.lease_state != BoardLeaseState::Idle)
-            && !resource_keys.is_disjoint(&keys(&board.power_management, &ports))
-        {
+    let board_ids = state
+        .boards
+        .read()
+        .await
+        .values()
+        .filter(|board| !resource_keys.is_disjoint(&keys(&board.power_management, &ports)))
+        .map(|board| board.id.clone())
+        .collect::<Vec<_>>();
+    for board_id in board_ids {
+        let Some(runtime) = state.board_runtime_status(&board_id).await else {
+            continue;
+        };
+        if let Some((code, message)) = board_operation_denial(&runtime, BoardOperation::Power) {
+            return Err(ApiError::new(StatusCode::CONFLICT, code, message));
+        }
+        if runtime.lease_state != BoardLeaseState::Idle {
             return Err(ApiError::conflict(format!(
-                "power resource belongs to busy board `{}`",
-                board.id
+                "power resource belongs to busy board `{board_id}`"
             )));
         }
     }
-    drop(runtimes);
-    drop(boards);
     let resources = ostool_core::resource::power_resources(&request.power_management);
     let (_, mut lease) = state
         .scheduler
