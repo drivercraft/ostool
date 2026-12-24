@@ -3987,15 +3987,22 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
     let path = "/api/v1/admin/boards/quick-board";
     let mut expected = created.body;
+    let mut revision = expected["revision"].as_i64().unwrap();
     for disabled in [true, false] {
         let changed = f
-            .request("PATCH", path, Some(&cookie), json!({"disabled":disabled}))
+            .request(
+                "PATCH",
+                path,
+                Some(&cookie),
+                json!({"disabled":disabled,"expected_revision":revision}),
+            )
             .await;
         assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
-        let before = expected["revision"].as_i64().unwrap();
+        let before = revision;
         expected["disabled"] = json!(disabled);
         assert_eq!(changed.body["revision"].as_i64(), Some(before + 1));
         expected["revision"] = json!(before + 1);
+        revision += 1;
         assert_eq!(changed.body, expected);
     }
     assert_eq!(
@@ -4003,7 +4010,7 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
             "PATCH",
             path,
             Some(&cookie),
-            json!({"disabled":true,"notes":"overwrite"})
+            json!({"disabled":true,"notes":"overwrite","expected_revision":revision})
         )
         .await
         .status,
@@ -4022,9 +4029,14 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
         .await
         .unwrap();
     assert_eq!(
-        f.request("PATCH", path, Some(&cookie), json!({"disabled":true}))
-            .await
-            .status,
+        f.request(
+            "PATCH",
+            path,
+            Some(&cookie),
+            json!({"disabled":true,"expected_revision":revision}),
+        )
+        .await
+        .status,
         StatusCode::CONFLICT
     );
     let http = f
@@ -4040,13 +4052,14 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
         )
         .await;
     assert_eq!(http.status, StatusCode::CREATED, "{}", http.body);
+    let mut http_revision = http.body["revision"].as_i64().unwrap();
     f.state.config.write().await.loader_network.enabled = false;
     let rejected = f
         .request(
             "PATCH",
             "/api/v1/admin/boards/quick-http",
             Some(&cookie),
-            json!({"disabled":false}),
+            json!({"disabled":false,"expected_revision":http_revision}),
         )
         .await;
     assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
@@ -4065,12 +4078,13 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
                 "PATCH",
                 http_path,
                 Some(&cookie),
-                json!({"disabled":disabled})
+                json!({"disabled":disabled,"expected_revision":http_revision})
             )
             .await
             .status,
             StatusCode::OK
         );
+        http_revision += 1;
     }
     f.state.config.write().await.loader_network.enabled = false;
     assert_eq!(
@@ -4091,17 +4105,23 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
                 "PATCH",
                 http_path,
                 Some(&cookie),
-                json!({"disabled":disabled})
+                json!({"disabled":disabled,"expected_revision":http_revision})
             )
             .await
             .status,
             StatusCode::OK
         );
+        http_revision += 1;
     }
     f.state.database.query(Statement::common("UPDATE device_connections SET token_ciphertext='invalid-fixture-ciphertext' WHERE board_id='quick-http'"))
         .execute().await.unwrap();
     let rejected = f
-        .request("PATCH", http_path, Some(&cookie), json!({"disabled":false}))
+        .request(
+            "PATCH",
+            http_path,
+            Some(&cookie),
+            json!({"disabled":false,"expected_revision":http_revision}),
+        )
         .await;
     assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
     assert!(
