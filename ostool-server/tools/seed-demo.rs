@@ -244,6 +244,7 @@ fn prepared_board(index: usize, config: &ostool_server::ServerConfig) -> BoardCo
 fn simulated_board(index: usize) -> BoardConfig {
     let mut item = board(index);
     item.boot = BootConfig::UefiHttp(UefiHttpProfile {
+        dtb_name: None,
         serial_parameters: None,
     });
     item.allow_instant_use = index.is_multiple_of(2);
@@ -288,6 +289,7 @@ fn board(index: usize) -> BoardConfig {
         })
     } else {
         BootConfig::UefiHttp(UefiHttpProfile {
+            dtb_name: None,
             serial_parameters: None,
         })
     };

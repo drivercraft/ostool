@@ -93,6 +93,7 @@ pub struct HttpBootKernelUpload {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UefiHttpProfile {
+    pub dtb_name: Option<String>,
     pub serial_parameters: Option<httpboot_protocol::SerialParameters>,
 }
 

@@ -34,12 +34,7 @@ impl BoardStore {
     /// Read configuration, timestamps and DTB availability from one committed snapshot.
     pub(crate) async fn records(&self) -> Result<Vec<BoardRecord>, sqlx::Error> {
         self.database
-            .query(Statement::dialect(
-                "SELECT b.id,b.payload,b.created_at,b.updated_at,d.disabled AS dtb_disabled
-                 ,b.revision
-                 FROM board_records b LEFT JOIN dtb_records d
-                   ON b.boot_kind='uboot' AND d.name=b.payload#>>'{boot,dtb_name}'
-                 ORDER BY b.id",
+            .query(Statement::common(
                 "SELECT b.id,b.payload,b.revision,b.created_at,b.updated_at,d.disabled AS dtb_disabled
                  FROM board_records b LEFT JOIN dtb_records d ON d.name=b.dtb_name
                  ORDER BY b.id",
@@ -50,11 +45,7 @@ impl BoardStore {
 
     pub(crate) async fn record(&self, id: &str) -> Result<Option<BoardRecord>, sqlx::Error> {
         self.database
-            .query(Statement::dialect(
-                "SELECT b.id,b.payload,b.revision,b.created_at,b.updated_at,d.disabled AS dtb_disabled
-                 FROM board_records b LEFT JOIN dtb_records d
-                   ON b.boot_kind='uboot' AND d.name=b.payload#>>'{boot,dtb_name}'
-                 WHERE b.id=$1",
+            .query(Statement::common(
                 "SELECT b.id,b.payload,b.revision,b.created_at,b.updated_at,d.disabled AS dtb_disabled
                  FROM board_records b LEFT JOIN dtb_records d ON d.name=b.dtb_name
                  WHERE b.id=$1",

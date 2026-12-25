@@ -221,6 +221,22 @@ pub enum BootConfig {
 }
 
 impl BootConfig {
+    pub fn dtb_name(&self) -> Option<&str> {
+        match self {
+            Self::Uboot(profile) => profile.dtb_name.as_deref(),
+            Self::UefiHttp(profile) => profile.dtb_name.as_deref(),
+            Self::Pxe(_) => None,
+        }
+    }
+
+    pub fn dtb_name_mut(&mut self) -> Option<&mut Option<String>> {
+        match self {
+            Self::Uboot(profile) => Some(&mut profile.dtb_name),
+            Self::UefiHttp(profile) => Some(&mut profile.dtb_name),
+            Self::Pxe(_) => None,
+        }
+    }
+
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::Uboot(_) => "uboot",
@@ -297,6 +313,9 @@ pub struct PxeProfile {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UefiHttpProfile {
+    /// Optional board-owned device tree sent before the kernel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtb_name: Option<String>,
     /// Optional host-side UART settings for axloader serial discovery.
     ///
     /// When omitted, the server uses the parameters reported by axloader (or

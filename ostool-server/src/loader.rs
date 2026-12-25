@@ -1,7 +1,7 @@
 use anyhow::Context;
 use httpboot_protocol::{LoaderAnnouncement, MacAddress, validate_device_protocol_version};
 pub use ostool_core::loader::{LoaderDeviceSnapshot, LoaderRegistry};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::SocketAddr, task::Poll};
 use tokio::{
     net::UdpSocket,
     task::{JoinHandle, JoinSet},
@@ -13,27 +13,95 @@ pub async fn start_udp_discovery(state: crate::AppState) -> anyhow::Result<Optio
     if !config.loader_network.enabled {
         return Ok(None);
     }
-    let socket = UdpSocket::bind(config.loader_network.bind_addr)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to bind loader discovery UDP {}",
-                config.loader_network.bind_addr
-            )
-        })?;
+    let sockets = bind_discovery(config.loader_network.bind_addr).await?;
     Ok(Some(tokio::spawn(async move {
-        if let Err(error) = serve_udp_announcements(state, socket).await {
+        if let Err(error) = serve_udp_announcements(state, sockets).await {
             log::error!("loader discovery stopped: {error:#}");
         }
     })))
 }
 
-async fn serve_udp_announcements(state: crate::AppState, socket: UdpSocket) -> anyhow::Result<()> {
+async fn bind_discovery(address: SocketAddr) -> anyhow::Result<Vec<UdpSocket>> {
+    let unicast = UdpSocket::bind(address)
+        .await
+        .with_context(|| format!("failed to bind loader discovery UDP {address}"))?;
+    #[cfg(target_os = "linux")]
+    if let SocketAddr::V4(local) = unicast.local_addr()? {
+        let mut sockets = vec![unicast];
+        sockets.extend(bind_broadcasts(local).await?);
+        return Ok(sockets);
+    }
+    Ok(vec![unicast])
+}
+
+#[cfg(target_os = "linux")]
+async fn bind_broadcasts(local: std::net::SocketAddrV4) -> anyhow::Result<Vec<UdpSocket>> {
+    use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
+    use std::net::Ipv4Addr;
+
+    // Linux does not deliver broadcast datagrams to a unicast-bound socket.
+    // Scope both broadcast destinations to the configured LAN, even on a
+    // server that also has a public interface.
+    let (name, addr) = NetworkInterface::show()?
+        .into_iter()
+        .find_map(|interface| {
+            interface.addr.into_iter().find_map(|addr| match addr {
+                Addr::V4(v4) if v4.ip == *local.ip() => Some((interface.name.clone(), v4)),
+                _ => None,
+            })
+        })
+        .with_context(|| format!("no device interface for loader discovery {local}"))?;
+    let mut sockets = Vec::with_capacity(2);
+    let subnet = addr
+        .netmask
+        .map(|mask| ipnet::Ipv4Net::with_netmask(addr.ip, mask))
+        .transpose()?
+        .filter(|net| net.prefix_len() < 31)
+        .map(|net| net.broadcast())
+        .filter(|ip| *ip != Ipv4Addr::BROADCAST && *ip != addr.ip);
+    for ip in subnet.into_iter().chain([Ipv4Addr::BROADCAST]) {
+        let socket = UdpSocket::bind((ip, local.port())).await.with_context(|| {
+            format!(
+                "failed to bind loader broadcast {ip}:{} on {name}",
+                local.port()
+            )
+        })?;
+        socket
+            .bind_device(Some(name.as_bytes()))
+            .with_context(|| format!("failed to restrict loader broadcast to {name}"))?;
+        sockets.push(socket);
+    }
+    Ok(sockets)
+}
+
+// Use one receive loop so all destinations share the same per-device tasks.
+async fn receive_announcement(
+    sockets: &mut [UdpSocket],
+    bytes: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    std::future::poll_fn(|cx| {
+        let mut buffer = tokio::io::ReadBuf::new(bytes);
+        for (index, socket) in sockets.iter().enumerate() {
+            if let Poll::Ready(peer) = socket.poll_recv_from(cx, &mut buffer) {
+                let length = buffer.filled().len();
+                sockets.rotate_left(index + 1);
+                return Poll::Ready(peer.map(|peer| (length, peer)));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn serve_udp_announcements(
+    state: crate::AppState,
+    mut sockets: Vec<UdpSocket>,
+) -> anyhow::Result<()> {
     let mut buffer = [0; MAX_ANNOUNCEMENT_BYTES + 1];
     let mut tasks = JoinSet::new();
     let mut running = BTreeMap::<MacAddress, (String, tokio::task::AbortHandle)>::new();
     loop {
-        let (length, peer) = socket.recv_from(&mut buffer).await?;
+        let (length, peer) = receive_announcement(&mut sockets, &mut buffer).await?;
         if !crate::device_network::is_lan_address(peer.ip()) {
             continue;
         }
@@ -109,6 +177,31 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn discovery_receives_unicast_and_both_broadcasts_on_the_same_port() {
+        let mut sockets = bind_discovery("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let port = sockets[0].local_addr().unwrap().port();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender.bind_device(Some(b"lo")).unwrap();
+        sender.set_broadcast(true).unwrap();
+        for ip in ["127.0.0.1", "127.255.255.255", "255.255.255.255"] {
+            sender.send_to(ip.as_bytes(), (ip, port)).await.unwrap();
+            let mut bytes = [0; 32];
+            let (size, peer) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                receive_announcement(&mut sockets, &mut bytes),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(peer, sender.local_addr().unwrap());
+            assert_eq!(&bytes[..size], ip.as_bytes());
+        }
+    }
+
     #[tokio::test]
     async fn device_lan_udp_http_discovery_works_in_both_editions() {
         for edition in [
@@ -150,10 +243,15 @@ mod tests {
             let device = tokio::spawn(async move {
                 axum::serve(listener, app).await.unwrap();
             });
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let address = socket.local_addr().unwrap();
-            let discovery = tokio::spawn(serve_udp_announcements(state.clone(), socket));
+            let sockets = bind_discovery("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = sockets[0].local_addr().unwrap();
+            #[cfg(target_os = "linux")]
+            let address = SocketAddr::from(([127, 255, 255, 255], address.port()));
+            let discovery = tokio::spawn(serve_udp_announcements(state.clone(), sockets));
             let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            sender.set_broadcast(true).unwrap();
             let mut announcement = announcement(mac, "udp-epoch", "future-isa");
             announcement.http_port = port;
             sender

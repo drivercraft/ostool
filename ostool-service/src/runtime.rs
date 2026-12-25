@@ -385,10 +385,10 @@ impl Runtime {
         if current != target {
             let mut boards = self.boards.write().await;
             for board in boards.values_mut() {
-                if let crate::config::BootConfig::Uboot(profile) = &mut board.boot
-                    && profile.dtb_name.as_deref() == Some(current)
+                if let Some(name) = board.boot.dtb_name_mut()
+                    && name.as_deref() == Some(current)
                 {
-                    profile.dtb_name = Some(target.to_owned());
+                    *name = Some(target.to_owned());
                     changed.push(board.id.clone());
                 }
             }

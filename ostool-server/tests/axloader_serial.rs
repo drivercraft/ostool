@@ -126,6 +126,8 @@ async fn create_boot(
 }
 async fn upload_kernel(State(d): State<DeviceState>, h: HeaderMap) -> axum::response::Response {
     let mut d = d.lock().await;
+    // Firmware stops emitting identity frames only after the grant.
+    assert!(d.status.serial.as_ref().unwrap().binding.is_some());
     d.upload_attempts += 1;
     let expected_version = DEVICE_PROTOCOL_VERSION.to_string();
     assert_eq!(
@@ -266,6 +268,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
             power_off_cmd: "true".into(),
         }),
         boot: BootConfig::UefiHttp(UefiHttpProfile {
+            dtb_name: None,
             serial_parameters: Some(AxloaderSerialParameters {
                 baud_rate: 38_400,
                 data_bits: 8,
@@ -364,6 +367,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
         .unwrap();
     session
         .publish_boot_command(SessionBootCommand {
+            dtb: None,
             boot_id: "kernel".into(),
             kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
             kernel_size: kernel.len() as u64,
@@ -503,6 +507,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
         }
         session
             .publish_boot_command(SessionBootCommand {
+                dtb: None,
                 boot_id: format!("handoff-{n}"),
                 kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
                 kernel_size: kernel.len() as u64,
@@ -543,6 +548,10 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
         )
         .await;
         if n == 1 {
+            // A progress line inserted in the middle of an ID is not proof of identity.
+            device.lock().await.output.write_all(
+                b"\nAXLOADER-SERIAL/1 0000000000000axloader: receiving kernel 30%\r\r\n0000000000000000001\r\n"
+            ).await.unwrap();
             // The manager's discovery window is deliberately shorter than the
             // session wait deadline. A missing identity frame must recover the
             // runtime, rather than request session shutdown, so a later
@@ -646,6 +655,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
             // command before probing transient serial unavailability.
             session
                 .publish_boot_command(SessionBootCommand {
+                    dtb: None,
                     boot_id: "serial-unavailable-probe".into(),
                     kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
                     kernel_size: kernel.len() as u64,
@@ -716,6 +726,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
         .unwrap();
     session
         .publish_boot_command(SessionBootCommand {
+            dtb: None,
             boot_id: "uncertain-boot".into(),
             kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
             kernel_size: kernel.len() as u64,
@@ -815,6 +826,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
     session.change_power(true).await;
     session
         .publish_boot_command(SessionBootCommand {
+            dtb: None,
             boot_id: "terminal-boot".into(),
             kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
             kernel_size: kernel.len() as u64,
