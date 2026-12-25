@@ -465,6 +465,7 @@ impl AsyncTerminal {
                             if exit {
                                 eprintln!("\r\nExit by: Ctrl+A+x");
                                 exit_requested = true;
+                                input.flush_immediately();
                                 if !input.pending() {
                                     handle.stop();
                                 }
@@ -478,7 +479,11 @@ impl AsyncTerminal {
                                 }
                                 TerminalAction::ExitRequested => {
                                     eprintln!("\r\nExit by: Ctrl+A+x");
-                                    handle.stop();
+                                    exit_requested = true;
+                                    input.flush_immediately();
+                                    if !input.pending() {
+                                        handle.stop();
+                                    }
                                 }
                                 TerminalAction::Noop => {}
                             }
@@ -546,6 +551,11 @@ impl PacedInput {
 
     fn pending(&self) -> bool {
         self.in_flight.is_some() || !self.bytes.is_empty()
+    }
+
+    fn flush_immediately(&mut self) {
+        self.delay = Duration::ZERO;
+        self.next_send = Instant::now();
     }
 
     fn enqueue(&mut self, bytes: Vec<u8>) -> io::Result<()> {
