@@ -269,6 +269,7 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
             "tags",
             "created_at",
             "updated_at",
+            "revision",
             "allow_instant_use",
             "disabled",
             "dtb_disabled",
@@ -283,6 +284,7 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
         for key in ["created_at", "updated_at"] {
             chrono::DateTime::parse_from_rfc3339(board[key].as_str().unwrap())?;
         }
+        assert_eq!(board["revision"], 1);
         assert_eq!(board["power_management"], json!({"kind":"custom"}));
         for field in ["reset_command", "notes"] {
             assert!(board.get(field).is_none());
@@ -418,17 +420,16 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
         .body;
     detail["expected_revision"] = detail["revision"].clone();
     detail["notes"] = json!("changed editor notes");
-    assert_eq!(
-        f.request(
+    let saved = f
+        .request(
             "PUT",
             "/api/v1/admin/boards/private-board-1",
             Some(&cookie),
-            detail
+            detail,
         )
-        .await
-        .status,
-        StatusCode::OK
-    );
+        .await;
+    assert_eq!(saved.status, StatusCode::OK);
+    assert_eq!(saved.body["revision"], 2);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Some(bytes) = events.next().await {
             let text = String::from_utf8(bytes.unwrap().to_vec()).unwrap();
@@ -449,6 +450,7 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
         )
         .await;
     assert_eq!(selected.body["notes"], "changed editor notes");
+    assert_eq!(selected.body["revision"], 2);
     assert!(selected.body.to_string().contains("PRIVATE_POWER_1"));
     let list = f
         .request("GET", "/api/v1/admin/boards", Some(&cookie), Value::Null)
