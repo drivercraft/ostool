@@ -420,7 +420,8 @@ impl AsyncTerminal {
         F: FnMut(&TerminalHandle, &[u8]) + Send,
     {
         let mut input = PacedInput::new(self.input_delay);
-        while handle.is_running() {
+        let mut exit_requested = false;
+        while handle.is_running() || (exit_requested && input.pending()) {
             let mut wake_rx = handle.subscribe();
             let mut stop_deadline = Box::pin(async {
                 if let Some(deadline) = handle.stop_deadline() {
@@ -448,7 +449,7 @@ impl AsyncTerminal {
                     }
                 }
                 maybe_event = async {
-                    if let Some(events) = events.as_mut() {
+                    if !exit_requested && let Some(events) = events.as_mut() {
                         events.next().await
                     } else {
                         futures::future::pending().await
@@ -463,7 +464,10 @@ impl AsyncTerminal {
                             }
                             if exit {
                                 eprintln!("\r\nExit by: Ctrl+A+x");
-                                handle.stop();
+                                exit_requested = true;
+                                if !input.pending() {
+                                    handle.stop();
+                                }
                             }
                         }
                         #[cfg(not(unix))]
@@ -496,7 +500,12 @@ impl AsyncTerminal {
                         None => break,
                     }
                 }
-                result = input.advance(handle), if input.pending() => result?,
+                result = input.advance(handle), if input.pending() => {
+                    result?;
+                    if exit_requested && !input.pending() {
+                        handle.stop();
+                    }
+                },
                 _ = &mut stop_deadline => {
                     handle.stop();
                 }
