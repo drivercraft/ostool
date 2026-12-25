@@ -16,7 +16,7 @@ impl Input {
         Self::from_fd(rustix::io::dup(io::stdin())?)
     }
 
-    fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+    pub(super) fn from_fd(fd: OwnedFd) -> io::Result<Self> {
         let original_flags = fcntl_getfl(&fd)?;
         let fd = AsyncFd::new(fd)?;
         fcntl_setfl(fd.get_ref(), original_flags | OFlags::NONBLOCK)?;

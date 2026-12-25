@@ -1250,7 +1250,10 @@ mod tests {
     };
     use tokio::sync::mpsc;
 
-    use super::{KeyProcessor, TerminalAction, TerminalHandle, encode_key_event, write_output};
+    use super::{
+        EXIT_FLUSH_GRACE, KeyProcessor, TerminalAction, TerminalHandle, encode_key_event,
+        write_output,
+    };
 
     #[tokio::test(start_paused = true)]
     async fn keyboard_pacing_waits_for_flush_and_never_catches_up() {
@@ -1308,6 +1311,43 @@ mod tests {
                 "writer failed"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_flush_stops_when_writer_ack_stalls() {
+        use std::{io::Write, os::unix::net::UnixStream};
+
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"z\x01x").unwrap();
+        let mut events = Some(super::Input::from_fd(reader.into()).unwrap());
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+        let handle = TerminalHandle::new(super::TerminalOutboundSender::Acknowledged(outbound_tx));
+        let (_inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
+        let mut terminal = super::AsyncTerminal::new(Default::default());
+        let mut output = Vec::new();
+        let task = tokio::spawn(async move {
+            terminal
+                .run_loop(
+                    &handle,
+                    &mut inbound_rx,
+                    &mut events,
+                    &mut output,
+                    &mut |_, _| {},
+                )
+                .await
+        });
+
+        let pending = outbound_rx
+            .recv()
+            .await
+            .expect("keyboard byte was not queued");
+        assert_eq!(pending.bytes(), b"z");
+        let result = tokio::time::timeout(EXIT_FLUSH_GRACE + Duration::from_millis(200), task)
+            .await
+            .expect("exit flush waited past its grace period")
+            .unwrap();
+        result.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
