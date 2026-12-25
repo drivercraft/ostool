@@ -5,11 +5,15 @@ mod serial_fixture;
 use futures_util::{SinkExt, StreamExt};
 use httpboot_protocol::{BootFile, LoaderAnnouncement, LoaderDeviceStatus};
 use ostool_serial::{PortLocator, SerialManager};
+use ostool_service::runtime::SessionHost as _;
+#[path = "support/database.rs"]
+mod test_database;
 use ostool_server::{session::SessionBootCommand, tftp::service::build_tftp_manager, *};
 use serial_fixture::PtyBackend;
 use serialport::{SerialPort, TTYPort};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc, time::Duration};
+use test_database::build_test_app_state as build_app_state;
 use tokio::{
     net::{TcpListener, UnixStream},
     process::Command,
@@ -103,8 +107,7 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
     let config_path = root.path().join("server.toml");
     let mut config = ServerConfig::default_for_path(&config_path);
     config.data_dir = root.path().join("data");
-    config.board_dir = root.path().join("boards");
-    config.dtb_dir = root.path().join("dtbs");
+
     config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
         root.path().join("files"),
     ));
@@ -114,7 +117,7 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
         build_tftp_manager(&config.tftp),
     )
     .await?;
-    state.serial_manager = SerialManager::new(Arc::new(PtyBackend {
+    state.runtime.serial_manager = SerialManager::new(Arc::new(PtyBackend {
         ports: vec![PortLocator {
             name: path.clone(),
             aliases: vec![],
@@ -124,6 +127,8 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
     }));
     let mac = "02:00:00:00:00:42".parse()?;
     let board = BoardConfig {
+        allow_instant_use: false,
+        reset_command: None,
         id: "qemu-auto".into(),
         board_type: "uefi".into(),
         tags: vec![],
@@ -134,6 +139,7 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
             power_off_cmd: "true".into(),
         }),
         boot: BootConfig::UefiHttp(UefiHttpProfile {
+            dtb_name: None,
             serial_parameters: None,
         }),
         network_identity: Some(BoardNetworkIdentity { mac_address: mac }),
@@ -175,6 +181,7 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
     let expect_initramfs = initramfs.is_some();
     session
         .publish_boot_command(SessionBootCommand {
+            dtb: None,
             boot_id: "qemu-auto".into(),
             kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
             kernel_size: kernel.len() as u64,
@@ -212,7 +219,7 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
         boot_epoch: observed.boot_epoch.clone(),
         mac_address: observed.mac_address,
         current_mac_address: observed.current_mac_address,
-        arch: observed.arch,
+        arch: observed.arch.clone(),
         loader_version: observed.loader_version.clone(),
         http_port: port,
         serial_id: Some(uart.serial_id.clone()),

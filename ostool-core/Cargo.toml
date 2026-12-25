@@ -1,6 +1,6 @@
 [package]
 name = "ostool-core"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/drivercraft/ostool"
@@ -31,6 +31,7 @@ nix = { version = "0.30", features = ["signal", "process"], optional = true }
 
 [features]
 default = ["hardware"]
+test-support = ["hardware", "tokio-modbus/rtu-server"]
 jobs = ["dep:tokio", "dep:uuid"]
 hardware = [
     "jobs",

@@ -143,13 +143,20 @@ impl ResourceScheduler {
 
     /// Restore incomplete operations as quarantined sets, never as runnable work.
     pub fn with_recovery(mut self, root: std::path::PathBuf) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(&root)?;
+        if !root.try_exists()? {
+            self.recovery = Some(root);
+            return Ok(self);
+        }
         for entry in std::fs::read_dir(&root)? {
             let path = entry?.path();
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            let resources: Resources = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let RecoveryRecord::Active(resources) = serde_json::from_slice(&std::fs::read(&path)?)?
+            else {
+                // Durable history work owns no physical resources.
+                continue;
+            };
             // Re-establish machine ownership before advertising recovery. A
             // different service may have acquired the device during downtime.
             let locks = match &self.lock_root {
@@ -203,6 +210,41 @@ impl ResourceScheduler {
         .collect()
     }
 
+    /// A board sharing hardware is unavailable but does not own the other
+    /// board's session. Never expose that session as a target for commands.
+    pub fn inventory_states(
+        &self,
+        inventory: Vec<(String, Resources)>,
+    ) -> BTreeMap<String, BoardRuntimeState> {
+        let state = self.state.lock().unwrap();
+        inventory
+            .into_iter()
+            .map(|(id, resources)| {
+                let key = ResourceId::Board(id.clone());
+                let runtime = state
+                    .held
+                    .values()
+                    .filter(|hold| !hold.resources.is_disjoint(&resources))
+                    .max_by_key(|hold| {
+                        (
+                            hold.resources.contains(&key),
+                            hold.runtime.lease_state == BoardLeaseState::Error,
+                        )
+                    })
+                    .map(|hold| {
+                        let mut snapshot = hold.runtime.clone();
+                        if !hold.resources.contains(&key) {
+                            snapshot.active_session_id = None;
+                            snapshot.shared_resource_busy = true;
+                        }
+                        snapshot
+                    })
+                    .unwrap_or_default();
+                (id, runtime)
+            })
+            .collect()
+    }
+
     /// Wait for cleanup, including upgraded WebSockets outside the HTTP server.
     pub async fn drained(&self) {
         let mut events = self.changes.subscribe();
@@ -235,6 +277,51 @@ impl ResourceScheduler {
     pub async fn acquire(
         &self,
         owner: String,
+        choices: Vec<Resources>,
+        until: Option<Instant>,
+    ) -> Result<(usize, ResourceLease), AcquireError> {
+        self.acquire_inner(Some(owner), choices, until).await
+    }
+
+    /// Reserve hardware without exposing a maintenance operation as a user session.
+    pub async fn maintenance(&self, resources: Resources) -> Result<ResourceLease, AcquireError> {
+        self.acquire_inner(None, vec![resources], None)
+            .await
+            .map(|(_, lease)| lease)
+    }
+
+    /// Startup could not establish a safe baseline. Block local admission for
+    /// this process without changing the administrator's saved configuration.
+    pub fn block_board(&self, board: String, reason: String) {
+        let key = ResourceId::Board(board);
+        let mut state = self.state.lock().unwrap();
+        if state
+            .held
+            .values()
+            .any(|held| held.resources.contains(&key))
+        {
+            return;
+        }
+        state.next += 1;
+        let id = state.next;
+        state.held.insert(
+            id,
+            Held {
+                resources: Resources::from([key]),
+                _locks: Vec::new(),
+                runtime: BoardRuntimeState {
+                    lease_state: BoardLeaseState::Error,
+                    last_release_error: Some(reason),
+                    ..Default::default()
+                },
+            },
+        );
+        self.changes.send_replace(());
+    }
+
+    async fn acquire_inner(
+        &self,
+        owner: Option<String>,
         choices: Vec<Resources>,
         until: Option<Instant>,
     ) -> Result<(usize, ResourceLease), AcquireError> {
@@ -322,7 +409,7 @@ impl ResourceScheduler {
                         _locks: locks,
                         resources: keys.clone(),
                         runtime: BoardRuntimeState {
-                            active_session_id: Some(owner),
+                            active_session_id: owner,
                             lease_state: BoardLeaseState::Using,
                             ..Default::default()
                         },
@@ -351,6 +438,45 @@ impl ResourceScheduler {
     }
 }
 
+/// A completed lease has no hardware claims. Forced termination leaves the
+/// original active marker intact until the operator verifies the hardware.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Completion {
+    pub session_id: String,
+    pub board_id: String,
+    pub generation: u64,
+    pub reason: String,
+    pub ended_at: chrono::DateTime<Utc>,
+    pub heartbeat: chrono::DateTime<Utc>,
+    pub expires_at: chrono::DateTime<Utc>,
+    pub failure: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RecoveryRecord {
+    Active(Resources),
+    Completed(Completion),
+}
+
+impl Completion {
+    pub fn pending(root: &std::path::Path) -> anyhow::Result<Vec<(std::path::PathBuf, Self)>> {
+        let mut pending = Vec::new();
+        if root.try_exists()? {
+            for entry in std::fs::read_dir(root)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "json")
+                    && let RecoveryRecord::Completed(record) =
+                        serde_json::from_slice(&std::fs::read(&path)?)?
+                {
+                    pending.push((path, record));
+                }
+            }
+        }
+        Ok(pending)
+    }
+}
+
 #[derive(Debug)]
 struct Recovery {
     path: std::path::PathBuf,
@@ -358,16 +484,32 @@ struct Recovery {
 }
 impl Recovery {
     fn publish(path: std::path::PathBuf, keys: &Resources) -> std::io::Result<Self> {
-        let temp = path.with_extension("tmp");
-        let file = std::fs::File::create_new(&temp)?;
-        serde_json::to_writer(&file, keys)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(temp, &path)?;
+        Self::write(&path, keys)?;
         Ok(Self {
             path,
             preserve: false,
         })
+    }
+
+    fn write(path: &std::path::Path, record: &impl serde::Serialize) -> std::io::Result<()> {
+        if let Some(root) = path.parent() {
+            std::fs::create_dir_all(root)?;
+        }
+        let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let file = std::fs::File::create_new(&temp)?;
+        let pending = Self {
+            path: temp,
+            preserve: false,
+        };
+        serde_json::to_writer(&file, record)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&pending.path, path)?;
+        #[cfg(unix)]
+        if let Some(root) = path.parent() {
+            std::fs::File::open(root)?.sync_all()?;
+        }
+        Ok(())
     }
 }
 impl Drop for Recovery {
@@ -417,6 +559,27 @@ impl ResourceLease {
             self.scheduler.changes.send_replace(());
         }
     }
+    /// Atomically replace this generation's active marker only after physical cleanup.
+    pub fn record_completion(
+        &mut self,
+        root: &std::path::Path,
+        record: &Completion,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        anyhow::ensure!(
+            self.active && record.generation == self.id,
+            "stale lease completion"
+        );
+        if record.failure.is_none()
+            && let Some(marker) = self.marker.as_mut()
+        {
+            Recovery::write(&marker.path, record)?;
+            marker.preserve = true;
+            return Ok(marker.path.clone());
+        }
+        let path = root.join(format!("{}.json", uuid::Uuid::new_v4()));
+        Recovery::write(&path, record)?;
+        Ok(path)
+    }
     pub fn cleaned(mut self) {
         self.active = false;
     }
@@ -430,6 +593,9 @@ impl Drop for ResourceLease {
                 marker.preserve = true;
             }
             self.quarantine("owner dropped without confirmed cleanup".into());
+            if let Some(held) = self.scheduler.state.lock().unwrap().held.get_mut(&self.id) {
+                held.runtime.active_session_id = None;
+            }
         } else {
             drop(self.marker.take());
             let held = self.scheduler.state.lock().unwrap().held.remove(&self.id);
@@ -462,12 +628,29 @@ mod tests {
             .await
             .unwrap();
         done.activate();
+        let now = Utc::now();
+        let mut record = Completion {
+            session_id: "y".into(),
+            board_id: "b".into(),
+            generation: done.id + 1,
+            reason: "client_released".into(),
+            ended_at: now,
+            heartbeat: now,
+            expires_at: now,
+            failure: None,
+        };
+        assert!(done.record_completion(dir.path(), &record).is_err());
+        record.generation = done.id;
+        done.record_completion(dir.path(), &record).unwrap();
         done.cleaned();
         drop(held);
         drop(s);
         let s = restart();
         assert!(s.busy(&keys(&["a"])));
         assert!(!s.busy(&keys(&["b"])));
+        let backlog = Completion::pending(dir.path()).unwrap();
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(backlog[0].1.session_id, "y");
     }
 
     #[tokio::test]
@@ -548,6 +731,38 @@ mod tests {
             .map(|id| ResourceId::Board(id.to_string()))
             .collect()
     }
+
+    #[tokio::test]
+    async fn shared_resource_contention_does_not_grant_ownership() {
+        let scheduler = ResourceScheduler::default();
+        let mut owner = keys(&["a"]);
+        let mut peer = keys(&["b"]);
+        let shared = ResourceId::UnidentifiedCustomPower;
+        owner.insert(shared.clone());
+        peer.insert(shared);
+        let (_, mut lease) = scheduler
+            .acquire("session-a".into(), vec![owner.clone()], None)
+            .await
+            .unwrap();
+        lease.activate();
+        let inventory = || {
+            scheduler.inventory_states(vec![
+                ("a".into(), owner.clone()),
+                ("b".into(), peer.clone()),
+            ])
+        };
+        let states = inventory();
+        assert!(!states["a"].shared_resource_busy);
+        assert_eq!(states["a"].active_session_id.as_deref(), Some("session-a"));
+        assert!(states["b"].shared_resource_busy);
+        assert_eq!(states["b"].lease_state, BoardLeaseState::Using);
+        assert!(states["b"].active_session_id.is_none());
+        lease.cleaned();
+        let states = inventory();
+        assert!(!states["b"].shared_resource_busy);
+        assert_eq!(states["b"].lease_state, BoardLeaseState::Idle);
+    }
+
     #[tokio::test]
     async fn contention_is_fifo_and_cancel_drops_only_the_waiter() {
         let scheduler = ResourceScheduler::default();

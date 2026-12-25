@@ -6,27 +6,33 @@ pub mod admin_power;
 pub mod api;
 mod contract;
 pub mod policy;
+#[cfg(feature = "server")]
+pub mod uploads;
 
 #[cfg(feature = "server")]
 pub use ostool_core::board_pool;
-#[cfg(feature = "server")]
-pub use ostool_core::board_store;
 #[cfg(feature = "server")]
 pub mod config;
 #[cfg(feature = "server")]
 pub mod device;
 #[cfg(feature = "server")]
-pub use ostool_core::dtb_store;
-#[cfg(feature = "server")]
 pub mod http_boot;
 #[cfg(feature = "server")]
-pub mod loader;
+pub use ostool_core::loader;
 #[cfg(feature = "server")]
 pub mod ota;
+#[cfg(feature = "server")]
+pub mod persistence;
 #[cfg(feature = "server")]
 pub use ostool_core::power;
 #[cfg(feature = "server")]
 pub use ostool_core::process;
+#[cfg(feature = "server")]
+pub mod power_session;
+#[cfg(feature = "server")]
+pub mod release;
+#[cfg(feature = "server")]
+pub mod runtime;
 #[cfg(feature = "server")]
 pub mod serial;
 #[cfg(feature = "server")]
@@ -44,15 +50,19 @@ pub use api::router::build_router;
 pub use config::{
     AxloaderSerialFlowControl, AxloaderSerialParameters, AxloaderSerialParity,
     AxloaderSerialStopBits, BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig,
-    CustomPowerManagement, LoaderNetworkConfig, PowerManagementConfig, PxeProfile, SerialConfig,
-    SerialPortKey, SerialPortKeyKind, ServerConfig, SystemTftpdHpaConfig, TftpConfig,
+    CustomPowerManagement, LoaderNetworkConfig, PowerManagementConfig, PxeProfile, RuntimeConfig,
+    SerialConfig, SerialPortKey, SerialPortKeyKind, SystemTftpdHpaConfig, TftpConfig,
     TftpNetworkConfig, UbootNetworkMode, UbootProfile, UefiHttpProfile, UploadLimitsConfig,
     VirtualQemuConfig, ZhongshengRelayPowerManagement,
 };
 #[cfg(feature = "server")]
-pub use dtb_store::{DtbFile, DtbStore};
+pub use persistence::dtbs::{DtbFile, DtbStore};
 #[cfg(feature = "server")]
-pub use state::{AppState, BoardLeaseState, build_app_state};
+pub use runtime::SessionHost;
+#[cfg(all(test, feature = "server"))]
+use state::build_lab_fixture;
+#[cfg(feature = "server")]
+pub use state::{AppState, BoardLeaseState};
 
 #[cfg(feature = "server")]
 pub mod jobs;

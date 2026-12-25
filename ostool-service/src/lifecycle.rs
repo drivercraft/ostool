@@ -2,7 +2,7 @@
 //! metadata is published only after the listener and runtime are ready.
 #[cfg(feature = "server")]
 use crate::{
-    AppState, BuiltinTftpConfig, ServerConfig, TftpConfig, policy::SessionPolicy,
+    AppState, BuiltinTftpConfig, RuntimeConfig, TftpConfig, policy::SessionPolicy,
     tftp::service::build_tftp_manager,
 };
 use anyhow::{Context, ensure};
@@ -267,13 +267,12 @@ pub async fn run() -> anyhow::Result<()> {
         version: VERSION,
         token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
     };
-    let mut config = ServerConfig {
+    let mut config = RuntimeConfig {
         listen_addr: listener.local_addr()?,
         data_dir: root.clone(),
-        board_dir: root.join("boards"),
-        dtb_dir: root.join("dtbs"),
         ..Default::default()
     };
+    config.sync_network_defaults();
     config.http_boot.root_dir = root.join("http-boot");
     config.loader_network.enabled = false;
     config.network_test.enabled = false;
@@ -284,12 +283,12 @@ pub async fn run() -> anyhow::Result<()> {
     });
     let manager = build_tftp_manager(&config.tftp);
     let state = crate::state::build_with_policy(
-        root.join("service.toml"),
         config,
         manager,
         SessionPolicy::local(chrono::Duration::seconds(30)),
     )
     .await?;
+    crate::uploads::cleanup_interrupted(&state).await?;
     let (stop, mut stopped) = watch::channel(false);
     let info = Info {
         version: VERSION,

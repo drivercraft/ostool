@@ -67,30 +67,21 @@ impl QemuDtbDumpArtifact {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StagedBootArtifact {
     bootfile: Option<String>,
-    network_transfer_ready: bool,
 }
 
 impl StagedBootArtifact {
     pub(crate) fn network(bootfile: impl Into<String>) -> Self {
         Self {
             bootfile: Some(bootfile.into()),
-            network_transfer_ready: true,
         }
     }
 
     pub(crate) fn no_network() -> Self {
-        Self {
-            bootfile: None,
-            network_transfer_ready: false,
-        }
+        Self { bootfile: None }
     }
 
     pub(crate) fn bootfile(&self) -> Option<&str> {
         self.bootfile.as_deref()
-    }
-
-    pub(crate) fn network_transfer_ready(&self) -> bool {
-        self.network_transfer_ready
     }
 }
 
@@ -135,9 +126,7 @@ mod tests {
         let no_network = StagedBootArtifact::no_network();
 
         assert_eq!(network.bootfile(), Some("image.fit"));
-        assert!(network.network_transfer_ready());
         assert_eq!(no_network.bootfile(), None);
-        assert!(!no_network.network_transfer_ready());
     }
 
     #[test]

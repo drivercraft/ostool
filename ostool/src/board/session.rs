@@ -2,10 +2,7 @@ use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
-use tokio::{
-    sync::{RwLock, watch},
-    task::JoinHandle,
-};
+use tokio::{sync::RwLock, task::JoinHandle};
 use url::Url;
 
 use crate::board::client::{BoardServerClient, SessionCreatedResponse, SharedSessionFileResponse};
@@ -28,11 +25,10 @@ pub struct SharedSessionFile {
 
 #[derive(Debug)]
 pub struct BoardSession {
-    client: BoardServerClient,
+    pub(super) client: BoardServerClient,
     info: SessionCreatedResponse,
     lease_expires_at: Arc<RwLock<DateTime<Utc>>>,
-    heartbeat_stop: watch::Sender<bool>,
-    heartbeat_task: Option<JoinHandle<anyhow::Result<()>>>,
+    heartbeat_task: JoinHandle<()>,
 }
 
 impl BoardSession {
@@ -62,19 +58,16 @@ impl BoardSession {
             .create_session_waiting(board_type, board_id, Some(wait.as_millis().try_into()?))
             .await?;
         let lease_expires_at = Arc::new(RwLock::new(info.lease_expires_at));
-        let (heartbeat_stop, heartbeat_rx) = watch::channel(false);
-        let heartbeat_task = Some(tokio::spawn(run_heartbeat_loop(
+        let heartbeat_task = tokio::spawn(run_heartbeat_loop(
             client.clone(),
             info.session_id.clone(),
             lease_expires_at.clone(),
-            heartbeat_rx,
-        )));
+        ));
 
         Ok(Self {
             client,
             info,
             lease_expires_at,
-            heartbeat_stop,
             heartbeat_task,
         })
     }
@@ -127,26 +120,14 @@ impl BoardSession {
         shared_session_file_from_response(relative_path, response)
     }
 
-    pub async fn release(mut self) -> anyhow::Result<()> {
-        self.stop_heartbeat();
-        if let Some(task) = self.heartbeat_task.take() {
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => log::warn!("board heartbeat stopped with error: {err:#}"),
-                Err(err) if err.is_cancelled() => {}
-                Err(err) => log::warn!("board heartbeat task join error: {err}"),
-            }
-        }
-
+    pub async fn release(self) -> anyhow::Result<()> {
+        // A stalled heartbeat must not consume the cleanup deadline before DELETE.
+        self.heartbeat_task.abort();
         self.client
             .delete_session(&self.info.session_id)
             .await
             .with_context(|| format!("failed to release session `{}`", self.info.session_id))?;
         Ok(())
-    }
-
-    fn stop_heartbeat(&self) {
-        let _ = self.heartbeat_stop.send(true);
     }
 }
 
@@ -170,10 +151,7 @@ fn shared_session_file_from_response(
 
 impl Drop for BoardSession {
     fn drop(&mut self) {
-        self.stop_heartbeat();
-        if let Some(task) = &self.heartbeat_task {
-            task.abort();
-        }
+        self.heartbeat_task.abort();
     }
 }
 
@@ -181,23 +159,16 @@ async fn run_heartbeat_loop(
     client: BoardServerClient,
     session_id: String,
     lease_expires_at: Arc<RwLock<DateTime<Utc>>>,
-    mut stop_rx: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
+) {
     loop {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            changed = stop_rx.changed() => {
-                if changed.is_err() || *stop_rx.borrow() {
-                    break;
-                }
-                continue;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let heartbeat = match client.heartbeat(&session_id).await {
+            Ok(heartbeat) => heartbeat,
+            Err(err) => {
+                log::warn!("heartbeat failed for session `{session_id}`: {err:#}");
+                return;
             }
-        }
-
-        let heartbeat = client
-            .heartbeat(&session_id)
-            .await
-            .with_context(|| format!("heartbeat failed for session `{session_id}`"))?;
+        };
         log::debug!(
             "Session {} heartbeat extended lease to {}",
             heartbeat.session_id,
@@ -205,8 +176,6 @@ async fn run_heartbeat_loop(
         );
         *lease_expires_at.write().await = heartbeat.lease_expires_at;
     }
-
-    Ok(())
 }
 
 #[cfg(test)]

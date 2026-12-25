@@ -3,13 +3,9 @@ pub mod artifact;
 #[cfg(feature = "hardware")]
 pub mod board_pool;
 #[cfg(feature = "hardware")]
-pub mod board_store;
-#[cfg(feature = "hardware")]
 pub mod config;
 #[cfg(feature = "hardware")]
 pub mod discovery;
-#[cfg(feature = "hardware")]
-pub mod dtb_store;
 #[cfg(feature = "jobs")]
 pub mod job;
 #[cfg(feature = "hardware")]
@@ -22,6 +18,9 @@ pub mod power;
 pub mod process;
 #[cfg(feature = "hardware")]
 pub mod qemu;
+#[cfg(all(unix, feature = "hardware", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub mod relay_test;
 #[cfg(feature = "hardware")]
 pub mod resource;
 #[cfg(feature = "hardware")]

@@ -9,13 +9,13 @@ description = "Shared board service API contracts for ostool"
 [dependencies]
 str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"], optional = true }
 png = {version="0.18", optional=true}
-uboot-shell = {version="0.2",path="../uboot-shell",optional=true}
+uboot-shell = { workspace = true, optional = true }
 tokio-util = {version="0.7",features=["compat"],optional=true}
 futures = {version="0.3",optional=true}
 tempfile = {version="3",optional=true}
 keyring = { version="4.1",optional=true }
 chrono = {version = "0.4.44", features = ["serde"]}
-serde.workspace = true
+serde = {workspace = true, features = ["rc"]}
 ostool-core.workspace = true
 url.workspace = true
 
@@ -32,9 +32,10 @@ mime_guess = {version = "2", optional = true}
 network-interface = {version = "2", optional = true}
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"], optional = true}
 schemars = {workspace = true, features = ["derive"], optional = true}
-serde_json = {workspace = true, optional = true}
+serde_json = {workspace = true, features = ["raw_value"], optional = true}
 serialport = {version = "4.6", optional = true}
 sha2 = {version = "0.10", optional = true}
+sqlx = {version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "uuid", "chrono", "json", "migrate", "macros"], optional = true}
 tftpd = {version = "0.5", optional = true}
 thiserror = {workspace = true, optional = true}
 tokio = {workspace = true, features = ["full"], optional = true}
@@ -43,7 +44,9 @@ toml = {workspace = true, optional = true}
 uuid = {version = "1", features = ["serde", "v4"], optional = true}
 
 [features]
+postgres = ["server", "sqlx/postgres"]
 client = [
+    "dep:tempfile",
     "ostool-core/jobs",
     "dep:ostool-serial",
     "dep:anyhow",
@@ -62,6 +65,7 @@ client = [
     "reqwest/form",
 ]
 server = [
+    "reqwest/stream",
     "dep:str0m",
     "dep:png",
     "dep:uboot-shell","dep:tokio-util","dep:futures","dep:tempfile",
@@ -84,6 +88,7 @@ server = [
     "dep:serde_json",
     "dep:serialport",
     "dep:sha2",
+    "dep:sqlx",
     "dep:tftpd",
     "dep:thiserror",
     "dep:tokio",
@@ -97,7 +102,7 @@ tokio = { workspace = true, features = ["test-util"] }
 serde_json.workspace = true
 nix = {version="0.30", features=["term"]}
 tempfile = "3"
-tokio-modbus = {version = "0.17.0", default-features = false, features = ["rtu", "rtu-server"]}
+ostool-core = {workspace = true, features = ["test-support"]}
 tokio-tungstenite = "0.28"
 tower = {version = "0.5", features = ["util"]}
 

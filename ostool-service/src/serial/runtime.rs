@@ -1,8 +1,8 @@
 //! Session-owned UART runtime. Only this task reads a transferred lease.
 use crate::{
     config::{AxloaderSerialParameters, BootConfig},
+    runtime::Runtime,
     session::{SessionState, SessionStopReason},
-    state::AppState,
 };
 use anyhow::Context;
 use httpboot_protocol::{LoaderDeviceStatus, SerialBinding, SerialBindingMode, SerialParameters};
@@ -103,7 +103,7 @@ impl SessionSerialRuntime {
     }
     pub async fn attach(
         self: &Arc<Self>,
-        state: AppState,
+        state: Runtime,
         session: Arc<SessionState>,
     ) -> anyhow::Result<DuplexStream> {
         let commands = self
@@ -126,7 +126,7 @@ impl SessionSerialRuntime {
                     status.error = Some(format!("{error:#}"));
                 }
             });
-            state.admin_events.invalidate(&["sessions"]);
+            state.invalidate(&["sessions"]);
             if result.is_err() {
                 session.request_stop(SessionStopReason::SerialClosed);
             }
@@ -135,7 +135,7 @@ impl SessionSerialRuntime {
     }
     async fn run(
         &self,
-        state: &AppState,
+        state: &Runtime,
         session: &Arc<SessionState>,
         mut commands: mpsc::UnboundedReceiver<Command>,
         io: DuplexStream,
@@ -176,7 +176,7 @@ impl SessionSerialRuntime {
     }
     async fn run_owner(
         &self,
-        state: &AppState,
+        state: &Runtime,
         session: &Arc<SessionState>,
         commands: &mut mpsc::UnboundedReceiver<Command>,
         input: &mut mpsc::Receiver<Vec<u8>>,
@@ -554,7 +554,7 @@ impl SessionSerialRuntime {
     }
     fn reject_bind(
         &self,
-        state: &AppState,
+        state: &Runtime,
         device: &LoaderDeviceStatus,
         reply: Option<oneshot::Sender<anyhow::Result<SerialBinding>>>,
         active: ActiveBindingStatus,
@@ -595,9 +595,9 @@ impl SessionSerialRuntime {
         });
     }
 
-    fn publish(&self, state: &AppState, status: SerialRuntimeStatus) {
+    fn publish(&self, state: &Runtime, status: SerialRuntimeStatus) {
         self.update_status(|current| *current = status);
-        state.admin_events.invalidate(&["sessions"]);
+        state.invalidate(&["sessions"]);
     }
 }
 
@@ -674,7 +674,7 @@ fn effective_parameters(
 }
 
 fn bind_future(
-    state: &AppState,
+    state: &Runtime,
     owner: &str,
     generation: u64,
     c: &BindingAttempt,
@@ -702,7 +702,7 @@ mod tests {
     };
     use crate::{
         BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
-        PowerManagementConfig, ServerConfig, TftpConfig, UefiHttpProfile, build_app_state,
+        PowerManagementConfig, RuntimeConfig, TftpConfig, UefiHttpProfile, build_lab_fixture,
         session::SessionState, tftp::service::build_tftp_manager,
     };
     use httpboot_protocol::{SerialFlowControl, SerialParameters, SerialParity, SerialStopBits};
@@ -745,21 +745,21 @@ mod tests {
     async fn serial_runtime_preserves_terminal_outcome_on_shutdown() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("server.toml");
-        let mut config = ServerConfig::default_for_path(&path);
+        let mut config = RuntimeConfig::default_for_path(&path);
         config.data_dir = root.path().join("data");
-        config.board_dir = root.path().join("boards");
-        config.dtb_dir = root.path().join("dtbs");
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
             root.path().join("tftp"),
         ));
         let manager = build_tftp_manager(&config.tftp);
-        let state = build_app_state(path, config, manager).await.unwrap();
+        let state = build_lab_fixture(config, manager).await.unwrap();
         for failure in [
             None,
             Some("kernel ELF architecture does not match declaration"),
         ] {
             let session = SessionState::new(
                 BoardConfig {
+                    allow_instant_use: false,
+                    reset_command: None,
                     id: "runtime-board".into(),
                     board_type: "uefi".into(),
                     tags: vec![],
@@ -770,6 +770,7 @@ mod tests {
                         power_off_cmd: "true".into(),
                     }),
                     boot: BootConfig::UefiHttp(UefiHttpProfile {
+                        dtb_name: None,
                         serial_parameters: None,
                     }),
                     network_identity: Some(BoardNetworkIdentity {
@@ -790,7 +791,7 @@ mod tests {
                 runtime.fail("serial cleanup failed".into());
             }
             let mut client = runtime
-                .attach(state.clone(), session.clone())
+                .attach(state.runtime.clone(), session.clone())
                 .await
                 .unwrap();
             let mut byte = [0];

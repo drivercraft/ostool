@@ -1,0 +1,559 @@
+use std::{net::SocketAddr, path::Path};
+
+use anyhow::{Context, bail};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ServerConfig {
+    #[serde(default)]
+    pub security: crate::security::config::SecurityConfig,
+    #[serde(default)]
+    pub audit: AuditConfig,
+    #[serde(default)]
+    pub edition: Edition,
+    #[serde(flatten)]
+    pub runtime: RuntimeConfig,
+    #[serde(default)]
+    pub database: DatabaseConfig,
+    #[serde(default)]
+    pub auth: AuthConfig,
+}
+impl std::ops::Deref for ServerConfig {
+    type Target = RuntimeConfig;
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
+}
+impl std::ops::DerefMut for ServerConfig {
+    fn deref_mut(&mut self) -> &mut RuntimeConfig {
+        &mut self.runtime
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self::default_for_path(Path::new(".env"))
+    }
+}
+
+impl ServerConfig {
+    pub(crate) fn http_boot_requires_connection(&self) -> bool {
+        self.edition.is_public() && !self.loader_network.enabled
+    }
+
+    pub(crate) fn capabilities(&self) -> serde_json::Value {
+        let mut caps = ostool_service::policy::Deployment::Lab.capabilities();
+        caps["rentals"] = self.edition.is_public().into();
+        caps["http_boot_requires_connection"] = self.http_boot_requires_connection().into();
+        if !self.edition.is_public() {
+            let grants: Vec<_> = crate::security::permissions::CATALOG
+                .iter()
+                .map(|entry| entry.code)
+                .filter(|code| {
+                    matches!(
+                        code.split_once('.').map(|(group, _)| group),
+                        Some(
+                            "console"
+                                | "dashboard"
+                                | "devices"
+                                | "dtbs"
+                                | "ota"
+                                | "sessions"
+                                | "site"
+                                | "server"
+                                | "audits"
+                        )
+                    )
+                })
+                .collect();
+            caps["trusted_permissions"] = serde_json::json!(grants);
+        }
+        caps
+    }
+
+    pub fn default_for_path(path: &Path) -> Self {
+        Self {
+            runtime: RuntimeConfig::default_for_path(path),
+            edition: Edition::Local,
+            security: Default::default(),
+            audit: Default::default(),
+            database: Default::default(),
+            auth: Default::default(),
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.edition.is_public() || self.auth.enabled,
+            "public authentication cannot be disabled"
+        );
+        anyhow::ensure!(
+            !self.edition.is_public() || self.listen_addr.ip().is_loopback(),
+            "public user API must use a loopback listener behind the HTTPS gateway"
+        );
+        anyhow::ensure!(
+            !self.security.dev_registration_codes || self.listen_addr.ip().is_loopback(),
+            "development registration codes require a loopback API listener"
+        );
+        if self.edition.is_public() {
+            self.auth.bootstrap_credentials()?;
+        }
+        validate_tftp(&self.tftp, self.edition)?;
+        if self.loader_network.enabled {
+            let addr = self.loader_network.bind_addr;
+            anyhow::ensure!(
+                crate::device_network::is_lan_address(addr.ip()) && addr.port() != 0,
+                "loader discovery requires an explicit LAN address in OSTOOL_LOADER_BIND_ADDR"
+            );
+        }
+
+        if let Some(addr) = self.http_boot.listen_addr {
+            anyhow::ensure!(
+                crate::device_network::is_lan_address(addr.ip())
+                    && addr.port() != 0
+                    && addr != self.listen_addr,
+                "device HTTP listener must bind a separate explicit LAN address"
+            );
+            let base = crate::device_network::http_origin(
+                self.http_boot.public_base_url.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("device HTTP listener requires OSTOOL_HTTP_BOOT_BASE_URL")
+                })?,
+            )?;
+            anyhow::ensure!(
+                base.host_str()
+                    .unwrap()
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()?
+                    == addr.ip()
+                    && base.port_or_known_default() == Some(addr.port()),
+                "device HTTP origin must match the device listener address and port"
+            );
+        }
+        if self
+            .audit
+            .retention_days
+            .is_some_and(|days| days == 0 || days > 3650)
+        {
+            bail!("audit.retention_days must be 1..3650, or omitted to retain all logs");
+        }
+        if !(60..=86400).contains(&self.auth.access_token_ttl_secs)
+            || !(300..=31536000).contains(&self.auth.refresh_token_ttl_secs)
+            || !(60..=1800).contains(&self.auth.device_code_ttl_secs)
+        {
+            bail!(
+                "auth token lifetimes must be access: 60..86400, refresh: 300..31536000, device: 60..1800 seconds"
+            );
+        }
+        if !(1..=100).contains(&self.auth.max_active_sessions) {
+            bail!("auth.max_active_sessions must be 1..100");
+        }
+        self.database.validate()?;
+        for base in self
+            .auth
+            .public_base_url
+            .iter()
+            .chain(&self.auth.allowed_origins)
+        {
+            let url = url::Url::parse(base).context("auth origins must be absolute URLs")?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                bail!(
+                    "auth origins must be HTTP(S) origins without credentials, path, query or fragment"
+                );
+            }
+            let loopback = url.host().is_some_and(|host| match host {
+                url::Host::Domain(host) => host == "localhost",
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            });
+            anyhow::ensure!(
+                !self.edition.is_public() || url.scheme() == "https" || loopback,
+                "authentication origins require HTTPS, except on loopback"
+            );
+            anyhow::ensure!(
+                self.auth.public_base_url.as_ref().is_none_or(|primary| {
+                    url::Url::parse(primary).is_ok_and(|primary| primary.scheme() == url.scheme())
+                }),
+                "authentication origins must use the same scheme as public_base_url"
+            );
+        }
+        anyhow::ensure!(
+            !self.network_test.enabled || self.network_test.listen_addr.ip().is_loopback(),
+            "network test API must use a loopback listener behind the HTTPS gateway"
+        );
+        self.runtime.validate()?;
+        if self.edition.is_public() {
+            self.upload_limits.validate(true)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct AuditConfig {
+    pub retention_days: Option<u32>,
+    #[schemars(with = "Vec<String>")]
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+}
+
+/// Local deployments use anonymous HTTP; public deployments require authenticated HTTPS.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Edition {
+    #[default]
+    Local,
+    Public,
+}
+impl Edition {
+    pub fn is_public(self) -> bool {
+        self == Self::Public
+    }
+}
+impl std::str::FromStr for Edition {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "local" => Ok(Self::Local),
+            "public" => Ok(Self::Public),
+            _ => bail!("edition must be local or public"),
+        }
+    }
+}
+
+/// Optional database URL. With no URL the service opens SQLite in its data directory.
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct DatabaseConfig {
+    #[serde(skip_serializing)]
+    pub url: Option<String>,
+    pub schema: Option<String>,
+    pub max_connections: u32,
+    pub migrate: bool,
+}
+
+impl DatabaseConfig {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        match self.url.as_deref() {
+            None => anyhow::ensure!(
+                self.schema.is_none(),
+                "a PostgreSQL schema requires a database URL"
+            ),
+            Some(url) if url.starts_with("sqlite:") => {
+                anyhow::ensure!(
+                    self.schema.is_none(),
+                    "PostgreSQL schema cannot be used with SQLite"
+                );
+                url.parse::<sqlx::sqlite::SqliteConnectOptions>()
+                    .map_err(|_| anyhow::anyhow!("invalid SQLite URL"))?;
+            }
+            Some(url) => {
+                anyhow::ensure!(
+                    url.starts_with("postgres://") || url.starts_with("postgresql://"),
+                    "unsupported database URL"
+                );
+                url.parse::<sqlx::postgres::PgConnectOptions>()
+                    .map_err(|_| anyhow::anyhow!("invalid PostgreSQL URL"))?;
+            }
+        }
+        if let Some(schema) = &self.schema
+            && (schema.is_empty()
+                || schema.len() > 63
+                || !schema
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            bail!("database schema must contain 1..63 ASCII letters, digits or underscores");
+        }
+        if self.max_connections == 0 {
+            bail!("database.max_connections must be greater than 0");
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("schema", &self.schema)
+            .field("max_connections", &self.max_connections)
+            .field("migrate", &self.migrate)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            schema: None,
+            max_connections: 10,
+            migrate: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct AuthConfig {
+    /// Require browser cookies or CLI Bearer credentials in public edition.
+    pub enabled: bool,
+    pub access_token_ttl_secs: u64,
+    pub refresh_token_ttl_secs: u64,
+    pub device_code_ttl_secs: u64,
+    pub allow_registration: bool,
+    pub max_active_sessions: u32,
+    pub public_base_url: Option<String>,
+    /// Additional browser origins explicitly trusted for CSRF checks.
+    pub allowed_origins: Vec<String>,
+    pub bootstrap_admin_username: Option<String>,
+    pub bootstrap_admin_email: Option<String>,
+    #[serde(skip_serializing)]
+    pub bootstrap_admin_password: Option<String>,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("enabled", &self.enabled)
+            .field("allow_registration", &self.allow_registration)
+            .field("public_base_url", &self.public_base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthConfig {
+    pub(crate) fn bootstrap_credentials(&self) -> anyhow::Result<Option<(&str, &str)>> {
+        let password = self.bootstrap_admin_password.as_deref();
+        anyhow::ensure!(
+            password.is_none_or(|value| !value.trim_start().starts_with("REPLACE_WITH_")),
+            "OSTOOL_ADMIN_PASSWORD must not be a deployment placeholder"
+        );
+        Ok(self.bootstrap_admin_email.as_deref().zip(password))
+    }
+
+    /// Canonical user origin; device LAN transports use separate settings.
+    pub fn public_url(&self) -> anyhow::Result<url::Url> {
+        let url = url::Url::parse(
+            self.public_base_url
+                .as_deref()
+                .context("service origin is unavailable")?,
+        )?;
+        let loopback = url.host().is_some_and(|host| match host {
+            url::Host::Domain(host) => host == "localhost",
+            url::Host::Ipv4(ip) => ip.is_loopback(),
+            url::Host::Ipv6(ip) => ip.is_loopback(),
+        });
+        anyhow::ensure!(
+            url.scheme() == "https" || (url.scheme() == "http" && loopback),
+            "service origin requires HTTPS, except on loopback"
+        );
+        Ok(url)
+    }
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_secs: 30 * 24 * 60 * 60,
+            device_code_ttl_secs: 600,
+            allow_registration: true,
+            max_active_sessions: 10,
+            public_base_url: None,
+            allowed_origins: Vec::new(),
+            bootstrap_admin_username: None,
+            bootstrap_admin_email: None,
+            bootstrap_admin_password: None,
+        }
+    }
+}
+
+pub use ostool_service::config::{
+    BuiltinTftpConfig, HttpBootConfig, LoaderNetworkConfig, NetworkTestConfig, RuntimeConfig,
+    SystemTftpdHpaConfig, TftpConfig, TftpNetworkConfig, UploadLimitsConfig, VirtualQemuConfig,
+};
+pub(crate) fn validate_tftp(tftp: &TftpConfig, edition: Edition) -> anyhow::Result<()> {
+    if edition.is_public() && tftp.enabled() {
+        let addr = match tftp {
+            TftpConfig::Builtin(config) => config.bind_addr,
+            TftpConfig::SystemTftpdHpa(config) => config
+                .address
+                .parse::<SocketAddr>()
+                .context("public TFTP requires an explicit LAN bind address")?,
+        };
+        anyhow::ensure!(
+            crate::device_network::is_lan_address(addr.ip()),
+            "TFTP must bind an explicit device LAN address, not a public or wildcard address"
+        );
+    }
+    Ok(())
+}
+
+pub use ostool_core::config::*;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn editor_capabilities_follow_host_policy() {
+        let mut config = super::ServerConfig::default();
+        config.loader_network.enabled = false;
+        let caps = config.capabilities();
+        assert_eq!(caps["rentals"], false);
+        assert_eq!(caps["http_boot_requires_connection"], false);
+        let grants = caps["trusted_permissions"].as_array().unwrap();
+        assert!(grants.iter().any(|p| p == "devices.manage"));
+        assert!(!grants.iter().any(|p| p == "users.manage"));
+        config.edition = super::Edition::Public;
+        let caps = config.capabilities();
+        assert_eq!(caps["trusted_permissions"], serde_json::json!([]));
+        assert_eq!(caps["rentals"], true);
+        assert_eq!(caps["http_boot_requires_connection"], true);
+        config.loader_network.enabled = true;
+        assert_eq!(
+            config.capabilities()["http_boot_requires_connection"],
+            false
+        );
+    }
+
+    #[test]
+    fn relay_control_validation_and_round_trip() {
+        for (on, off, valid) in [
+            (50, 1000, true),
+            (1000, 50, true),
+            (49, 200, false),
+            (200, 1001, false),
+        ] {
+            let value = serde_json::json!({"mode":"power_button","power_on_press_ms":on,"power_off_press_ms":off});
+            let control: super::RelayControl = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(control.validate().is_ok(), valid);
+            assert_eq!(serde_json::to_value(control).unwrap(), value);
+        }
+        for value in [
+            serde_json::json!({"mode":"power_button","power_on_press_ms":-1}),
+            serde_json::json!({"mode":"power_button","power_off_press_ms":50.5}),
+            serde_json::json!({"mode":"unknown"}),
+            serde_json::json!({"mode":"switch","power_on_press_ms":200}),
+            serde_json::json!({"mode":"power_button","typo":200}),
+        ] {
+            assert!(serde_json::from_value::<super::RelayControl>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn relay_control_configuration_contract() {
+        let key = serde_json::json!({"kind": "usb_path", "value": "/dev/test"});
+        let old: super::ZhongshengRelayPowerManagement =
+            serde_json::from_value(serde_json::json!({"key": key})).unwrap();
+        assert_eq!(
+            serde_json::to_value(old).unwrap()["control"],
+            serde_json::json!({"mode": "switch"})
+        );
+        let button: super::ZhongshengRelayPowerManagement = serde_json::from_value(
+            serde_json::json!({"key":key,"control":{"mode":"power_button"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(button).unwrap()["control"],
+            serde_json::json!({"mode":"power_button","power_on_press_ms":200,"power_off_press_ms":200})
+        );
+    }
+
+    use super::ServerConfig;
+
+    #[test]
+    fn local_upload_settings_ignore_inactive_account_quotas() {
+        let mut limits = super::UploadLimitsConfig {
+            session_file_max_mib: 128,
+            user_total_max_mib: 64,
+            ..Default::default()
+        };
+        assert!(limits.validate(false).is_ok());
+        assert!(limits.validate(true).is_err());
+        limits.user_total_max_mib = 256;
+        assert!(limits.validate(true).is_ok());
+        limits.session_total_max_mib = 64;
+        assert!(limits.validate(false).is_err());
+        assert!(limits.validate(true).is_err());
+    }
+
+    #[test]
+    fn local_network_services_are_allowed_but_public_services_require_authentication() {
+        let mut config = ServerConfig::default();
+        config.network.interface = "lo".into();
+        config.tftp = super::TftpConfig::Builtin(super::BuiltinTftpConfig {
+            enabled: true,
+            ..super::BuiltinTftpConfig::default_with_root("/tmp/local-tftp".into())
+        });
+        config.loader_network.enabled = true;
+        config.loader_network.bind_addr = "192.168.10.2:2998".parse().unwrap();
+        config.validate().unwrap();
+        config.edition = super::Edition::Public;
+        config.auth.enabled = true;
+        assert!(config.validate().unwrap_err().to_string().contains("TFTP"));
+        if let super::TftpConfig::Builtin(tftp) = &mut config.tftp {
+            tftp.bind_addr = "192.168.10.2:69".parse().unwrap();
+        }
+        config.validate().unwrap();
+        config.listen_addr = "0.0.0.0:2999".parse().unwrap();
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("public user API")
+        );
+    }
+
+    #[test]
+    fn server_settings_round_trip_with_flattened_runtime() {
+        let mut config = ServerConfig::default();
+        config.network.interface = "eth1".into();
+        config.audit.retention_days = Some(30);
+        let encoded = toml::to_string(&config).unwrap();
+        let decoded: ServerConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.runtime.network.interface, "eth1");
+        assert_eq!(decoded.audit.retention_days, Some(30));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn authentication_origins_require_explicit_secure_configuration() {
+    let mut config = ServerConfig {
+        edition: Edition::Public,
+        ..Default::default()
+    };
+    config.network.interface = "lo".into();
+    config.auth.public_base_url = Some("https://192.168.20.10:3443".into());
+    config.auth.allowed_origins = vec![
+        "https://127.0.0.1:3443".into(),
+        "https://boards.example.com".into(),
+    ];
+    config.validate().unwrap();
+    for invalid in [
+        "http://192.168.20.10",
+        "https://example.com/path",
+        "https://user@example.com",
+        "https://example.com?x=1",
+        "https://example.com#x",
+        "file:///tmp",
+        "http://localhost:3443",
+    ] {
+        config.auth.allowed_origins = vec![invalid.into()];
+        assert!(config.validate().is_err(), "{invalid}");
+    }
+    config.auth.public_base_url = Some("http://127.0.0.1:2999".into());
+    config.auth.allowed_origins = vec!["http://localhost:2999".into()];
+    config.validate().unwrap();
+    config.auth.public_base_url = Some("http://192.168.20.10:2999".into());
+    assert!(config.validate().is_err());
+}

@@ -4,8 +4,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct BoardConfig {
+    #[serde(default)]
+    pub allow_instant_use: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_command: Option<String>,
     pub id: String,
     pub board_type: String,
     #[serde(default)]
@@ -26,6 +30,15 @@ impl BoardConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if let PowerManagementConfig::ZhongshengRelay(relay) = &self.power_management {
+            relay.control.validate().map_err(anyhow::Error::msg)?;
+        }
+        anyhow::ensure!(
+            self.reset_command
+                .as_ref()
+                .is_none_or(|c| !c.trim().is_empty() && c.len() <= 8192),
+            "设备恢复命令不能为空且不能超过 8192 字节"
+        );
         if let BootConfig::Uboot(profile) = &self.boot {
             profile.validate()?;
         }
@@ -73,7 +86,7 @@ pub struct BoardNetworkIdentity {
     pub mac_address: MacAddress,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct SerialConfig {
     pub key: SerialPortKey,
     pub baud_rate: u32,
@@ -98,7 +111,7 @@ pub enum SerialPortKeyKind {
     Qemu,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PowerManagementConfig {
     Manual,
@@ -107,7 +120,7 @@ pub enum PowerManagementConfig {
     Qemu { virtual_device_id: String },
 }
 
-#[derive(PartialEq, Eq, Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CustomPowerManagement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
@@ -115,13 +128,90 @@ pub struct CustomPowerManagement {
     pub power_off_cmd: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ZhongshengRelayPowerManagement {
     pub key: SerialPortKey,
+    #[serde(default)]
+    pub control: RelayControl,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+/// How the relay controls the board's power input.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RelayControl {
+    #[default]
+    Switch,
+    PowerButton {
+        #[serde(default = "default_relay_press_ms")]
+        power_on_press_ms: u64,
+        #[serde(default = "default_relay_press_ms")]
+        power_off_press_ms: u64,
+    },
+}
+
+// Serde's internally tagged unit variants otherwise ignore extra fields.
+impl<'de> Deserialize<'de> for RelayControl {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+        enum WireControl {
+            Switch {},
+            PowerButton {
+                #[serde(default = "default_relay_press_ms")]
+                power_on_press_ms: u64,
+                #[serde(default = "default_relay_press_ms")]
+                power_off_press_ms: u64,
+            },
+        }
+        Ok(match WireControl::deserialize(deserializer)? {
+            WireControl::Switch {} => Self::Switch,
+            WireControl::PowerButton {
+                power_on_press_ms,
+                power_off_press_ms,
+            } => Self::PowerButton {
+                power_on_press_ms,
+                power_off_press_ms,
+            },
+        })
+    }
+}
+
+fn default_relay_press_ms() -> u64 {
+    200
+}
+
+impl RelayControl {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::PowerButton {
+            power_on_press_ms,
+            power_off_press_ms,
+        } = self
+        {
+            for (name, value) in [
+                ("power_on_press_ms", power_on_press_ms),
+                ("power_off_press_ms", power_off_press_ms),
+            ] {
+                if !(50..=1000).contains(value) {
+                    return Err(format!("relay {name} must be between 50 and 1000 ms"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_power_button(&self) -> bool {
+        matches!(self, Self::PowerButton { .. })
+    }
+}
+
+impl PowerManagementConfig {
+    pub fn is_power_button(&self) -> bool {
+        matches!(self, Self::ZhongshengRelay(relay) if relay.control.is_power_button())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BootConfig {
     Uboot(UbootProfile),
@@ -131,6 +221,22 @@ pub enum BootConfig {
 }
 
 impl BootConfig {
+    pub fn dtb_name(&self) -> Option<&str> {
+        match self {
+            Self::Uboot(profile) => profile.dtb_name.as_deref(),
+            Self::UefiHttp(profile) => profile.dtb_name.as_deref(),
+            Self::Pxe(_) => None,
+        }
+    }
+
+    pub fn dtb_name_mut(&mut self) -> Option<&mut Option<String>> {
+        match self {
+            Self::Uboot(profile) => Some(&mut profile.dtb_name),
+            Self::UefiHttp(profile) => Some(&mut profile.dtb_name),
+            Self::Pxe(_) => None,
+        }
+    }
+
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::Uboot(_) => "uboot",
@@ -140,7 +246,7 @@ impl BootConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UbootProfile {
     #[serde(default)]
@@ -199,14 +305,17 @@ pub enum UbootNetworkMode {
     StaticIp,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default, PartialEq, Eq)]
 pub struct PxeProfile {
     pub notes: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UefiHttpProfile {
+    /// Optional board-owned device tree sent before the kernel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtb_name: Option<String>,
     /// Optional host-side UART settings for axloader serial discovery.
     ///
     /// When omitted, the server uses the parameters reported by axloader (or

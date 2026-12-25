@@ -48,6 +48,8 @@ flowchart TD
 
 ### 本机与实验室的策略
 
+`ostool service` 启动的 Local 只服务于当前系统用户，使用独立的本机板卡清单。通过 HTTP(S) 访问的 `ostool-server` 都属于 Lab。它的 `local` 和 `public` 两个版本都从环境变量或 `.env` 读取部署配置，在未设置 `OSTOOL_DATABASE_URL` 时使用数据目录下的 `ostool.sqlite3`。可通过 `sqlite:///绝对路径/ostool.sqlite3` 指定文件，也可通过 PostgreSQL URL 使用已有的 PostgreSQL。数据库连接失败会中止启动。更改 URL 不会搬迁数据，已有部署应保留原连接设置。公网版的账号、双重验证和发信限额保存在同一数据库，短期 IP 计数在进程内维护。公网用户排队时，服务器在分配前重新核对可用的租用时段。
+
 | 项目 | 本机服务（Local） | 实验室服务（Lab） |
 | --- | --- | --- |
 | 启动 | 首次使用本机硬件时自动启动，也可以手动运行 | 管理员部署并启动 `ostool-server` |
@@ -67,6 +69,8 @@ flowchart TD
 5. **结束与释放。** 任务记录结果。普通会话结束后，服务关闭串口、按策略处理电源并清理临时文件。释放完成前，冲突的下一次申请不能使用这组资源。显式保留的会话可以在任务结束后继续占用板卡。
 
 例如 A、B 共用继电器通道，C 有独立电源和串口。A 运行时，B 等待，C 可以立即运行。要让调度器识别共享通道，两块板的自定义电源配置必须使用相同的 `resource_id`。未填写标识的自定义电源会按同一通道处理。
+
+Lab 启动恢复和 OTA 下发也通过同一个调度器申请板卡及关联资源，不会生成用户会话。启动时无法确认硬件清理成功，调度器会隔离相关资源并保留管理员设置的启用状态。OTA 遇到资源冲突会等待下次设备上报再尝试，已有会话中的试运行确认与启动操作互斥。
 
 ### 板卡、租约、会话、任务和连接
 
@@ -151,22 +155,39 @@ ostool board run --server local://service/ --board desk-1 --wait-timeout 60s
 
 U-Boot 未配置网络时使用 YMODEM。选择网络接口且未设置 `net.tftp_dir` 时，Local 仅在本次传输期间通过该接口提供当前 FIT，要求 UDP 69 端口空闲且当前用户有权限绑定。使用已有系统 TFTP 服务时显式设置 `net.tftp_dir`。Local 不安装或重配系统服务。
 
+## 迁移本机开发板和 DTB
+
+Local 将开发板、DTB 元数据和内容以及会话历史存入用户状态目录的 `ostool.sqlite3`。首次启动时自动建库。重启时未结束的会话会记为 `server_interrupted`，硬件隔离记录独立保留。若发现旧的板卡 TOML 或 DTB 文件且尚未建库，先执行一次离线导入。项目的 `.board.toml`、`.uboot.toml` 和全局 CLI 配置留在原处，不由导入工具转换。
+
+先结束任务，执行 `ostool service stop` 并备份整个状态目录。以下示例在 Linux 仓库根目录执行。若使用自定义目录，将 `root` 设为同一绝对路径。没有 DTB 目录且没有板卡引用 DTB 时可省略 `--dtb-dir`。Local 会导入该目录下所有 `.dtb` 文件。若只有 DTB，将 `--board-dir` 指向空目录。
+
+```bash
+root="${OSTOOL_SERVICE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ostool/service}"
+cargo build -p ostool-server --bin ostool-server-migrate-boards
+target/debug/ostool-server-migrate-boards --sqlite "$root/ostool.sqlite3" \
+  --board-dir "$root/boards" --dtb-dir "$root/dtbs" --dry-run
+```
+
+试运行以只读方式检查已有库，目标文件不存在时在内存中校验。检查输出后去掉 `--dry-run` 再执行一次。相同记录跳过，ID、MAC、文件内容冲突或引用失效会中止整批导入，源文件保留。用 `ostool board local` 核对清单。后续修改通过 CLI 或 Studio 完成。SQLite 文件应保存在控制器所在主机的本地磁盘上。
+
 ## SDK、TGOSKits 和 Studio
+
+直接在 Rust 中通过 `AppState` 创建会话时，需引入 `ostool_service::SessionHost` 或 `ostool_server::SessionHost`。
 
 只需要客户端时，启用 `ostool-service` 的 `client` 特性，调用 `ostool_service::client::BoardServerClient::connect(endpoint).await`。这种构建不引入 Axum、原生串口驱动、TFTP 服务或 Web UI。使用完整的 ostool 库时，也可从 `ostool::board::client` 访问同一客户端。独立 SDK 程序需要自动启动 Local 时，请将 `ostool` 可执行文件放入 `PATH`。
 
 TGOSKits 的 axbuild 可继续使用 `fetch_board_types_endpoint` 和 `acquire_board_session_endpoint`，通过更换服务地址选择本机或实验室。调用 `retain_session` 保留本机会话，结束时用 `delete_session` 主动释放。使用 `jobs`、`job`、`job_log` 和 `cancel_job` 管理任务。建议自动化程序一并记录服务地址、会话 ID、任务 ID、构建版本、设备身份和测试结果。
 
-安装可选的 Studio 时，将 `ostool-studio` 压缩包内容解压到可执行文件旁或用户状态目录下的 `studio` 目录，确认存在 `studio/index.html`。也可按 [CI 声明的版本](../.github/workflows/check.yaml) 构建 `ostool-server/webui`，复制 `ostool-server/web/dist` 下的内容。执行 `ostool studio`，在 60 秒内用浏览器打开打印出的私有文件。页面用一次性票据换取当前标签页的访问权限，最长有效期为 8 小时。实验室服务嵌入同一份界面。详见[管理界面与事件协议](admin-ui.md)。
+安装可选的 Studio 时，将 `ostool-studio` 压缩包内容解压到可执行文件旁或用户状态目录下的 `studio` 目录，确认存在 `studio/index.html`、`studio/admin/index.html` 和 `studio/assets/`。也可按 [CI 声明的版本](../.github/workflows/check.yaml) 构建 `ostool-server/webui`，复制 `ostool-server/web/dist` 下的内容。执行 `ostool studio`，在 60 秒内用浏览器打开打印出的私有文件。页面用一次性票据换取当前标签页的访问权限，最长有效期为 8 小时。实验室服务嵌入同一份界面。详见[管理界面与事件协议](admin-ui.md)。
 
 ## 异常退出后如何恢复
 
 Linux 的状态目录为 `$XDG_STATE_HOME/ostool/service`，默认是 `~/.local/state/ostool/service`。Windows 使用 `%LOCALAPPDATA%\ostool\service`。可通过绝对路径 `OSTOOL_SERVICE_DIR` 隔离实例。目录只允许当前用户访问，Unix 权限为 `0700`。不要分享 `endpoint.json`、浏览器启动文件或浏览器存储内容。
 
-Local 在操作硬件前把资源集合写入状态目录的 `recovery/`，确认清理后移除记录。异常退出后，服务不会自动重试上电、启动或 OTA 操作，也不会重新运行旧 QEMU 任务。
+Local 和 Lab 在操作硬件前把资源集合写入各自数据目录的 `recovery/`，确认清理后移除记录。异常退出后，服务不会自动重试上电、启动或 OTA 操作，也不会重新运行旧 QEMU 任务。
 
 - 重启时，服务重新取得未确认资源的主机锁并隔离这些资源。其他独立设备仍可使用。
-- 服务停机期间无法持锁。如果其他服务已经取得冲突的锁，Local 会拒绝启动并指出恢复文件。先与当前使用者确认设备归属。
+- 服务停机期间无法持锁。如果其他服务已经取得冲突的锁，服务会拒绝启动并指出恢复文件。先与当前使用者确认设备归属。
 - 人工恢复时，先停止服务，核对资源 ID、实际接口、电源状态和未完成的启动操作。仅将已确认安全的记录移出 `recovery/` 并留档，再启动服务。移走记录不会复位设备。
 
 ## 不接实体板如何验证
@@ -180,7 +201,7 @@ cargo build --locked -p ostool --bin ostool
 python3 tests/local_service.py target/debug/ostool
 ```
 
-[本机服务测试](../tests/local_service.py) 检查并发首启、任务成功、失败、超时、取消、再次运行和崩溃恢复。Linux 安装 `dtc` 并准备好实验室服务的前端构建环境后，还可以比较临时串口、已登记的本机板卡和实验室板卡。
+[本机服务测试](../tests/local_service.py) 检查并发首启、任务成功、失败、超时、取消、再次运行和崩溃恢复。Linux 安装 `dtc` 并准备好实验室服务的前端构建环境后，还可以比较临时串口、已登记的本机板卡和实验室板卡。传入 `ostool-server` 时，先把 `OSTOOL_TEST_DATABASE_URL` 指向独立的测试 PostgreSQL 数据库。脚本会创建独立的测试 schema 并通过管理接口登记伪终端。
 
 ```sh
 cargo build --locked -p ostool-server --bin ostool-server
@@ -192,7 +213,7 @@ python3 tests/uboot_service.py target/debug/ostool target/debug/ostool-server
 ## 继续读源码
 
 - [服务发现与启动](../ostool-service/src/lifecycle.rs)、[部署策略](../ostool-service/src/policy.rs)、[接口装配](../ostool-service/src/api/router.rs)
-- [资源标识](../ostool-core/src/resource.rs)、[调度与租约](../ostool-core/src/scheduler.rs)、[会话释放](../ostool-service/src/state.rs)
+- [资源标识](../ostool-core/src/resource.rs)、[调度与租约](../ostool-core/src/scheduler.rs)、[会话申请](../ostool-service/src/runtime.rs)、[会话释放](../ostool-service/src/release.rs)
 - [QEMU 运行与取消](../ostool-service/src/jobs.rs)、[任务记录](../ostool-core/src/job.rs)、[U-Boot 事务](../ostool-service/src/uboot.rs)、[axloader 启动](../ostool-service/src/axloader.rs)
 
 ## 项目工作台接入
@@ -200,6 +221,12 @@ python3 tests/uboot_service.py target/debug/ostool target/debug/ostool-server
 `ostool board schema` 返回实体板的 JSON Schema，`ostool board local` 只查询当前用户的本机服务。登记时用 `ostool board local --create` 从标准输入读取一份 JSON 配置，更新时用 `ostool board local --update ID`，板卡 ID 必须与原记录一致。两种写入都经过现有服务的权限与资源检查。
 
 `ostool board types` 使用已有服务配置列出板型、标签、总数和空闲数。可用 `--server` 显式选择服务。项目工作台不需要读取租约人员信息。
+
+## 会话收尾与本机视图
+
+会话任务停止、按电源策略恢复开发板并清除实际文件后，调度器原子记录完成时间和会话标识。历史记录、文件元数据及关联的即时租用在同一事务内收尾。同步失败时，管理页显示“会话记录待同步”，该板暂不接受新会话。重启时先补写已确认的记录，再处理未正常结束的会话。强制结束保留硬件隔离，记录补写不会解除隔离。
+
+Studio 和 Lab 共用会话历史分页、删除已结束记录、网络接口和上传配置。Studio 只允许修改本机网络和上传参数，不能修改审计策略、账号限额或开启 TFTP 监听。管理入口、设备监听、数据库等启动项修改后需重启。历史和设置更新沿用管理事件流通知查询缓存刷新。
 
 ### 交互式 QEMU 桌面
 

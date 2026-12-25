@@ -1,12 +1,62 @@
 //! Device HTTP v7. Both discovery-driven and explicit boot use these requests.
 //! Recovery policy belongs to the coordinator, which knows the session generation.
 use httpboot_protocol::{
-    DeviceBootJob, DeviceOperationError, LoaderDeviceStatus, SerialBinding,
+    DeviceBootImage, DeviceBootJob, DeviceOperationError, LoaderDeviceStatus, SerialBinding,
     decode_device_operation_error, device_protocol_version_header_value,
     validate_device_protocol_version,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::{path::Path, time::Duration};
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncSeekExt},
+};
+
+pub(crate) struct BootArtifact {
+    pub image: DeviceBootImage,
+    body: reqwest::Body,
+}
+
+impl BootArtifact {
+    pub fn snapshot(image: DeviceBootImage, bytes: &[u8]) -> Self {
+        Self {
+            image,
+            body: bytes.to_vec().into(),
+        }
+    }
+
+    /// Hash the opened file in bounded chunks and send from the same descriptor.
+    pub async fn open(path: &Path, limit: u64) -> anyhow::Result<Self> {
+        let meta = tokio::fs::metadata(path).await?;
+        anyhow::ensure!(
+            meta.is_file() && (1..=limit).contains(&meta.len()),
+            "invalid boot artifact or size exceeds remaining limit"
+        );
+        let mut file = File::open(path).await?;
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0; 256 * 1024];
+        let mut size = 0;
+        loop {
+            let n = file.read(&mut buffer).await?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            anyhow::ensure!(size <= meta.len(), "artifact length changed while reading");
+            digest.update(&buffer[..n]);
+        }
+        anyhow::ensure!(size == meta.len(), "artifact length changed while reading");
+        file.rewind().await?;
+        Ok(Self {
+            image: DeviceBootImage {
+                size,
+                sha256: format!("{:x}", digest.finalize()),
+            },
+            body: file.into(),
+        })
+    }
+}
 
 pub(crate) struct AxloaderClient<'a>(pub &'a Client, pub &'a str);
 impl AxloaderClient<'_> {
@@ -41,14 +91,13 @@ impl AxloaderClient<'_> {
         epoch: &str,
         id: &str,
         kind: &str,
-        hash: &str,
-        bytes: Vec<u8>,
+        artifact: BootArtifact,
     ) -> RequestBuilder {
         device_request(client.put(format!("{base}/{id}/{kind}")))
             .header("X-Boot-Epoch", epoch)
-            .header("X-Image-Sha256", hash)
-            .header("Content-Length", bytes.len())
-            .body(bytes)
+            .header("X-Image-Sha256", artifact.image.sha256)
+            .header("Content-Length", artifact.image.size)
+            .body(artifact.body)
     }
 }
 pub(crate) async fn require_status(response: Response, expected: u16) -> anyhow::Result<()> {
@@ -65,6 +114,16 @@ pub(crate) async fn get_device_status(
         .timeout(timeout)
         .send()
         .await?;
+    parse_device_status(response).await
+}
+
+pub(crate) async fn parse_device_status(response: Response) -> anyhow::Result<LoaderDeviceStatus> {
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|length| length <= MAX_DEVICE_ERROR_BODY_BYTES as u64),
+        "invalid_device_response: device response too large"
+    );
     let status = response.status();
     if !status.is_success() {
         return Err(anyhow::anyhow!(

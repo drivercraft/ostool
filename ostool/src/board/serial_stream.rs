@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 
 use anyhow::Context as _;
 use futures::{SinkExt, StreamExt};
-use tokio::{io::AsyncReadExt, task::JoinHandle, time::timeout};
+use tokio::{io::AsyncReadExt, sync::mpsc, task::JoinHandle, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest as _,
@@ -31,6 +31,35 @@ pub async fn connect_serial_stream(
     ws_url: reqwest::Url,
     authorization: Option<String>,
 ) -> anyhow::Result<(BoxedAsyncWrite, BoxedAsyncRead, SerialStreamTasks)> {
+    connect_serial_stream_with_commands(ws_url, authorization, vec![]).await
+}
+
+/// Interpret registered command references only when the server advertises this protocol.
+pub async fn connect_serial_stream_with_commands(
+    ws_url: reqwest::Url,
+    authorization: Option<String>,
+    command_ids: Vec<String>,
+) -> anyhow::Result<(BoxedAsyncWrite, BoxedAsyncRead, SerialStreamTasks)> {
+    connect_stream(ws_url, authorization, command_ids, None).await
+}
+
+pub(crate) enum BootEvent {
+    Progress(Vec<u8>),
+    Opened,
+}
+
+/// For managed U-Boot, the server sends progress before it opens the console.
+/// Keep the two streams separate even when kernel output follows immediately.
+pub(crate) async fn connect_stream(
+    ws_url: reqwest::Url,
+    authorization: Option<String>,
+    command_ids: Vec<String>,
+    mut boot: Option<mpsc::Sender<BootEvent>>,
+) -> anyhow::Result<(BoxedAsyncWrite, BoxedAsyncRead, SerialStreamTasks)> {
+    anyhow::ensure!(
+        command_ids.iter().all(|id| valid_command_id(id)),
+        "invalid server command references"
+    );
     let request = websocket_request(&ws_url, authorization.as_deref())?;
     let (stream, _) = tokio_tungstenite::connect_async(request)
         .await
@@ -50,6 +79,16 @@ pub async fn connect_serial_stream(
             while let Some(message) = ws_stream.next().await {
                 match message.context("serial websocket read failed")? {
                     Message::Binary(bytes) => {
+                        if let Some(events) = &boot {
+                            if events
+                                .send(BootEvent::Progress(bytes.to_vec()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         if write_bridge_bytes(&mut bridge_tx, &bytes)
                             .await
                             .context("failed to write serial websocket bytes")?
@@ -59,6 +98,12 @@ pub async fn connect_serial_stream(
                     }
                     Message::Text(text) => {
                         if let Ok(control) = serde_json::from_str::<ServerControlMessage>(&text) {
+                            if control.kind == "opened"
+                                && let Some(events) = boot.take()
+                                && events.send(BootEvent::Opened).await.is_err()
+                            {
+                                break;
+                            }
                             match classify_server_control_message(
                                 &control,
                                 locally_closed.load(Ordering::SeqCst),
@@ -98,6 +143,7 @@ pub async fn connect_serial_stream(
         let locally_closed = locally_closed.clone();
         async move {
             let mut buffer = [0u8; 4096];
+            let mut command = None::<Vec<u8>>;
             loop {
                 let read = bridge_rx
                     .read(&mut buffer)
@@ -106,12 +152,20 @@ pub async fn connect_serial_stream(
                 if read == 0 {
                     break;
                 }
-                ws_sink
-                    .send(Message::Binary(buffer[..read].to_vec().into()))
-                    .await
-                    .context("serial websocket write failed")?;
+                let messages = command_messages(&buffer[..read], &command_ids, &mut command);
+                for message in messages {
+                    ws_sink
+                        .send(message)
+                        .await
+                        .context("serial websocket write failed")?;
+                }
             }
 
+            if let Some(pending) = command {
+                let mut raw = vec![0x1e];
+                raw.extend(pending);
+                ws_sink.send(Message::Binary(raw.into())).await?;
+            }
             locally_closed.store(true, Ordering::SeqCst);
             let _ = ws_sink
                 .send(Message::Text(r#"{"type":"close"}"#.to_string().into()))
@@ -131,6 +185,68 @@ pub async fn connect_serial_stream(
     ))
 }
 
+pub(crate) fn valid_command_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+pub(crate) fn registered_command_ids(steps: &[crate::run::ShellCheckStep]) -> Vec<String> {
+    steps
+        .iter()
+        .filter_map(|s| s.shell_cmd.as_deref())
+        .filter_map(|s| {
+            s.strip_prefix('\u{1e}')
+                .and_then(|s| s.strip_suffix('\u{1f}'))
+        })
+        .filter(|id| valid_command_id(id))
+        .map(str::to_owned)
+        .collect()
+}
+fn command_messages(bytes: &[u8], ids: &[String], pending: &mut Option<Vec<u8>>) -> Vec<Message> {
+    if ids.is_empty() {
+        return vec![Message::Binary(bytes.to_vec().into())];
+    }
+    let mut messages = Vec::new();
+    let mut raw = Vec::new();
+    for &byte in bytes {
+        if let Some(mut command) = pending.take() {
+            if byte == 0x1f
+                && let Some(id) = ids.iter().find(|id| id.as_bytes() == command)
+            {
+                messages.push(Message::Text(
+                    serde_json::json!({"type":"command","id":id})
+                        .to_string()
+                        .into(),
+                ));
+            } else {
+                command.push(byte);
+                if ids.iter().any(|id| id.as_bytes().starts_with(&command)) {
+                    *pending = Some(command);
+                } else {
+                    raw.push(0x1e);
+                    raw.extend(command);
+                }
+            }
+        } else if byte == 0x1e {
+            if !raw.is_empty() {
+                messages.push(Message::Binary(std::mem::take(&mut raw).into()));
+            }
+            *pending = Some(Vec::new());
+        } else {
+            raw.push(byte);
+        }
+    }
+    if !raw.is_empty() {
+        messages.push(Message::Binary(raw.into()));
+    }
+    messages
+}
+
 pub(crate) fn websocket_request(
     ws_url: &reqwest::Url,
     authorization: Option<&str>,
@@ -141,8 +257,9 @@ pub(crate) fn websocket_request(
         .context("failed to build serial websocket request")?;
     if let Some(token) = authorization {
         // The URL was origin-checked by BoardServerClient before this point.
-        let value = HeaderValue::from_str(&format!("Bearer {token}"))
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
             .context("invalid websocket authorization header")?;
+        value.set_sensitive(true);
         request.headers_mut().insert(AUTHORIZATION, value);
     }
     Ok(request)
@@ -284,6 +401,51 @@ mod tests {
     };
 
     use super::{SerialStreamTasks, connect_serial_stream, websocket_request, write_bridge_bytes};
+
+    #[tokio::test]
+    async fn managed_transfer_separates_progress_from_the_first_kernel_bytes() {
+        use super::{BootEvent, connect_stream};
+        use futures::{AsyncReadExt, SinkExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = reqwest::Url::parse(&format!("ws://{}/serial", listener.local_addr().unwrap()))
+            .unwrap();
+        let (release, wait) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.send(Message::Binary(b"done\r\n".to_vec().into()))
+                .await
+                .unwrap();
+            wait.await.unwrap();
+            ws.send(Message::Text(r#"{"type":"opened"}"#.into()))
+                .await
+                .unwrap();
+            ws.send(Message::Binary(b"ready".to_vec().into()))
+                .await
+                .unwrap();
+            use futures::StreamExt;
+            let _ = ws.next().await;
+        });
+        let (events, mut boot) = tokio::sync::mpsc::channel(1);
+        let (writer, mut reader, tasks) = connect_stream(url, None, vec![], Some(events))
+            .await
+            .unwrap();
+        assert!(
+            matches!(boot.recv().await, Some(BootEvent::Progress(data)) if data == b"done\r\n")
+        );
+        assert!(boot.try_recv().is_err());
+        release.send(()).unwrap();
+        assert!(matches!(boot.recv().await, Some(BootEvent::Opened)));
+        let mut data = [0; 5];
+        reader.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"ready");
+        drop(writer);
+        server.await.unwrap();
+        let _ = tasks
+            .shutdown_with_timeout(std::time::Duration::from_secs(1))
+            .await;
+    }
 
     #[tokio::test]
     async fn remote_error_ends_runner_input_while_writer_is_alive() {
@@ -577,5 +739,56 @@ mod tests {
             request.headers().get("authorization").unwrap(),
             "Bearer token-value"
         );
+        assert!(!format!("{:?}", request.headers()).contains("token-value"));
+    }
+}
+
+#[cfg(test)]
+mod command_reference_tests {
+    use super::*;
+    #[test]
+    fn references_survive_every_websocket_chunk_boundary_and_keep_raw_bytes_ordered() {
+        let id = "01234567-89ab-cdef-0123-456789abcdef";
+        let bytes = format!("before\u{1e}{id}\u{1f}\nafter").into_bytes();
+        for split in 0..=bytes.len() {
+            let mut pending = None;
+            let mut messages = command_messages(&bytes[..split], &[id.into()], &mut pending);
+            messages.extend(command_messages(
+                &bytes[split..],
+                &[id.into()],
+                &mut pending,
+            ));
+            assert!(pending.is_none());
+            let mut data = Vec::new();
+            let mut references = 0;
+            for message in messages {
+                match message {
+                    Message::Binary(bytes) => data.extend_from_slice(&bytes),
+                    Message::Text(text) => {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(value["id"], id);
+                        references += 1;
+                    }
+                    _ => panic!("unexpected frame"),
+                }
+            }
+            assert_eq!(data, b"before\nafter");
+            assert_eq!(references, 1);
+        }
+    }
+    #[test]
+    fn legacy_and_unregistered_control_bytes_remain_binary() {
+        let bytes = b"\x1einvalid\x1f";
+        for ids in [vec![], vec!["01234567-89ab-cdef-0123-456789abcdef".into()]] {
+            let messages = command_messages(bytes, &ids, &mut None);
+            let raw: Vec<u8> = messages
+                .into_iter()
+                .flat_map(|m| match m {
+                    Message::Binary(b) => b.to_vec(),
+                    _ => panic!("unexpected control frame"),
+                })
+                .collect();
+            assert_eq!(raw, bytes);
+        }
     }
 }

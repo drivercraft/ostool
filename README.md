@@ -17,8 +17,9 @@
 
 axloader 网络控制（唯一 v7 协议、串口自动绑定、反向 OTA）、持久 MAC 绑定、Web 管理、内建 QEMU 虚拟板和本地真实 FAT 磁盘验证设计见 [docs/axloader-network-control.md](docs/axloader-network-control.md)，完整接口契约见 [docs/api.md](docs/api.md)。
 
-管理后台位于 `/admin/`，使用 React + shadcn/ui。新建开发板时可先选择电源模块并手动上电，再从实时发现列表选择或手工填写 MAC；保存后完成绑定。全部管理页面采用 SSE 推送更新，断线重连保留页面与编辑草稿。详见 [管理界面与事件协议](docs/admin-ui.md)。
-不兼容的板卡 TOML 会在启动时移入板卡目录下的 `quarantine/`，保留原文件和原因，其余有效板卡继续加载。
+本地版仅提供 `/admin/` 管理控制台，访问 `/` 跳转到 `/admin/overview`；公网版提供前台网站 `/` 和管理后台 `/qcl/`。管理界面使用 React + shadcn/ui。新建开发板时可先选择电源模块并手动上电，再从实时发现列表选择或手工填写 MAC；保存后完成绑定。全部管理页面采用 SSE 推送更新，断线重连保留页面与编辑草稿。详见 [管理界面与事件协议](docs/admin-ui.md)。
+
+中盛继电器支持默认电源通断和可选电源按键模式（按压 50–1000 ms，默认 200 ms）。按键无真实电源反馈，实际状态为 unknown；200 ms 仅在当前 SE3588 Linux 验证。配置、操作限制及回滚注意事项见 [服务器文档](ostool-server/README.md#relay-switch-and-power-button-modes)。
 
 **ostool** 是一个专为操作系统开发而设计的 Rust 工具集，旨在为 OS 开发者提供便捷的构建、配置和启动环境。它特别适合嵌入式系统开发，支持通过 Qemu 虚拟机和 U-Boot 引导程序进行系统测试和调试。
 
@@ -81,6 +82,8 @@ ostool job --server local://service/ list
 ostool job --server local://service/ log JOB_ID
 ostool service stop
 ```
+
+`local://service/` 将本机开发板和 DTB 保存在当前用户状态目录的 `ostool.sqlite3` 中。旧版文件清单需要[离线导入](docs/runtime.md#迁移本机开发板和-dtb)。通过 HTTP(S) 连接 `ostool-server` 时，服务器的本地版和公网版默认使用 SQLite，也可通过数据库 URL 选择 PostgreSQL。公网版按账号权限和租用时段分配板卡。详见[实验室服务部署](ostool-server/README.md)。
 
 `ostool device scan` 列出本机设备。核对身份后用 `ostool board setup board.toml` 登记。用 `ostool board run --board ID --wait-timeout 60s` 等待指定板卡。可选的 `ostool studio` 使用预编译的管理界面。详见[架构、部署与迁移](docs/runtime.md)。
 
@@ -181,6 +184,12 @@ ostool board run --package paging-test --bin basic
 库调用方可通过 `ostool::run::qemu::run_qemu_with_terminal` 为本次启动指定 `QemuTerminal`。`Auto` 要求标准输入和输出均为终端，`Local` 允许记录器接管标准输出，同时从终端读取键盘，`Disabled` 只显示输出。`External(Box::new(stream))` 通过 Tokio 双向流传输原始字节，并将输出同步写入标准输出。调用方应持续读取该流，流断开会取消运行。配置了 `shell_check_steps` 时只有自动检查可以输入。
 
 Unix 交互终端按原始字节转发客户机输入输出，不主动开启鼠标捕获。鼠标模式由客户机应用控制；光标位置回复和括号粘贴序列完整透传。普通 shell 可使用宿主终端的鼠标选择与粘贴。串口退出前缀启用时，连续输入两次 `Ctrl+A` 可发送一个字面 `Ctrl+A`。
+
+`ostool board connect` 要求标准输入和标准输出均为 TTY；管道或重定向会在申请开发板前报错。自动化请使用 `ostool board run`。
+
+串口粘贴出现丢字时，可使用 `ostool board connect -b <BOARD_TYPE> --input-delay-ms 5`，为键盘输入的每个字节设置至少 5 毫秒的发送间隔。取值为 0–1000，默认 0（不节流）；无论是否节流，排队和正在写入 WebSocket 的键盘输入合计最多 64 KiB，超限时明确报错并断开；串口输出和自动化命令不受此选项影响。退出时会丢弃尚未发送的键盘输入。该选项降低突发输入速率，但不提供回显校验或丢字重传。
+
+Unix 交互终端在正常退出、错误、任务取消或 panic 展开时恢复进入前的终端属性；CLI 统一处理 SIGTERM、SIGHUP 和 SIGINT，中断命令时会恢复终端；已取得会话的 `board connect` 和 `board run` 会先中止心跳，再请求释放会话。清理最多等待 5 秒，再次发送信号可提前结束清理。终端库本身不注册信号处理器，库调用方负责取消和清理。raw 模式中的键盘 `Ctrl+C` 仍发送到开发板；退出连接使用 `Ctrl+A` 后按 `x`。
 
 串口会话通过有界通道隔离串口与 WebSocket 的收发。单条二进制或解码后的 `tx` 命令上限为 256 KiB；队列满时会话明确失败，不静默丢字节。详见 [服务器串口传输说明](ostool-server/README.md#serial-transport)。
 
@@ -354,7 +363,11 @@ interface = "eth0"
 board_ip = "192.168.1.100"
 ```
 
-`BootPayloadConfig` 的 `cmdline` 与 `initramfs` 相互独立且都可省略；它们是 QEMU、board 与 U-Boot 的顶层运行配置，不属于构建配置。`initramfs` 是宿主归档，与 Linux guest 的 initrd 分开配置。QEMU 直启时，ostool 将这两项分别作为 `-append` 和 `-initrd` 传给 QEMU。具体支持情况取决于 QEMU 机型和内核镜像，直启不受 HTTP Boot 的命令行长度和字符集限制。启用 UEFI 时，ostool 将它们写入 ESP 的 `EFI/BOOT/cmdline.txt` 和 `EFI/BOOT/initramfs.cpio`。U-Boot 的 `generate_fit_image()` 将归档作为 FIT ramdisk，并在启动前设置 `bootargs`；生成 FIT 前会清除输入 DTB 中遗留的 `linux,initrd-start/end` 及与其完全对应的内存预留；若 FIT 包含 ramdisk，U-Boot 会写入本次启动的实际范围。串口命令路径暂不接受含单引号的 `cmdline`。board HTTP Boot 将归档和内核上传到同一 session，服务端记录归档大小与 SHA-256。设备控制协议只支持 v7：设备先由 `/api/v1/status` 上报 `protocol_version: 7`，所有 boot、serial、OTA mutation 以及 CLI 向 server 的 files/kernel 上传都携带 `X-Axloader-Protocol-Version: 7`；缺失或错误版本在任何写入、串口接管或 body 解析前返回固定 `unsupported_protocol`。服务端只负责传输、长度/摘要、会话、代次和绑定；ELF 的 machine、格式、装载范围及本地 EFI 入口由 axloader 根据目标机自身规则检查。cmdline 通过 EFI LoadOptions、initramfs 通过 TGOS `BootPayload` 交接。归档上限为 256 MiB，cmdline 上限为 4095 字节且仅允许可打印 ASCII 和空格。实体板卡的固件和内核须实现对应交接协议。
+`BootPayloadConfig` 的 `cmdline` 与 `initramfs` 相互独立且都可省略；它们是 QEMU、board 与 U-Boot 的顶层运行配置，不属于构建配置。`initramfs` 是宿主归档，与 Linux guest 的 initrd 分开配置。QEMU 直启时，ostool 将这两项分别作为 `-append` 和 `-initrd` 传给 QEMU。具体支持情况取决于 QEMU 机型和内核镜像，直启不受 HTTP Boot 的命令行长度和字符集限制。启用 UEFI 时，ostool 将它们写入 ESP 的 `EFI/BOOT/cmdline.txt` 和 `EFI/BOOT/initramfs.cpio`。U-Boot 的 `generate_fit_image()` 将归档作为 FIT ramdisk，并在启动前设置 `bootargs`；生成 FIT 前会清除输入 DTB 中遗留的 `linux,initrd-start/end` 及与其完全对应的内存预留；若 FIT 包含 ramdisk，U-Boot 会写入本次启动的实际范围。串口命令路径暂不接受含单引号的 `cmdline`。board HTTP Boot 将归档和内核上传到同一 session，服务端记录归档大小与 SHA-256。设备控制协议只支持 v7：设备先由 `/api/v1/status` 上报 `protocol_version: 7`，所有 boot、serial、OTA mutation 以及 CLI 向 server 的 files/kernel 上传都携带 `X-Axloader-Protocol-Version: 7`；缺失或错误版本在任何写入、串口接管或 body 解析前返回固定 `unsupported_protocol`。服务端只负责传输、长度/摘要、会话、代次和绑定；ELF 的 machine、格式、装载范围及本地 EFI 入口由 axloader 根据目标机自身规则检查。原生 UEFI 通过 EFI LoadOptions 传递 cmdline，通过 `EFI_LOAD_FILE2_PROTOCOL` 提供 initramfs。归档上限为 256 MiB，cmdline 上限为 4095 字节且仅允许可打印 ASCII 和空格。实体板卡的固件和内核须实现对应交接协议。
+
+为支持网络 DTB 的 RISC-V EFI 板卡下发设备树时，先将匹配的 DTB 上传到管理界面，再在 HTTP Boot 板卡的“预设 DTB”中选择该文件（`boot.dtb_name`）。发布启动任务时，服务端从设备树库读取快照，按 DTB、内核、可选 initramfs 的顺序上传。未选择时沿用设备原来的树。管理界面上传上限为 10 MiB。预设不可用、为空或超过加载器的 16 MiB 上限时，启动任务会报错。请先升级 axloader，再启用此项。
+
+直连模式可使用 `ostool axloader run --device http://192.0.2.1:2999 --kernel kernel.elf --dtb board.dtb`。该 DTB 只用于本次启动。若旧版常驻服务拒绝该请求，请在释放活动会话后停止旧服务，再用新版 CLI 重试。
 
 HTTP Boot 不持久保存 `boot_arch`，也不会自动迁移旧配置；`httpboot` 是唯一现行 wire/config kind。CLI 直接上传实际文件字节，不发送架构、镜像格式或入口 Header，也不会因 `Architecture::Unknown`、未列举的 `e_machine` 或 ELF32 在主机侧提前拒绝。axloader 上报的 `arch` 是开放的非空显示字符串并原样展示；设备身份与关联仍由 MAC、`boot_epoch`、串口 serial ID 和 binding 核对。真实镜像不兼容时由设备以开放 `{code,message}` 错误明确拒绝，主机保留并展示首个终态错误。
 
@@ -428,7 +441,9 @@ ostool board config
 
 `ostool board connect -b <BOARD_TYPE>` 会按类型分配任意空闲开发板；需要连接某一块具体开发板时，可以额外传入 `--board-id <BOARD_ID>`。
 
-`.board.toml` 可以用 `session_files` 声明相对于配置文件目录的共享文件。调用方通过
+服务端编排 U-Boot 启动时，CLI 会先显示传输进度，收到串口就绪消息后再启用键盘并开始计算终端超时。
+
+`.board.toml` 可以用 `session_files` 声明相对于配置文件目录的共享文件。`ostool board run` 在构建结束后、申请板卡前收集文件，因此可以声明本次构建生成的文件。库调用方通过
 `BoardRunRequest::with_session_files` 提供该目录，ostool 会在 board session
 建立后按原相对路径上传，并在每个 `shell_check_steps` 的 `shell_cmd` 中展开
 `${boardServerIp}`、`${boardServerHttpBaseUrl}` 和
@@ -611,6 +626,35 @@ ostool --workdir /path/to/kernel run qemu
 ## 🔧 高级配置
 
 ### U-Boot 网络启动设置
+
+DHCP 模式用 `dhcp <TFTP 服务器 IPv4 地址>:<FIT 文件名>` 获取地址并下载镜像。
+服务使用已解析的 TFTP 地址，避免 DHCP 返回的启动服务器覆盖它。获取地址最多等待 20 秒，
+静态 IP 模式直接使用配置的地址执行 `tftp <FIT 文件名>`。下载失败且没有可用网卡时，
+ostool 会检查 `net list`，列表为空时执行 `bootdev hunt ethernet`，发现设备后重试一次。
+两次尝试共用下载超时，默认 300 秒。串口服务可用正数 `timeout` 指定秒数。
+托管启动由服务端限制传输时间，项目的 `timeout` 从终端交接后开始计算。
+
+每次启动都使用独立的 FIT 文件。并发构建覆盖 `image.fit` 时，串口回退仍发送本次启动的镜像。
+生成成功后，日志显示保留的 `image.fit` 路径。覆盖现有文件时保留其 Unix 权限位。
+每次网络或串口传输前，ostool 在当前 U-Boot 会话中设置 `autostart=no` 和 `filesize=0`，
+不执行 `saveenv`。下载完成后，串口服务按十六进制读取 `filesize`，
+只有字节数大于零且与本次 FIT 文件大小一致时才执行 `bootm`。大小缺失或不符会停止启动。
+U-Boot 的 `gatewayip needed but not set` 警告本身不代表已收到数据或下载失败。
+YMODEM 的握手、每次数据块应答和提示符恢复分别限时 5 秒。超时即停止启动。
+CRC 模式下收到 NAK 会重发当前数据块。结束握手兼容标准单 ACK 和 SE3588 的双 ACK。
+
+使用 U-Boot 串口服务时，若网卡初始化失败、DHCP 或 ARP 重试耗尽或网卡探测超时，
+ostool 会在确认回到提示符后切换到串口。多网口板卡上，后一个网口连通后，
+前一个网口的失败记录不再触发回退。服务端托管启动按板卡配置选择传输方式。
+
+`TFTP from server` 和 `Loading:` 只表示准备下载。尚无进度时下载超时可回退串口。
+出现进度标记 `#` 或 `Bytes transferred` 后传输中断、缺少必要的网络配置或文件缺失时，ostool 会停止启动。
+串口服务在网卡探测、下载输出和 `loady` 完成后的回复中检查 `fail_regex`，命中即停止。
+托管启动仅向客户端发送传输进度，项目的失败规则在终端交接后生效。
+恢复提示符期间收到的错误和进度也参与回退判断。
+
+使用串口服务时，CLI 和服务需同时支持 FIT 大小校验。升级后请在已有会话释放后重启旧服务。
+使用外部 TFTP 时，只有回退到串口才会通过串口服务连接传送镜像。内建 TFTP 回退时复用已接收的镜像。
 
 ```bash
 # TFTP 需要 root 权限绑定 69 端口

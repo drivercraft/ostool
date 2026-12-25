@@ -1,18 +1,25 @@
 # `ostool` 后端服务 API
 
-Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先通过 `GET /api/v1/capabilities` 查询 `mode`、`jobs`、`host_qemu` 和 `lab_admin`。本机默认地址 `local://service/` 由客户端发现，端口动态分配，HTTP 和 WebSocket 都要求当前用户凭证。远端支持受信局域网和 OAuth 网关。下文关于免认证的说明只适用于显式配置的局域网 HTTP 服务。参见[部署与升级](runtime.md)。
+Local 与 Lab 使用同一份 Board REST、WebSocket、SSE 和任务协议。先通过 `GET /api/v1/capabilities` 查询 `mode`、`jobs`、`host_qemu`、`site`、`device_connections`、`device_documents`、`force_delete`、`force_end`、`board_recovery`、`power_off_on_release`、`rentals`、`http_boot_requires_connection` 和 `trusted_permissions`。受信部署和本机从 `trusted_permissions` 读取授权，公网用户登录后获取个人权限。只有 `http_boot_requires_connection` 为真时，新建 HTTP Boot 板卡才需要先禁用保存并配置设备地址。页面按服务能力与当前用户权限共同决定可用操作，服务端仍会逐项鉴权。本机默认地址 `local://service/` 由客户端发现，端口动态分配，HTTP 和 WebSocket 都要求当前用户凭证。远端支持受信局域网和 OAuth 网关。下文关于免认证的说明只适用于显式配置的局域网 HTTP 服务。参见[部署与升级](runtime.md)。
 
 | 方法和路径 | 用途 |
 | --- | --- |
 | `GET /api/v1/jobs`、`GET /api/v1/jobs/{id}` | 当前实例中的任务快照，最多 128 条，只淘汰已结束任务 |
 | `DELETE /api/v1/jobs/{id}` | 请求取消，等待终态后再判断是否释放成功 |
 | `GET /api/v1/jobs/{id}/log` | 最近 256 KiB 原始输出。`bytes` 是累计字节数，`log_truncated` 表示前缀缺失 |
+| `GET /api/v1/admin/live?topics=jobs,sessions` | 一次读取已授权的实时资源，供首屏加载或重连时刷新 |
 | `GET /api/v1/admin/events` | SSE 快照与增量，包含任务状态。重连时按实例和修订号恢复，必要时重新获取快照 |
 | `POST /api/v1/sessions/{id}/retain` | Local 显式保留，最后一次心跳后一小时过期。可重连或 DELETE 主动释放 |
 | `GET /api/v1/sessions/{id}/uboot/ws` | U-Boot 控制与 FIT 传输。普通原始串口仍使用 `serial/ws` |
 | `GET /api/v1/console/uboot/ws` | Local 临时串口，使用端口和波特率，不要求预登记 |
 | `GET /api/v1/jobs/{kind}/ws` | Local 的 `qemu` 或 `axloader` 运行连接。Lab 不接受客户端的宿主机参数 |
 | `GET /api/v1/service`、`POST /api/v1/service/stop` | Local 原生客户端查询实例和版本、停止服务 |
+
+任务日志支持用 `GET /api/v1/jobs/{id}/log?offset=N` 从第 N 个字节续读，起点从 0 计算。省略 `offset` 时返回当前保留的全部原始字节。响应头 `X-Log-Offset` 给出实际起点，下一次请求使用实际起点加响应体字节数。若请求起点早于保留窗口，实际起点会向前推进，客户端应重置解码和颜色状态。到达或超过末尾时返回空响应体和当前末尾偏移量。
+
+公网 Lab 的任务接口需要设备使用权限。普通用户只能查询、读取日志或取消自己会话的任务。系统管理员可以查看所有任务。任务记录和日志保存在内存中，已结束的会话仍可通过数据库中的租约历史核对任务归属。
+
+当 Lab 返回的 `boot-profile` 包含 `server_side_operations: true` 时，CLI 使用会话下的 `POST uboot/prepare` 提交准备参数，连接 `serial/ws`，通过 `GET uboot/prepare` 读取地址，上传 FIT 后提交 `POST uboot/boot`。设备网络参数和文件地址由服务器解析。其他客户端也可使用下述 `uboot/ws` 控制流。同一会话只能建立一个控制连接。
 
 任务从 `queued` 进入 `running`，取消期间是 `canceling`。终态为 `succeeded`、`failed`、`timed_out` 或 `canceled`。检查 `error`、`exit_code` 和独立记录的 `cleanup_error`。排队期间取消的 QEMU 任务不会启动子进程。Local 的 QEMU 和 axloader 任务取消并成功清理后，连接仍在的调用方会收到失败事件，任务记录中的终态为 `canceled`。清理失败时请同时检查 `cleanup_error`。任务日志属于当前服务实例，长期证据需在淘汰或退出前保存。
 
@@ -27,23 +34,22 @@ U-Boot WS 的二进制消息组成连续字节流。控制帧为大端 u32 长�
 
 ## 网络吞吐测试 API
 
-`ostool-server` 另开专用 HTTP 监听地址，默认 `0.0.0.0:3000`，与默认使用 2999 端口的管理、开发板和会话文件接口分离。该监听器只安装本节路由，没有登录认证，部署时应限制在可信局域网内。它使用 HTTP 原始流测量上传和下载，不兼容 iperf2 协议；`ostool` CLI 的 `board.server` 不指向此端口。
+`ostool-server` 默认关闭网络吞吐测试。启用后，专用 HTTP 监听器只绑定回环地址，默认使用 `127.0.0.1:3000`。它沿用部署版本的认证策略，公网版通过 HTTPS 网关访问并要求登录。该端口只提供原始 HTTP 流测试，不兼容 iperf2 协议。`ostool` CLI 的 `board.server` 仍指向管理服务。
 
 ### 测试生命周期
 
 `POST /v1/tests` 创建一个随机 `test_id`，上传和下载各有独立结果，可以使用同一 ID 同时传输。每个方向只能启动一次；开始后不能用同一 ID 重试该方向。`GET /v1/tests/{id}` 返回两个方向的状态和计数。状态依次从 `not_started` 进入 `running`，随后成为 `completed`、`canceled`、`timed_out` 或 `failed` 之一；连接中断、传输错误和超时仍保留可查询的终态。
 
-创建 ID 不占传输并发名额；首次启动上传或下载时才申请，默认最多允许 64 个 ID 同时传输，同一 ID 的双向流只占一个名额。第 65 个并发传输请求立即返回 `429`，该方向仍保持 `not_started`，可以稍后重试。默认传输时限为 3600 秒；未开始的记录 10 分钟过期，最后一个运行方向结束后记录保留 1 小时。内存中最多保留 4096 条记录，满额时优先清除最旧的结束记录。记录不写入磁盘，服务器重启后不再可查询。配置使用 `config.toml` 中的 `[network_test]`；旧配置省略此节时沿用默认值：
+创建 ID 不占传输并发名额；首次启动上传或下载时才申请，默认最多允许 64 个 ID 同时传输，同一 ID 的双向流只占一个名额。第 65 个并发传输请求立即返回 `429`，该方向仍保持 `not_started`，可以稍后重试。默认传输时限为 3600 秒；未开始的记录 10 分钟过期，最后一个运行方向结束后记录保留 1 小时。内存中最多保留 4096 条记录，满额时优先清除最旧的结束记录。记录不写入磁盘，服务器重启后不再可查询。
 
-```toml
-[network_test]
-enabled = true
-listen_addr = "0.0.0.0:3000"
-max_active_tests = 64
-max_duration_secs = 3600
+在服务端 `.env` 中按需启用并重启服务。监听端口不能与管理端口相同，并发上限和时长必须为正数。
+
+```dotenv
+OSTOOL_NETWORK_TEST_ENABLED=true
+OSTOOL_NETWORK_TEST_LISTEN_ADDR=127.0.0.1:3000
+OSTOOL_NETWORK_TEST_MAX_ACTIVE=64
+OSTOOL_NETWORK_TEST_MAX_DURATION_SECS=3600
 ```
-
-这些设置由 `ServerConfig.network_test` 读取。`listen_addr` 不能与管理监听器使用同一端口，`max_active_tests` 和 `max_duration_secs` 必须大于 0。`enabled = false` 关闭专用监听器；配置修改需重启服务才会改变监听地址和容量。
 
 ### 请求与响应
 
@@ -131,7 +137,7 @@ HTTP 客户端不跟随重定向。认证模式下，绝对 WebSocket URL 必须
 
 ## OAuth Device Authorization API
 
-本节接口只由认证模式下的独立认证后端提供，`ostool-server` 不实现这些路由。所有 OAuth 请求使用 `application/x-www-form-urlencoded`。
+Lab 公网版提供设备授权、令牌刷新和撤销接口。所有 OAuth 请求使用 `application/x-www-form-urlencoded`。
 
 ### 基本原理
 
@@ -252,7 +258,7 @@ token=<refresh_token>
 
 `ostool-server` 的管理页面位于 `/admin`，页面使用同源的 `/api/v1/admin/...` 接口维护开发板、DTB、活动会话、TFTP 和服务器可编辑配置。除 DTB 上传使用原始字节外，请求和响应均使用 JSON。
 
-当前 `ostool-server` 路由本身**没有**为管理页面或 Management API 安装认证、授权或 CSRF 中间件，`ostool` 客户端的 `auth_mode` 也不作用于这些接口。生产部署不得将管理监听地址直接暴露到不可信网络；应通过防火墙、内网隔离或带认证的反向代理保护 `/admin` 和 `/api/v1/admin/...`。这些接口可以持久化电源命令、设备路径和服务配置，应按特权管理入口对待。
+Lab 公网版按登录身份和管理权限校验请求。受信局域网版仅适用于已限制访问范围的网络。Studio 使用当前用户的本机凭证。管理接口可以持久化电源命令、设备路径和服务配置，应按特权管理入口对待。
 
 ### 接口索引
 
@@ -260,6 +266,7 @@ token=<refresh_token>
 | --- | --- |
 | 管理概览 | `GET /api/v1/admin/overview` |
 | 开发板列表与创建 | `GET /api/v1/admin/boards`；`POST /api/v1/admin/boards` |
+| 开发板启停 | `PATCH /api/v1/admin/boards/{board_id}`，请求体包含 `disabled` 和详情响应中的 `expected_revision` |
 | 单块开发板 | `GET /api/v1/admin/boards/{board_id}`；`PUT /api/v1/admin/boards/{board_id}`；`DELETE /api/v1/admin/boards/{board_id}` |
 | 开发板电源状态 | `GET /api/v1/admin/boards/{board_id}/power-status` |
 | 开发板租约状态 | `GET /api/v1/admin/boards/{board_id}/runtime-status` |
@@ -267,6 +274,7 @@ token=<refresh_token>
 | axloader 设备发现 | `GET /api/v1/admin/loader-devices` |
 | QEMU 虚拟设备 | `GET /api/v1/admin/virtual-devices`；`POST /api/v1/admin/virtual-devices`；`DELETE /api/v1/admin/virtual-devices/{device_id}` |
 | DTB 列表与创建 | `GET /api/v1/admin/dtbs`；`POST /api/v1/admin/dtbs` |
+| DTB 启停 | `PATCH /api/v1/admin/dtbs/{dtb_name}`，请求体与开发板启停相同 |
 | 单个 DTB | `GET /api/v1/admin/dtbs/{dtb_name}`；`PUT /api/v1/admin/dtbs/{dtb_name}`；`DELETE /api/v1/admin/dtbs/{dtb_name}` |
 | 活动会话 | `GET /api/v1/admin/sessions`；`DELETE /api/v1/admin/sessions/{session_id}` |
 | TFTP 配置 | `GET /api/v1/admin/tftp`；`PUT /api/v1/admin/tftp` |
@@ -310,15 +318,13 @@ GET /api/v1/admin/overview
   "server": {
     "listen_addr": "0.0.0.0:2999",
     "data_dir": "/var/lib/ostool-server",
-    "board_dir": "/var/lib/ostool-server/boards",
-    "dtb_dir": "/var/lib/ostool-server/dtbs",
     "http_boot_public_base_url": null,
     "dtb_upload_max_mib": 10
   }
 }
 ```
 
-`board_count_total` 包含禁用开发板；`board_count_available` 只统计未禁用且租约状态为 `idle` 的开发板。`board_types` 与公开的开发板类型接口使用相同聚合规则，不包含禁用开发板。`active_session_count` 不包含已进入 `releasing` 状态的会话。
+`board_count_total` 包含禁用开发板；`board_count_available` 只统计可分配的开发板，排除已禁用、资源被占用、电源操作未完成、预置 DTB 已禁用或会话记录待补写的板。`board_types` 与公开的开发板类型接口使用相同聚合规则，不包含禁用开发板。`active_session_count` 不包含已进入 `releasing` 状态的会话。
 
 ### 开发板管理
 
@@ -327,7 +333,7 @@ GET /api/v1/admin/boards
 GET /api/v1/admin/boards/{board_id}
 ```
 
-列表接口返回 `BoardConfig` 数组，单板接口返回一个 `BoardConfig`。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
+列表接口返回 `AdminBoardSummary` 数组，包含创建和更新时间、启动类型、串口及继电器的解析结果。未绑定预设 DTB 时，`dtb_disabled` 为 `false`。已绑定但无法确认状态时返回 `null`，管理页面显示“DTB 状态未知”。电源命令、复位命令、备注和详细启动参数仅由单板接口返回。编辑和复制时按 ID 获取完整的 `BoardConfig`。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
 
 创建和更新使用相同请求结构：
 
@@ -373,7 +379,9 @@ Content-Type: application/json
 字段约束如下：
 
 - 创建时 `id` 为 `null` 或空字符串，服务端自动选择首个可用的 `{board_type}-{number}`；指定的 ID 已存在时返回 `409 Conflict`。
-- 更新时 `id` 为 `null` 保持路径中的 `board_id`，指定不同 ID 表示重命名。只有租约状态为 `idle` 的开发板可以更新或删除，否则返回 `409 Conflict`。
+- 更新时 `id` 为 `null` 保持路径中的 `board_id`，指定不同 ID 表示重命名。只有租约状态为 `idle` 的开发板可以更新。维护中的开发板不允许删除。删除处于故障隔离状态且没有活动会话的板卡不会解除隔离。
+- 列表中的 `disabled` 表示板卡本身是否禁用，`dtb_disabled` 表示预设 DTB 是否禁用。禁用板卡会将其排除在板型统计之外。仅禁用预设 DTB 时，板型总数仍包含该板，可用数量不计入该板，会话申请也不会选中它。
+- Lab 管理员使用 `DELETE /api/v1/admin/boards/{board_id}?force=true` 可强制结束会话。公网还要求会话与租用管理权限。取消未结束的租用与删除板卡在同一事务提交，事务失败不会恢复已经强制结束的会话。
 - `board_type`、串口 key、Custom 电源命令不能为空；配置串口时 `baud_rate` 必须大于 0。请求中的 `resolved_device_path` 和 `resolved_usb_path` 会被清除，由服务端重新发现。
 - `serial.key.kind` 可为 `serial_number`、`usb_path` 或 `qemu`。`qemu` 的 value 是虚拟设备 ID。
 - `power_management.kind` 可为上例的 `custom`，或中盛继电器配置：
@@ -381,7 +389,8 @@ Content-Type: application/json
   ```json
   {
     "kind": "zhongsheng_relay",
-    "key": {"kind": "usb_path", "value": "pci-0000:00:14.0-usb-0:2.2"}
+    "key": {"kind": "usb_path", "value": "pci-0000:00:14.0-usb-0:2.2"},
+    "control": {"mode": "switch"}
   }
   ```
 
@@ -389,8 +398,33 @@ Content-Type: application/json
 
 - `boot.kind` 可为上例的 `uboot`、`{"kind":"pxe","notes":null}`，或 `{"kind":"httpboot","serial_parameters":null}`。`httpboot` 是唯一现行 wire kind；`uefi_http`、`boot_arch` 及其他旧字段均按未知字段拒绝，不自动迁移、忽略或重写。`httpboot.serial_parameters` 是可选的宿主串口覆盖，包含 `baud_rate`、`data_bits`（7/8）、`parity`（`none`/`odd`/`even`/`mark`/`space`）、`stop_bits`（`one`/`one_point_five`/`two`）和 `flow_control`（`none`/`rts_cts`）；配置后优先于 axloader 本次上报，省略或为 `null` 时采用上报值，固件无法提供时采用 115200/8N1/无流控。物理宿主后端保存配置时只接受 `none`/`odd`/`even` 和 1/2 stop bits，`mark`/`space` 或 1.5 stop bits 会明确拒绝；覆盖必须与实际串口输出一致，否则身份帧无法绑定。
 - 部署升级前必须人工修正旧 `boot_arch`、`uefi_http` 和已删除的 `loader_network.public_base_url`。服务端按当前格式解析错误，不增加迁移分支，也不删除无关历史文件。
+- `httpboot` 板卡可在管理配置中设置 `boot.dtb_name`，指向设备树库中的文件。发布内核时服务端读取快照，在内核和归档之前向支持网络 DTB 的 RISC-V axloader 下发。留空时使用固件树。会话的 `boot-profile` 不返回此管理字段。
 - `httpboot` 板卡必须提供 `network_identity: {"mac_address":"02:00:00:00:00:01"}`。MAC 会规范化为小写六字节冒号格式并在全部板卡配置中保持唯一；重复绑定返回 `409` 和错误码 `mac_already_bound`。`board_type` 始终由管理员填写，不根据 SMBIOS 或架构推断。
 - U-Boot `network_mode` 可为 `dhcp` 或 `static_ip`。未启用 TFTP 或使用 DHCP 时服务端清除静态网络字段；使用 `static_ip` 时 `board_ip` 必填，所有已提供的网络字段必须是 IPv4 地址。`dtb_name` 必须符合单层 DTB 文件名格式，但创建或更新开发板时不会检查对应文件是否已经上传。
+
+#### 中盛继电器按键模式
+
+中盛继电器可选择 `control.mode: "switch"`（缺省，原有电源通断行为）或 `"power_button"`（模拟短按）。按键模式示例：
+
+```json
+{
+  "kind": "zhongsheng_relay",
+  "key": { "kind": "serial_number", "value": "relay-serial" },
+  "control": {
+    "mode": "power_button",
+    "power_on_press_ms": 200,
+    "power_off_press_ms": 200
+  }
+}
+```
+
+两个按压时长各自默认 200 ms，只接受 50–1000 ms 的整数；`switch` 只发送 `{"mode":"switch"}`，不得包含按键时长，未知字段也会被拒绝。旧配置省略 `control` 仍按 `switch` 读取，管理摘要和 SSE 的 `power_management` 同样投影 `control`。
+
+按键动作没有真实电源反馈，实际电源状态始终按 `unknown` 理解；成功仅表示“按键动作完成”，不表示已开机或已断电。未知状态下的开机短按也可能关机。200 ms 只在当前 SE3588 Linux 环境验证：接入 Type-C 时关机可能自动再开，纯电池测试在 40 秒观察内保持关机。板上 Linux 需配置 `HandlePowerKey=poweroff` 并退出 `evtest --grab`；U-Boot 或自研 OS 未处理电源键时，不承诺正常关机。
+
+服务器启动时对按键模式仅释放继电器，不执行按压；失败或取消会尝试释放，不重按。按键动作非幂等，使用同一 `request_id` 去重只在服务器当前进程内有效，重启后不可据此安全重放。CLI 现有开关机调用内部为每次动作生成一次 UUID，没有新增重启命令。
+
+升级可读取不含 `control` 的旧 JSON；旧服务器回滚时不识别 `control`。旧版启动时会遍历全部板卡执行 Off，`disabled` 不能隔离按键板。回滚前必须先隔离继电器物理连接，或准备不含按键板的独立配置；不要删除生产记录。
 
 创建成功返回 `201 Created` 和规范化后的 `BoardConfig`；更新成功返回 `200 OK`。删除请求没有请求体，成功返回 `204 No Content`：
 
@@ -423,11 +457,18 @@ GET /api/v1/admin/boards/{board_id}/runtime-status
   "lease_state": "idle",
   "active_session_id": null,
   "last_release_error": null,
+  "shared_resource_busy": false,
+  "persistence_pending": false,
+  "persistence_error": null,
   "updated_at": "2026-07-30T06:00:00Z"
 }
 ```
 
 当前 `ostool-server` 只用该接口确认开发板是否存在，尚未维护可查询的实时电源状态，因此对存在的开发板固定返回 `available: false`，其余三个字段为 `null`。响应模型为后续电源状态后端预留了 `powered`、`last_action` 和 `updated_at`；实现这些字段后，`last_action` 可为 `power_on` 或 `power_off`。`lease_state` 可为 `idle`、`using`、`releasing` 或 `error`。
+
+`runtime-status` 接口和 `runtimes` 事件使用相同的状态字段。当其他开发板或操作占用了本板所需的共享串口、电源通道等资源时，`shared_resource_busy` 为 `true`，`lease_state` 反映占用方的状态，`active_session_id` 为 `null`。客户端在收到运行状态前应显示状态未知，避免误报空闲。
+
+`persistence_pending` 表示会话收尾记录尚未持久化完成。若本机恢复凭据无法写入，服务会保留租约并通过 `persistence_error` 提示检查存储。凭据保存后，即使数据库暂时无法补写，已清理的设备也能退出释放流程。此时硬件可为 `idle`，该板仍不计入可用数量，按板型申请会选择其他可用板。补写成功后状态自动刷新。硬件故障由 `last_release_error` 单独报告。
 
 硬件发现接口读取服务器当前可见的串口和网络接口：
 
@@ -516,9 +557,9 @@ GET 返回 `{ "enabled": false, "devices": [] }` 或当前设备列表。POST �
 虚拟环境由服务端子命令幂等管理：
 
 ```bash
-ostool-server --config .ostool-server.toml virtual-lab up
-ostool-server --config .ostool-server.toml virtual-lab status
-ostool-server --config .ostool-server.toml virtual-lab down
+ostool-server --env-file .env virtual-lab up
+ostool-server --env-file .env virtual-lab status
+ostool-server --env-file .env virtual-lab down
 ```
 
 默认创建独立 network namespace、bridge、veth、dnsmasq 和当前用户拥有的 TAP 池，客户机网段为 `10.77.0.0/24`，服务端地址为 `10.77.0.1`。该操作需要 Linux `CAP_NET_ADMIN`。
@@ -564,7 +605,7 @@ Content-Type: application/octet-stream
 <optional replacement bytes>
 ```
 
-只重命名时允许空请求体；未提供 `X-Dtb-Name` 且没有替换内容时返回 `400 Bad Request`。重命名会同步修改所有开发板 U-Boot 配置中的 `dtb_name` 引用。成功返回更新后的 DTB 元数据。
+只重命名时允许空请求体；未提供 `X-Dtb-Name` 且没有替换内容时返回 `400 Bad Request`。重命名会同步修改 U-Boot 和 HTTP Boot 板卡配置中的 `dtb_name` 引用。成功返回更新后的 DTB 元数据。
 
 ```http
 DELETE /api/v1/admin/dtbs/{dtb_name}
@@ -641,7 +682,9 @@ systemd `tftpd-hpa` provider 示例：
 }
 ```
 
-更新时服务端创建 `root_dir`、启动新 provider，并对 `system_tftpd_hpa` 立即执行协调；成功后持久化配置并返回 `200 OK`。启动或协调失败时返回 `503 Service Unavailable`，旧 manager 保持生效。
+保存配置和查询状态时，服务端会在 `root_dir` 下创建所需的 `ostool/.incoming` 和 `ostool/sessions` 目录，并分别创建和删除临时文件。即使关闭 TFTP，上传和会话缓存仍需这些目录。检查失败时，状态中的 `writable` 为 `false`，更新请求返回 `400 Bad Request` 并保留原配置。自定义目录需授予服务用户写权限，systemd 部署还需在服务覆盖文件中配置相应的 `ReadWritePaths`。
+
+检查通过后，服务端启动新 provider，并对 `system_tftpd_hpa` 立即执行协调。启用该服务且 `manage_config=true` 时，协调会覆盖 `config_path` 指定的文件并重启 `service_name` 指定的服务。默认 systemd 部署未授予这些权限，请保持 `manage_config=false` 并手动管理 `tftpd-hpa`。更新时无权写入配置文件会返回 `400 Bad Request`，其他启动或协调错误返回 `503 Service Unavailable`，原 provider 保持生效。成功后持久化配置并返回 `200 OK`。
 
 ```http
 GET /api/v1/admin/tftp/status
@@ -663,8 +706,6 @@ GET /api/v1/admin/server-config
   "readonly": {
     "listen_addr": "0.0.0.0:2999",
     "data_dir": "/var/lib/ostool-server",
-    "board_dir": "/var/lib/ostool-server/boards",
-    "dtb_dir": "/var/lib/ostool-server/dtbs",
     "http_boot_public_base_url": null,
     "dtb_upload_max_mib": 10
   },
@@ -672,6 +713,7 @@ GET /api/v1/admin/server-config
     "network": {
       "interface": "eth0"
     },
+    "audit_retention_days": 0,
     "upload_limits": {
       "session_file_max_mib": 64
     }
@@ -695,15 +737,15 @@ Content-Type: application/json
 }
 ```
 
-`network.interface` 不能为空，`session_file_max_mib` 必须大于 0。成功后配置立即持久化，并返回与 GET 相同的完整响应。`readonly` 中的监听地址、数据目录、HTTP Boot 公网地址和 DTB 上传上限不能通过此接口修改。
+`network.interface` 不能为空，`session_file_max_mib` 必须大于 0。公网版修改 `audit_retention_days` 需要 `audits.manage` 权限。成功后配置立即持久化，并返回与 GET 相同的完整响应。`readonly` 中的监听地址、数据目录、HTTP Boot 公网地址和 DTB 上传上限不能通过此接口修改。
 
 ## Board REST API
 
-本节定义两种后端共用的开发板服务契约：本地局域网模式由 `ostool-server` 直接提供，认证模式由独立认证后端提供受认证的对应接口。这里覆盖 `ostool-server` 的全部公开、非管理 REST 接口。`ostool` 当前命令会使用会话文件上传；配置宿主 initramfs 时还会调用普通 HTTP Boot 文件上传。它不直接调用会话详情、会话文件列表/查询/删除和显式电源控制；这些仍属于公开 board 服务契约，其中显式电源控制也已有 `BoardServerClient` 方法。
+Local 与 Lab 共用以下开发板和会话接口。Lab 公网版由同一服务校验凭证、权限和租用时段。`ostool` 当前命令会使用会话文件上传；配置宿主 initramfs 时还会调用普通 HTTP Boot 文件上传。它不直接调用会话详情、会话文件列表/查询/删除和显式电源控制；这些仍属于公开 board 服务契约，其中显式电源控制也已有 `BoardServerClient` 方法。
 
 axloader 只接入 v7。UDP announcement 与设备 `GET /api/v1/status` 的 `protocol_version` 必须为 `7`；server→device 的 boot、serial、OTA mutation 统一携带 `X-Axloader-Protocol-Version: 7`。缺失、非数字或不等同于 7 时，设备端在解析请求体、写文件或修改事务前返回 `400`：`{"code":"unsupported_protocol","message":"axloader protocol 7 is required"}`。UART 身份帧仍是独立的 `AXLOADER-SERIAL/1` 格式。旧 poll/status 路由不存在，也不提供用于升级的旧协议桥接。
 
-部署切换时先暂停新 session 和 OTA 任务，完成或取消活动旧 OTA 并确认设备退出 pending/trial；停止旧 server 后备份并人工整理板卡配置中的 `boot_arch`/`uefi_http`、删除 `loader_network.public_base_url`，同时按当前 `boot_epoch` 形状整理 `loader-ota/devices.json`。用现有刷写/恢复方式安装 v7 axloader 和配套 CLI/server 后重新发现并验证。不要删除 `loader-ota/jobs.json`、镜像历史、板卡身份、电源配置或设备侧回滚记录。
+部署切换时先暂停新 session 和 OTA 任务，完成或取消活动旧 OTA 并确认设备退出 pending/trial；停止旧 server 后备份并人工整理板卡配置中的 `boot_arch`/`uefi_http`、删除 `loader_network.public_base_url`，同时备份数据库中的 OTA 记录并按当前 `boot_epoch` 形状整理 `ota-observations` 文档。用现有刷写/恢复方式安装 v7 axloader 和配套 CLI/server 后重新发现并验证。不要删除数据库中的 `ota-jobs`、镜像历史、板卡身份、电源配置或设备侧回滚记录。
 
 服务器只保留 `GET /api/v1/sessions/{session_id}/loader-status` 查询 session 当前 boot 状态；响应中的 `boot_epoch` 在尚未关联设备时为 `null`。axloader 上报的 `arch` 是开放字符串，只用于诊断和 UI 显示。设备准入与关联核对永久 MAC、当前启动代次 `boot_epoch`、UART `serial_id` 和 binding，不再比较 arch。
 
@@ -722,7 +764,7 @@ axloader 只接入 v7。UDP announcement 与设备 `GET /api/v1/status` 的 `pro
 | `POST /api/v1/admin/boards/{board_id}/loader-updates` | `201`，为 HTTP Boot 板卡创建绑定当前 MAC 的独立升级 ID；离线可先排队，不限制 CPU 架构 | 启动类型不支持、缺少 MAC 或身份冲突、板卡租约非空闲/已有 Session、已有非终态任务、设备有未确认升级或镜像已激活时返回 `409` |
 | `DELETE /api/v1/admin/boards/{board_id}/loader-updates/{update_id}` | `200`，取消任意非终态任务并返回 `cancelled` 任务 | ID 已被替代或任务已经终结返回 `409` |
 
-OTA 镜像对服务端是不透明的字节对象。`OtaStore` 接受非空且不超过 `MAX_IMAGE_BYTES`（32 MiB）的内容，保存标签、长度和 SHA-256，并在下发前验证文件完整性。axloader 独占 PE/COFF 格式、`Machine`、EFI Subsystem、平台加载限制及 A/B 试运行判断；server 和 Web UI 不用 CPU 架构判定 OTA 资格。旧 `GET /api/v1/loader-updates/{update_id}/image` 和 `POST /api/v1/loaders/ota-status` 已删除；现行链路由 server 反向调用设备 OTA 接口并从 `/status` 收敛 trial/confirm/rollback。
+OTA 镜像对服务端是不透明的字节对象。`OtaStore` 接受非空且不超过 `MAX_IMAGE_BYTES`（32 MiB）的内容，保存标签、长度和 SHA-256，并在下发前验证文件完整性。上传先写临时文件，再以 256 KiB 分块事务写入数据库。下发时先验证分块、总长度和 SHA-256，再从临时文件流式发送。正在使用的共享串口或电源会推迟下发。axloader 独占 PE/COFF 格式、`Machine`、EFI Subsystem、平台加载限制及 A/B 试运行判断；server 和 Web UI 不用 CPU 架构判定 OTA 资格。旧 `GET /api/v1/loader-updates/{update_id}/image` 和 `POST /api/v1/loaders/ota-status` 已删除；现行链路由 server 反向调用设备 OTA 接口并从 `/status` 收敛 trial/confirm/rollback。
 
 v7 的 `device::push_ota_image()` 复用设备 `PUT /api/v1/ota/image`，携带 `X-Axloader-Protocol-Version: 7`、`X-Boot-Epoch`、`X-Image-Sha256`、`X-Update-Id`、`X-Update-Source: server` 和准确的 `Content-Length`。服务端读取受限响应体，优先解码顶层 `{code,message}`；错误通过 `Job.error` 和现有 API/SSE 展示。设备响应的处理规则为：
 
@@ -768,7 +810,7 @@ GET /api/v1/board-types
 ]
 ```
 
-每个 `board_type` 仅有一个聚合条目：`total` 是该类型未禁用开发板的数量，`available` 是其中租约状态为 idle 的数量，`tags` 是该类型所有未禁用开发板标签的去重并集。该接口不返回 `board_id`；创建会话时由服务端自动选择实际开发板，并在成功响应中返回 `board_id`。
+每个 `board_type` 仅有一个聚合条目。`total` 是该类型未禁用的开发板数量，`tags` 是这些开发板的标签并集。`available` 只统计当前可分配的板，排除资源占用、电源操作未完成、预置 DTB 已禁用和会话记录待补写等情况。创建会话成功后返回实际分配的 `board_id`。
 
 ### 创建会话
 
@@ -806,9 +848,9 @@ Content-Type: application/json
 
 `boot_mode` 可为 `uboot`、`pxe` 或 `httpboot`。
 
-实验室服务的默认心跳有效期为 10 秒，本机普通会话为 30 秒，本机显式保留的会话为一小时。每次心跳都会续期。`ostool` 在成功创建会话后每秒发送一次心跳。独立认证后端可以采用不同 TTL，但必须返回真实的 `lease_expires_at` 并在心跳时续租。
+实验室服务的默认心跳有效期为 10 秒，本机普通会话为 30 秒，本机显式保留的会话为一小时。客户端每秒发送一次心跳。会话的有效期以心跳期限和租用截止时间中较早者为准。心跳无法延长租用时段或恢复已过期的会话。
 
-指定类型不存在时返回 `404`。可选字段 `wait_timeout_ms` 指定服务端等待资源的毫秒数。省略或填 `0` 时不排队，资源冲突立即返回 `409 conflict`。正值表示允许等待，超过期限返回 `408 wait_timeout`。`ostool board run` 默认等待 60 秒，可用 `--wait-timeout 0s` 改为立即返回。此时间只限制资源申请，不限制内核启动或测试时长。
+指定类型不存在时返回 `404`。可选的 `wait_timeout_ms` 指定等待资源的毫秒数。若所有符合条件的板都在等待历史补写，服务端会在同一期限内等待，补写完成后重新核对候选设备和授权。等待超时返回 `408` 和 `wait_timeout`。省略或传入 `0` 时不排队，资源忙返回 `409`，仅因待补写而无法分配时返回 `503`。`ostool board run` 默认等待 60 秒，可用 `--wait-timeout 0s` 改为立即返回。此时间只限制资源申请，不限制内核启动或测试时长。
 
 `board_id` 是向后兼容的可选 JSON 字段。旧客户端不发送该字段，仍按类型自动分配。新客户端连接会忽略未知 JSON 字段但仍按类型分配的旧服务端时，会通过成功响应中的 `board_id` 检测到服务端未执行指定分配，尽力释放该会话并报错；因此不会因为旧服务端静默忽略字段而连接到另一块真实设备。若旧服务端拒绝未知字段，则直接返回其错误。
 
@@ -998,7 +1040,17 @@ POST /api/v1/sessions/{session_id}/board/power-on
 POST /api/v1/sessions/{session_id}/board/power-off
 ```
 
-这两个 `BoardServerClient` 方法没有请求体，成功返回 `200 OK`：
+这两个端点接受可选 JSON 请求体：
+
+```json
+{ "request_id": "client-generated-unique-id" }
+```
+
+`request_id` 长度为 1–128 字节。按键模式必须提供（缺少返回 `400`）；同一 ID 和相同动作重放不再按键，同一 ID 改变动作返回 `409`。去重仅限服务器当前进程，进程重启后不能自动重发未知动作。`switch` 模式保留无请求体调用；CLI 现有调用在内部为一次动作生成一次 UUID。没有新增重启端点或命令。
+
+按键失败时，如果释放未确认，返回 `500 power_button_release_unconfirmed`；如果已确认释放但动作失败，返回 `500 power_button_failed`。这两种响应都提示核对板卡状态，底层串口错误仅写入服务器日志。
+
+成功返回 `200 OK`：
 
 ```json
 {
@@ -1007,7 +1059,7 @@ POST /api/v1/sessions/{session_id}/board/power-off
 }
 ```
 
-`message` 由具体电源管理实现返回。
+`message` 由具体电源管理实现返回；按键模式为“按键动作完成”，实际电源仍为 `unknown`，不表示已开机或已断电。
 
 ### 上传会话文件
 
@@ -1043,7 +1095,7 @@ DELETE /api/v1/sessions/{session_id}/files/{path}
 
 三个请求均没有请求体。前两个请求成功返回 `200 OK`：列表接口返回文件对象数组，单文件接口返回一个文件对象，格式与上传会话文件的成功响应相同。删除成功返回 `204 No Content`，文件不存在时删除同样按成功处理。URL 中的 `path` 必须是会话内相对路径，不应使用响应里的完整 `relative_path`。
 
-历史上传路径 `PUT /api/v1/sessions/{session_id}/files/{path}` 被明确拒绝并返回 `404`；上传必须使用前述 `PUT /files` 加 `X-File-Path` Header 的形式。
+`/api/v1/sessions/{session_id}/files/{path}` 只支持读取和删除，使用 `PUT` 返回 `405 Method Not Allowed`。上传请使用 `PUT /api/v1/sessions/{session_id}/files` 并指定 `X-File-Path` 请求头。
 
 ### 下载共享会话文件
 
@@ -1168,6 +1220,8 @@ WebSocket 连接成功后发送 `opened` 控制消息。实验室服务对配置
 
 收到客户端 `close`、WebSocket Close 帧、会话释放信号或串口连接结束后，服务端关闭串口。普通会话随之请求释放，本机显式保留的会话正常断开后仍可重连。释放时本机默认保持电源状态，实验室服务关闭受管电源。若串口状态已为 `Failed`，关闭和后续状态更新会保留该状态及最初的错误原因，服务端在关闭 WebSocket 前通过 `error.message` 发送该原因。客户端发送 Ping 时服务端回复相同 payload 的 Pong。无法解析的文本消息、缺少 `tx.data` 或不支持的 `encoding` 会终止串口处理。
 
+收到标准 WebSocket Close 帧后，服务端发出底层已排队的关闭确认，保留对端的关闭码和原因，不再追加文本消息。服务端主动正常结束时先发送 `closed` 文本事件，再使用关闭码 `1000`；串口打开或运行失败时先发送 `error`、`closed`，再使用关闭码 `1011`。关闭握手最多等待 1 秒，超时或对端直接断开后仍继续清理串口和释放会话。
+
 ## REST API 错误响应
 
 Board REST 和 Management API 业务处理器产生的错误使用以下格式：
@@ -1180,19 +1234,18 @@ Board REST 和 Management API 业务处理器产生的错误使用以下格式�
 }
 ```
 
-`details` 是预留 JSON 字段，当前 `ostool-server` 的 `ApiError` 固定返回 `null`。常见 `code` 包括 `bad_request`、`payload_too_large`、`not_found`、`conflict`、`service_unavailable` 和 `internal_server_error`。请求在进入业务处理器前由 Axum 拒绝时不保证使用此结构，例如无法反序列化 JSON 请求体时可能直接返回 `422 Unprocessable Entity`；WebSocket Upgrade 提取失败时也使用框架自身的错误响应。
+`details` 为可选 JSON 字段。限流响应可使用 `details.retry_after_seconds` 和 `Retry-After` 表示重试等待秒数。常见 `code` 包括 `bad_request`、`payload_too_large`、`not_found`、`conflict`、`service_unavailable` 和 `internal_server_error`。请求在进入业务处理器前由 Axum 拒绝时不保证使用此结构，例如无法反序列化 JSON 请求体时可能直接返回 `422 Unprocessable Entity`；WebSocket Upgrade 提取失败时也使用框架自身的错误响应。
 
-`ostool` 客户端只使用 Board REST API 错误中的 `code` 和 `message`。任一 Board REST 请求返回 `401 Unauthorized` 时，客户端删除当前 endpoint 的本地凭据；不会自动刷新并重试该业务请求。WebSocket 握手返回 `401` 时当前不会触发该凭据清理逻辑。Management API 本身当前不会生成认证类错误，反向代理增加的认证错误也不保证使用上述 JSON 格式。
+`ostool` 客户端只使用 Board REST API 错误中的 `code` 和 `message`。任一 Board REST 请求返回 `401 Unauthorized` 时，客户端删除当前 endpoint 的本地凭据；不会自动刷新并重试该业务请求。WebSocket 握手返回 `401` 时当前不会触发该凭据清理逻辑。公网版管理接口会校验登录状态和权限。反向代理返回的错误可能使用不同格式。
 
 ## ostool-server 实时管理接口
 
-管理端新增 `GET /api/v1/admin/events`（SSE）、
+管理端提供 `GET /api/v1/admin/events`（SSE）、
 `POST /api/v1/admin/power-actions` 和
 `GET /api/v1/admin/power-actions/{id}`。快照、重放、错误恢复以及电源请求
 幂等语义见 [管理界面与事件协议](admin-ui.md)。现有 CLI/loader REST 和串口
 WebSocket 契约保持不变。
 
 管理端检查独立电源动作与板卡占用的冲突时，继电器按配置键和当前解析出的串口路径匹配，
-虚拟板按虚拟设备 ID 匹配。旧版 Custom 配置没有物理通道标识，因此独立 Custom 电源动作会与
-其他独立 Custom 动作及非空闲 Custom 板卡冲突，返回 HTTP 409。这项检查不改变两个普通板卡
-会话之间的分配规则。
+虚拟板按虚拟设备 ID 匹配。Custom 电源按 `resource_id` 区分通道，未指定标识时共用同一通道。
+这些资源也参与板卡会话的分配。独立电源动作遇到冲突时返回 HTTP 409。
