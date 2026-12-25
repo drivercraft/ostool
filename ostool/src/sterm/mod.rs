@@ -466,6 +466,7 @@ impl AsyncTerminal {
                                 eprintln!("\r\nExit by: Ctrl+A+x");
                                 exit_requested = true;
                                 input.flush_immediately();
+                                handle.stop_after(EXIT_FLUSH_GRACE);
                                 if !input.pending() {
                                     handle.stop();
                                 }
@@ -481,6 +482,7 @@ impl AsyncTerminal {
                                     eprintln!("\r\nExit by: Ctrl+A+x");
                                     exit_requested = true;
                                     input.flush_immediately();
+                                    handle.stop_after(EXIT_FLUSH_GRACE);
                                     if !input.pending() {
                                         handle.stop();
                                     }
@@ -513,10 +515,16 @@ impl AsyncTerminal {
                 },
                 _ = &mut stop_deadline => {
                     handle.stop();
+                    if exit_requested {
+                        break;
+                    }
                 }
                 _ = &mut timeout_deadline => {
                     handle.mark_timed_out();
                     handle.stop();
+                    if exit_requested {
+                        break;
+                    }
                 }
                 changed = wake_rx.changed() => {
                     if changed.is_err() {
@@ -532,6 +540,7 @@ impl AsyncTerminal {
 
 // Bound pasted input without suspending keyboard reads (including the exit key).
 const MAX_PENDING_INPUT: usize = 64 * 1024;
+const EXIT_FLUSH_GRACE: Duration = Duration::from_secs(1);
 struct PacedInput {
     bytes: VecDeque<u8>,
     delay: Duration,
