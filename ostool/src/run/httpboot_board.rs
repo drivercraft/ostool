@@ -299,25 +299,30 @@ where
     });
     let started_at = Instant::now();
     let terminal_result = terminal
-        .run_with_write_ack(inbound_rx, outbound_tx, move |handle, chunk| {
-            let mut matcher = matcher_clone.lock().unwrap();
-            for byte in chunk {
-                if let Some(matched) = matcher.observe_byte(*byte) {
-                    print_fail_match(&matched);
-                    let mut res_lock = res_clone.lock().unwrap();
-                    *res_lock = Some(matched);
-                    handle.stop_after(MATCH_DRAIN_DURATION);
+        .run_board(
+            inbound_rx,
+            outbound_tx,
+            shell_check_driver.is_some(),
+            move |handle, chunk| {
+                let mut matcher = matcher_clone.lock().unwrap();
+                for byte in chunk {
+                    if let Some(matched) = matcher.observe_byte(*byte) {
+                        print_fail_match(&matched);
+                        let mut res_lock = res_clone.lock().unwrap();
+                        *res_lock = Some(matched);
+                        handle.stop_after(MATCH_DRAIN_DURATION);
+                    }
                 }
-            }
 
-            if let Some(shell_check_driver) = shell_check_driver_clone.as_ref() {
-                shell_check_driver.observe_chunk(handle, chunk);
-            }
+                if let Some(shell_check_driver) = shell_check_driver_clone.as_ref() {
+                    shell_check_driver.observe_chunk(handle, chunk);
+                }
 
-            if matcher.should_stop() {
-                handle.stop();
-            }
-        })
+                if matcher.should_stop() {
+                    handle.stop();
+                }
+            },
+        )
         .await;
 
     shutdown_serial_task(write_task, Duration::from_secs(1)).await?;
@@ -415,6 +420,104 @@ mod tests {
         project::variables::VariableScope,
         run::uboot::UbootRunInput,
     };
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recorded_board_keeps_keyboard_and_preserves_serial_bytes() {
+        use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
+        use std::io::Write;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        // Give just the child a terminal on stdin, exactly as a recording parent does.
+        if std::env::var_os("OSTOOL_TEST_SERIAL_CHILD").is_none() {
+            let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+            let master = openpt(flags).unwrap();
+            unlockpt(&master).unwrap();
+            let slave = ioctl_tiocgptpeer(&master, flags).unwrap();
+            let original = rustix::termios::tcgetattr(&slave).unwrap();
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .kill_on_drop(true)
+                .args([
+                    "--nocapture",
+                    "recorded_board_keeps_keyboard_and_preserves_serial_bytes",
+                ])
+                .env("OSTOOL_TEST_SERIAL_CHILD", "1")
+                .env("OSTOOL_BOARD_KEYBOARD", "1")
+                .stdin(slave.try_clone().unwrap())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut master = std::fs::File::from(master);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let mut log = BufReader::new(child.stdout.take().unwrap());
+                let mut line = String::new();
+                while !line.ends_with("ready\r\n") {
+                    assert_ne!(log.read_line(&mut line).await.unwrap(), 0, "{line}");
+                }
+                master.write_all(b"vm list\r\x01x").unwrap();
+                log.read_to_string(&mut line).await.unwrap();
+                assert!(child.wait().await.unwrap().success(), "{line}");
+            })
+            .await
+            .expect("recorded serial console stalled");
+            assert_eq!(
+                rustix::termios::tcgetattr(&slave).unwrap().local_modes,
+                original.local_modes
+            );
+            return;
+        }
+
+        let check = super::ShellCheckStep {
+            shell_prefix: Some("board>".into()),
+            shell_cmd: Some("check".into()),
+            success_regex: Some(vec!["done".into()]),
+            ..Default::default()
+        };
+        // A subsequent scripted boot owns the input even with the same recorder grant.
+        for steps in [vec![], vec![check]] {
+            let scripted = !steps.is_empty();
+            let (mut device, host) = tokio::io::duplex(64);
+            let (rx, tx) = tokio::io::split(host);
+            let run = super::run_terminal(
+                rx,
+                tx,
+                super::TerminalRunOptions {
+                    fail_regex: vec![],
+                    shell_check_steps: steps,
+                    timeout: Some(5),
+                },
+            );
+            let peer = async move {
+                if scripted {
+                    device.write_all(b"board>").await.unwrap();
+                    let mut cmd = [0; 6];
+                    device.read_exact(&mut cmd).await.unwrap();
+                    assert_eq!(&cmd, b"check\n");
+                    let attrs = rustix::termios::tcgetattr(std::io::stdin()).unwrap();
+                    assert!(
+                        attrs
+                            .local_modes
+                            .contains(rustix::termios::LocalModes::ICANON)
+                    );
+                    device.write_all(b"done\r\n").await.unwrap();
+                } else {
+                    device.write_all(b"ready\r\n").await.unwrap();
+                }
+                let mut bytes = Vec::new();
+                device.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(
+                    bytes,
+                    if scripted {
+                        &b""[..]
+                    } else {
+                        &b"vm list\r"[..]
+                    }
+                );
+            };
+            let (result, ()) = tokio::join!(run, peer);
+            result.unwrap();
+        }
+    }
 
     fn minimal_elf(machine: u16, class: u8) -> Vec<u8> {
         let mut bytes = vec![0_u8; 0x104];

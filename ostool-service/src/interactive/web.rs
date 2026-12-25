@@ -1,7 +1,7 @@
 use super::*;
 use axum::{
     http::{HeaderMap, header},
-    response::Html,
+    response::{Html, IntoResponse},
 };
 use std::net::SocketAddr;
 #[derive(Clone)]
@@ -75,10 +75,15 @@ pub(super) async fn open(
         workspace: request.workspace,
         auth,
     };
+    use axum::serve::ListenerExt;
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     let app = Router::new()
         .route("/", get(async || Html(include_str!("studio.html"))))
         .route("/pair", post(pair))
         .route("/jobs", get(list))
+        .route("/jobs/{id}/stream/{kind}", get(stream))
         .route("/jobs/{id}/frame", get(image))
         .route("/jobs/{id}/uart", get(log))
         .route("/jobs/{id}/input", post(send))
@@ -162,10 +167,11 @@ impl Browser {
             .is_none_or(|w| s.project["workspace"] == *w)
     }
     async fn session(&self, id: &str) -> Result<Session, Code> {
-        let s = self.hub.lookup(id).await?;
+        let s = self.hub.find(id).await?;
         if !self.permits(&s) {
             return Err(Code::FORBIDDEN);
         }
+        s.observe().await;
         Ok(s)
     }
 }
@@ -186,7 +192,7 @@ async fn list(State(b): State<Browser>) -> Json<Value> {
     Json(json!({"instance":b.hub.instance,"workspace":b.workspace,"items":items}))
 }
 async fn image(State(b): State<Browser>, Path(id): Path<String>) -> Result<Bytes, Code> {
-    Ok(b.session(&id).await?.view.lock().await.frame.clone())
+    display::snapshot(&b.session(&id).await?.view).await
 }
 async fn log(State(b): State<Browser>, Path(id): Path<String>) -> Result<Bytes, Code> {
     Ok(b.session(&id).await?.job.log().into())
@@ -196,10 +202,39 @@ async fn send(
     Path(id): Path<String>,
     axum::Extension(actor): axum::Extension<Uuid>,
     Json(action): Json<input::Action>,
-) -> Result<Json<Value>, Code> {
-    input::dispatch(&b.session(&id).await?, actor, action).await
+) -> Result<impl IntoResponse, Code> {
+    Ok(
+        match input::dispatch(&b.session(&id).await?, actor, action).await {
+            Ok(reply) => (Code::OK, Json(reply.json())),
+            Err(error) => (error.status(), Json(error.json())),
+        },
+    )
 }
 async fn cancel(State(b): State<Browser>, Path(id): Path<String>) -> Result<Code, Code> {
     b.session(&id).await?.job.cancel();
     Ok(Code::ACCEPTED)
+}
+async fn stream(
+    State(b): State<Browser>,
+    Path((id, kind)): Path<(String, streams::Kind)>,
+    axum::Extension(actor): axum::Extension<Uuid>,
+    ws: axum::extract::WebSocketUpgrade,
+) -> Result<axum::response::Response, Code> {
+    let session = b.session(&id).await?;
+    let end = *b
+        .auth
+        .lock()
+        .await
+        .tabs
+        .get(&actor)
+        .ok_or(Code::UNAUTHORIZED)?;
+    Ok(ws
+        .max_message_size(65536)
+        .max_frame_size(65536)
+        .on_upgrade(move |socket| async move {
+            let result = streams::serve(socket, &session, kind, end).await;
+            if let Err(error) = result {
+                log::debug!("desktop {kind:?}: {error}");
+            }
+        }))
 }

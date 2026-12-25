@@ -1477,7 +1477,7 @@ where
         });
         let started_at = Instant::now();
         let terminal_result = terminal
-            .run_with_write_ack(inbound_rx, outbound_tx, move |h, chunk| {
+            .run_board(inbound_rx, outbound_tx, false, move |h, chunk| {
                 let mut matcher = matcher_clone.lock().unwrap();
                 for byte in chunk {
                     if let Some(matched) = matcher.observe_byte(*byte) {

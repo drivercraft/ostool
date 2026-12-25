@@ -21,6 +21,8 @@ use tokio::{
 use uuid::Uuid;
 mod display;
 mod input;
+mod rtc;
+mod streams;
 mod web;
 
 type View = Arc<Mutex<Screen>>;
@@ -38,6 +40,7 @@ struct Screen {
 struct Session {
     job: Job,
     view: View,
+    rfb: PathBuf,
     tx: mpsc::Sender<input::Request>,
     seen: Arc<Mutex<Instant>>,
     project: Value,
@@ -70,26 +73,43 @@ pub(crate) fn routes(state: AppState, instance: Uuid) -> Router {
 }
 async fn capabilities(State(h): State<Hub>) -> Json<Value> {
     Json(
-        json!({"instance":h.instance,"capabilities":["managed_interactive_v1","uart_attach_v1","display_v1","input_owner_v1"]}),
+        json!({"instance":h.instance,"capabilities":["managed_interactive_v1","uart_attach_v1","display_v1","input_owner_v1","manual_desktop_v1"]}),
     )
 }
 impl Hub {
     async fn lookup(&self, id: &str) -> Result<Session, Code> {
-        let s = self
-            .sessions
+        let s = self.find(id).await?;
+        s.observe().await;
+        Ok(s)
+    }
+
+    async fn find(&self, id: &str) -> Result<Session, Code> {
+        self.sessions
             .lock()
             .await
             .get(id)
             .cloned()
-            .ok_or(Code::NOT_FOUND)?;
-        *s.seen.lock().await = Instant::now();
-        Ok(s)
+            .ok_or(Code::NOT_FOUND)
     }
 }
 impl Session {
+    async fn observe(&self) {
+        *self.seen.lock().await = Instant::now();
+    }
+
     async fn info(&self) -> Value {
         let screen = self.view.lock().await;
-        json!({"job":self.job.snapshot(),"ready":screen.ready,"size":screen.size,"sequence":screen.sequence,"generation":screen.generation,"controlled":screen.controlled,"intervened":screen.intervened,"project":self.project})
+        json!({
+            "job": self.job.snapshot(),
+            "ready": screen.ready,
+            "size": screen.size,
+            "sequence": screen.sequence,
+            "generation": screen.generation,
+            "controlled": screen.controlled,
+            "intervened": screen.intervened,
+            "project": self.project,
+            "streams": {"rfb":true, "input":true, "rtc":rtc::address().is_some()},
+        })
     }
 }
 async fn status(State(h): State<Hub>, Path(id): Path<String>) -> Result<Json<Value>, Code> {
@@ -104,11 +124,7 @@ async fn uart(
 }
 async fn frame(State(h): State<Hub>, Path(id): Path<String>) -> Result<Bytes, Code> {
     let s = h.lookup(&id).await?;
-    let bytes = s.view.lock().await.frame.clone();
-    if bytes.is_empty() {
-        return Err(Code::TOO_EARLY);
-    }
-    Ok(bytes)
+    display::snapshot(&s.view).await
 }
 #[derive(Deserialize)]
 struct Launch {
@@ -127,7 +143,7 @@ async fn start(
 }
 async fn stage(spec: &mut QemuSpec, dir: &std::path::Path) -> Result<()> {
     ensure!(
-        spec.arch == "x86_64" && spec.shell_check_steps.len() == 1,
+        spec.arch == "x86_64" && spec.shell_check_steps.len() <= 1,
         "expected x86_64 interactive boot check"
     );
     let mut drives = 0;
@@ -136,7 +152,8 @@ async fn stage(spec: &mut QemuSpec, dir: &std::path::Path) -> Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-vnc" => {
-                *args.next().context("missing display")? = format!("unix:{}/rfb", dir.display());
+                *args.next().context("missing display")? =
+                    format!("unix:{}/rfb,share=force-shared,lossy=off", dir.display());
                 display = true;
             }
             "-drive" => {
@@ -184,6 +201,7 @@ async fn launch(
     }: Launch,
 ) -> Result<Value> {
     ensure!(version == 1, "unsupported request version");
+    let manual = spec.shell_check_steps.is_empty();
     let runs = crate::lifecycle::directory()?.join("runs");
     let dir = tempfile::Builder::new().prefix("ost-").tempdir_in("/tmp")?;
     let mut checks = Checks::new(
@@ -222,6 +240,7 @@ async fn launch(
     let s = Session {
         job: job.clone(),
         view: Default::default(),
+        rfb: dir.path().join("rfb"),
         tx,
         seen: Arc::new(Mutex::new(Instant::now())),
         project,
@@ -243,18 +262,18 @@ async fn launch(
             let mut stderr = qemu.child.stderr.take().context("stderr")?;
             let mut buf = [0; 8192];
             let mut err = [0; 4096];
-            let mut checking = true;
+            let mut checking = !manual;
             let graphics = async {
                 let (control, screen) = tokio::try_join!(connect(ctl), connect(rfb))?;
                 let mut input = input::Console::new(control).await?;
                 let _ = started.send(());
-                tokio::select! {r=display::read(screen,view.clone())=>r,r=input.serve(&mut rx,&view)=>r}
+                tokio::select! {r=display::read(screen,view.clone(),manual)=>r,r=input.serve(&mut rx,&view)=>r}
             };
             tokio::pin!(graphics);
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tokio::select! {
-                r=&mut graphics=>{r?;bail!("graphics closed")},
+                r=&mut graphics=>{r?;return Err(anyhow::anyhow!("graphics closed"))},
                 n=stdout.read(&mut buf)=>{let n=n?;ensure!(n>0,"guest stopped");job.output(&buf[..n]);
                 if job.snapshot().bytes<=64*1024*1024{log.write_all(&buf[..n]).await?;}else{bail!("UART archive quota exceeded")}
                 checks.observe(&buf[..n],&mut stdin).await?;},
@@ -265,9 +284,14 @@ async fn launch(
             }
         };
         let (mut phase, error) = tokio::select! {
-        _=cancel.wait_for(|c|*c)=>(Phase::Canceled,None),
-        r=timeout(Duration::from_secs(1800),run)=>match r{
-        Ok(Err(e))=>(Phase::Failed,Some(format!("{e:#}"))),Err(_)=>(Phase::TimedOut,Some("interactive timeout".into())),Ok(Ok(()))=>(Phase::Succeeded,None)}
+            _ = cancel.wait_for(|c| *c) => (Phase::Canceled, None),
+            _ = tokio::time::sleep(Duration::from_secs(1800)), if !manual => {
+                (Phase::TimedOut, Some("interactive timeout".into()))
+            }
+            r = run => match r {
+                Err(e) => (Phase::Failed, Some(format!("{e:#}"))),
+                Ok(()) => (Phase::Succeeded, None),
+            }
         };
         lease.releasing();
         let result = qemu.reap(true).await;
@@ -285,8 +309,9 @@ async fn launch(
         let mut screen = view.lock().await;
         screen.ready = false;
         screen.controlled = false;
-        if !screen.frame.is_empty() {
-            let _ = tokio::fs::write(root.join("last.png"), &screen.frame).await;
+        drop(screen);
+        if let Ok(png) = display::snapshot(&view).await {
+            let _ = tokio::fs::write(root.join("last.png"), png).await;
         }
         job.finish(phase, code, error, cleanup);
         let _ = tokio::fs::write(root.join("status.json"), json!(job.snapshot()).to_string()).await;

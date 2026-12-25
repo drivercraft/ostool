@@ -10,7 +10,7 @@ name = "ostool-server"
 default-run = "ostool-server"
 readme = "README.md"
 repository = "https://github.com/drivercraft/ostool"
-version = "0.11.0"
+version = "0.11.2"
 
 exclude = ["webui/node_modules/*", "webui/dist/*"]
 

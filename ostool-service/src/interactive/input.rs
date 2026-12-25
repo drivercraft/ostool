@@ -24,31 +24,78 @@ pub(super) enum Action {
         down: bool,
     },
 }
+
+const LEASE: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+pub(super) enum Reply {
+    Claimed(Uuid),
+    Accepted,
+}
+
+impl Reply {
+    pub(super) fn json(&self) -> Value {
+        match self {
+            Self::Claimed(token) => json!({"token":token,"lease_ms":LEASE.as_millis()}),
+            Self::Accepted => json!({"ok":true}),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Rejection {
+    DisplayNotReady,
+    ControlBusy,
+    ControlLost,
+    DisplayChanged,
+    InvalidInput,
+    InputBusy,
+    SessionEnded,
+}
+
+impl Rejection {
+    pub(super) fn json(self) -> Value {
+        json!({"error":self,"status":self.status().as_u16()})
+    }
+
+    pub(super) fn status(self) -> Code {
+        match self {
+            Self::InvalidInput => Code::BAD_REQUEST,
+            Self::SessionEnded => Code::GONE,
+            _ => Code::CONFLICT,
+        }
+    }
+}
+
 pub(super) struct Request {
     actor: Uuid,
     action: Action,
-    reply: oneshot::Sender<Result<Value, Code>>,
+    reply: oneshot::Sender<Result<Reply, Rejection>>,
 }
 pub(super) async fn native(
     State(h): State<Hub>,
     Path(id): Path<String>,
     Json(action): Json<Action>,
 ) -> Result<Json<Value>, Code> {
-    dispatch(&h.lookup(&id).await?, Uuid::nil(), action).await
+    dispatch(&h.lookup(&id).await?, Uuid::nil(), action)
+        .await
+        .map(|reply| Json(reply.json()))
+        .map_err(Rejection::status)
 }
-pub(super) async fn dispatch(
-    s: &Session,
-    actor: Uuid,
-    action: Action,
-) -> Result<Json<Value>, Code> {
+
+pub(super) async fn dispatch(s: &Session, actor: Uuid, action: Action) -> Result<Reply, Rejection> {
     let (reply, rx) = oneshot::channel();
     s.tx.try_send(Request {
         actor,
         action,
         reply,
     })
-    .map_err(|_| Code::CONFLICT)?;
-    rx.await.map_err(|_| Code::GONE)?.map(Json)
+    .map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => Rejection::InputBusy,
+        mpsc::error::TrySendError::Closed(_) => Rejection::SessionEnded,
+    })?;
+    rx.await.map_err(|_| Rejection::SessionEnded)?
 }
 pub(super) struct Console {
     qmp: BufReader<UnixStream>,
@@ -100,8 +147,10 @@ impl Console {
     ) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
-            let request =
-                tokio::select! {_=tick.tick()=>None,r=rx.recv()=>Some(r.context("input closed")?)};
+            let request = tokio::select! {
+                _ = tick.tick() => None,
+                request = rx.recv() => Some(request.context("input closed")?),
+            };
             if let Some((_, _, end)) = self.owner
                 && (end <= Instant::now() || view.lock().await.generation != self.generation)
             {
@@ -124,30 +173,28 @@ impl Console {
         actor: Uuid,
         action: Action,
         view: &View,
-    ) -> Result<Result<Value, Code>> {
-        let denied = Err(Code::CONFLICT);
-        let end = Instant::now() + Duration::from_secs(5);
+    ) -> Result<Result<Reply, Rejection>> {
         let token = match &action {
             Action::Claim => {
                 if self
                     .owner
                     .is_some_and(|(who, _, _)| !who.is_nil() || actor.is_nil())
                 {
-                    return Ok(denied);
+                    return Ok(Err(Rejection::ControlBusy));
                 }
                 if self.owner.is_some() {
                     self.release(view).await?;
                 }
                 let mut v = view.lock().await;
                 if !v.ready || v.frame.is_empty() {
-                    return Ok(denied);
+                    return Ok(Err(Rejection::DisplayNotReady));
                 }
                 self.generation = v.generation;
                 v.controlled = true;
                 v.intervened |= !actor.is_nil();
                 let token = Uuid::new_v4();
-                self.owner = Some((actor, token, end));
-                return Ok(Ok(json!({"token":token})));
+                self.owner = Some((actor, token, Instant::now() + LEASE));
+                return Ok(Ok(Reply::Claimed(token)));
             }
             Action::Release { token }
             | Action::Heartbeat { token }
@@ -158,15 +205,19 @@ impl Console {
             .owner
             .is_some_and(|(who, key, _)| who == actor && key == token)
         {
-            return Ok(denied);
+            if let Action::Pointer { generation, .. } = &action
+                && *generation != view.lock().await.generation
+            {
+                return Ok(Err(Rejection::DisplayChanged));
+            }
+            return Ok(Err(Rejection::ControlLost));
         }
-        self.owner = Some((actor, token, end));
         let mut events = vec![];
         match action {
             Action::Release { .. } => self.release(view).await?,
             Action::Key { key, down, .. } => {
                 if !valid_key(&key) {
-                    return Ok(Err(Code::BAD_REQUEST));
+                    return Ok(Err(Rejection::InvalidInput));
                 }
                 let event =
                     json!({"type":"key","data":{"down":down,"key":{"type":"qcode","data":key}}});
@@ -183,7 +234,7 @@ impl Console {
                 let v = view.lock().await;
                 let (w, h) = v.size;
                 if generation != v.generation || x >= w || y >= h {
-                    return Ok(denied);
+                    return Ok(Err(Rejection::DisplayChanged));
                 }
                 for (axis, p, n) in [("x", x, w), ("y", y, h)] {
                     events.push(json!({"type":"abs","data":{"axis":axis,"value":u32::from(p)*32767/u32::from(n.saturating_sub(1).max(1))}}));
@@ -193,7 +244,7 @@ impl Console {
                         btn.as_str(),
                         "left" | "right" | "middle" | "wheel-up" | "wheel-down"
                     ) {
-                        return Ok(Err(Code::BAD_REQUEST));
+                        return Ok(Err(Rejection::InvalidInput));
                     }
                     let event = json!({"type":"btn","data":{"down":down,"button":btn}});
                     self.track(format!("btn:{btn}"), event, down, &mut events);
@@ -202,7 +253,10 @@ impl Console {
             _ => {}
         }
         self.send(events).await?;
-        Ok(Ok(json!({"ok":true})))
+        if let Some((_, _, expires)) = &mut self.owner {
+            *expires = Instant::now() + LEASE;
+        }
+        Ok(Ok(Reply::Accepted))
     }
     fn track(&mut self, id: String, event: Value, down: bool, events: &mut Vec<Value>) {
         if down {
@@ -237,6 +291,21 @@ fn valid_key(key: &str) -> bool {
                 | "dot"
                 | "kp_multiply"
                 | "kp_enter"
+                | "shift_r"
+                | "ctrl_r"
+                | "alt_r"
+                | "comma"
+                | "grave_accent"
+                | "semicolon"
+                | "apostrophe"
+                | "bracket_left"
+                | "bracket_right"
+                | "backslash"
+                | "delete"
+                | "home"
+                | "end"
+                | "pgup"
+                | "pgdn"
         )
 }
 
@@ -280,7 +349,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let token = serde_json::from_value(claim["token"].clone()).unwrap();
+        let Reply::Claimed(token) = claim else {
+            panic!("expected control token")
+        };
         console
             .apply(
                 agent,
