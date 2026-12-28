@@ -157,6 +157,7 @@ test_database::contracts! {
     local_lease_lifecycle_persists_filters_and_survives_restart,
     rental_identity_snapshots_survive_user_deletion_and_member_cannot_read_history,
     interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distinct_reasons,
+    rental_expiring_during_grant_refresh_ends_the_session,
     failed_history_write_cannot_allocate_hardware,
     history_deletion_only_removes_ended_records_and_keeps_the_board,
     history_deletion_requires_session_management_permission,
@@ -456,6 +457,39 @@ async fn interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distin
     assert_eq!(page.items.len(), 1);
     Ok(())
 }
+
+async fn rental_expiring_during_grant_refresh_ends_the_session(sqlite: bool) -> anyhow::Result<()> {
+    let mut f = Fixture::new(true, sqlite).await;
+    let (user, rental, token) = f.rent().await;
+    let id = f.create(Some(&token)).await;
+
+    // Call the handler directly so the refresh is queued when the response returns.
+    f.app = ostool_server::api::rentals::routes().with_state(f.state.clone());
+    let now = Utc::now();
+    let remaining = std::time::Duration::from_millis(500);
+    let (status, body) = f
+        .call(
+            "PUT",
+            &format!("/api/v1/admin/rentals/{rental}"),
+            None,
+            json!({
+                "board_id": "history-board",
+                "user_id": user,
+                "starts_at": now - Duration::hours(1),
+                "ends_at": now + remaining,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Let the worker read valid grants but delay applying them until after expiry.
+    let sessions = f.state.sessions.write().await;
+    tokio::time::sleep(remaining).await;
+    drop(sessions);
+    f.wait_ended(&id).await;
+    Ok(())
+}
+
 async fn failed_history_write_cannot_allocate_hardware(sqlite: bool) -> anyhow::Result<()> {
     let f = Fixture::new(false, sqlite).await;
     f.state

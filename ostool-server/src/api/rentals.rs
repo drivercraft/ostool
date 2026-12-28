@@ -146,8 +146,8 @@ pub async fn enforce(state: &AppState) -> Result<(), ApiError> {
 }
 
 pub(crate) async fn run_deadlines(state: AppState) {
+    let mut next = state.database.next_rental_boundary().await;
     loop {
-        let next = state.database.next_rental_boundary().await;
         let delay = match next {
             Ok(Some(time)) => (time - Utc::now()).to_std().unwrap_or_default(),
             Ok(None) => std::time::Duration::from_secs(3600),
@@ -156,10 +156,17 @@ pub(crate) async fn run_deadlines(state: AppState) {
                 std::time::Duration::from_secs(1)
             }
         };
-        tokio::select! {_=tokio::time::sleep(delay)=>{},_=state.rental_changed.notified()=>{}}
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = state.rental_changed.notified() => {}
+        }
+        // Capture the next boundary before reading grants. If it passes during
+        // enforcement, the next iteration must recheck immediately.
+        next = state.database.next_rental_boundary().await;
         let _gate = state.admission_gate.lock().await;
         if let Err(error) = enforce(&state).await {
             log::warn!("rental enforcement failed: {}", error.message);
+            next = Ok(Some(Utc::now() + chrono::Duration::seconds(1)));
         }
         state.admin_events.invalidate(&["rentals"]);
     }

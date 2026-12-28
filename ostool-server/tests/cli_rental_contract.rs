@@ -693,7 +693,7 @@ async fn website_rentals_authorize_real_ostool_clients(sqlite: bool) -> Result<(
             tokio::time::timeout(Duration::from_secs(15), probe.wait_with_output()).await??;
         anyhow::ensure!(
             output.status.success(),
-            "CLI probe failed: {} {}",
+            "CLI probe failed during {scenario}: {} {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -922,7 +922,8 @@ async fn cli_transport_probe() -> Result<()> {
         Duration::from_secs(10),
         futures_util::io::AsyncReadExt::read_exact(&mut reader, &mut payload),
     )
-    .await??;
+    .await
+    .context("timed out waiting for the serial payload")??;
     assert_eq!(payload, b"contract serial payload\n");
     let job = client
         .jobs()
@@ -937,7 +938,8 @@ async fn cli_transport_probe() -> Result<()> {
         Duration::from_secs(12),
         futures_util::io::AsyncReadExt::read(&mut reader, &mut byte),
     )
-    .await?;
+    .await
+    .context("serial WebSocket stayed open after access ended")?;
     assert!(
         closed.is_err() || closed.unwrap() == 0,
         "serial must stop when access ends"
