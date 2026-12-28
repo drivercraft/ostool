@@ -101,6 +101,11 @@ impl BoardStore {
         .await
     }
 
+    /// Reject stale editors before applying business rules to the current board.
+    pub async fn check_parent(&self, id: &str, expected: &str) -> anyhow::Result<()> {
+        Self::check_parent_version(self.version(id).await?, id, expected)
+    }
+
     /// Lock the parent before any child record or revision allocator. SQLite
     /// already holds the write lock through BEGIN IMMEDIATE.
     pub async fn check_parent_in(
@@ -108,9 +113,15 @@ impl BoardStore {
         id: &str,
         expected: &str,
     ) -> anyhow::Result<()> {
-        let current = Self::version_in(tx, id)
-            .await?
-            .ok_or_else(|| BoardWriteError::NotFound(id.to_owned()))?;
+        Self::check_parent_version(Self::version_in(tx, id).await?, id, expected)
+    }
+
+    fn check_parent_version(
+        current: Option<BoardVersion>,
+        id: &str,
+        expected: &str,
+    ) -> anyhow::Result<()> {
+        let current = current.ok_or_else(|| BoardWriteError::NotFound(id.to_owned()))?;
         if current.incarnation != expected {
             return Err(BoardWriteError::IncarnationConflict.into());
         }

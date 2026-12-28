@@ -2,7 +2,7 @@
 #[path = "support/database.rs"]
 mod test_database;
 use axum::{
-    body::{Body, to_bytes},
+    body::{Body, BodyDataStream, to_bytes},
     http::{Request, StatusCode},
 };
 use futures_util::StreamExt;
@@ -12,6 +12,32 @@ use tower::ServiceExt;
 
 test_database::contracts! {
     authored_documents_are_public_revisioned_and_follow_board_lifecycle,
+}
+
+async fn assert_error(response: axum::response::Response, status: StatusCode, code: &str) {
+    let actual = response.status();
+    let error: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(actual, status, "{error}");
+    assert_eq!(error["code"], code, "{error}");
+}
+
+// Flush the batched event publisher with a distinct marker, without sleeping.
+async fn document_changes(state: &AppState, stream: &mut BodyDataStream) -> anyhow::Result<bool> {
+    state.admin_events.invalidate(&["site"]);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut changed = false;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            let text = std::str::from_utf8(&chunk)?;
+            changed |= text.contains("\"device_documents\"");
+            if text.contains("\"site\"") {
+                return Ok(changed);
+            }
+        }
+        anyhow::bail!("site event stream ended");
+    })
+    .await?
 }
 
 async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
@@ -112,6 +138,7 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
         .unwrap()
         .incarnation;
     for query in [
+        "expected_incarnation=old-board",
         "expected_revision=1",
         "expected_revision=1&expected_incarnation=%20",
     ] {
@@ -144,10 +171,12 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
             StatusCode::BAD_REQUEST
         );
         input["expected_incarnation"] = json!("old-board");
-        let stale = call("PUT", url, token, input).await?;
-        assert_eq!(stale.status(), StatusCode::CONFLICT);
-        let stale: Value = serde_json::from_slice(&to_bytes(stale.into_body(), 65536).await?)?;
-        assert_eq!(stale["code"], "board_incarnation_conflict");
+        assert_error(
+            call("PUT", url, token, input).await?,
+            StatusCode::CONFLICT,
+            "board_incarnation_conflict",
+        )
+        .await;
         let detail = call("GET", url, token, Value::Null).await?;
         let detail: Value = serde_json::from_slice(&to_bytes(detail.into_body(), 65536).await?)?;
         assert_eq!(detail["incarnation"], incarnation);
@@ -237,7 +266,6 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
     assert!(!text.contains("Public detail"));
     assert!(!text.contains("PRIVATE"));
     assert!(!text.contains("power_management"));
-    drop(stream);
     let reconnected = persistence::Database::open(&config.database, &config.data_dir).await?;
     let original = reconnected.device_document("doc-board").await?;
     assert_eq!(original.document.as_ref().unwrap().title, "Public detail");
@@ -288,9 +316,7 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
         )
         .await?,
     ] {
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let error: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
-        assert_eq!(error["code"], "device_connection_revision_conflict");
+        assert_error(response, StatusCode::CONFLICT, "device_connection_revision_conflict").await;
     }
     assert_eq!(
         read_connection().await["endpoint"],
@@ -348,21 +374,25 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
     let renamed = &stored["renamed-doc-board"];
     let identity = renamed.network_identity.as_ref().unwrap();
     assert_eq!(identity.mac_address.to_string(), "02:00:00:00:11:27");
-    assert_eq!(
-        call("GET", connection, token, Value::Null).await?.status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
+    for response in [
+        call("DELETE", &stale, token, Value::Null).await?,
+        call(
+            "PUT",
+            connection,
+            token,
+            json!({"expected_incarnation":incarnation, "endpoint":"https://old.test"}),
+        )
+        .await?,
         call(
             "PUT",
             path,
             token,
-            json!({"revision":1,"expected_incarnation":incarnation,"document":document})
+            json!({"revision":1,"expected_incarnation":incarnation,"document":document}),
         )
-        .await?
-        .status(),
-        StatusCode::NOT_FOUND
-    );
+        .await?,
+    ] {
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
     let renamed_connection = call(
         "GET",
         "/api/v1/admin/boards/renamed-doc-board/device-connection",
@@ -402,18 +432,27 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
     replacement["network_identity"]["mac_address"] = json!("02:00:00:00:11:29");
     let create = || call("POST", "/api/v1/admin/boards", token, replacement.clone());
     let mut previous = incarnation;
-    for _ in 0..2 {
+    enum Scenario {
+        InUse,
+        Enabled,
+        Pxe,
+    }
+    for case in [Scenario::InUse, Scenario::Enabled, Scenario::Pxe] {
         let result = create().await?;
         assert_eq!(result.status(), StatusCode::CREATED);
         let current: Value = serde_json::from_slice(&to_bytes(result.into_body(), 65536).await?)?;
-        let parent = &current["incarnation"];
-        assert_ne!(parent, &previous);
+        let parent = current["incarnation"].as_str().unwrap();
+        assert_ne!(parent, previous);
         let doc = |parent: &str, revision: i64| json!({"expected_incarnation":parent,"revision":revision,"document":{"title":"new"}});
         let auth =
             |parent: &str| json!({"expected_incarnation":parent,"endpoint":"https://new.test"});
         for (url, body) in [(path, doc(&previous, 0)), (connection, auth(&previous))] {
-            let stale = call("PUT", url, token, body).await?;
-            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            assert_error(
+                call("PUT", url, token, body).await?,
+                StatusCode::CONFLICT,
+                "board_incarnation_conflict",
+            )
+            .await;
         }
         assert!(
             !db.device_document_summaries()
@@ -421,7 +460,6 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
                 .contains_key("doc-board")
         );
         assert_eq!(read_connection().await["revision"], 0);
-        let parent = parent.as_str().unwrap();
         for (url, body) in [(path, doc(parent, 0)), (connection, auth(parent))] {
             let (one, two) = tokio::try_join!(
                 call("PUT", url, token, body.clone()),
@@ -431,39 +469,98 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
             statuses.sort();
             assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
         }
-        let revision = read_connection().await["revision"].clone();
-        let mut update = auth(&previous);
-        update["expected_revision"] = revision.clone();
-        let stale_delete =
-            format!("{connection}?expected_revision={revision}&expected_incarnation={previous}");
-        for res in [
-            call("PUT", path, token, doc(&previous, 1)).await?,
-            call("PUT", connection, token, update).await?,
-            call("DELETE", &stale_delete, token, Value::Null).await?,
-        ] {
-            assert_eq!(res.status(), StatusCode::CONFLICT);
-            let err: Value = serde_json::from_slice(&to_bytes(res.into_body(), 65536).await?)?;
-            assert_eq!(err["code"], "board_incarnation_conflict");
-        }
-        assert_eq!(read_connection().await["revision"], revision);
-        assert_eq!(db.device_document("doc-board").await?.revision, 1);
+        let saved = read_connection().await;
+        let revision = &saved["revision"];
         let mut edited = replacement.clone();
         edited["expected_incarnation"] = json!(parent);
         edited["expected_revision"] = current["revision"].clone();
-        edited["notes"] = json!("unrelated change");
-        assert_eq!(
-            call("PUT", "/api/v1/admin/boards/doc-board", token, edited)
-                .await?
-                .status(),
-            StatusCode::OK
-        );
+        match case {
+            Scenario::InUse => edited["notes"] = json!("unrelated change"),
+            Scenario::Enabled => edited["disabled"] = json!(false),
+            Scenario::Pxe => {
+                edited["boot"] = json!({"kind":"pxe"});
+                edited["network_identity"] = Value::Null;
+            }
+        }
+        let response = call("PUT", "/api/v1/admin/boards/doc-board", token, edited).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let updated: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+        // A different parent revision with the same incarnation is still valid.
         assert_eq!(
             call("PUT", path, token, doc(parent, 1)).await?.status(),
             StatusCode::OK
         );
+        let held = if matches!(case, Scenario::InUse) {
+            let key = ostool_core::resource::ResourceId::Board("doc-board".into());
+            Some(
+                state
+                    .scheduler
+                    .acquire("test".into(), vec![[key].into()], None)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        assert!(document_changes(&state, &mut stream).await?);
+
+        let update = |identity: &str| json!({"expected_incarnation": identity, "endpoint":"https://changed.test", "expected_revision": revision});
+        let remove = |identity: &str| {
+            format!("{connection}?expected_revision={revision}&expected_incarnation={identity}")
+        };
+        let invalid = |identity: &str| json!({"expected_incarnation": identity,"revision":2,"document":{"image_url":"javascript:invalid"}});
+        for response in [
+            call("PUT", connection, token, auth(&previous)).await?,
+            call("PUT", connection, token, update(&previous)).await?,
+            call("DELETE", &remove(&previous), token, Value::Null).await?,
+            call("PUT", path, token, doc(&previous, 2)).await?,
+            call("PUT", path, token, invalid(&previous)).await?,
+        ] {
+            assert_error(response, StatusCode::CONFLICT, "board_incarnation_conflict").await;
+        }
+        let (status, code, delete_code) = match case {
+            Scenario::InUse => (StatusCode::CONFLICT, "board_in_use", Some("board_in_use")),
+            Scenario::Enabled => (
+                StatusCode::CONFLICT,
+                "device_connection_revision_conflict",
+                Some("conflict"),
+            ),
+            Scenario::Pxe => (StatusCode::BAD_REQUEST, "bad_request", None),
+        };
+        assert_error(
+            call("PUT", connection, token, auth(parent)).await?,
+            status,
+            code,
+        )
+        .await;
+        if let Some(code) = delete_code {
+            assert_error(
+                call("DELETE", &remove(parent), token, Value::Null).await?,
+                StatusCode::CONFLICT,
+                code,
+            )
+            .await;
+        }
+        assert_error(
+            call("PUT", path, token, invalid(parent)).await?,
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        )
+        .await;
+        assert_error(
+            call("PUT", path, token, doc(parent, 1)).await?,
+            StatusCode::CONFLICT,
+            "device_document_revision_conflict",
+        )
+        .await;
+        assert_eq!(read_connection().await, saved);
+        let stored = db.device_document("doc-board").await?;
+        assert_eq!(stored.revision, 2);
+        assert_eq!(stored.document.unwrap().title, "new");
+        assert!(!document_changes(&state, &mut stream).await?);
+        drop(held);
         let delete = format!(
             "/api/v1/admin/boards/doc-board?expected_revision={}&expected_incarnation={parent}",
-            current["revision"].as_i64().unwrap() + 1
+            updated["revision"]
         );
         assert_eq!(
             call("DELETE", &delete, token, Value::Null).await?.status(),

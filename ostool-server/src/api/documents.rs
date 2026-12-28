@@ -60,9 +60,7 @@ async fn save_device_document(
     let incarnation =
         ostool_service::api::router::expected_incarnation(input.expected_incarnation)?;
     let _inventory = state.board_inventory_gate.lock().await;
-    if !state.boards.read().await.contains_key(&id) {
-        return Err(ApiError::not_found("开发板不存在或已删除"));
-    }
+    state.board_store.check_parent(&id, &incarnation).await?;
     input
         .document
         .validate()

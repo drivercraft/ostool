@@ -64,53 +64,16 @@ async fn save_device_connection(
     let incarnation =
         ostool_service::api::router::expected_incarnation(input.expected_incarnation)?;
     let _inventory = state.board_inventory_gate.lock().await;
-    let board = state
-        .boards
-        .read()
-        .await
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found("开发板不存在"))?;
-    if !matches!(board.boot, crate::BootConfig::UefiHttp(_)) {
+    state.board_store.check_parent(&id, &incarnation).await?;
+    if !matches!(
+        state.boards.read().await.get(&id).map(|board| &board.boot),
+        Some(crate::BootConfig::UefiHttp(_))
+    ) {
         return Err(ApiError::bad_request("此设备不使用网络装载器"));
     }
-    let endpoint = validate_endpoint(&input.endpoint)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?
-        .origin()
-        .ascii_serialization();
-    if input
-        .ca_pem
-        .as_ref()
-        .is_some_and(|value| value.len() > 65536)
-    {
-        return Err(ApiError::bad_request("设备证书过大"));
-    }
-    let ca_pem = input.ca_pem.filter(|value| !value.trim().is_empty());
-    if let Some(ca) = &ca_pem {
-        reqwest::Certificate::from_pem(ca.as_bytes())
-            .map_err(|_| ApiError::bad_request("设备 CA 证书无效"))?;
-    }
+    let (endpoint, ca_pem) = normalize_connection(&input.endpoint, input.ca_pem)?;
     check_connection_operation(&state, &id).await?;
-    let ciphertext = if let Some(token) = input.token.filter(|v| !v.is_empty()) {
-        if token.len() < 32 || token.len() > 512 || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(ApiError::bad_request(
-                "设备凭据须为 32–512 个可打印 ASCII 字符",
-            ));
-        }
-        let config = state.config.read().await;
-        let key = config
-            .security
-            .mfa_encryption_key
-            .as_deref()
-            .ok_or_else(|| ApiError::bad_request("请先配置部署主密钥 OSTOOL_MFA_ENCRYPTION_KEY"))?;
-        Some(crypto::seal(
-            key,
-            &format!("device:{id}"),
-            token.as_bytes(),
-        )?)
-    } else {
-        None
-    };
+    let ciphertext = encrypt_token(&state, &id, input.token.as_deref()).await?;
     let revision = state
         .database
         .save_device_connection(
@@ -139,7 +102,11 @@ async fn remove_device_connection(
 ) -> Result<StatusCode, ApiError> {
     let incarnation =
         ostool_service::api::router::expected_incarnation(query.expected_incarnation)?;
+    let expected_revision = query
+        .expected_revision
+        .ok_or_else(|| ApiError::bad_request("expected_revision is required"))?;
     let _inventory = state.board_inventory_gate.lock().await;
+    state.board_store.check_parent(&id, &incarnation).await?;
     check_connection_operation(&state, &id).await?;
     if state.config.read().await.edition.is_public()
         && state
@@ -151,9 +118,6 @@ async fn remove_device_connection(
     {
         return Err(ApiError::conflict("请先禁用开发板再移除设备认证"));
     }
-    let expected_revision = query
-        .expected_revision
-        .ok_or_else(|| ApiError::bad_request("expected_revision is required"))?;
     state
         .database
         .remove_device_connection(&id, &incarnation, expected_revision)
@@ -172,6 +136,51 @@ async fn check_connection_operation(state: &AppState, id: &str) -> Result<(), Ap
         return Err(ApiError::new(StatusCode::CONFLICT, code, message));
     }
     Ok(())
+}
+
+fn normalize_connection(
+    endpoint: &str,
+    ca_pem: Option<String>,
+) -> Result<(String, Option<String>), ApiError> {
+    let endpoint = validate_endpoint(endpoint)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+        .origin()
+        .ascii_serialization();
+    if ca_pem.as_ref().is_some_and(|value| value.len() > 65536) {
+        return Err(ApiError::bad_request("设备证书过大"));
+    }
+    let ca_pem = ca_pem.filter(|value| !value.trim().is_empty());
+    if let Some(ca) = &ca_pem {
+        reqwest::Certificate::from_pem(ca.as_bytes())
+            .map_err(|_| ApiError::bad_request("设备 CA 证书无效"))?;
+    }
+    Ok((endpoint, ca_pem))
+}
+
+async fn encrypt_token(
+    state: &AppState,
+    id: &str,
+    token: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let Some(token) = token.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if !(32..=512).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ApiError::bad_request(
+            "设备凭据须为 32–512 个可打印 ASCII 字符",
+        ));
+    }
+    let config = state.config.read().await;
+    let key = config
+        .security
+        .mfa_encryption_key
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("请先配置部署主密钥 OSTOOL_MFA_ENCRYPTION_KEY"))?;
+    Ok(Some(crypto::seal(
+        key,
+        &format!("device:{id}"),
+        token.as_bytes(),
+    )?))
 }
 
 fn validate_endpoint(value: &str) -> anyhow::Result<url::Url> {
