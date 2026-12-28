@@ -1,10 +1,10 @@
+import { useQuery } from "@tanstack/react-query";
 import { MessageToast } from "@/components/message-toast";
 import {
   createContext,
   useContext,
   useEffect,
   useMemo,
-  useState,
   type ReactNode,
 } from "react";
 import { pageEvents, useSiteResource } from "@/api/events";
@@ -16,31 +16,24 @@ import { Skeleton } from "@/components/ui/skeleton";
 const EditionContext = createContext<AuthConfig | undefined>(undefined);
 export function EditionProvider({ children }: { children: ReactNode }) {
   const live = useSiteResource();
-  const [config, setConfig] = useState<AuthConfig | undefined>(
-    readAuthBootstrap,
-  );
-  const [error, setError] = useState("");
+  const { data: config, isError } = useQuery<AuthConfig>({
+    queryKey: ["site", "auth-config"],
+    queryFn: ({ signal }) => api.authConfig(signal),
+    placeholderData: readAuthBootstrap,
+  });
   useEffect(() => {
-    let active = true;
-    void api
-      .authConfig()
-      .then((value) => {
-        if (!active) return;
-        if (value.capabilities) pageEvents().capabilities = value.capabilities;
-        setConfig(value);
-      })
-      .catch(() => {
-        if (active) setError("无法读取站点版本配置，请刷新重试。");
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+    if (config?.capabilities) pageEvents().capabilities = config.capabilities;
+  }, [config]);
   const value = useMemo(
     () => (config ? { ...config, ...live?.auth } : undefined),
     [config, live?.auth],
   );
-  if (!value) return <StartupScreen error={error} />;
+  if (!value)
+    return (
+      <StartupScreen
+        error={isError ? "无法读取站点版本配置，请刷新重试。" : ""}
+      />
+    );
   return (
     <EditionContext.Provider value={value}>{children}</EditionContext.Provider>
   );

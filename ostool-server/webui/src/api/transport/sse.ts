@@ -2,7 +2,7 @@ import { decodeEnvelope } from "./wire";
 import { isStudio, studioEvents } from "../studio";
 import { authSurface, loginUrl } from "@/auth-session";
 import { refreshAuth, isPublicEdition, ApiRequestError } from "./http";
-import { api } from "../resources";
+import { accounts } from "../resources/accounts";
 import type { Connection, Envelope } from "../contracts";
 import type { View } from "../queries";
 
@@ -129,7 +129,7 @@ export class EventStream {
     this.handlers.status("reconnecting");
     try {
       if (refresh) await refreshAuth();
-      const user = await api.me();
+      const user = await accounts.me();
       if (generation !== this.generation) return;
       if (
         this.handlers.view().scope === "admin" &&

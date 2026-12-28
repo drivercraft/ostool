@@ -1,8 +1,9 @@
-import { request, requestResponse } from "../transport/http";
+import { mutate } from "../mutations";
+import { requestResponse } from "../transport/http";
 
 export const jobs = {
   cancelJob(id: string) {
-    return request<void>("/api/v1/jobs/" + encodeURIComponent(id), {
+    return mutate<void>("/api/v1/jobs/" + encodeURIComponent(id), {
       method: "DELETE",
       invalidates: ["live"],
     });

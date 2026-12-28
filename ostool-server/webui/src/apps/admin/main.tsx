@@ -1,3 +1,5 @@
+import { QueryClientProvider } from "@tanstack/react-query";
+import { admin } from "@/api/events";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { lazy, Suspense } from "react";
@@ -9,8 +11,10 @@ configureAuthSurface("admin");
 
 createRoot(document.getElementById("app")!).render(
   <StrictMode>
-    <Suspense>
-      <App />
-    </Suspense>
+    <QueryClientProvider client={admin.client}>
+      <Suspense>
+        <App />
+      </Suspense>
+    </QueryClientProvider>
   </StrictMode>,
 );

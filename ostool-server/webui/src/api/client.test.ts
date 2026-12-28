@@ -1,10 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { pageEvents } from "./events";
 import { api } from "@/api/resources";
-import {
-  refreshAuth,
-  ApiRequestError,
-  observeWrites,
-} from "@/api/transport/http";
+import { refreshAuth, ApiRequestError } from "@/api/transport/http";
 
 class UploadRequest {
   static requests: UploadRequest[] = [];
@@ -79,17 +76,14 @@ describe("api client", () => {
   });
 
   it("publishes explicit invalidations for live task cancellation", async () => {
-    const received: string[][] = [];
-    const stop = observeWrites((topics) => {
-      received.push([...(topics ?? [])]);
-    });
+    const refresh = vi.spyOn(pageEvents(), "refresh");
     vi.stubGlobal(
       "fetch",
       vi.fn(() => Promise.resolve(new Response(null, { status: 204 }))),
     );
     await api.cancelJob("job-1");
-    stop();
-    expect(received).toEqual([["live"]]);
+    expect(refresh.mock.calls).toEqual([[["live"]]]);
+    refresh.mockRestore();
   });
 
   it("preserves terminal colors for the job log viewer", async () => {
@@ -417,6 +411,7 @@ describe("api client", () => {
     const progress = vi.fn();
     const file = new File(["efi"], "loader.efi");
     const result = api.uploadLoaderImage(file, "loader.efi", progress);
+    await vi.waitFor(() => expect(UploadRequest.requests).toHaveLength(1));
     const first = UploadRequest.requests[0];
     expect(first.open).toHaveBeenCalledWith(
       "POST",
@@ -462,6 +457,7 @@ describe("api client", () => {
       vi.fn(),
     );
     const rejected = expect(result).rejects.toThrow("无法连接 ostool-server");
+    await vi.waitFor(() => expect(UploadRequest.requests).toHaveLength(1));
     UploadRequest.requests[0].onerror?.();
     await rejected;
   });
@@ -487,6 +483,7 @@ describe("DTB writes", () => {
   it("cancels an upload queued before the first progress event", async () => {
     const { controller, options } = setup();
     const pending = api.createDtb(file.name, file, options);
+    await vi.waitFor(() => expect(UploadRequest.requests).toHaveLength(1));
     const xhr = UploadRequest.requests[0];
     expect(xhr.open).toHaveBeenCalledWith("POST", "/api/v1/admin/dtbs");
     expect(xhr.setRequestHeader).toHaveBeenCalledWith("x-dtb-name", file.name);
@@ -500,6 +497,7 @@ describe("DTB writes", () => {
     vi.useFakeTimers();
     const { options } = setup();
     const pending = api.updateDtb("old.dtb", file.name, file, options);
+    await vi.waitFor(() => expect(UploadRequest.requests).toHaveLength(1));
     const xhr = UploadRequest.requests[0];
     expect(xhr.open).toHaveBeenCalledWith("PUT", "/api/v1/admin/dtbs/old.dtb");
     expect(xhr.send).toHaveBeenCalledWith(file);
@@ -521,12 +519,14 @@ describe("DTB writes", () => {
     vi.useFakeTimers();
     const { options, controller } = setup();
     const pending = api.createDtb(file.name, file, options);
+    await vi.waitFor(() => expect(UploadRequest.requests).toHaveLength(1));
     const xhr = UploadRequest.requests[0];
     xhr.complete(409, { code: "conflict", message: "文件已存在" });
     await expect(pending).rejects.toMatchObject({
       status: 409,
       message: "文件已存在",
     });
+    await vi.advanceTimersByTimeAsync(0);
     expect(vi.getTimerCount()).toBe(0);
     controller.abort();
     expect(xhr.abort).not.toHaveBeenCalled();
@@ -543,6 +543,7 @@ describe("DTB writes", () => {
     );
     vi.stubGlobal("fetch", refresh);
     const pending = api.createDtb(file.name, file, options);
+    await vi.waitFor(() => expect(UploadRequest.requests).toHaveLength(1));
     UploadRequest.requests[0].complete(401, {});
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
     controller.abort();
@@ -558,6 +559,7 @@ describe("DTB writes", () => {
     const fetch = vi.fn(() => new Promise<Response>(() => {}));
     vi.stubGlobal("fetch", fetch);
     const pending = api.updateDtb("old.dtb", file.name, null, options);
+    await vi.advanceTimersByTimeAsync(0);
     expect(fetch).toHaveBeenCalledWith(
       "/api/v1/admin/dtbs/old.dtb",
       expect.objectContaining({ method: "PUT", body: undefined }),

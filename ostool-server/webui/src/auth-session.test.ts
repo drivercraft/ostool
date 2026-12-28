@@ -26,7 +26,9 @@ describe("independent browser sessions", () => {
     vi.stubGlobal("fetch", fetch);
     await api.logout();
     expect(fetch.mock.calls[0][0]).toBe("/api/v1/auth/logout");
-    expect(fetch.mock.calls[0][1].headers["x-ostool-surface"]).toBe("admin");
+    expect(
+      new Headers(fetch.mock.calls[0][1].headers).get("x-ostool-surface"),
+    ).toBe("admin");
     expect(fetch.mock.calls[0][1].body).toBeUndefined();
     expect(localStorage.getItem(sessionSignalKey("admin"))).toBeNull();
     expect(localStorage.getItem(sessionSignalKey("website"))).toBe(website);

@@ -1,3 +1,4 @@
+import { mutate } from "../mutations";
 import type * as Wire from "@/types/api.generated";
 import { request } from "../transport/http";
 
@@ -10,27 +11,24 @@ export const settings = {
     settings: Wire.AccountSettings,
     secret_updates?: Wire.SecretUpdates,
   ) {
-    return request<Wire.SavedAccountSettings>(
-      "/api/v1/admin/account-settings",
-      {
-        method: "PUT",
-        bodyJson: {
-          revision,
-          settings,
-          secret_updates,
-        } satisfies Wire.AccountSettingsInput,
-        invalidates: [
-          "account_settings",
-          "site",
-          "deployment",
-          "mail_deliveries",
-          "security",
-        ],
-      },
-    );
+    return mutate<Wire.SavedAccountSettings>("/api/v1/admin/account-settings", {
+      method: "PUT",
+      bodyJson: {
+        revision,
+        settings,
+        secret_updates,
+      } satisfies Wire.AccountSettingsInput,
+      invalidates: [
+        "account_settings",
+        "site",
+        "deployment",
+        "mail_deliveries",
+        "security",
+      ],
+    });
   },
   updateSite(revision: number, settings: Wire.SiteSettings) {
-    return request<Wire.SavedSite>("/api/v1/admin/site-settings", {
+    return mutate<Wire.SavedSite>("/api/v1/admin/site-settings", {
       method: "PUT",
       bodyJson: { revision, settings } satisfies Wire.SiteUpdate,
       invalidates: ["site", "legal_history", "deployment"],
@@ -41,7 +39,7 @@ export const settings = {
     settings: Wire.AccountSettings,
     secret_updates: Wire.SecretUpdates,
   ) {
-    return request<Wire.MailTestResult>(
+    return mutate<Wire.MailTestResult>(
       "/api/v1/admin/account-settings/mail/test",
       {
         method: "POST",
@@ -55,14 +53,14 @@ export const settings = {
     );
   },
   updateTftpConfig(payload: Wire.AdminTftpConfigUpdateRequest) {
-    return request<Wire.AdminTftpConfigResponse>("/api/v1/admin/tftp", {
+    return mutate<Wire.AdminTftpConfigResponse>("/api/v1/admin/tftp", {
       method: "PUT",
       bodyJson: payload,
       invalidates: ["tftp", "server"],
     });
   },
   reconcileTftp() {
-    return request<Wire.AdminTftpStatusResponse>(
+    return mutate<Wire.AdminTftpStatusResponse>(
       "/api/v1/admin/tftp/reconcile",
       {
         method: "POST",
@@ -71,7 +69,7 @@ export const settings = {
     );
   },
   updateServerConfig(payload: Wire.UpdateServerConfigRequest) {
-    return request<Wire.AdminServerConfigResponse>(
+    return mutate<Wire.AdminServerConfigResponse>(
       "/api/v1/admin/server-config",
       {
         method: "PUT",

@@ -2,7 +2,7 @@ import { mutateDtb } from "@/api/resources/dtbs";
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { AdminStore } from "./events";
 import * as client from "./transport/http";
-import { api } from "./resources";
+import { accounts } from "./resources/accounts";
 import type {
   AdminBoardSummary,
   BoardConfigResponse,
@@ -138,7 +138,7 @@ describe("management event projection", () => {
     }
     vi.stubGlobal("EventSource", Source);
     vi.spyOn(client, "isPublicEdition").mockReturnValue(true);
-    const me = vi.spyOn(api, "me").mockResolvedValue({
+    const me = vi.spyOn(accounts, "me").mockResolvedValue({
       id: "a",
       username: "admin",
       email: "admin@test.local",

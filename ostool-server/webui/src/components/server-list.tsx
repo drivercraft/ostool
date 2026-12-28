@@ -1,6 +1,6 @@
 import { queryKey, useViewFilters } from "@/api/use-view-filters";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { admin, account } from "@/api/events";
+import { admin, account, useStoreErrors } from "@/api/events";
 import type {
   ListFiltersForInput,
   ListPage,
@@ -43,7 +43,7 @@ export function useServerList<K extends keyof Rows>(
     raw?.query?.view === view
       ? (raw as Omit<ListPage, "items"> & { items: Rows[K][] })
       : undefined;
-  const error = useSyncExternalStore(store.subscribe, store.getErrors).listing;
+  const error = useStoreErrors(store).listing;
   const ready = !!data && queryKey(data.query) === identity;
   useEffect(() => {
     if (ready && data.page !== page)

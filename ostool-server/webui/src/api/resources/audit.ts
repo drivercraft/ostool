@@ -1,3 +1,4 @@
+import { mutate } from "../mutations";
 import type * as Wire from "@/types/api.generated";
 import { request, requestResponse } from "../transport/http";
 
@@ -17,7 +18,7 @@ export const audit = {
     ).blob();
   },
   cleanupAudit(keep_days: number) {
-    return request<Wire.CleanupResult>("/api/v1/admin/audits/cleanup", {
+    return mutate<Wire.CleanupResult>("/api/v1/admin/audits/cleanup", {
       method: "POST",
       bodyJson: { keep_days } satisfies Wire.AuditCleanup,
       invalidates: ["audit"],

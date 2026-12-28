@@ -1,5 +1,6 @@
+import { mutate, mutateDtbFile } from "../mutations";
 import type * as Wire from "@/types/api.generated";
-import { request, writeDtb, type RequestOptions } from "../transport/http";
+import { type RequestOptions } from "../transport/http";
 import type { AdminStore } from "../store";
 
 export type DtbUploadOptions = Pick<
@@ -9,7 +10,7 @@ export type DtbUploadOptions = Pick<
 
 export const dtbs = {
   createDtb(dtbName: string, file: Blob, options?: DtbUploadOptions) {
-    return writeDtb("/api/v1/admin/dtbs", {
+    return mutateDtbFile("/api/v1/admin/dtbs", {
       ...options,
       method: "POST",
       invalidates: ["dtbs", "boards", "board_editor", "live"],
@@ -29,16 +30,19 @@ export const dtbs = {
     if (nextName) {
       headers.set("X-Dtb-Name", nextName);
     }
-    return writeDtb(`/api/v1/admin/dtbs/${encodeURIComponent(currentName)}`, {
-      ...options,
-      method: "PUT",
-      invalidates: ["dtbs", "boards", "board_editor", "live"],
-      headers,
-      body: file ?? undefined,
-    });
+    return mutateDtbFile(
+      `/api/v1/admin/dtbs/${encodeURIComponent(currentName)}`,
+      {
+        ...options,
+        method: "PUT",
+        invalidates: ["dtbs", "boards", "board_editor", "live"],
+        headers,
+        body: file ?? undefined,
+      },
+    );
   },
   setDtbDisabled(name: string, disabled: boolean) {
-    return request<Wire.DtbFileResponse>(
+    return mutate<Wire.DtbFileResponse>(
       `/api/v1/admin/dtbs/${encodeURIComponent(name)}`,
       {
         method: "PATCH",
@@ -48,7 +52,7 @@ export const dtbs = {
     );
   },
   deleteDtb(dtbName: string) {
-    return request<void>(`/api/v1/admin/dtbs/${encodeURIComponent(dtbName)}`, {
+    return mutate<void>(`/api/v1/admin/dtbs/${encodeURIComponent(dtbName)}`, {
       method: "DELETE",
       invalidates: ["dtbs", "boards", "board_editor", "live"],
     });

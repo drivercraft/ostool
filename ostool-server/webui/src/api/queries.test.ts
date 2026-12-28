@@ -2,7 +2,7 @@ import { boardSaved } from "@/api/resources/boards";
 import { afterEach, expect, it, vi } from "vitest";
 import { AdminStore } from "./events";
 import { api } from "@/api/resources";
-import { QueryCache } from "./queries";
+import * as events from "./events";
 
 const stores: AdminStore[] = [];
 function setup(scope: "admin" | "account" = "admin") {
@@ -13,11 +13,13 @@ function setup(scope: "admin" | "account" = "admin") {
     device_connections: true,
     device_documents: true,
   });
+  vi.spyOn(events, "pageEvents").mockReturnValue(store);
   stores.push(store);
   return store;
 }
 afterEach(() => {
   stores.splice(0).forEach((store) => store.disconnect());
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -304,29 +306,29 @@ it("refreshes REST data on a replay gap but skips duplicate reads on subscriptio
 });
 
 it("keeps invalidations while a superseded DTB read is still settling", async () => {
-  vi.useFakeTimers();
-  const publish = vi.fn();
-  const cache = new QueryCache(publish);
+  const store = setup();
   const reads: { signal: AbortSignal; finish: () => void }[] = [];
-  cache.sync([
-    {
-      key: "dtbs",
-      path: "admin/dtbs",
-      load: (signal) =>
-        new Promise((resolve) => {
-          reads.push({ signal, finish: () => resolve({ dtbs: [] }) });
-        }),
-    },
-  ]);
-  cache.supersede("dtbs");
+  vi.stubGlobal("fetch", (path: string, init: RequestInit) =>
+    path.endsWith("/dtbs")
+      ? new Promise<Response>((resolve) =>
+          reads.push({
+            signal: init.signal!,
+            finish: () => resolve(Response.json([])),
+          }),
+        )
+      : Promise.resolve(Response.json({})),
+  );
+  store.setTopics(["dtbs"]);
+  store.connect();
+  await store.cancel("dtbs");
   expect(reads[0].signal.aborted).toBe(true);
-  cache.invalidate(["dtbs"]);
+  store.refresh(["dtbs"]);
   await vi.advanceTimersByTimeAsync(100);
   expect(reads).toHaveLength(2);
   reads[0].finish();
   await vi.advanceTimersByTimeAsync(1);
-  expect(publish).not.toHaveBeenCalled();
-  cache.sync([]);
+  expect(store.get("dtbs")).toBeUndefined();
+  store.setTopics([]);
   expect(reads[1].signal.aborted).toBe(true);
 });
 
@@ -349,6 +351,7 @@ it.each([
     vi.useFakeTimers();
     vi.stubGlobal("EventSource", undefined);
     const store = new AdminStore("admin", capabilities);
+    vi.spyOn(events, "pageEvents").mockReturnValue(store);
     stores.push(store);
     const requests: string[] = [];
     vi.stubGlobal("fetch", async (path: string) => {
@@ -632,4 +635,114 @@ it("supersedes reads started before DELETE and coalesces the editor refresh", as
   expect(store.get("board_editor")?.device_connection?.revision).toBe(0);
   expect(reads).toBe(4);
   expect(deletes).toBe(1);
+});
+
+it("retains revision 11 when DELETE of 10 completes after a push, then rereads once", async () => {
+  const store = setup();
+  let finish!: () => void;
+  let reads = 0;
+  const board = { id: "demo", incarnation: "A", revision: 1 };
+  const connection = (revision: number) => ({
+    board_id: "demo",
+    incarnation: "A",
+    endpoint: "http://host",
+    ca_pem: null,
+    configured: true,
+    revision,
+  });
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    if (init.method === "DELETE")
+      return new Promise<Response>((resolve) => {
+        finish = () => resolve(new Response(null, { status: 204 }));
+      });
+    if (path.endsWith("/device-connection"))
+      return Response.json(connection(++reads === 1 ? 10 : 11));
+    return Response.json(board);
+  });
+  store.setTopics([], "demo");
+  store.connect();
+  await vi.advanceTimersByTimeAsync(1);
+  const editor = store.get("board_editor")!;
+  const pending = api.removeDeviceConnection("demo", 10, "A");
+  await vi.advanceTimersByTimeAsync(1);
+  store.apply({
+    epoch: "e",
+    revision: 1,
+    kind: "snapshot",
+    data: { board_editor: { ...editor, device_connection: connection(11) } },
+  });
+  finish();
+  await pending;
+  expect(store.get("board_editor")?.device_connection?.revision).toBe(11);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(reads).toBe(2);
+  expect(store.get("board_editor")?.device_connection?.revision).toBe(11);
+  store.apply({
+    epoch: "e",
+    revision: 2,
+    kind: "update",
+    data: { board_editor: { ...editor, device_connection: connection(10) } },
+  });
+  expect(store.get("board_editor")?.device_connection?.revision).toBe(11);
+});
+
+it("waits for a partial first frame then requests only missing live topics", async () => {
+  const store = setup();
+  vi.stubGlobal(
+    "EventSource",
+    class extends EventTarget {
+      close() {}
+    },
+  );
+  const paths: string[] = [];
+  vi.stubGlobal("fetch", async (path: string) => {
+    paths.push(path);
+    return Response.json({ sessions: [] });
+  });
+  store.setTopics(["sessions", "runtimes"]);
+  store.connect();
+  store.apply({
+    kind: "snapshot",
+    epoch: "e",
+    revision: 1,
+    data: { runtimes: {} },
+  });
+  await vi.advanceTimersByTimeAsync(251);
+  expect(paths).toEqual(["/api/v1/site", "/api/v1/admin/live?topics=sessions"]);
+  expect(store.get("sessions")).toEqual([]);
+  expect(store.get("runtimes")).toEqual({});
+});
+
+it("deduplicates consumers and discards a write after logout and login as the same user", async () => {
+  const store = setup();
+  const paths: string[] = [];
+  let finish!: () => void;
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    paths.push(path);
+    if (init.method === "DELETE")
+      return new Promise<Response>((resolve) => {
+        finish = () => resolve(new Response(null, { status: 204 }));
+      });
+    return Response.json([]);
+  });
+  store.setScope("admin", "same");
+  const first = store.watchPublic("device_documents");
+  const second = store.watchPublic("device_documents");
+  store.connect();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(
+    paths.filter((path) => path.endsWith("device-documents")),
+  ).toHaveLength(1);
+  const pending = api.deleteBoard("demo", false, 10, "A");
+  await vi.advanceTimersByTimeAsync(1);
+  store.setScope("site");
+  store.setScope("admin", "same");
+  await vi.advanceTimersByTimeAsync(1);
+  paths.length = 0;
+  finish();
+  await pending;
+  await vi.advanceTimersByTimeAsync(100);
+  expect(paths).toEqual([]);
+  first();
+  second();
 });

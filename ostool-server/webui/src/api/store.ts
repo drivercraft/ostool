@@ -1,50 +1,40 @@
 import { readAuthBootstrap } from "@/auth-session";
-import { observeWrites } from "./transport/http";
+import { QueriesObserver, hashKey, type QueryKey } from "@tanstack/react-query";
 import { type Capabilities } from "@/types/api.generated";
-import { liveTopics, plan, QueryCache, type Scope, type View } from "./queries";
+import {
+  createQueryClient,
+  mergeFields,
+  owner,
+  resourceKey,
+  resourceOptions,
+  type Prefix,
+  type Scope,
+  type Snapshot,
+  type Topic,
+  type View,
+} from "./queries";
 import { EventStream } from "./transport/sse";
-import { type Connection, type Envelope, type Resources } from "./contracts";
-
-function reconcile(previous: unknown, next: unknown): unknown {
-  if (Object.is(previous, next)) return previous;
-  if (Array.isArray(next)) {
-    const old = Array.isArray(previous) ? previous : [];
-    const key = (value: unknown, index: number) =>
-      typeof value === "object" && value !== null
-        ? ((value as Record<string, unknown>).id ??
-          (value as Record<string, unknown>).mac_address ??
-          (value as Record<string, unknown>).name ??
-          index)
-        : index;
-    const byId = new Map(old.map((value, index) => [key(value, index), value]));
-    const result = next.map((value, index) =>
-      reconcile(byId.get(key(value, index)), value),
-    );
-    return old.length === result.length &&
-      result.every((value, index) => value === old[index])
-      ? old
-      : result;
-  }
-  if (next && typeof next === "object") {
-    const old =
-      previous && typeof previous === "object"
-        ? (previous as Record<string, unknown>)
-        : {};
-    const result = Object.fromEntries(
-      Object.entries(next).map(([key, value]) => [
-        key,
-        reconcile(old[key], value),
-      ]),
-    );
-    return Object.keys(old).length === Object.keys(result).length &&
-      Object.keys(result).every((key) => result[key] === old[key])
-      ? old
-      : result;
-  }
-  return next;
-}
+import type { Connection, Envelope, Resources } from "./contracts";
 
 export class AdminStore {
+  readonly client = createQueryClient();
+  private observer = new QueriesObserver(this.client, []);
+  private options: ReturnType<typeof resourceOptions> = [];
+  private unsubscribe?: () => void;
+  private scopeGeneration = 0;
+  private identity?: string;
+  private includeSecurity = false;
+  private get prefix(): Prefix {
+    return [this.scope, this.identity, this.scopeGeneration];
+  }
+  private key(topic: string) {
+    const resource = owner(topic);
+    return (
+      this.options.find((option) => option.queryKey[3] === resource)
+        ?.queryKey ?? resourceKey(this.prefix, resource)
+    );
+  }
+
   private topics: string[] | null = null;
   private boardEditorId: string | null = null;
   setTopics = (topics: string[], boardId: string | null = null) => {
@@ -56,20 +46,16 @@ export class AdminStore {
       return;
     this.topics = next;
     if (editorChanged) {
+      this.client.removeQueries({ queryKey: this.key("board_editor") });
       this.boardEditorId = boardId;
-      delete this.data.board_editor;
-      delete this.errors.board_editor;
-      this.emit();
     }
     this.resubscribe();
   };
   private deviceDocumentId: string | null = null;
   setDeviceDocument = (id: string | null) => {
     if (id === this.deviceDocumentId) return;
+    this.client.removeQueries({ queryKey: this.key("device_document") });
     this.deviceDocumentId = id;
-    delete this.data.device_document;
-    delete this.errors.device_document;
-    this.emit();
     this.syncQueries();
   };
   private filters: Pick<View, "listing" | "editor" | "lease" | "audit"> = {
@@ -92,13 +78,9 @@ export class AdminStore {
     public capabilities: Partial<Capabilities> = readAuthBootstrap()
       ?.capabilities ?? { site: true },
   ) {}
-  private identity?: string;
-  private includeSecurity = false;
   setScope = (scope: Scope, identity?: string) => {
     if (this.scope === scope && this.identity === identity) return;
-    this.events.reset();
-    this.queries.clearPrivate();
-    this.scopeGeneration++;
+    this.clearScope();
     if (this.scope !== "site") {
       // Never issue requests for an old user's filters under the new identity.
       this.topics = [];
@@ -109,9 +91,6 @@ export class AdminStore {
     }
     this.scope = scope;
     this.identity = identity;
-    // Keep branding stable while dropping all previous private projections.
-    this.data = { site: this.data.site };
-    this.errors = this.errors.site ? { site: this.errors.site } : {};
     this.connection = "connecting";
     this.emit();
     this.open();
@@ -119,16 +98,26 @@ export class AdminStore {
   setSecurity = (enabled: boolean) => {
     if (enabled === this.includeSecurity) return;
     this.includeSecurity = enabled;
-    if (!enabled) {
-      delete this.data.security;
-      delete this.data.security_sessions;
-      const { security, security_sessions, ...remaining } = this.errors;
-      this.errors = remaining;
-      this.emit();
-    }
+    if (!enabled)
+      for (const key of ["security", "security_sessions"])
+        this.client.removeQueries({ queryKey: this.key(key) });
     this.resubscribe();
   };
-  private data: Partial<Resources> = {};
+  private clearScope() {
+    const prefix = this.prefix;
+    this.scopeGeneration++;
+    this.events.reset();
+    this.observer.setQueries([]);
+    this.options = [];
+    this.invalidations.clear();
+    const privateQueries = {
+      queryKey: prefix,
+      predicate: (query: { queryKey: QueryKey }) =>
+        query.queryKey[3] !== "site",
+    };
+    void this.client.cancelQueries(privateQueries);
+    this.client.removeQueries(privateQueries);
+  }
   private listeners = new Set<() => void>();
   private events = new EventStream({
     view: () => ({
@@ -143,50 +132,58 @@ export class AdminStore {
     status: (status) => {
       if (status === "expired") {
         this.disconnect();
-        this.queries.clearPrivate();
-        this.scopeGeneration++;
-        this.data = {};
-        this.errors = {};
+        this.clearScope();
       }
       this.connection = status;
       this.emit();
     },
   });
   private connection: Connection = "connecting";
-  private errors: Record<string, string> = {};
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   };
-  get = <K extends keyof Resources>(topic: K): Resources[K] | undefined =>
-    this.data[topic];
+  get = <K extends Topic>(topic: K): Resources[K] | undefined =>
+    this.client.getQueryData<Partial<Resources>>(this.key(topic))?.[topic];
   getConnection = () => this.connection;
-  getErrors = () => this.errors;
-  // A captured scope expires on any identity change, including a logout/login
-  // round trip that ultimately returns to the same user.
-  private scopeGeneration = 0;
+  getErrors = () => {
+    const errors: Record<string, string> = {};
+    for (const query of this.client.getQueryCache().getAll()) {
+      const topic = String(query.queryKey[3]);
+      if (query.queryHash !== hashKey(this.key(topic))) continue;
+      Object.assign(errors, (query.state.data as Snapshot | undefined)?.issues);
+      if (query.state.error) errors[topic] = query.state.error.message;
+    }
+    return errors;
+  };
   mutationScope() {
     const generation = this.scopeGeneration;
-    return () => this.scope === "admin" && generation === this.scopeGeneration;
+    return () => generation === this.scopeGeneration;
   }
-  deny(key: keyof Resources, message: string) {
-    this.queries.supersede(key);
-    delete this.data[key];
-    this.errors = { ...this.errors, [key]: message };
+  editingBoard(id: string) {
+    return this.boardEditorId === id;
+  }
+  cancel(topic: Topic) {
+    return this.client.cancelQueries({
+      queryKey: this.key(topic),
+      exact: true,
+    });
+  }
+  deny(topic: Topic, message: string) {
+    void this.cancel(topic);
+    this.client.setQueryData<Snapshot>(this.key(topic), {
+      issues: { [topic]: message },
+    });
     this.emit();
   }
-  publish<K extends keyof Resources>(
-    key: K,
-    value: Resources[K],
-    supersede = true,
-  ) {
-    if (supersede) this.queries.supersede(key);
-    else this.queries.invalidate([key]);
-    this.data = { ...this.data, [key]: value };
-    const { [key]: _, ...remaining } = this.errors;
-    this.errors = remaining;
+  publish<K extends Topic>(topic: K, value: Resources[K], supersede = true) {
+    if (supersede) void this.cancel(topic);
+    this.client.setQueryData<Snapshot>(this.key(topic), (previous) =>
+      mergeFields(previous, { [topic]: value }),
+    );
+    if (!supersede) this.refresh([topic]);
     this.emit();
   }
   private readers = { device_catalog: 0, device_documents: 0 };
@@ -198,39 +195,10 @@ export class AdminStore {
       this.syncQueries();
     };
   };
-  private unobserve?: () => void;
-  private queries = new QueryCache((key, data, error) => {
-    this.merge(data);
-    if (error) {
-      if (
-        error.failure === "replaced" &&
-        key === "board_editor" &&
-        this.data.board_editor
-      ) {
-        this.data.board_editor = { ...this.data.board_editor, replaced: true };
-      }
-      if (error.failure === "denied") {
-        const fields =
-          key === "live"
-            ? liveTopics
-            : key === "profile"
-              ? ["profile", "catalog", "personal_tokens", "account_summary"]
-              : key === "availability"
-                ? ["availability", "availability_query"]
-                : [key];
-        for (const field of fields) delete this.data[field as keyof Resources];
-      }
-      this.errors = { ...this.errors, [key]: error.message };
-    } else if (key === "live" && this.errors.live) {
-      const { live, ...rest } = this.errors;
-      this.errors = rest;
-    }
-    this.emit();
-  });
   private syncQueries() {
     if (!this.active || this.suspended) return;
-    this.queries.sync(
-      plan({
+    this.options = resourceOptions(
+      {
         scope: this.scope,
         topics: this.topics,
         capabilities: this.capabilities,
@@ -240,72 +208,127 @@ export class AdminStore {
         security: this.includeSecurity,
         catalog: this.readers.device_catalog > 0,
         summaries: this.readers.device_documents > 0,
-      }),
+      },
+      this.prefix,
     );
+    this.observer.setQueries(this.options);
+    this.emit();
   }
-  private refreshOnNetwork = () => this.queries.invalidate();
-  private onFocus = () => {
-    if (this.connection === "reconnecting") this.refreshOnNetwork();
-    else this.queries.retryFailed();
-  };
   private emit() {
     this.listeners.forEach((fn) => fn());
   }
   apply = (event: Envelope) => {
     if (!this.events.accept(event)) return;
-    const keys = Object.keys(event.data);
-    // Filtered updates advance the shared cursor without changing this page.
+    const entries = Object.entries(event.data);
     if (
       event.kind === "update" &&
       this.connection === "connected" &&
-      !keys.length &&
+      !entries.length &&
       !event.invalidated?.length
     )
       return;
-    this.queries.pushed(keys);
-    this.merge(event.data);
-    if (
-      this.errors.live &&
-      this.topics
-        ?.filter((key) => liveTopics.has(key))
-        .every((key) => key in event.data)
-    ) {
-      const { live, ...rest } = this.errors;
-      this.errors = rest;
+    const groups = new Map<string, Partial<Resources>>();
+    for (const [topic, value] of entries) {
+      const key = owner(topic);
+      if (key === "board_editor") {
+        const editor = event.data.board_editor;
+        if (
+          !editor ||
+          editor.id !== this.boardEditorId ||
+          (editor.board && editor.board.id !== editor.id)
+        )
+          continue;
+        if (
+          editor.device_connection &&
+          (editor.device_connection.board_id !== editor.id ||
+            editor.device_connection.incarnation !== editor.board?.incarnation)
+        ) {
+          this.refresh(["board_editor"]);
+          continue;
+        }
+      }
+      const fields = groups.get(key) ?? {};
+      Object.assign(fields, { [topic]: value });
+      groups.set(key, fields);
     }
-    // Only a fresh subscription has already started its REST reads. A snapshot
-    // on an existing stream can replace updates lost to a replay gap.
+    for (const [key, fields] of groups) {
+      if (key !== "live")
+        void this.client.cancelQueries({ queryKey: this.key(key) });
+      this.client.setQueryData<Snapshot>(this.key(key), (previous) =>
+        mergeFields(previous, fields, event.epoch + ":" + event.revision),
+      );
+    }
     if (
       event.invalidated?.length &&
       (event.kind === "update" || this.connection !== "connecting")
     )
-      this.queries.invalidate(event.invalidated);
-    if (event.kind === "snapshot") this.queries.retryFailed();
+      this.refresh(
+        event.invalidated.filter((topic) => !groups.has(owner(topic))),
+      );
+    if (event.kind === "snapshot") this.retryFailed();
     this.connection = "connected";
     this.emit();
   };
-  private merge(values: Partial<Resources>) {
-    if (!Object.keys(values).length) return;
-    const data = { ...this.data } as Record<string, unknown>;
-    const errors = { ...this.errors };
-    for (const [topic, value] of Object.entries(values)) {
-      if (value && typeof value === "object" && "error" in value) {
-        errors[topic] = String(value.error);
-        continue;
-      }
-      delete errors[topic];
-      data[topic] = reconcile(data[topic], value);
-    }
-    this.data = data as Partial<Resources>;
-    this.errors = reconcile(this.errors, errors) as Record<string, string>;
+  private retryFailed = () => {
+    void this.client.refetchQueries(
+      {
+        type: "active",
+        predicate: (q) =>
+          q.state.status === "error" && this.visible(q.queryKey),
+      },
+      { cancelRefetch: false },
+    );
+  };
+  private visible(key: QueryKey) {
+    return this.options.some(
+      (option) =>
+        option.queryKey[3] === key[3] && option.queryKey[4] === key[4],
+    );
   }
+  // Batch synchronous event and mutation notifications, leaving request
+  // deduplication and cancellation to TanStack Query.
+  private invalidations = new Set<string>();
+  refresh = (topics: readonly string[] = ["live"]) => {
+    if (!this.active || this.suspended || !topics.length) return;
+    const scheduled = this.invalidations.size > 0;
+    for (const topic of topics) this.invalidations.add(owner(topic));
+    if (scheduled) return;
+    const current = this.mutationScope();
+    queueMicrotask(() => {
+      if (!current()) return;
+      const affected = this.invalidations;
+      this.invalidations = new Set();
+      if (affected.has("security")) affected.add("security_sessions");
+      if (affected.has("device_documents") || affected.has("device_catalog"))
+        affected.add("device_document");
+      void this.client.invalidateQueries(
+        {
+          type: "active",
+          predicate: (query) =>
+            affected.has(String(query.queryKey[3])) &&
+            this.visible(query.queryKey),
+        },
+        { cancelRefetch: false },
+      );
+    });
+  };
   private active = false;
   private suspended = false;
   private hideTimer?: ReturnType<typeof setTimeout>;
   private suspend = () => {
     clearTimeout(this.hideTimer);
     this.suspended = true;
-    this.queries.sync([]);
+    // Keep the mounted editor's snapshot while releasing the HTTP connection.
+    this.observer.setQueries(
+      this.options.map((option) => ({ ...option, enabled: false })),
+    );
+    void this.client.cancelQueries({
+      predicate: (q) => this.visible(q.queryKey),
+    });
+    void this.client.invalidateQueries({
+      predicate: (q) => this.visible(q.queryKey),
+      refetchType: "none",
+    });
     this.events.close();
   };
   private visibilityChanged = () => {
@@ -334,14 +357,7 @@ export class AdminStore {
   connect = () => {
     if (this.active) return;
     this.active = true;
-    this.unobserve = observeWrites((invalidates = []) => {
-      // A pre-write GET could restore a connection after its DELETE returned 204.
-      if (invalidates.includes("board_editor"))
-        this.queries.supersede("board_editor");
-      this.queries.invalidate([...invalidates]);
-    });
-    window.addEventListener("online", this.refreshOnNetwork);
-    window.addEventListener("focus", this.onFocus);
+    this.unsubscribe = this.observer.subscribe(() => this.emit());
     document.addEventListener("visibilitychange", this.visibilityChanged);
     window.addEventListener("pagehide", this.suspend);
     window.addEventListener("pageshow", this.visibilityChanged);
@@ -350,10 +366,12 @@ export class AdminStore {
   };
   disconnect = () => {
     this.active = false;
-    this.queries.sync([]);
-    this.unobserve?.();
-    window.removeEventListener("online", this.refreshOnNetwork);
-    window.removeEventListener("focus", this.onFocus);
+    this.observer.setQueries([]);
+    void this.client.invalidateQueries({
+      predicate: (q) => this.visible(q.queryKey),
+      refetchType: "none",
+    });
+    this.unsubscribe?.();
     this.suspended = false;
     clearTimeout(this.hideTimer);
     document.removeEventListener("visibilitychange", this.visibilityChanged);
@@ -365,7 +383,13 @@ export class AdminStore {
     if (!this.events.active) return this.syncQueries();
     this.events.close();
     // Retained queries may have missed updates while the old stream was down.
-    if (this.connection === "reconnecting") this.queries.sync([]);
+    if (this.connection === "reconnecting") {
+      this.observer.setQueries([]);
+      void this.client.invalidateQueries({
+        predicate: (q) => this.visible(q.queryKey),
+        refetchType: "none",
+      });
+    }
     // A replacement stream always starts a fresh snapshot. Mark it connecting
     // even when the previous stream was already recovering so snapshot invalidations
     // are not mistaken for updates on the old connection.
@@ -380,13 +404,9 @@ export class AdminStore {
   }
   restart = () => {
     this.events.close();
-    this.queries.retryFailed();
+    this.retryFailed();
     this.connection = "reconnecting";
     this.emit();
     this.open();
-  };
-  /** Refresh only visible resources after an acknowledged cancellation. */
-  refresh = (topics: string[] = ["live"]) => {
-    this.queries.invalidate(topics);
   };
 }

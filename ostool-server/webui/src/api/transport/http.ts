@@ -6,14 +6,10 @@ import {
   readAuthBootstrap,
 } from "@/auth-session";
 import type { DtbFileResponse, ErrorResponse } from "@/types/api.generated";
-import type { InvalidationTopic } from "../topics";
-
-export type { InvalidationTopic } from "../topics";
 
 export type RequestOptions = RequestInit & {
   bodyJson?: unknown;
   uploadProgress?: (loaded: number, total: number) => void;
-  invalidates?: readonly InvalidationTopic[];
 };
 
 const NETWORK_ERROR_MESSAGE =
@@ -268,31 +264,9 @@ export async function request<T>(
   path: string,
   options: RequestOptions = {},
 ): Promise<T> {
-  if (
-    options.method &&
-    options.method !== "GET" &&
-    options.invalidates === undefined
-  ) {
-    throw new Error(
-      `missing invalidation declaration for ${options.method} ${path}`,
-    );
-  }
-  const result = (await readJsonBody<T>(
-    await requestResponse(path, options),
-  )) as T;
-  if (options.method && options.method !== "GET" && !options.signal?.aborted) {
-    for (const listener of writes) listener(options.invalidates);
-  }
-  return result;
+  return (await readJsonBody<T>(await requestResponse(path, options))) as T;
 }
 
-const writes = new Set<(invalidates?: readonly InvalidationTopic[]) => void>();
-export function observeWrites(
-  listener: (invalidates?: readonly InvalidationTopic[]) => void,
-) {
-  writes.add(listener);
-  return () => writes.delete(listener);
-}
 export function readResource<T>(path: string, signal: AbortSignal) {
   return request<T>("/api/v1/" + path, { signal, cache: "no-store" });
 }

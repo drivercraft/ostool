@@ -1,3 +1,5 @@
+import { QueryClientProvider } from "@tanstack/react-query";
+import { account } from "@/api/events";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "@/styles/global.css";
@@ -8,6 +10,8 @@ import { configureAuthSurface } from "@/auth-session";
 configureAuthSurface("website");
 createRoot(document.getElementById("app")!).render(
   <StrictMode>
-    <PublicApp />
+    <QueryClientProvider client={account.client}>
+      <PublicApp />
+    </QueryClientProvider>
   </StrictMode>,
 );

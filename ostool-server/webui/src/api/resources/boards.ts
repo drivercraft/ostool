@@ -1,3 +1,4 @@
+import { mutate } from "../mutations";
 import type * as Wire from "@/types/api.generated";
 import { revision } from "../transport/wire";
 import { request } from "../transport/http";
@@ -10,7 +11,7 @@ export const boards = {
     incarnation: string,
     document: Wire.DeviceDocument,
   ) =>
-    request<Wire.AdminDeviceDocumentView>(
+    mutate<Wire.AdminDeviceDocumentView>(
       `/api/v1/admin/device-documents/${encodeURIComponent(id)}`,
       {
         method: "PUT",
@@ -27,16 +28,17 @@ export const boards = {
     expectedRevision: number,
     incarnation: string,
   ) {
-    return request<void>(
+    return mutate<void>(
       `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection?expected_revision=${revision(expectedRevision)}&expected_incarnation=${encodeURIComponent(incarnation)}`,
       {
         method: "DELETE",
-        invalidates: ["boards", "board_editor", "live"],
+        deleteConnectionFor: id,
+        invalidates: ["boards", "board_editor"],
       },
     );
   },
   saveDeviceConnection(id: string, input: Wire.ConnectionInput) {
-    return request<Wire.DeviceConnection>(
+    return mutate<Wire.DeviceConnection>(
       `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection`,
       {
         method: "PUT",
@@ -50,7 +52,7 @@ export const boards = {
     version?: string,
     uploadProgress?: (loaded: number, total: number) => void,
   ) {
-    return request<Wire.LoaderImage>("/api/v1/admin/loader-images", {
+    return mutate<Wire.LoaderImage>("/api/v1/admin/loader-images", {
       method: "POST",
       headers: version ? { "X-Image-Version": version } : undefined,
       body: file,
@@ -59,13 +61,13 @@ export const boards = {
     });
   },
   deleteLoaderImage(imageSha256: string) {
-    return request<void>(
+    return mutate<void>(
       `/api/v1/admin/loader-images/${encodeURIComponent(imageSha256)}`,
       { method: "DELETE", invalidates: ["live"] },
     );
   },
   queueLoaderUpdate(boardId: string, imageSha256: string) {
-    return request<Wire.LoaderUpdateJob>(
+    return mutate<Wire.LoaderUpdateJob>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}/loader-updates`,
       {
         method: "POST",
@@ -77,13 +79,13 @@ export const boards = {
     );
   },
   cancelLoaderUpdate(boardId: string, updateId: string) {
-    return request<Wire.LoaderUpdateJob>(
+    return mutate<Wire.LoaderUpdateJob>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}/loader-updates/${encodeURIComponent(updateId)}`,
       { method: "DELETE", invalidates: ["ota", "live"] },
     );
   },
   powerAction(payload: Wire.PowerRequest) {
-    return request<Wire.PowerResult>("/api/v1/admin/power-actions", {
+    return mutate<Wire.PowerResult>("/api/v1/admin/power-actions", {
       method: "POST",
       bodyJson: payload,
       invalidates: ["live"],
@@ -95,13 +97,13 @@ export const boards = {
     );
   },
   recoverPowerAction(id: string) {
-    return request<Wire.PowerResult>(
+    return mutate<Wire.PowerResult>(
       `/api/v1/admin/power-actions/${encodeURIComponent(id)}/recover`,
       { method: "POST", invalidates: ["power_actions", "live"] },
     );
   },
   createVirtualDevice(macAddress?: string) {
-    return request<Wire.VirtualDeviceSummary>("/api/v1/admin/virtual-devices", {
+    return mutate<Wire.VirtualDeviceSummary>("/api/v1/admin/virtual-devices", {
       method: "POST",
       bodyJson: {
         mac_address: macAddress || null,
@@ -110,7 +112,7 @@ export const boards = {
     });
   },
   deleteVirtualDevice(deviceId: string) {
-    return request<void>(
+    return mutate<void>(
       `/api/v1/admin/virtual-devices/${encodeURIComponent(deviceId)}`,
       {
         method: "DELETE",
@@ -119,14 +121,14 @@ export const boards = {
     );
   },
   createBoard(payload: Wire.AdminBoardUpsertRequest) {
-    return request<Wire.BoardConfigResponse>("/api/v1/admin/boards", {
+    return mutate<Wire.BoardConfigResponse>("/api/v1/admin/boards", {
       method: "POST",
       bodyJson: payload,
       invalidates: ["boards", "board_editor", "device_documents", "live"],
     });
   },
   updateBoard(boardId: string, payload: Wire.AdminBoardUpsertRequest) {
-    return request<Wire.BoardConfigResponse>(
+    return mutate<Wire.BoardConfigResponse>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}`,
       {
         method: "PUT",
@@ -141,7 +143,7 @@ export const boards = {
     expectedRevision: number,
     expectedIncarnation: string,
   ) {
-    return request<Wire.BoardConfigResponse>(
+    return mutate<Wire.BoardConfigResponse>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}`,
       {
         method: "PATCH",
@@ -165,7 +167,7 @@ export const boards = {
       expected_revision: String(revision(expectedRevision)),
       expected_incarnation: expectedIncarnation,
     });
-    return request<void>(
+    return mutate<void>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}?${query}`,
       {
         method: "DELETE",

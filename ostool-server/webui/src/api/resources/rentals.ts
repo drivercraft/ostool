@@ -1,9 +1,9 @@
+import { mutate } from "../mutations";
 import type * as Wire from "@/types/api.generated";
-import { request } from "../transport/http";
 
 export const rentals = {
   applyRental(payload: Wire.RentalApplication) {
-    return request<Wire.RentalApplicationResult>(
+    return mutate<Wire.RentalApplicationResult>(
       "/api/v1/account/rental-requests",
       {
         method: "POST",
@@ -13,13 +13,13 @@ export const rentals = {
     );
   },
   releaseRental(id: string) {
-    return request<void>(`/api/v1/account/rentals/${encodeURIComponent(id)}`, {
+    return mutate<void>(`/api/v1/account/rentals/${encodeURIComponent(id)}`, {
       method: "DELETE",
       invalidates: ["listing", "rental_editor", "profile", "availability"],
     });
   },
   withdrawRentalRequest(id: string) {
-    return request<void>(
+    return mutate<void>(
       `/api/v1/account/rental-requests/${encodeURIComponent(id)}`,
       {
         method: "DELETE",
@@ -32,7 +32,7 @@ export const rentals = {
     decision: "approve" | "reject",
     note: string,
   ) {
-    return request<void>(
+    return mutate<void>(
       `/api/v1/admin/rental-requests/${encodeURIComponent(id)}/review`,
       {
         method: "POST",
@@ -42,21 +42,21 @@ export const rentals = {
     );
   },
   createRental(payload: Wire.RentalInput) {
-    return request<void>("/api/v1/admin/rentals", {
+    return mutate<void>("/api/v1/admin/rentals", {
       method: "POST",
       bodyJson: payload,
       invalidates: ["listing", "rental_editor"],
     });
   },
   updateRental(id: string, payload: Wire.RentalInput) {
-    return request<void>(`/api/v1/admin/rentals/${id}`, {
+    return mutate<void>(`/api/v1/admin/rentals/${id}`, {
       method: "PUT",
       bodyJson: payload,
       invalidates: ["listing", "rental_editor"],
     });
   },
   cancelRental(id: string) {
-    return request<void>(`/api/v1/admin/rentals/${id}`, {
+    return mutate<void>(`/api/v1/admin/rentals/${id}`, {
       method: "DELETE",
       invalidates: ["listing", "rental_editor"],
     });

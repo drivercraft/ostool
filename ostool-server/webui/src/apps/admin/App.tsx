@@ -41,7 +41,13 @@ import { api } from "@/api/resources";
 import { type AuthUser } from "@/types/api.generated";
 import { ThemeProvider } from "next-themes";
 import { AdminTopbar } from "@/apps/admin/components/admin-topbar";
-import { admin, useErrors, useResource } from "@/api/events";
+import {
+  admin,
+  useErrors,
+  useResource,
+  useIdentity,
+  accessKey,
+} from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/sonner";
@@ -82,40 +88,25 @@ function AdminEntry() {
   const requireAdminMfa =
     useResource("account_settings")?.settings.require_admin_mfa ?? false;
   const loginPage = /^\/qcl\/login\/?$/.test(window.location.pathname);
-  const [gate, setGate] = useState<"checking" | "allowed" | "denied" | "error">(
-    "checking",
-  );
-  const [message, setMessage] = useState("");
-  const [currentUser, setCurrentUser] = useState<AuthUser>();
+  const enabled = config.enabled && !loginPage;
+  const { data: currentUser, error, refetch } = useIdentity(enabled);
+  const gate = !enabled
+    ? "allowed"
+    : error
+      ? "error"
+      : !currentUser
+        ? "checking"
+        : currentUser.can_access_admin
+          ? "allowed"
+          : "denied";
+  const message = error?.message || "无法验证登录状态";
   useEffect(() => {
-    let active = true;
-    (async () => {
-      if (!config.enabled) {
-        setGate("allowed");
-        return;
-      }
-      if (loginPage) return;
-      const user = await api.me();
-      if (active) {
-        setCurrentUser(user);
-        setGate(
-          (user.can_access_admin ?? user.is_admin) ? "allowed" : "denied",
-        );
-      }
-    })().catch((e) => {
-      if (e instanceof Error && "status" in e && e.status === 401) {
-        window.location.replace(loginUrl("admin"));
-        return;
-      }
-      if (active) {
-        setGate("error");
-        setMessage(e instanceof Error ? e.message : "无法验证登录状态");
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [config, loginPage, requireAdminMfa]);
+    if (error && "status" in error && error.status === 401)
+      window.location.replace(loginUrl("admin"));
+  }, [error]);
+  useEffect(() => {
+    if (enabled && requireAdminMfa) void refetch();
+  }, [enabled, requireAdminMfa, refetch]);
   if (!config.enabled && !/^\/admin(\/|$)/.test(window.location.pathname))
     return (
       <BrowserRouter>
@@ -170,18 +161,6 @@ function AdminEntry() {
     </PermissionsProvider>
   );
 }
-function accessKey(user?: AuthUser) {
-  return (
-    user &&
-    [
-      user.id,
-      user.role_id,
-      user.is_admin,
-      ...(user.permissions ?? []).slice().sort(),
-    ].join(":")
-  );
-}
-
 function AdminConsole({
   user,
   pending = false,

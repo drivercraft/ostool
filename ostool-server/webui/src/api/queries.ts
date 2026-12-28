@@ -1,4 +1,11 @@
 import {
+  QueryClient,
+  queryOptions,
+  replaceEqualDeep,
+  type QueryKey,
+} from "@tanstack/react-query";
+import { isStudio } from "./studio";
+import {
   ApiRequestError,
   readResource,
   classifyEditError,
@@ -13,13 +20,14 @@ import type {
 } from "@/types/api.generated";
 
 export type Scope = "site" | "account" | "admin" | "auth/security";
-type Topic = keyof Resources;
-type Query = {
-  key: Topic | "live";
-  path: string;
-  liveKeys?: string[];
-  load: (signal: AbortSignal) => Promise<Partial<Resources>>;
-};
+export type Topic = keyof Resources;
+type Resource =
+  | {
+      key: Topic;
+      path: string;
+      load: (signal: AbortSignal) => Promise<Snapshot>;
+    }
+  | { key: "live"; path: string; liveKeys: string[] };
 
 const adminPaths = {
   boards: "boards",
@@ -55,7 +63,7 @@ function params(filters: object) {
   return search.size ? "?" + search : "";
 }
 
-function direct<K extends Topic>(key: K, path: string): Query {
+function direct<K extends Topic>(key: K, path: string): Resource {
   return {
     key,
     path,
@@ -82,13 +90,101 @@ export interface View {
   summaries: boolean;
 }
 
-export function plan(view: View): Query[] {
+export type Prefix = readonly [Scope, string | undefined, number];
+export type Snapshot = Partial<Resources> & {
+  issues?: Record<string, string>;
+  pushed?: Record<string, string>;
+};
+
+export function createQueryClient() {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        staleTime: Infinity,
+        structuralSharing: shareSnapshot,
+        refetchOnWindowFocus: false,
+        refetchOnReconnect: false,
+        retry: (count, error) =>
+          count < 1 &&
+          error instanceof ApiRequestError &&
+          [408, 502, 504].includes(error.status),
+      },
+      mutations: { retry: false, gcTime: 0 },
+    },
+  });
+}
+
+export function owner(topic: string) {
+  if (liveTopics.has(topic)) return "live";
+  if (["catalog", "personal_tokens", "account_summary"].includes(topic))
+    return "profile";
+  if (topic === "availability_query") return "availability";
+  return topic;
+}
+
+export function resourceKey(prefix: Prefix, topic: string, path = "") {
+  const key = owner(topic);
+  const scope: Prefix = key === "site" ? ["site", undefined, 0] : prefix;
+  const selection =
+    path.includes("?") ||
+    ["board_editor", "device_document", "listing"].includes(key)
+      ? path
+      : "";
+  return [...scope, key, selection] as const;
+}
+
+export function resourceOptions(view: View, prefix: Prefix) {
+  return resources(view).map((resource) => {
+    const { key, path } = resource;
+    const queryKey = resourceKey(prefix, key, path);
+    return queryOptions<unknown>({
+      queryKey,
+      // Re-entered pages must not reuse a snapshot that missed notifications.
+      gcTime: 0,
+      ...(key === "board_editor" ? { retry: false } : {}),
+      queryFn: async ({ client, signal }): Promise<Snapshot> => {
+        try {
+          if (key === "live")
+            return await liveSnapshot(
+              client,
+              queryKey,
+              resource.liveKeys,
+              signal,
+            );
+          return await resource.load(signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          const failure = classifyEditError(error);
+          if (failure === "denied")
+            return { issues: { [key]: (error as Error).message } };
+          if (failure !== "replaced" || key !== "board_editor") throw error;
+          // A recreation can split two GETs. Freeze the old form before one
+          // authoritative reread, even when the second read fails.
+          client.setQueryData<Snapshot>(queryKey, (old) =>
+            old?.board_editor
+              ? { board_editor: { ...old.board_editor, replaced: true } }
+              : old,
+          );
+          try {
+            return await resource.load(signal);
+          } catch (second) {
+            if (classifyEditError(second) === "denied")
+              return { issues: { [key]: (second as Error).message } };
+            throw second;
+          }
+        }
+      },
+    });
+  });
+}
+
+function resources(view: View): Resource[] {
   const { scope, topics, documentId, boardId, listing, editor, lease, audit } =
     view;
   const admin = scope === "admin",
     member = scope === "account";
   const wants = (topic: Topic) => admin && topics?.includes(topic);
-  const queries: Query[] = view.capabilities.site
+  const queries: Resource[] = view.capabilities.site
     ? [direct("site", "site")]
     : [];
   if (view.capabilities.site && view.catalog)
@@ -132,7 +228,11 @@ export function plan(view: View): Query[] {
     queries.push({
       key: "profile",
       path: "account",
-      load: (signal) => readResource("account", signal),
+      load: (signal) =>
+        readResource<import("@/types/api.generated").AccountOverview>(
+          "account",
+          signal,
+        ),
     });
     if (editor) {
       const path = "account/availability" + params(editor);
@@ -166,14 +266,7 @@ export function plan(view: View): Query[] {
   if (!admin) return queries;
   for (const key of Object.keys(adminPaths) as (keyof typeof adminPaths)[])
     if (wants(key)) queries.push(direct(key, "admin/" + adminPaths[key]));
-  if (wants("tftp"))
-    queries.push({
-      key: "tftp",
-      path: "admin/tftp",
-      load: async (signal) => ({
-        tftp: await readResource<Resources["tftp"]>("admin/tftp", signal),
-      }),
-    });
+  if (wants("tftp")) queries.push(direct("tftp", "admin/tftp"));
   if (boardId && wants("board_editor")) {
     const path = "admin/boards/" + encodeURIComponent(boardId);
     queries.push({
@@ -184,6 +277,12 @@ export function plan(view: View): Query[] {
           const board = await readResource<
             NonNullable<Resources["board_editor"]["board"]>
           >(path, signal);
+          if (board.id !== boardId)
+            throw new ApiRequestError(
+              "原设备已被替换，请重新打开设备",
+              "board_incarnation_conflict",
+              409,
+            );
           if (!view.capabilities.device_connections)
             return { board_editor: { id: boardId, board } };
           const device_connection = await readResource<
@@ -227,150 +326,150 @@ export function plan(view: View): Query[] {
       key: "live",
       liveKeys: live,
       path,
-      load: (signal) => readResource(path, signal),
     });
   }
   return queries;
 }
 
-interface Entry {
-  query: Query;
-  controller?: AbortController;
-  dirty?: boolean;
-  failed?: boolean;
-  timer?: ReturnType<typeof setTimeout>;
-  pushed?: Set<string>;
+// A push can arrive while waiting for the first frame or during the fallback GET.
+// Compare the event cursor per field, including pushes identical to the old value.
+async function liveSnapshot(
+  client: QueryClient,
+  key: QueryKey,
+  topics: string[],
+  signal: AbortSignal,
+): Promise<Snapshot> {
+  const current = () => client.getQueryData<Snapshot>(key);
+  const before = current();
+  const missing = () =>
+    topics.filter(
+      (topic) => current()?.pushed?.[topic] === before?.pushed?.[topic],
+    );
+  if (!before && (isStudio || typeof EventSource !== "undefined")) {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 250);
+      signal.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true },
+      );
+    });
+    signal.throwIfAborted();
+  }
+  const wanted = missing();
+  if (!wanted.length) return current() ?? {};
+  const result = await readResource<Partial<Resources>>(
+    "admin/live" + params({ topics: wanted.join(",") }),
+    signal,
+  );
+  signal.throwIfAborted();
+  const remaining = new Set(missing());
+  return mergeFields(
+    current(),
+    Object.fromEntries(
+      Object.entries(result).filter(([topic]) => remaining.has(topic)),
+    ),
+  );
 }
 
-// Keep only the current query per resource. The store retains the last good
-// values while a new page loads. Superseded requests can never commit.
-export class QueryCache {
-  private entries = new Map<string, Entry>();
-  constructor(
-    private publish: (
-      key: Query["key"],
-      data: Partial<Resources>,
-      error?: {
-        message: string;
-        failure: ReturnType<typeof classifyEditError>;
+export function mergeFields(
+  previous: Snapshot | undefined,
+  fields: Partial<Resources>,
+  cursor?: string,
+): Snapshot {
+  const next: Snapshot = { ...previous };
+  const issues = { ...previous?.issues };
+  for (const [topic, value] of Object.entries(fields)) {
+    if (value && typeof value === "object" && "error" in value) {
+      issues[topic] = String(value.error);
+      continue;
+    }
+    delete issues[topic];
+    Object.assign(next, { [topic]: value });
+    if (cursor && liveTopics.has(topic))
+      next.pushed = { ...next.pushed, [topic]: cursor };
+  }
+  if (Object.keys(issues).length) next.issues = issues;
+  else delete next.issues;
+  return next;
+}
+
+type Version = { revision: number; incarnation?: string };
+export function older(next: Version, accepted: Version) {
+  return (
+    next.incarnation === accepted.incarnation &&
+    next.revision > 0 &&
+    next.revision < accepted.revision
+  );
+}
+
+function shareSnapshot(previous: unknown, incoming: unknown) {
+  const old = previous as Snapshot | undefined;
+  const next = incoming as Snapshot;
+  if (!old || !next) return next;
+  const a = old.board_editor,
+    b = next.board_editor;
+  if (a?.board && b?.board && a.board.incarnation === b.board.incarnation) {
+    return replaceEqualDeep(old, {
+      ...next,
+      board_editor: {
+        ...b,
+        board: older(b.board, a.board) ? a.board : b.board,
+        device_connection:
+          a.device_connection &&
+          b.device_connection &&
+          older(b.device_connection, a.device_connection)
+            ? a.device_connection
+            : b.device_connection,
       },
-    ) => void,
-  ) {}
-
-  sync(queries: Query[]) {
-    const keep = new Map(queries.map((q) => [q.key, q.path]));
-    for (const [key, entry] of this.entries) {
-      if (keep.get(entry.query.key) === entry.query.path) continue;
-      clearTimeout(entry.timer);
-      entry.controller?.abort();
-      this.entries.delete(key);
-    }
-    for (const query of queries) {
-      if (this.entries.has(query.key)) continue;
-      const entry: Entry = { query };
-      this.entries.set(query.key, entry);
-      // Most streams deliver the complete runtime snapshot immediately.
-      // Fall back to a single GET if startup is slow or streaming is blocked.
-      if (query.liveKeys && typeof EventSource !== "undefined") {
-        entry.pushed = new Set();
-        entry.timer = setTimeout(() => void this.load(entry), 250);
-      } else void this.load(entry);
-    }
+    });
   }
-
-  clearPrivate() {
-    const site = this.entries.get("site");
-    this.sync(site ? [site.query] : []);
+  if (old.boards && next.boards) {
+    const known = new Map(old.boards.map((row) => [row.id, row]));
+    return {
+      ...next,
+      boards: next.boards.map((board) => {
+        const prior = known.get(board.id);
+        if (!prior) return board;
+        return older(board, prior) ? prior : replaceEqualDeep(prior, board);
+      }),
+    };
   }
-
-  retryFailed() {
-    this.invalidate(
-      [...this.entries].filter(([, entry]) => entry.failed).map(([key]) => key),
+  if (old.roles && next.roles) {
+    const roles = new Map(old.roles.map((row) => [row.id, row]));
+    return replaceEqualDeep(old, {
+      ...next,
+      roles: next.roles.map((role) => {
+        const prior = roles.get(role.id);
+        return prior && older(role, prior) ? prior : role;
+      }),
+    });
+  }
+  if (old.dtbs && next.dtbs) {
+    const files = new Map(old.dtbs.map((row) => [row.name, row]));
+    const rows = next.dtbs.map((row) =>
+      replaceEqualDeep(files.get(row.name), row),
     );
+    return rows.length === old.dtbs.length &&
+      rows.every((row, i) => row === old.dtbs![i]) &&
+      !old.issues &&
+      !next.issues
+      ? old
+      : { ...next, dtbs: rows };
   }
-
-  // A successful write has already patched this resource locally.
-  supersede(key: Topic) {
-    const entry = this.entries.get(key);
-    if (!entry?.controller) return;
-    entry.controller.abort();
-    this.finish(entry);
+  for (const field of [
+    "device_document",
+    "site",
+    "tftp",
+    "server",
+    "account_settings",
+  ] as const) {
+    const prior = old[field],
+      value = next[field];
+    if (prior && value && older(value, prior)) return old;
   }
-
-  private finish(entry: Entry) {
-    entry.controller = undefined;
-    entry.pushed = undefined;
-    if (entry.dirty) {
-      entry.dirty = false;
-      entry.timer = setTimeout(() => void this.load(entry), 50);
-    }
-  }
-
-  pushed(keys: string[]) {
-    const live = this.entries.get("live");
-    if (!live?.pushed) return;
-    for (const key of keys) live.pushed.add(key);
-    if (
-      live.timer &&
-      live.query.liveKeys?.every((key) => live.pushed?.has(key))
-    ) {
-      clearTimeout(live.timer);
-      live.timer = undefined;
-      live.pushed = undefined;
-    }
-  }
-
-  invalidate(keys?: string[]) {
-    const affected = keys && new Set(keys);
-    if (affected?.has("security")) affected.add("security_sessions");
-    if (affected?.has("device_documents") || affected?.has("device_catalog"))
-      affected.add("device_document");
-    for (const [key, entry] of this.entries) {
-      if (affected && !affected.has(key)) continue;
-      if (entry.controller) entry.dirty = true;
-      else if (!entry.timer)
-        entry.timer = setTimeout(() => void this.load(entry), 50);
-    }
-  }
-
-  private async load(entry: Entry) {
-    entry.timer = undefined;
-    const { query } = entry;
-    const controller = (entry.controller = new AbortController());
-    if (query.key === "live") entry.pushed ??= new Set();
-    try {
-      // A recreation can split two related reads. Block the old editor before
-      // retrying once, even if the retry subsequently fails offline.
-      for (let attempt = 0; ; attempt++) {
-        try {
-          const data = await query.load(controller.signal);
-          if (controller.signal.aborted) return;
-          for (const key of entry.pushed ?? []) delete data[key as Topic];
-          entry.failed = false;
-          this.publish(query.key, data);
-          return;
-        } catch (error) {
-          if (controller.signal.aborted) return;
-          entry.failed = true;
-          const failure = classifyEditError(error);
-          this.publish(
-            query.key,
-            {},
-            {
-              message: error instanceof Error ? error.message : "数据加载失败",
-              failure,
-            },
-          );
-          if (
-            failure !== "replaced" ||
-            attempt !== 0 ||
-            controller.signal.aborted
-          )
-            return;
-        }
-      }
-    } finally {
-      if (!controller.signal.aborted) this.finish(entry);
-    }
-  }
+  return replaceEqualDeep(old, next);
 }
