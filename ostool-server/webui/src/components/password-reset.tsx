@@ -1,5 +1,6 @@
 import { MessageToast } from "@/components/message-toast";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useForm, useController } from "react-hook-form";
+import { useEffect, useState } from "react";
 import { api } from "@/api/resources";
 import { ApiRequestError } from "@/api/transport/http";
 import { type EmailChallenge, type HumanProof } from "@/types/api.generated";
@@ -7,7 +8,7 @@ import { useEdition } from "@/edition";
 import { parsePasswordResetLink } from "@/utils/password-reset";
 import { HumanVerification } from "./human-verification";
 import { Button } from "./ui/button";
-import { AccountPasswordField, TextField, Notice, useAction } from "./forms";
+import { AccountPasswordField, TextField, Notice, runAction } from "./forms";
 import { useCountdown } from "./security-hooks";
 
 const cooldownKey = "ostool.password-reset.email-cooldown";
@@ -26,11 +27,23 @@ export function PasswordReset() {
         location.pathname + location.search,
       );
   }, []);
-  const [email, setEmail] = useState("");
+  const {
+    control,
+    handleSubmit,
+    formState: { isSubmitting: busy },
+  } = useForm({ defaultValues: { email: "", password: "", confirmation: "" } });
+  const {
+    field: { value: email, onChange: setEmail },
+  } = useController({ control, name: "email" });
+  const {
+    field: { value: password, onChange: setPassword },
+  } = useController({ control, name: "password" });
+  const {
+    field: { value: confirmation, onChange: setConfirmation },
+  } = useController({ control, name: "confirmation" });
+
   const [proof, setProof] = useState<HumanProof>();
   const [sent, setSent] = useState<EmailChallenge>();
-  const [password, setPassword] = useState("");
-  const [confirmation, setConfirmation] = useState("");
   const [done, setDone] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [until, setUntil] = useState(() => {
@@ -41,8 +54,6 @@ export function PasswordReset() {
     }
   });
   const [confirmUntil, setConfirmUntil] = useState(0);
-  const inFlight = useRef(false);
-  const task = useAction();
   const remaining = useCountdown(until);
   const confirmRemaining = useCountdown(confirmUntil);
   const login =
@@ -67,63 +78,56 @@ export function PasswordReset() {
     setConfirmation("");
     setRefreshKey((value) => value + 1);
   }
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    if (inFlight.current || done || (!link && !available)) return;
-    inFlight.current = true;
-    try {
-      if (!link) {
-        if (sent || Date.now() < until || !proof?.captcha_code) return;
-        await task.run(async () => {
-          try {
-            const result = await api.emailCode(
-              email.trim().toLowerCase(),
-              "password_reset",
-              proof,
+  const submit = handleSubmit(async () => {
+    if (busy || done || (!link && !available)) return;
+    if (!link) {
+      if (sent || Date.now() < until || !proof?.captcha_code) return;
+      await runAction(async () => {
+        try {
+          const result = await api.emailCode(
+            email.trim().toLowerCase(),
+            "password_reset",
+            proof,
+          );
+          setSent(result);
+          cooldown(result.resend_after);
+        } catch (failure) {
+          if (failure instanceof ApiRequestError && failure.status === 429)
+            cooldown(failure.retryAfterSeconds ?? 60);
+          throw failure;
+        } finally {
+          setProof(undefined);
+          setRefreshKey((value) => value + 1);
+        }
+      }, false);
+    } else {
+      if (Date.now() < confirmUntil) return;
+      await runAction(async () => {
+        if (password !== confirmation) throw new Error("两次输入的密码不一致");
+        if (
+          Array.from(password).length < 8 ||
+          new TextEncoder().encode(password).length > 1024
+        )
+          throw new Error("密码需要至少 8 个字符，且不超过 1024 字节");
+        try {
+          await api.resetPassword(link.challenge_id, link.code, password);
+        } catch (failure) {
+          if (failure instanceof ApiRequestError && failure.status === 429)
+            setConfirmUntil(
+              Date.now() + (failure.retryAfterSeconds ?? 60) * 1000,
             );
-            setSent(result);
-            cooldown(result.resend_after);
-          } catch (failure) {
-            if (failure instanceof ApiRequestError && failure.status === 429)
-              cooldown(failure.retryAfterSeconds ?? 60);
-            throw failure;
-          } finally {
-            setProof(undefined);
-            setRefreshKey((value) => value + 1);
-          }
-        }, false);
-      } else {
-        if (Date.now() < confirmUntil) return;
-        await task.run(async () => {
-          if (password !== confirmation)
-            throw new Error("两次输入的密码不一致");
-          if (
-            Array.from(password).length < 8 ||
-            new TextEncoder().encode(password).length > 1024
-          )
-            throw new Error("密码需要至少 8 个字符，且不超过 1024 字节");
-          try {
-            await api.resetPassword(link.challenge_id, link.code, password);
-          } catch (failure) {
-            if (failure instanceof ApiRequestError && failure.status === 429)
-              setConfirmUntil(
-                Date.now() + (failure.retryAfterSeconds ?? 60) * 1000,
-              );
-            throw failure;
-          }
-          setLink(null);
-          setPassword("");
-          setConfirmation("");
-          setDone(true);
-        }, false);
-      }
-    } finally {
-      inFlight.current = false;
+          throw failure;
+        }
+        setLink(null);
+        setPassword("");
+        setConfirmation("");
+        setDone(true);
+      }, false);
     }
-  }
+  });
 
   return (
-    <form className="auth-card" onSubmit={submit} aria-busy={task.pending}>
+    <form className="auth-card" onSubmit={submit} aria-busy={busy}>
       <h2>{done ? "密码已重置" : link ? "设置新密码" : "找回密码"}</h2>
       {done ? (
         <MessageToast
@@ -141,7 +145,7 @@ export function PasswordReset() {
             autoComplete="new-password"
             value={password}
             onValue={setPassword}
-            disabled={task.pending}
+            disabled={busy}
           />
           <AccountPasswordField
             label="确认新密码"
@@ -151,14 +155,14 @@ export function PasswordReset() {
             autoComplete="new-password"
             value={confirmation}
             onValue={setConfirmation}
-            disabled={task.pending}
+            disabled={busy}
           />
           <Button
             className="auth-submit"
             type="submit"
-            disabled={task.pending || confirmRemaining > 0}
+            disabled={busy || confirmRemaining > 0}
           >
-            {task.pending
+            {busy
               ? "处理中…"
               : confirmRemaining
                 ? `${confirmRemaining} 秒后可重试`
@@ -167,7 +171,7 @@ export function PasswordReset() {
           <Button
             type="button"
             variant="outline"
-            disabled={task.pending}
+            disabled={busy}
             onClick={requestAgain}
           >
             重新申请重置邮件
@@ -186,7 +190,7 @@ export function PasswordReset() {
           <Button
             type="button"
             variant="outline"
-            disabled={remaining > 0 || task.pending}
+            disabled={remaining > 0 || busy}
             onClick={requestAgain}
           >
             {remaining ? `${remaining} 秒后可重新发送` : "重新发送重置邮件"}
@@ -194,7 +198,7 @@ export function PasswordReset() {
           <Button
             type="button"
             variant="ghost"
-            disabled={task.pending}
+            disabled={busy}
             onClick={requestAgain}
           >
             修改邮箱
@@ -209,22 +213,22 @@ export function PasswordReset() {
             required
             maxLength={320}
             autoComplete="email"
-            disabled={task.pending}
+            disabled={busy}
             value={email}
             onValue={setEmail}
           />
           <HumanVerification
             action="password_reset"
-            disabled={task.pending}
+            disabled={busy}
             refreshKey={refreshKey}
             onChange={setProof}
           />
           <Button
             className="auth-submit"
             type="submit"
-            disabled={task.pending || remaining > 0 || !proof?.captcha_code}
+            disabled={busy || remaining > 0 || !proof?.captcha_code}
           >
-            {task.pending
+            {busy
               ? "处理中…"
               : remaining
                 ? `${remaining} 秒后可发送`
@@ -232,7 +236,6 @@ export function PasswordReset() {
           </Button>
         </>
       )}
-      {task.error && <MessageToast message={task.error} />}
       <a className="auth-switch" href={login}>
         返回登录
       </a>

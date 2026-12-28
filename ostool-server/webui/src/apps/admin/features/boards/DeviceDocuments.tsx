@@ -1,3 +1,4 @@
+import { Controller } from "react-hook-form";
 import { formatDateTime } from "@/utils/time";
 import { ListActions } from "@/components/list-actions";
 import { RowAction } from "@/components/row-action";
@@ -142,11 +143,11 @@ function DocumentEditor({ source }: { source: AdminDeviceDocumentView }) {
         ),
       ),
   });
-  const { draft, update: setDraft, conflict, replaced } = editable;
+  const { draft, form, conflict, replaced } = editable;
   const set = <K extends keyof DeviceDocument>(
     key: K,
     value: DeviceDocument[K],
-  ) => setDraft((old) => ({ ...old, [key]: value }));
+  ) => form.setValues({ [key]: value }, { shouldDirty: true });
   return (
     <PagePanel
       footer={
@@ -197,34 +198,58 @@ function DocumentEditor({ source }: { source: AdminDeviceDocumentView }) {
           title="公开介绍"
           hint={`${source.board_id} · 以下内容将公开显示在设备详情页。`}
         >
-          <TextField
-            label="公开标题"
-            fullWidth
-            value={draft.title}
-            onValue={(v) => set("title", v)}
-            maxLength={160}
+          <Controller
+            control={form.control}
+            name="title"
+            render={({ field }) => (
+              <TextField
+                label="公开标题"
+                fullWidth
+                value={field.value}
+                onValue={field.onChange}
+                maxLength={160}
+              />
+            )}
           />
-          <TextareaField
-            label="设备简介"
-            rows={3}
-            value={draft.summary}
-            onValue={(v) => set("summary", v)}
-            maxLength={600}
+          <Controller
+            control={form.control}
+            name="summary"
+            render={({ field }) => (
+              <TextareaField
+                label="设备简介"
+                rows={3}
+                value={field.value}
+                onValue={field.onChange}
+                maxLength={600}
+              />
+            )}
           />
-          <TextareaField
-            label="详细介绍"
-            rows={10}
-            value={draft.description}
-            onValue={(v) => set("description", v)}
-            maxLength={16000}
+          <Controller
+            control={form.control}
+            name="description"
+            render={({ field }) => (
+              <TextareaField
+                label="详细介绍"
+                rows={10}
+                value={field.value}
+                onValue={field.onChange}
+                maxLength={16000}
+              />
+            )}
           />
-          <TextField
-            label="设备图片地址"
-            fullWidth
-            value={draft.image_url}
-            onValue={(v) => set("image_url", v)}
-            hint="站内图片路径或 HTTPS 图片地址；不填时展示开发板示意图。"
-            maxLength={2048}
+          <Controller
+            control={form.control}
+            name="image_url"
+            render={({ field }) => (
+              <TextField
+                label="设备图片地址"
+                fullWidth
+                value={field.value}
+                onValue={field.onChange}
+                hint="站内图片路径或 HTTPS 图片地址；不填时展示开发板示意图。"
+                maxLength={2048}
+              />
+            )}
           />
         </Section>
         <Section title="设备亮点" hint="用简短的文字说明设备特点，最多 8 项。">

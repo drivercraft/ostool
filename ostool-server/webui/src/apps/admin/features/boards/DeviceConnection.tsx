@@ -1,6 +1,7 @@
 import { toast } from "sonner";
-import { useLayoutEffect, useState } from "react";
-import { admin } from "@/api/events";
+import { useLayoutEffect } from "react";
+import { useController, useForm } from "react-hook-form";
+import { admin, useErrors } from "@/api/events";
 import { api } from "@/api/resources";
 import { Button } from "@/components/ui/button";
 import { usePermissions } from "@/components/permissions";
@@ -27,37 +28,50 @@ export function DeviceConnection({
   id,
   source,
   sourceReplaced,
+  confirmingDelete,
 }: {
   id: string;
   source: Connection;
   sourceReplaced?: boolean;
+  confirmingDelete?: boolean;
 }) {
   const { local, can } = usePermissions();
-  const [token, setToken] = useState("");
+  const credential = useForm({ defaultValues: { token: "" } });
+  const { field: token } = useController({
+    name: "token",
+    control: credential.control,
+  });
+  const error = useErrors().board_editor;
   const editable = useEditableResource({
     ...useAdminEdit("board_editor", "connection:" + id),
     source: connectionSnapshot(source),
     sourceReplaced,
     refresh: () => admin.refresh(["board_editor"]),
-    secretDirty: !!token,
+    secretDirty: credential.formState.isDirty,
     save: async ({ endpoint, ca }, baseline) =>
       connectionSnapshot(
         await api.saveDeviceConnection(id, {
           endpoint,
           ca_pem: ca || null,
-          token: token || undefined,
+          token: token.value || undefined,
           expected_revision: baseline.revision || undefined,
           expected_incarnation: baseline.incarnation!,
         }),
       ),
-    onSaved: () => setToken(""),
+    onSaved: () => credential.reset(),
   });
-  const {
-    conflict,
-    draft: { endpoint, ca },
-  } = editable;
+  const { field: endpoint } = useController({
+    name: "endpoint",
+    control: editable.form.control,
+  });
+  const { field: ca } = useController({
+    name: "ca",
+    control: editable.form.control,
+  });
+  const pending = confirmingDelete && !editable.replaced;
+  const conflict = editable.conflict || pending;
   useLayoutEffect(() => {
-    if (editable.replaced || editable.denied) setToken("");
+    if (editable.replaced || editable.denied) credential.reset();
   }, [editable.replaced, editable.denied]);
   return (
     <Section
@@ -71,10 +85,21 @@ export function DeviceConnection({
             : "设备内网支持 axloader HTTP，无需 HTTPS 证书或设备凭据；也可通过 UDP 发现。"
       }
     >
-      {conflict && (
+      {pending &&
+        (error ? (
+          <ReloadNotice
+            label="重试读取"
+            onReload={() => admin.refresh(["board_editor"])}
+          >
+            已删除，状态待确认
+          </ReloadNotice>
+        ) : (
+          <Notice>正在确认删除结果…</Notice>
+        ))}
+      {editable.conflict && (
         <ReloadNotice
           onReload={() => {
-            setToken("");
+            credential.reset();
             editable.reload();
           }}
           label={editable.replaced ? "打开新设备" : "载入最新配置"}
@@ -87,35 +112,36 @@ export function DeviceConnection({
       <fieldset
         className="contents"
         disabled={
-          editable.saving || editable.replaced || !can("devices.manage")
+          editable.saving ||
+          pending ||
+          editable.replaced ||
+          !can("devices.manage")
         }
       >
         <TextField
           label="设备 HTTP / HTTPS 地址"
           fullWidth={false}
-          value={endpoint}
-          onValue={(endpoint) =>
-            editable.update((old) => ({ ...old, endpoint }))
-          }
+          value={endpoint.value}
+          onValue={endpoint.onChange}
           hint="例如 http://192.168.10.20:8080，只填写来源地址；HTTP 必须使用内网 IP。"
         />
         <TextField
           label="设备独立凭据"
           fullWidth={false}
-          value={token}
+          value={token.value}
           type="password"
-          onValue={setToken}
+          onValue={token.onChange}
           hint="可选，仅设备支持 Bearer 认证时填写，至少 32 个字符；普通 axloader 留空。"
         />
         <TextareaField
           label="设备 CA 证书（可选）"
-          value={ca}
-          onValue={(ca) => editable.update((old) => ({ ...old, ca }))}
+          value={ca.value}
+          onValue={ca.onChange}
           hint="设备使用私有 CA 时填写 PEM 证书；留空使用系统信任的 CA。"
         />
         <Button
           permission="devices.manage"
-          disabled={editable.saving || conflict || !endpoint}
+          disabled={editable.saving || conflict || !endpoint.value}
           onClick={() =>
             void editable.submit().then((ok) => {
               if (ok) toast.success("设备认证配置已保存");

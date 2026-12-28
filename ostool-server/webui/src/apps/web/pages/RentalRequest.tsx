@@ -1,3 +1,4 @@
+import { useForm } from "react-hook-form";
 import { BoardName } from "@/apps/web/components/board-name";
 import { durationWarning, requestTimeError } from "@/utils/auto-approval";
 import {
@@ -32,7 +33,7 @@ import {
   SelectField,
   Notice,
   FormGrid,
-  useAction,
+  runAction,
 } from "@/components/forms";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { queryKey, useViewFilters } from "@/api/use-view-filters";
@@ -146,15 +147,20 @@ function RentalRequestForm({
 }) {
   const selectedDocument = useDeviceDocument();
   const navigate = useNavigate(),
-    formId = useId(),
-    task = useAction();
-  const [start, setStart] = useState(() =>
-      new Date(Date.now() + 3600000).toISOString(),
-    ),
-    [end, setEnd] = useState(() =>
-      new Date(Date.now() + 7200000).toISOString(),
-    ),
-    [notes, setNotes] = useState("");
+    formId = useId();
+  const {
+    watch,
+    setValue,
+    handleSubmit,
+    formState: { isSubmitting },
+  } = useForm({
+    defaultValues: {
+      start: new Date(Date.now() + 3600000).toISOString(),
+      end: new Date(Date.now() + 7200000).toISOString(),
+      notes: "",
+    },
+  });
+  const { start, end, notes } = watch();
   const selectedBoard = devices.find((item) => item.id === board);
   const {
     onRangeChange,
@@ -179,34 +185,35 @@ function RentalRequestForm({
     accountBoard?.auto_approval_available && policy
       ? durationWarning(startMs, endMs, policy)
       : null;
-  async function submit(confirmedWarning?: string) {
-    const timeError = requestTimeError(startMs, endMs, Date.now());
-    if (timeError) {
-      toast.error(timeError);
-      return;
-    }
-    if (warning && warning !== confirmedWarning) {
-      setConfirmation(warning);
-      return;
-    }
-    const ok = await task.run(async () => {
-      if (!boardEnabled) throw new Error("请选择可申请的设备");
-      if (conflicts.length) throw new Error("所选时段不可用，请选择空闲时段");
-      if (!ready) throw new Error("请等待日历同步完成");
-      const result = await api.applyRental({
-        board_id: board,
-        starts_at: start,
-        ends_at: end,
-        notes,
-      });
-      toast.success(
-        result.status === "auto_approved"
-          ? "申请已自动通过，可在所选时段使用开发板"
-          : result.decision_note,
-      );
-    }, false);
-    if (ok) navigate("/account/requests");
-  }
+  const submit = (confirmedWarning?: string) =>
+    handleSubmit(async () => {
+      const timeError = requestTimeError(startMs, endMs, Date.now());
+      if (timeError) {
+        toast.error(timeError);
+        return;
+      }
+      if (warning && warning !== confirmedWarning) {
+        setConfirmation(warning);
+        return;
+      }
+      const ok = await runAction(async () => {
+        if (!boardEnabled) throw new Error("请选择可申请的设备");
+        if (conflicts.length) throw new Error("所选时段不可用，请选择空闲时段");
+        if (!ready) throw new Error("请等待日历同步完成");
+        const result = await api.applyRental({
+          board_id: board,
+          starts_at: start,
+          ends_at: end,
+          notes,
+        });
+        toast.success(
+          result.status === "auto_approved"
+            ? "申请已自动通过，可在所选时段使用开发板"
+            : result.decision_note,
+        );
+      }, false);
+      if (ok) navigate("/account/requests");
+    })();
   useEffect(() => {
     account.setDeviceDocument(selectedBoard?.id ?? null);
     return () => account.setDeviceDocument(null);
@@ -216,7 +223,7 @@ function RentalRequestForm({
       <Dialog
         open={!!confirmation}
         onOpenChange={(open) => {
-          if (!open && !task.pending) setConfirmation(null);
+          if (!open && !isSubmitting) setConfirmation(null);
         }}
       >
         <DialogContent>
@@ -229,13 +236,13 @@ function RentalRequestForm({
           <DialogFooter>
             <Button
               variant="outline"
-              disabled={task.pending}
+              disabled={isSubmitting}
               onClick={() => setConfirmation(null)}
             >
               返回修改
             </Button>
             <Button
-              disabled={task.pending}
+              disabled={isSubmitting}
               onClick={() => void submit(confirmation ?? undefined)}
             >
               继续提交
@@ -313,10 +320,10 @@ function RentalRequestForm({
               type="submit"
               form={formId}
               disabled={
-                task.pending || !ready || !valid || conflicts.length > 0
+                isSubmitting || !ready || !valid || conflicts.length > 0
               }
             >
-              {task.pending ? "提交中…" : "提交申请"}
+              {isSubmitting ? "提交中…" : "提交申请"}
             </Button>
           </EditorFooter>
         }
@@ -343,7 +350,7 @@ function RentalRequestForm({
               label="申请开发板"
               value={board}
               onValue={setBoard}
-              disabled={task.pending}
+              disabled={isSubmitting}
               options={devices
                 .filter((item) => !item.disabled || item.id === board)
                 .map((item) => ({
@@ -366,7 +373,9 @@ function RentalRequestForm({
               step="0.001"
               required
               value={localDateTime(start)}
-              onValue={(value) => setStart(editRentalTime(value, start))}
+              onValue={(value) =>
+                setValue("start", editRentalTime(value, start))
+              }
             />
             <TextField
               label="结束时间"
@@ -374,14 +383,14 @@ function RentalRequestForm({
               step="0.001"
               required
               value={localDateTime(end)}
-              onValue={(value) => setEnd(editRentalTime(value, end))}
+              onValue={(value) => setValue("end", editRentalTime(value, end))}
             />
             <TextField
               label="申请说明"
               fullWidth
               maxLength={2000}
               value={notes}
-              onValue={setNotes}
+              onValue={(value) => setValue("notes", value)}
             />
           </form>
         </FormGrid>
@@ -423,8 +432,8 @@ function RentalRequestForm({
             startsAt={start}
             endsAt={end}
             onSelect={(from, to) => {
-              setStart(from.toISOString());
-              setEnd(to.toISOString());
+              setValue("start", from.toISOString());
+              setValue("end", to.toISOString());
             }}
           />
         )}

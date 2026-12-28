@@ -3,6 +3,7 @@ import { isStudio, studioEvents } from "../studio";
 import { authSurface, loginUrl } from "@/auth-session";
 import { refreshAuth, isPublicEdition, ApiRequestError } from "./http";
 import { accounts } from "../resources/accounts";
+import type { AuthUser } from "@/types/api.generated";
 import type { Connection, Envelope } from "../contracts";
 import type { View } from "../queries";
 
@@ -24,9 +25,13 @@ export class EventStream {
       view: () => Subscription;
       receive: (event: Envelope) => void;
       reconnect: () => void;
+      authenticated: (user: AuthUser) => void;
       status: (status: Connection) => void;
     },
   ) {}
+  get subscription() {
+    return this.source ?? this.stream;
+  }
   get active() {
     return !!(this.source || this.stream || this.retryTimer);
   }
@@ -138,6 +143,7 @@ export class EventStream {
         window.location.assign("/qcl/login");
         return;
       }
+      this.handlers.authenticated(user);
       if (refresh) this.open();
       else this.retry();
     } catch (error) {

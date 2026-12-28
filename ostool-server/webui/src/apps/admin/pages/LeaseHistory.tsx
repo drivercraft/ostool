@@ -7,7 +7,7 @@ import { useState } from "react";
 import { Eye, CircuitBoard, Trash2 } from "lucide-react";
 import { api } from "@/api/resources";
 import { useEdition } from "@/edition";
-import { admin, useErrors, useResource } from "@/api/events";
+import { admin, useErrors, useFilteredResource } from "@/api/events";
 import type { LeaseFiltersForInput, LeaseRecord } from "@/types/api.generated";
 import { PagePanel } from "@/components/page-panel";
 import { ListToolbar } from "@/components/list-toolbar";
@@ -65,7 +65,7 @@ export default function LeaseHistory() {
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [details, setDetails] = useState<LeaseRecord | null>(null);
-  const data = useResource("session_history");
+  const data = useFilteredResource(admin, "session_history");
   const error = useErrors().session_history;
   const filterError =
     from && to && Date.parse(from) >= Date.parse(to)

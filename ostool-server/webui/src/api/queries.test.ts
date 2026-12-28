@@ -1,3 +1,5 @@
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { boardSaved } from "@/api/resources/boards";
 import { afterEach, expect, it, vi } from "vitest";
 import { AdminStore } from "./events";
@@ -628,8 +630,10 @@ it("supersedes reads started before DELETE and coalesces the editor refresh", as
   await vi.advanceTimersByTimeAsync(100);
   expect(reads).toBe(3);
   expect(store.getErrors().board_editor).toBeTruthy();
+  expect(store.get("board_editor")?.confirmingDelete).toBe(true);
   store.refresh(["board_editor"]);
   await vi.advanceTimersByTimeAsync(100);
+  expect(store.get("board_editor")?.confirmingDelete).toBeUndefined();
   finish(connection(10));
   await vi.advanceTimersByTimeAsync(100);
   expect(store.get("board_editor")?.device_connection?.revision).toBe(0);
@@ -637,54 +641,67 @@ it("supersedes reads started before DELETE and coalesces the editor refresh", as
   expect(deletes).toBe(1);
 });
 
-it("retains revision 11 when DELETE of 10 completes after a push, then rereads once", async () => {
-  const store = setup();
-  let finish!: () => void;
-  let reads = 0;
-  const board = { id: "demo", incarnation: "A", revision: 1 };
-  const connection = (revision: number) => ({
-    board_id: "demo",
-    incarnation: "A",
-    endpoint: "http://host",
-    ca_pem: null,
-    configured: true,
-    revision,
-  });
-  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
-    if (init.method === "DELETE")
-      return new Promise<Response>((resolve) => {
-        finish = () => resolve(new Response(null, { status: 204 }));
-      });
-    if (path.endsWith("/device-connection"))
-      return Response.json(connection(++reads === 1 ? 10 : 11));
-    return Response.json(board);
-  });
-  store.setTopics([], "demo");
-  store.connect();
-  await vi.advanceTimersByTimeAsync(1);
-  const editor = store.get("board_editor")!;
-  const pending = api.removeDeviceConnection("demo", 10, "A");
-  await vi.advanceTimersByTimeAsync(1);
-  store.apply({
-    epoch: "e",
-    revision: 1,
-    kind: "snapshot",
-    data: { board_editor: { ...editor, device_connection: connection(11) } },
-  });
-  finish();
-  await pending;
-  expect(store.get("board_editor")?.device_connection?.revision).toBe(11);
-  await vi.advanceTimersByTimeAsync(100);
-  expect(reads).toBe(2);
-  expect(store.get("board_editor")?.device_connection?.revision).toBe(11);
-  store.apply({
-    epoch: "e",
-    revision: 2,
-    kind: "update",
-    data: { board_editor: { ...editor, device_connection: connection(10) } },
-  });
-  expect(store.get("board_editor")?.device_connection?.revision).toBe(11);
-});
+it.each([false, true])(
+  "retains revision 11 when DELETE of 10 completes after a push, reread fails: %s",
+  async (fails) => {
+    const store = setup();
+    let finish!: () => void;
+    let reads = 0;
+    const board = { id: "demo", incarnation: "A", revision: 1 };
+    const connection = (revision: number) => ({
+      board_id: "demo",
+      incarnation: "A",
+      endpoint: "http://host",
+      ca_pem: null,
+      configured: true,
+      revision,
+    });
+    vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+      if (init.method === "DELETE")
+        return new Promise<Response>((resolve) => {
+          finish = () => resolve(new Response(null, { status: 204 }));
+        });
+      if (path.endsWith("/device-connection")) {
+        reads++;
+        if (fails && reads === 2) return new Response(null, { status: 503 });
+        return Response.json(connection(reads === 1 ? 10 : 11));
+      }
+      return Response.json(board);
+    });
+    store.setTopics([], "demo");
+    store.connect();
+    await vi.advanceTimersByTimeAsync(1);
+    const editor = store.get("board_editor")!;
+    const pending = api.removeDeviceConnection("demo", 10, "A");
+    await vi.advanceTimersByTimeAsync(1);
+    store.apply({
+      epoch: "e",
+      revision: 1,
+      kind: "snapshot",
+      data: { board_editor: { ...editor, device_connection: connection(11) } },
+    });
+    finish();
+    await pending;
+    expect(store.get("board_editor")?.device_connection?.revision).toBe(11);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(reads).toBe(2);
+    expect(store.get("board_editor")?.device_connection?.revision).toBe(11);
+    if (fails) {
+      expect(store.get("board_editor")?.confirmingDelete).toBe(true);
+      expect(store.getErrors().board_editor).toBeTruthy();
+      store.refresh(["board_editor"]);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(store.get("board_editor")?.confirmingDelete).toBeUndefined();
+    store.apply({
+      epoch: "e",
+      revision: 2,
+      kind: "update",
+      data: { board_editor: { ...editor, device_connection: connection(10) } },
+    });
+    expect(store.get("board_editor")?.device_connection?.revision).toBe(11);
+  },
+);
 
 it("waits for a partial first frame then requests only missing live topics", async () => {
   const store = setup();
@@ -745,4 +762,49 @@ it("deduplicates consumers and discards a write after logout and login as the sa
   expect(paths).toEqual([]);
   first();
   second();
+});
+
+it("keeps the rental form mounted across pending and failed filter changes, but drops denied data", async () => {
+  const store = setup();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const root = createRoot(document.createElement("div"));
+  let release!: (result: Response) => void;
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (!path.includes("/rentals/editor")) return Response.json({});
+    requests.push(path);
+    if (path.includes("q="))
+      return new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+    return Response.json({ users: [], query: { id: "one" } });
+  });
+  let visible: string | undefined;
+  function Rental() {
+    visible =
+      events.useFilteredResource(store, "rental_editor")?.query.id ?? undefined;
+    return null;
+  }
+  store.setTopics(["rental_editor"]);
+  store.setFilters("editor", { id: "one" });
+  store.connect();
+  await act(async () => {
+    root.render(createElement(Rental));
+    await vi.advanceTimersByTimeAsync(5);
+  });
+  expect(visible).toBe("one");
+  for (const status of [503, 403]) {
+    await act(async () => {
+      store.setFilters("editor", { id: "one", q: String(status) });
+      await vi.advanceTimersByTimeAsync(5);
+    });
+    expect(visible).toBe("one");
+    await act(async () => {
+      release(new Response(null, { status }));
+      await vi.advanceTimersByTimeAsync(5);
+    });
+    expect(visible).toBe(status === 503 ? "one" : undefined);
+  }
+  expect(requests).toHaveLength(3);
+  act(() => root.unmount());
 });

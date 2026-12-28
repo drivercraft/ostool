@@ -1,3 +1,4 @@
+import { useForm, useController } from "react-hook-form";
 import { formatDateTime } from "@/utils/time";
 import { useSearchParams } from "react-router-dom";
 import { Copy, UsersRound, Calendar } from "lucide-react";
@@ -36,7 +37,7 @@ import {
   Cell,
   Notice,
   ConfirmAction,
-  useAction,
+  runAction,
 } from "@/components/forms";
 
 export default function Users() {
@@ -49,24 +50,43 @@ export default function Users() {
   const [roleFilter, setRoleFilter] = useState(filters.get("role") ?? "");
   useEffect(() => setRoleFilter(filters.get("role") ?? ""), [filters]);
   const [statusFilter, setStatusFilter] = useState("");
-  const [editor, setEditor] = useState<{
-    id?: string;
-    draft: UserInput;
-  } | null>(null);
-  const task = useAction();
-  const open = (user?: ManagedUser) =>
-    setEditor({
-      id: user?.id,
-      draft: {
-        username: user?.username ?? "",
-        email: user?.email ?? "",
-        display_name: user?.display_name ?? "",
-        role_id: user?.role_id ?? "member",
-        disabled: user?.disabled ?? false,
-      },
+  const [editor, setEditor] = useState<{ id?: string } | null>(null);
+  const form = useForm<UserInput>({
+    defaultValues: {
+      username: "",
+      email: "",
+      display_name: "",
+      role_id: "member",
+      disabled: false,
+    },
+  });
+  const { isSubmitting } = form.formState;
+  const { field: role } = useController({
+    control: form.control,
+    name: "role_id",
+  });
+  const { field: password } = useController({
+    control: form.control,
+    name: "password",
+  });
+  const { field: disabled } = useController({
+    control: form.control,
+    name: "disabled",
+  });
+  function open(user?: ManagedUser, copy = false) {
+    form.reset({
+      username: copy ? "" : (user?.username ?? ""),
+      email: copy ? "" : (user?.email ?? ""),
+      display_name: user?.display_name ?? "",
+      role_id: user?.role_id ?? "member",
+      disabled: user?.disabled ?? false,
     });
-  const patch = (value: Partial<UserInput>) =>
-    setEditor((e) => (e ? { ...e, draft: { ...e.draft, ...value } } : e));
+    setEditor({ id: copy ? undefined : user?.id });
+  }
+  function close() {
+    form.reset();
+    setEditor(null);
+  }
   const pagination = useServerList("users", {
     q: search,
     role: roleFilter,
@@ -194,17 +214,7 @@ export default function Users() {
                     label="基于此新建"
                     icon={Copy}
                     permission="users.manage"
-                    onClick={() => {
-                      setEditor({
-                        draft: {
-                          username: "",
-                          email: "",
-                          display_name: user.display_name ?? "",
-                          role_id: user.role_id,
-                          disabled: user.disabled,
-                        },
-                      });
-                    }}
+                    onClick={() => open(user, true)}
                   />
                   <RowAction
                     label="转到角色"
@@ -234,7 +244,7 @@ export default function Users() {
       <Dialog
         open={!!editor}
         onOpenChange={(v) => {
-          if (!v && !task.pending) setEditor(null);
+          if (!v && !isSubmitting) close();
         }}
       >
         <DialogContent>
@@ -249,20 +259,18 @@ export default function Users() {
               <FormGrid asChild>
                 <form
                   id={formId}
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void task
-                      .run(
+                  onSubmit={form.handleSubmit(async (draft) => {
+                    if (
+                      await runAction(
                         () =>
                           editor.id
-                            ? api.updateUser(editor.id, editor.draft)
-                            : api.createUser(editor.draft),
+                            ? api.updateUser(editor.id, draft)
+                            : api.createUser(draft),
                         "用户已保存",
                       )
-                      .then((ok) => {
-                        if (ok) setEditor(null);
-                      });
-                  }}
+                    )
+                      close();
+                  })}
                 >
                   <TextField
                     label="用户名"
@@ -272,28 +280,25 @@ export default function Users() {
                     pattern="[A-Za-z0-9][A-Za-z0-9_-]{2,39}"
                     placeholder="3–40 位字母、数字、下划线或短横线"
                     autoComplete="off"
-                    value={editor.draft.username}
-                    onValue={(username) => patch({ username })}
+                    {...form.register("username")}
                   />
                   <TextField
                     label="邮箱"
                     type="email"
                     required
-                    value={editor.draft.email}
-                    onValue={(email) => patch({ email })}
+                    {...form.register("email")}
                   />
                   <TextField
                     label="显示名称"
                     maxLength={120}
-                    value={editor.draft.display_name ?? ""}
-                    onValue={(display_name) => patch({ display_name })}
+                    {...form.register("display_name")}
                   />
                   <SelectField
                     label="角色"
-                    value={editor.draft.role_id}
-                    onValue={(role_id) => patch({ role_id })}
+                    value={role.value}
+                    onValue={role.onChange}
                     options={roles
-                      .filter((r) => r.enabled || r.id === editor.draft.role_id)
+                      .filter((r) => r.enabled || r.id === role.value)
                       .map((r) => ({
                         value: r.id,
                         label: r.enabled ? r.name : `${r.name}（已停用）`,
@@ -305,15 +310,14 @@ export default function Users() {
                     minLength={8}
                     maxLength={1024}
                     autoComplete="new-password"
-                    value={editor.draft.password ?? ""}
-                    onValue={(password) =>
-                      patch({ password: password || undefined })
-                    }
+                    value={password.value ?? ""}
+                    onValue={(v) => password.onChange(v || undefined)}
+                    disabled={isSubmitting}
                   />
                   <CheckField
                     label="禁用账号"
-                    checked={editor.draft.disabled}
-                    onChange={(disabled) => patch({ disabled })}
+                    checked={disabled.value}
+                    onChange={disabled.onChange}
                   />
                 </form>
               </FormGrid>
@@ -323,13 +327,13 @@ export default function Users() {
             <Button
               type="button"
               variant="outline"
-              disabled={task.pending}
-              onClick={() => setEditor(null)}
+              disabled={isSubmitting}
+              onClick={close}
             >
               取消
             </Button>
-            <Button type="submit" form={formId} disabled={task.pending}>
-              {task.pending ? "保存中…" : "保存用户"}
+            <Button type="submit" form={formId} disabled={isSubmitting}>
+              {isSubmitting ? "保存中…" : "保存用户"}
             </Button>
           </DialogFooter>
         </DialogContent>

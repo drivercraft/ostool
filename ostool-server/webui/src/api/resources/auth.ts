@@ -97,9 +97,6 @@ export const auth = {
       invalidates: [],
     });
   },
-  securityStatus() {
-    return request<Wire.SecurityStatus>("/api/v1/auth/security");
-  },
   enrollMfa() {
     return mutate<Wire.MfaEnrollment>("/api/v1/auth/security/enrollment", {
       method: "POST",

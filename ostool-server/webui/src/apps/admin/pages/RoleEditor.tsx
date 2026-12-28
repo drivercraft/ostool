@@ -116,7 +116,7 @@ function Editor({
     },
     onSaved: () => navigate("/users/roles"),
   });
-  const { draft, update: setDraft, conflict } = editable;
+  const { draft, form, conflict } = editable;
   const readonly = !can("roles.manage"),
     fixed =
       readonly || !!role?.builtin || (!!role && role.id === user?.role_id);
@@ -126,7 +126,7 @@ function Editor({
       : draft.permissions,
   );
   const patch = (value: Partial<typeof initial>) =>
-    setDraft((old) => ({ ...old, ...value }));
+    form.setValues(value, { shouldDirty: true });
   const policy = (key: keyof UserRole["allocation_policy"], value: unknown) =>
     patch({ allocation_policy: { ...draft.allocation_policy, [key]: value } });
   function choose(codes: string[], checked: boolean) {
@@ -379,7 +379,9 @@ function Editor({
                   <TextareaField
                     label="可用板型范围"
                     value={draft.types}
-                    onValue={(types) => setDraft((old) => ({ ...old, types }))}
+                    onValue={(types) =>
+                      form.setValue("types", types, { shouldDirty: true })
+                    }
                     placeholder="用逗号或换行分隔；留空允许所有允许自动审批的设备。"
                   />
                 </Section>

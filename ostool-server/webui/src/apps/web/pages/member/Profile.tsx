@@ -1,35 +1,51 @@
-import { useState, type FormEvent } from "react";
+import { useForm, useController } from "react-hook-form";
 import { api } from "@/api/resources";
 import { type AuthUser } from "@/types/api.generated";
 import { Button } from "@/components/ui/button";
 import {
   AccountPasswordField,
   TextField,
-  useAction,
+  runAction,
   Section,
 } from "@/components/forms";
 import { Heading } from "./layout";
 
 export function Profile({ user }: { user: AuthUser }) {
-  const [email, setEmail] = useState(user.email),
-    [name, setName] = useState(user.display_name ?? ""),
-    [password, setPassword] = useState("");
-  const task = useAction();
-  async function save(e: FormEvent) {
-    e.preventDefault();
-    if (
-      await task.run(
-        () =>
-          api.updateProfile({
-            email,
-            display_name: name,
-            current_password: password || undefined,
-          }),
-        "个人资料已保存",
+  const initial = {
+    email: user.email,
+    display_name: user.display_name ?? "",
+    current_password: "",
+  };
+  const {
+    control,
+    handleSubmit,
+    reset,
+    register,
+    watch,
+    formState: { isSubmitting },
+  } = useForm({ defaultValues: initial });
+  const { field: password } = useController({
+    control,
+    name: "current_password",
+  });
+  const email = watch("email");
+  const save = handleSubmit(
+    async ({ email, display_name, current_password }) => {
+      if (
+        await runAction(
+          () =>
+            api.updateProfile({
+              email,
+              display_name,
+              current_password:
+                email !== user.email ? current_password : undefined,
+            }),
+          "个人资料已保存",
+        )
       )
-    )
-      setPassword("");
-  }
+        reset({ email, display_name, current_password: "" });
+    },
+  );
   return (
     <>
       <Heading title="基本信息" text="管理对外显示的名称和登录邮箱。" />
@@ -38,16 +54,16 @@ export function Profile({ user }: { user: AuthUser }) {
           <TextField label="用户名" value={user.username} readOnly hint="" />
           <TextField
             label="显示名称"
-            value={name}
-            onValue={setName}
+            {...register("display_name")}
+            disabled={isSubmitting}
             maxLength={120}
           />
           <TextField
             label="邮箱"
             type="email"
             required
-            value={email}
-            onValue={setEmail}
+            {...register("email")}
+            disabled={isSubmitting}
             autoComplete="email"
           />
           {email !== user.email && (
@@ -55,22 +71,20 @@ export function Profile({ user }: { user: AuthUser }) {
               label="当前密码（修改邮箱时必填）"
               required
               maxLength={1024}
-              value={password}
-              onValue={setPassword}
+              value={password.value}
+              onValue={password.onChange}
+              disabled={isSubmitting}
               autoComplete="current-password"
             />
           )}
         </Section>
         <div className="member-form-actions">
-          <Button disabled={task.pending}>保存资料</Button>
+          <Button disabled={isSubmitting}>保存资料</Button>
           <Button
             type="button"
             variant="outline"
-            onClick={() => {
-              setEmail(user.email);
-              setName(user.display_name ?? "");
-              setPassword("");
-            }}
+            disabled={isSubmitting}
+            onClick={() => reset(initial)}
           >
             取消修改
           </Button>

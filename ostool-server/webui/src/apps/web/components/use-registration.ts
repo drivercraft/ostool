@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useForm, useController } from "react-hook-form";
+import { useEffect, useId, useRef, useState } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { api } from "@/api/resources";
 import { ApiRequestError } from "@/api/transport/http";
@@ -26,8 +27,42 @@ export function useRegistration() {
   const emailCodeId = useId();
   const emailRequired = config.registration_email_verification;
   const [step, setStep] = useState<RegistrationStep>(1);
-  const [email, setEmail] = useState("");
-  const [code, setCode] = useState("");
+  const {
+    control,
+    handleSubmit,
+    formState: { isSubmitting: busy },
+  } = useForm({
+    defaultValues: {
+      email: "",
+      code: "",
+      username: "",
+      displayName: "",
+      password: "",
+      confirmation: "",
+      accepted: false,
+    },
+  });
+  const {
+    field: { value: email, onChange: setEmail },
+  } = useController({ control, name: "email" });
+  const {
+    field: { value: code, onChange: setCode },
+  } = useController({ control, name: "code" });
+  const {
+    field: { value: username, onChange: setUsername },
+  } = useController({ control, name: "username" });
+  const {
+    field: { value: displayName, onChange: setDisplayName },
+  } = useController({ control, name: "displayName" });
+  const {
+    field: { value: password, onChange: setPassword },
+  } = useController({ control, name: "password" });
+  const {
+    field: { value: confirmation, onChange: setConfirmation },
+  } = useController({ control, name: "confirmation" });
+  const {
+    field: { value: accepted, onChange: setAccepted },
+  } = useController({ control, name: "accepted" });
   const [challenge, setChallenge] = useState<RegistrationChallenge>();
   const [resendOpen, setResendOpen] = useState(false);
   const [resendProof, setResendProof] = useState<HumanProof>();
@@ -40,16 +75,9 @@ export function useRegistration() {
     }
   });
   const remaining = useCountdown(until);
-  const [username, setUsername] = useState(""),
-    [displayName, setDisplayName] = useState("");
-  const [password, setPassword] = useState(""),
-    [confirmation, setConfirmation] = useState("");
-  const [accepted, setAccepted] = useState(false);
   const [proof, setProof] = useState<HumanProof>();
   const [refreshKey, setRefreshKey] = useState(0);
-  const [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
-  const inFlight = useRef(false);
+  const [error, setError] = useState("");
   const form = useRef<HTMLFormElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const progress = registrationProgress(email, code, challenge);
@@ -68,10 +96,9 @@ export function useRegistration() {
       /* Storage may be disabled. */
     }
   }
-  useEffect(
-    () => setAccepted(false),
-    [site.terms_version, site.privacy_version],
-  );
+  useEffect(() => {
+    void setAccepted(false);
+  }, [site.terms_version, site.privacy_version]);
   useEffect(() => {
     heading.current?.focus();
   }, [step]);
@@ -92,7 +119,7 @@ export function useRegistration() {
   }, [challenge, emailRequired]);
   function visit(target: RegistrationStep) {
     if (
-      inFlight.current ||
+      busy ||
       !canVisitRegistrationStep(target, emailRequired, email, code, challenge)
     )
       return;
@@ -122,44 +149,40 @@ export function useRegistration() {
     cooldown(result.resend_after);
     setStep(2);
   }
-  async function resend(event: FormEvent) {
-    event.preventDefault();
+  const resend = (event: React.FormEvent) => {
     event.stopPropagation();
-    if (
-      inFlight.current ||
-      !config.allow_registration ||
-      !accepted ||
-      Date.now() < until ||
-      !resendProof?.captcha_code
-    )
-      return;
-    inFlight.current = true;
-    setBusy(true);
-    setError("");
-    try {
-      await sendEmail(resendProof);
-      setResendOpen(false);
-    } catch (failure) {
-      handleUsedEmail(failure);
-      setError(failure instanceof Error ? failure.message : "发送失败，请重试");
-      if (failure instanceof ApiRequestError && failure.status === 429)
-        cooldown(failure.retryAfterSeconds ?? 60);
-    } finally {
-      inFlight.current = false;
-      setBusy(false);
-      setResendProof(undefined);
-      setResendRefreshKey((value) => value + 1);
-    }
-  }
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    if (inFlight.current || !config.allow_registration) return;
+    return handleSubmit(async () => {
+      if (
+        busy ||
+        !config.allow_registration ||
+        !accepted ||
+        Date.now() < until ||
+        !resendProof?.captcha_code
+      )
+        return;
+      setError("");
+      try {
+        await sendEmail(resendProof);
+        setResendOpen(false);
+      } catch (failure) {
+        handleUsedEmail(failure);
+        setError(
+          failure instanceof Error ? failure.message : "发送失败，请重试",
+        );
+        if (failure instanceof ApiRequestError && failure.status === 429)
+          cooldown(failure.retryAfterSeconds ?? 60);
+      } finally {
+        setResendProof(undefined);
+        setResendRefreshKey((value) => value + 1);
+      }
+    })(event);
+  };
+  const submit = handleSubmit(async () => {
+    if (busy || !config.allow_registration) return;
     if (!accepted) {
       setError("请阅读并同意用户协议和隐私政策");
       return;
     }
-    inFlight.current = true;
-    setBusy(true);
     setError("");
     try {
       if (step === 1) {
@@ -258,11 +281,8 @@ export function useRegistration() {
         setProof(undefined);
         setRefreshKey((v) => v + 1);
       }
-    } finally {
-      inFlight.current = false;
-      setBusy(false);
     }
-  }
+  });
   return {
     step,
     email,

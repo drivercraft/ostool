@@ -1,10 +1,20 @@
-import { useLayoutEffect, useRef, useState, type SetStateAction } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
+import {
+  useForm,
+  type DefaultValues,
+  type FieldPath,
+  type FieldValues,
+  type FieldPathValue,
+} from "react-hook-form";
+import { replaceEqualDeep } from "@tanstack/react-query";
+import { older, sameVersion, type Version } from "@/api/versions";
 
 type Failure = "missing" | "revision" | "replaced" | "denied" | "retry";
-type Snapshot<T> = { revision: number; incarnation?: string; value: T };
+type Snapshot<T> = Version & { value: T };
 type SaveResult<T> = Snapshot<T> | { kind: "deleted"; value: T };
 type Save<T> = (draft: T, baseline: Snapshot<T>) => Promise<SaveResult<T>>;
-type Options<T> = {
+type Options<T extends FieldValues> = {
+  fieldError?: (error: unknown) => FieldPath<T> | undefined;
   resourceKey: string;
   source: Snapshot<T>;
   save: Save<T>;
@@ -17,209 +27,254 @@ type Options<T> = {
   secretDirty?: boolean;
   sourceReplaced?: boolean;
 };
-function initial<T>(key: string, source: Snapshot<T>) {
-  return {
-    key,
-    baseline: source,
-    latest: source,
-    observed: source,
-    draft: source.value,
-    saving: false,
-    blocked: null as Failure | null,
-  };
+type Baseline = Version & {
+  key: string;
+  blocked?: Failure;
+  // A missing connection is an absence, not an ordered revision. Ignore only
+  // the stale input still displayed between a successful write and its reread.
+  awaiting?: number;
+};
+
+function version(key: string, { incarnation, revision }: Version): Baseline {
+  return { key, incarnation, revision };
 }
 
-/** A write owns one accepted version. Pushes never change the version of a draft. */
-export function useEditableResource<T extends object>({
+export function useEditableResource<T extends FieldValues>({
   resourceKey: key,
   source,
+  sourceReplaced = false,
+  secretDirty = false,
   save,
   refresh,
-  onSaved,
   classifyError,
+  isCurrent,
   onError,
   onSuccess,
-  isCurrent,
-  secretDirty = false,
-  sourceReplaced = false,
+  onSaved,
+  fieldError,
 }: Options<T>) {
-  const [state, setState] = useState(() => initial(key, source));
-  const request = useRef(0);
-  const running = useRef(false);
-  useLayoutEffect(() => {
-    running.current = false;
-    return () => {
-      request.current++;
-    };
-  }, [key, source.incarnation, sourceReplaced]);
-  const dirty = secretDirty || !equal(state.draft, state.baseline.value);
+  const form = useForm<T>({ defaultValues: source.value as DefaultValues<T> });
+  const { isDirty, isSubmitting: saving, defaultValues } = form.formState;
+  const [baseline, setBaseline] = useState(() => version(key, source));
+  const running = useRef<symbol | undefined>(undefined);
+  const completed = useRef<{ submitted: T; result: SaveResult<T> } | undefined>(
+    undefined,
+  );
+  const dirty = isDirty || secretDirty;
   const replaced =
     sourceReplaced ||
-    state.blocked === "replaced" ||
-    state.latest.incarnation !== state.baseline.incarnation;
-  const conflict =
-    replaced || !!state.blocked || !sameVersion(state.latest, state.baseline);
-  if (key !== state.key) {
-    setState(initial(key, source));
-  } else if (sourceReplaced && state.saving) {
-    setState({ ...state, saving: false });
-  } else if (!sameVersion(source, state.observed)) {
-    // Revision zero represents a missing optional connection.
-    if (
-      state.baseline.incarnation &&
-      source.incarnation !== state.baseline.incarnation
-    )
-      setState({
-        ...state,
-        observed: source,
-        latest: source,
-        blocked: "replaced",
-        saving: false,
-      });
-    else if (older(source, state.latest))
-      setState({ ...state, observed: source });
-    else if (state.saving || dirty || conflict)
-      setState({ ...state, observed: source, latest: source });
-    else setState(initial(key, source));
+    baseline.blocked === "replaced" ||
+    (!!baseline.incarnation && baseline.incarnation !== source.incarnation);
+  const incoming =
+    !sameVersion(baseline, source) &&
+    !older(source, baseline) &&
+    baseline.awaiting !== source.revision;
+  const conflict = replaced || !!baseline.blocked || (incoming && dirty);
+
+  useLayoutEffect(
+    () => () => {
+      running.current = undefined;
+      completed.current = undefined;
+    },
+    [key, source.incarnation, sourceReplaced],
+  );
+  useLayoutEffect(() => {
+    if (baseline.key !== key) {
+      accept(source);
+      return;
+    }
+    if (replaced) {
+      if (baseline.blocked !== "replaced")
+        setBaseline({ ...baseline, blocked: "replaced" });
+      return;
+    }
+    if (saving) return;
+    const receipt = completed.current;
+    if (receipt) {
+      completed.current = undefined;
+      if (isCurrent?.() !== false)
+        acceptWrite(receipt.submitted, receipt.result);
+      return;
+    }
+    if (baseline.awaiting !== undefined && sameVersion(baseline, source)) {
+      setBaseline({ ...baseline, awaiting: undefined });
+    } else if (incoming && !baseline.blocked) {
+      if (dirty) setBaseline({ ...baseline, blocked: "revision" });
+      else accept(source);
+    }
+  });
+
+  function accept(snapshot: Snapshot<T>, awaiting?: number) {
+    form.reset(snapshot.value);
+    setBaseline({ ...version(key, snapshot), awaiting });
   }
 
-  function update(change: SetStateAction<T>) {
-    setState((old) => ({
-      ...old,
-      draft:
-        typeof change === "function"
-          ? (change as (draft: T) => T)(old.draft)
-          : change,
-    }));
-  }
   function reload() {
-    if (state.saving) return;
-    if (state.blocked === "denied") return;
+    if (saving || baseline.blocked === "denied") return;
     if (
       sourceReplaced ||
-      (replaced && state.latest.incarnation === state.baseline.incarnation) ||
-      (state.blocked && sameVersion(state.latest, state.baseline))
+      (replaced && source.incarnation === baseline.incarnation) ||
+      (baseline.blocked && !incoming)
     ) {
       refresh();
       return;
     }
-    setState(initial(key, state.latest));
+    if (incoming || replaced) accept(source);
+    else form.reset();
   }
+
   async function submit(write: Save<T> = save) {
-    if (running.current || conflict || isCurrent?.() === false) return false;
-    running.current = true;
-    const id = ++request.current;
-    const active = () => request.current === id && isCurrent?.() !== false;
-    setState((old) => ({ ...old, saving: true }));
-    try {
-      const result = await write(state.draft, state.baseline);
-      if (!active()) return false;
-      setState((old) => applyWrite(old, state, result));
-      onSaved?.(result);
-      onSuccess?.();
-      return true;
-    } catch (error) {
-      if (!active()) return false;
-      const failure = classifyError(error);
-      const blocked = failure === "retry" ? null : failure;
-      setState((old) => ({ ...old, saving: false, blocked }));
-      if (blocked && blocked !== "denied") refresh();
-      onError?.(error, failure);
+    if (saving || running.current || conflict || isCurrent?.() === false)
       return false;
+    const id = Symbol();
+    running.current = id;
+    const active = () => running.current === id && isCurrent?.() !== false;
+    const accepted: Snapshot<T> = {
+      revision: baseline.revision,
+      incarnation: baseline.incarnation,
+      value: defaultValues as T,
+    };
+    let ok = false;
+    try {
+      await form.handleSubmit(async (values) => {
+        if (!active()) return;
+        const submitted = structuredClone(values);
+        try {
+          const result = await write(submitted, accepted);
+          if (!active()) return;
+          completed.current = { submitted, result };
+          ok = true;
+        } catch (error) {
+          if (!active()) return;
+          const failure = classifyError(error);
+          form.setError(fieldError?.(error) ?? "root.server", {
+            type: failure,
+            message: error instanceof Error ? error.message : String(error),
+          });
+          if (failure !== "retry") {
+            setBaseline({ ...baseline, blocked: failure });
+            if (failure !== "denied") refresh();
+          }
+          onError?.(error, failure);
+        }
+      })();
+      return ok && active();
     } finally {
-      if (request.current === id) running.current = false;
+      if (running.current === id) running.current = undefined;
     }
   }
 
+  function acceptWrite(submitted: T, result: SaveResult<T>) {
+    const deleted = "kind" in result;
+    const confirmed = deleted
+      ? source.revision > baseline.revision
+        ? source
+        : {
+            incarnation: baseline.incarnation,
+            revision: 0,
+            value: result.value,
+          }
+      : result;
+    const changes = editsSinceSubmit(
+      submitted,
+      form.getValues(),
+      confirmed.value,
+    );
+    const takeNewer = !changes.length && incoming && older(confirmed, source);
+    const next = takeNewer ? source : confirmed;
+    const awaiting =
+      sameVersion(source, baseline) && !sameVersion(next, source)
+        ? source.revision
+        : undefined;
+    accept(next, awaiting);
+    for (const [path, value] of changes) {
+      const name = path as FieldPath<T>;
+      form.setValue(name, value as FieldPathValue<T, typeof name>, {
+        shouldDirty: true,
+      });
+    }
+    onSaved?.(result);
+    onSuccess?.();
+  }
+
   return {
-    draft: state.draft,
-    saved: state.latest.value,
-    revision: state.baseline.revision,
+    form,
+    draft: form.watch(),
+    saved: incoming ? source.value : (defaultValues as T),
+    revision: baseline.revision,
     dirty,
+    saving,
     conflict,
     replaced,
-    denied: state.blocked === "denied",
-    saving: state.saving,
-    update,
+    denied: baseline.blocked === "denied",
     submit,
     reload,
-    reset: reload,
   };
 }
 
-type EditState<T> = ReturnType<typeof initial<T>>;
-
-function applyWrite<T extends object>(
-  current: EditState<T>,
-  submitted: EditState<T>,
-  result: SaveResult<T>,
-): EditState<T> {
-  const { latest, confirmed } = selectSnapshots(
-    current.latest,
-    submitted.baseline,
-    result,
-  );
-  const changed = !equal(current.draft, submitted.draft);
-  return {
-    ...current,
-    saving: false,
-    latest,
-    baseline: changed ? confirmed : latest,
-    draft: changed
-      ? replay(submitted.draft, current.draft, confirmed.value)
-      : latest.value,
-  };
-}
-
-function selectSnapshots<T>(
-  latest: Snapshot<T>,
-  baseline: Snapshot<T>,
-  result: SaveResult<T>,
+// Non-keyed arrays (e.g. document highlights) are single editable fields.
+// For keyed rows, apply changes at the server's new position by business ID.
+export function editsSinceSubmit(
+  submitted: unknown,
+  current: unknown,
+  saved: unknown,
 ) {
-  if ("kind" in result) {
-    // DELETE confirms only the submitted revision. A newer connection survives it.
-    const confirmed =
-      latest.incarnation !== baseline.incarnation ||
-      latest.revision > baseline.revision
-        ? latest
-        : {
-            revision: 0,
-            incarnation: baseline.incarnation,
-            value: result.value,
-          };
-    return { latest: confirmed, confirmed };
+  const changes: [string, unknown][] = [];
+  function visit(
+    before: unknown,
+    after: unknown,
+    canonical: unknown,
+    path: string,
+  ) {
+    if (Object.is(before, after)) return;
+    if (
+      Array.isArray(before) &&
+      Array.isArray(after) &&
+      Array.isArray(canonical)
+    ) {
+      if (replaceEqualDeep(before, after) === before) return;
+      const keyed = (rows: unknown[]) =>
+        rows.every((row) => row && typeof row === "object" && "id" in row);
+      if (
+        keyed(before) &&
+        keyed(after) &&
+        keyed(canonical) &&
+        before.length === after.length &&
+        before.every((row, i) => row.id === after[i].id)
+      ) {
+        const positions = new Map(canonical.map((row, i) => [row.id, i]));
+        if (after.every((row) => positions.has(row.id))) {
+          after.forEach((row, i) => {
+            const at = positions.get(row.id)!;
+            visit(before[i], row, canonical[at], path + "." + at);
+          });
+          return;
+        }
+      }
+    } else if (
+      record(before) &&
+      record(after) &&
+      record(canonical) &&
+      before.provider === after.provider &&
+      before.kind === after.kind
+    ) {
+      for (const key of new Set([
+        ...Object.keys(before),
+        ...Object.keys(after),
+      ]))
+        visit(
+          before[key],
+          after[key],
+          canonical[key],
+          path ? path + "." + key : key,
+        );
+      return;
+    }
+    changes.push([path, after]);
   }
-  const newer =
-    !sameVersion(latest, baseline) &&
-    (older(result, latest) || latest.incarnation !== result.incarnation);
-  return { latest: newer ? latest : result, confirmed: result };
+  visit(submitted, current, saved, "");
+  return changes;
 }
-
-function sameVersion<T>(a: Snapshot<T>, b: Snapshot<T>) {
-  return a.revision === b.revision && a.incarnation === b.incarnation;
-}
-function older<T>(a: Snapshot<T>, b: Snapshot<T>) {
-  return (
-    a.incarnation === b.incarnation && a.revision > 0 && a.revision < b.revision
-  );
-}
-function equal(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
-  const keys = Object.keys(a);
-  return (
-    keys.length === Object.keys(b).length &&
-    keys.every(
-      (k) =>
-        Object.hasOwnProperty.call(b, k) &&
-        equal(Reflect.get(a, k), Reflect.get(b, k)),
-    )
-  );
-}
-function replay<T extends object>(before: T, after: T, saved: T): T {
-  const next = { ...saved };
-  for (const key of Object.keys(after) as (keyof T)[]) {
-    if (!equal(before[key], after[key])) next[key] = after[key];
-  }
-  return next;
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
 }

@@ -263,7 +263,7 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
     return () => document.removeEventListener("keydown", escape);
   }, [fullscreen, historyOpen]);
   function changed(key: keyof Settings, value: string | boolean) {
-    editable.update((old) => ({ ...old, [key]: value }));
+    editable.form.setValue(key, value, { shouldDirty: true });
   }
   async function readVersion(number: number, restore = false) {
     setReading(true);
@@ -274,11 +274,13 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
       );
       setVersion(document);
       if (restore) {
-        editable.update((old) => ({
-          ...old,
-          [titleKey]: document.title,
-          [bodyKey]: document.body,
-        }));
+        editable.form.setValues(
+          {
+            [titleKey]: document.title,
+            [bodyKey]: document.body,
+          },
+          { shouldDirty: true },
+        );
         setHistoryOpen(false);
       }
     } catch (error) {
@@ -303,7 +305,7 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
           <Button
             variant="outline"
             disabled={editable.saving || !can("site.manage")}
-            onClick={editable.reset}
+            onClick={editable.reload}
           >
             取消
           </Button>

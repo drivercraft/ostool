@@ -1,5 +1,6 @@
+import { useForm } from "react-hook-form";
 import { formatDateTime as date } from "@/utils/time";
-import { useState, type FormEvent } from "react";
+import { useState } from "react";
 import { api } from "@/api/resources";
 import { useAccountResource } from "@/api/events";
 import { Button } from "@/components/ui/button";
@@ -10,25 +11,26 @@ import {
   Row,
   Cell,
   ConfirmAction,
-  useAction,
+  runAction,
 } from "@/components/forms";
 import { ListLayoutToggle } from "@/components/list-layout";
 import { Heading, MemberList } from "./layout";
 
 export function Tokens() {
   const tokens = useAccountResource("personal_tokens");
-  const [name, setName] = useState("ostool CLI"),
-    [days, setDays] = useState("90"),
-    [secret, setSecret] = useState("");
-  const task = useAction();
-  async function create(e: FormEvent) {
-    e.preventDefault();
+  const {
+    register,
+    handleSubmit,
+    formState: { isSubmitting },
+  } = useForm({ defaultValues: { name: "ostool CLI", days: 90 } });
+  const [secret, setSecret] = useState("");
+  const create = handleSubmit(async ({ name, days }) => {
     setSecret("");
-    await task.run(async () => {
-      const result = await api.createPersonalAccessToken(name, Number(days));
+    await runAction(async () => {
+      const result = await api.createPersonalAccessToken(name, days);
       setSecret(result.token);
     }, "个人访问令牌已创建");
-  }
+  });
   return (
     <>
       <Heading
@@ -38,10 +40,9 @@ export function Tokens() {
       <form className="member-card member-form" onSubmit={create}>
         <TextField
           label="令牌名称"
-          value={name}
+          {...register("name")}
           required
           maxLength={120}
-          onValue={setName}
         />
         <TextField
           label="有效期（天）"
@@ -49,10 +50,9 @@ export function Tokens() {
           required
           min={1}
           max={365}
-          value={days}
-          onValue={setDays}
+          {...register("days", { valueAsNumber: true })}
         />
-        <Button disabled={task.pending}>创建令牌</Button>
+        <Button disabled={isSubmitting}>创建令牌</Button>
         {secret && (
           <div className="token-result" role="status">
             <strong>令牌仅显示一次，请立即复制：</strong>

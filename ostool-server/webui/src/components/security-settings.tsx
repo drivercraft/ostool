@@ -1,6 +1,7 @@
+import { useController, useForm } from "react-hook-form";
 import { formatDateTime } from "@/utils/time";
 import { MessageToast } from "@/components/message-toast";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState } from "react";
 import { api } from "@/api/resources";
 import { type MfaEnrollment, type EmailChallenge } from "@/types/api.generated";
 import {
@@ -31,11 +32,18 @@ export function SecuritySettings({
     sessions = useSecurityResource("security_sessions"),
     error = useSecurityError();
   const [enrollment, setEnrollment] = useState<MfaEnrollment>(),
-    [code, setCode] = useState(""),
     [codes, setCodes] = useState<string[]>(),
     [emailChallenge, setEmailChallenge] = useState<EmailChallenge>(),
-    [emailCode, setEmailCode] = useState(""),
     [emailResendAt, setEmailResendAt] = useState(0);
+  const { control, handleSubmit } = useForm({
+    defaultValues: { code: "", emailCode: "" },
+  });
+  const {
+    field: { value: code, onChange: setCode },
+  } = useController({ name: "code", control });
+  const {
+    field: { value: emailCode, onChange: setEmailCode },
+  } = useController({ name: "emailCode", control });
   const emailRemaining = useCountdown(emailResendAt);
   async function sendEmail() {
     await task.run(async () => {
@@ -61,8 +69,7 @@ export function SecuritySettings({
       setCode("");
     });
   }
-  async function confirm(event: FormEvent) {
-    event.preventDefault();
+  const confirm = handleSubmit(async () => {
     if (!enrollment) return;
     await task.run(async () => {
       const result = await api.confirmMfa(enrollment.challenge_id, code);
@@ -70,7 +77,7 @@ export function SecuritySettings({
       setCode("");
       setCodes(result.recovery_codes);
     });
-  }
+  });
   function saved() {
     setCodes(undefined);
     if (enrollmentOnly) window.location.replace("/qcl/overview");

@@ -1,3 +1,4 @@
+import { ApiRequestError } from "@/api/transport/http";
 import { boardSaved } from "@/api/resources/boards";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
@@ -38,6 +39,12 @@ export function useBoardEditor(
   }, [board, mac, requiresConnection]);
   const editable = useEditableResource({
     ...useAdminEdit("board_editor", board?.id ?? "new", "已保存开发板"),
+    fieldError: (error) =>
+      error instanceof ApiRequestError &&
+      error.code === "conflict" &&
+      error.message.includes("already exists")
+        ? "id"
+        : undefined,
     sourceReplaced: source?.replaced,
     source: {
       value: initial,
@@ -86,7 +93,9 @@ export function useBoardEditor(
         navigate(`/boards/${encodeURIComponent(value.id)}`);
     },
   });
-  const { draft: form, update: setForm } = editable;
+  const { draft: form } = editable;
+  const setForm = (value: React.SetStateAction<BoardEditorFormState>) =>
+    editable.form.setValues(value, { shouldDirty: true });
   function set<K extends keyof BoardEditorFormState>(
     key: K,
     value: BoardEditorFormState[K],

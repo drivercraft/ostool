@@ -1,3 +1,4 @@
+import { useForm } from "react-hook-form";
 import { MessageToast } from "@/components/message-toast";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
@@ -14,11 +15,16 @@ import {
   TextField,
   SelectField,
   FormGrid,
-  useAction,
+  runAction,
 } from "@/components/forms";
 import { RentalCalendar } from "@/components/rental-calendar";
 import { api } from "@/api/resources";
-import { admin, useErrors, useResource } from "@/api/events";
+import {
+  admin,
+  useErrors,
+  useFilteredResource,
+  useResource,
+} from "@/api/events";
 import { queryKey, useViewFilters } from "@/api/use-view-filters";
 import {
   editRentalTime,
@@ -35,7 +41,7 @@ import type {
 export default function RentalEditor() {
   const { rentalId } = useParams();
   const boards = useResource("boards"),
-    context = useResource("rental_editor"),
+    context = useFilteredResource(admin, "rental_editor"),
     error = useErrors().rental_editor;
   useEffect(() => {
     if (!context || (context.query.id ?? undefined) !== rentalId)
@@ -87,21 +93,24 @@ function RentalForm({
 }) {
   const users = context.users;
   const [query] = useSearchParams();
-  const [draft, setDraft] = useState<RentalInput>(() => ({
-    board_id:
-      initial?.board_id ??
-      query.get("board") ??
-      boards.find((b) => !b.disabled)?.id ??
-      "",
-    user_id:
-      initial?.user_id ??
-      query.get("user") ??
-      users.find((u) => !u.disabled)?.id ??
-      "",
-    starts_at: initial?.starts_at ?? new Date().toISOString(),
-    ends_at: initial?.ends_at ?? new Date(Date.now() + 3600000).toISOString(),
-    notes: initial?.notes ?? "",
-  }));
+  const form = useForm<RentalInput>({
+    defaultValues: {
+      board_id:
+        initial?.board_id ??
+        query.get("board") ??
+        boards.find((b) => !b.disabled)?.id ??
+        "",
+      user_id:
+        initial?.user_id ??
+        query.get("user") ??
+        users.find((u) => !u.disabled)?.id ??
+        "",
+      starts_at: initial?.starts_at ?? new Date().toISOString(),
+      ends_at: initial?.ends_at ?? new Date(Date.now() + 3600000).toISOString(),
+      notes: initial?.notes ?? "",
+    },
+  });
+  const draft = form.watch();
   const original = useRef(JSON.stringify(initial));
   const current = context.rental;
   const [userSearch, setUserSearch] = useState("");
@@ -125,8 +134,7 @@ function RentalForm({
   const identity = useViewFilters(admin, "editor", filters);
   const ready = queryKey(context.query) === identity;
   const error = useErrors().rental_editor;
-  const task = useAction(),
-    navigate = useNavigate(),
+  const navigate = useNavigate(),
     formId = useId();
   const bookings = context.bookings.filter(
     (booking) => booking.board_id === draft.board_id,
@@ -143,7 +151,7 @@ function RentalForm({
       current?.status === "expired" ||
       !current);
   const patch = (change: Partial<RentalInput>) =>
-    setDraft((value) => ({ ...value, ...change }));
+    form.setValues(change, { shouldDirty: true });
   const back = (
     <Button asChild variant="outline">
       <Link to="/rentals">取消</Link>
@@ -157,28 +165,22 @@ function RentalForm({
           <form
             id={formId}
             className="rental-editor-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void task
-                .run(async () => {
-                  if (
-                    !(Date.parse(draft.starts_at) < Date.parse(draft.ends_at))
-                  )
-                    throw new Error("开始时间必须早于结束时间");
-                  if (conflicts.length)
-                    throw new Error("该时段已被租用，请调整时间");
-                  if (!ready || error) throw new Error("请等待日历同步完成");
-                  if (initial) await api.updateRental(initial.id, draft);
-                  else await api.createRental(draft);
-                }, "租赁已保存")
-                .then((ok) => {
-                  if (ok) navigate("/rentals");
-                });
-            }}
+            onSubmit={form.handleSubmit(async (draft) => {
+              const ok = await runAction(async () => {
+                if (!(Date.parse(draft.starts_at) < Date.parse(draft.ends_at)))
+                  throw new Error("开始时间必须早于结束时间");
+                if (conflicts.length)
+                  throw new Error("该时段已被租用，请调整时间");
+                if (!ready || error) throw new Error("请等待日历同步完成");
+                if (initial) await api.updateRental(initial.id, draft);
+                else await api.createRental(draft);
+              }, "租赁已保存");
+              if (ok) navigate("/rentals");
+            })}
           >
             <SelectField
               label="使用用户"
-              disabled={!!initial || task.pending}
+              disabled={!!initial || form.formState.isSubmitting}
               value={draft.user_id}
               onValue={(user_id) => patch({ user_id })}
               options={users
@@ -190,7 +192,7 @@ function RentalForm({
             />
             <SelectField
               label="指定开发板"
-              disabled={!!initial || task.pending}
+              disabled={!!initial || form.formState.isSubmitting}
               value={draft.board_id}
               onValue={(board_id) => patch({ board_id })}
               options={boards
@@ -233,12 +235,7 @@ function RentalForm({
                 }
               />
             )}
-            <TextField
-              label="备注"
-              fullWidth
-              value={draft.notes}
-              onValue={(notes) => patch({ notes })}
-            />
+            <TextField label="备注" fullWidth {...form.register("notes")} />
           </form>
         </FormGrid>
       }
@@ -257,7 +254,7 @@ function RentalForm({
             type="submit"
             form={formId}
             disabled={
-              task.pending ||
+              form.formState.isSubmitting ||
               !ready ||
               !!error ||
               finished ||
@@ -266,7 +263,7 @@ function RentalForm({
               conflicts.length > 0
             }
           >
-            {task.pending ? "保存中…" : "保存租赁"}
+            {form.formState.isSubmitting ? "保存中…" : "保存租赁"}
           </Button>
         </EditorFooter>
       }

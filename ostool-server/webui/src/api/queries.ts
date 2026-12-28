@@ -1,3 +1,5 @@
+import { authSurface } from "@/auth-session";
+import { older } from "./versions";
 import {
   QueryClient,
   queryOptions,
@@ -101,6 +103,7 @@ export function createQueryClient() {
     defaultOptions: {
       queries: {
         staleTime: Infinity,
+        networkMode: "always",
         structuralSharing: shareSnapshot,
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
@@ -109,7 +112,7 @@ export function createQueryClient() {
           error instanceof ApiRequestError &&
           [408, 502, 504].includes(error.status),
       },
-      mutations: { retry: false, gcTime: 0 },
+      mutations: { retry: false, gcTime: 0, networkMode: "always" },
     },
   });
 }
@@ -134,47 +137,62 @@ export function resourceKey(prefix: Prefix, topic: string, path = "") {
 }
 
 export function resourceOptions(view: View, prefix: Prefix) {
-  return resources(view).map((resource) => {
-    const { key, path } = resource;
-    const queryKey = resourceKey(prefix, key, path);
-    return queryOptions<unknown>({
-      queryKey,
-      // Re-entered pages must not reuse a snapshot that missed notifications.
-      gcTime: 0,
-      ...(key === "board_editor" ? { retry: false } : {}),
-      queryFn: async ({ client, signal }): Promise<Snapshot> => {
-        try {
-          if (key === "live")
-            return await liveSnapshot(
-              client,
-              queryKey,
-              resource.liveKeys,
-              signal,
-            );
-          return await resource.load(signal);
-        } catch (error) {
-          signal.throwIfAborted();
-          const failure = classifyEditError(error);
-          if (failure === "denied")
-            return { issues: { [key]: (error as Error).message } };
-          if (failure !== "replaced" || key !== "board_editor") throw error;
-          // A recreation can split two GETs. Freeze the old form before one
-          // authoritative reread, even when the second read fails.
-          client.setQueryData<Snapshot>(queryKey, (old) =>
-            old?.board_editor
-              ? { board_editor: { ...old.board_editor, replaced: true } }
-              : old,
+  return resources(view).map((resource) => resourceOption(resource, prefix));
+}
+
+const security = direct("security", "auth/security");
+export function securityOptions(prefix: Prefix) {
+  return resourceOption(security, prefix);
+}
+
+export function denied(client: QueryClient, key: string, message: string) {
+  void client.invalidateQueries(
+    { queryKey: [authSurface(), "identity"] },
+    { cancelRefetch: false },
+  );
+  return { issues: { [key]: message } };
+}
+
+function resourceOption(resource: Resource, prefix: Prefix) {
+  const { key, path } = resource;
+  const queryKey = resourceKey(prefix, key, path);
+  return queryOptions<unknown>({
+    queryKey,
+    // Re-entered pages must not reuse a snapshot that missed notifications.
+    gcTime: 0,
+    ...(key === "board_editor" ? { retry: false } : {}),
+    queryFn: async ({ client, signal }): Promise<Snapshot> => {
+      try {
+        if (key === "live")
+          return await liveSnapshot(
+            client,
+            queryKey,
+            resource.liveKeys,
+            signal,
           );
-          try {
-            return await resource.load(signal);
-          } catch (second) {
-            if (classifyEditError(second) === "denied")
-              return { issues: { [key]: (second as Error).message } };
-            throw second;
-          }
+        return await resource.load(signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        const failure = classifyEditError(error);
+        if (failure === "denied")
+          return denied(client, key, (error as Error).message);
+        if (failure !== "replaced" || key !== "board_editor") throw error;
+        // A recreation can split two GETs. Freeze the old form before one
+        // authoritative reread, even when the second read fails.
+        client.setQueryData<Snapshot>(queryKey, (old) =>
+          old?.board_editor
+            ? { board_editor: { ...old.board_editor, replaced: true } }
+            : old,
+        );
+        try {
+          return await resource.load(signal);
+        } catch (second) {
+          if (classifyEditError(second) === "denied")
+            return denied(client, key, (second as Error).message);
+          throw second;
         }
-      },
-    });
+      }
+    },
   });
 }
 
@@ -249,7 +267,7 @@ function resources(view: View): Resource[] {
     }
   }
   if (((admin || member) && view.security) || scope === "auth/security") {
-    queries.push(direct("security", "auth/security"));
+    queries.push(security);
     if (scope !== "auth/security")
       queries.push(direct("security_sessions", "auth/security/sessions"));
   }
@@ -395,15 +413,6 @@ export function mergeFields(
   if (Object.keys(issues).length) next.issues = issues;
   else delete next.issues;
   return next;
-}
-
-type Version = { revision: number; incarnation?: string };
-export function older(next: Version, accepted: Version) {
-  return (
-    next.incarnation === accepted.incarnation &&
-    next.revision > 0 &&
-    next.revision < accepted.revision
-  );
 }
 
 function shareSnapshot(previous: unknown, incoming: unknown) {

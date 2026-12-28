@@ -10,7 +10,7 @@ import { expect, test as base, type Page } from "playwright/test";
 
 const admin = "admin@example.test";
 const member = "member@example.test";
-type Lab = { url: string; password: string; db: DatabaseSync };
+type Lab = { root: string; url: string; password: string; db: DatabaseSync };
 
 async function loopbackAddress() {
   const server = createServer().listen(0, "127.0.0.1");
@@ -64,7 +64,7 @@ export const test = base.extend<{ lab: Lab; member: string; adminPage: Page }>({
         )
         .toBe(true);
       db = new DatabaseSync(join(root, "ostool.sqlite3"), { timeout: 5000 });
-      await use({ url, password, db });
+      await use({ root, url, password, db });
     } finally {
       db?.close();
       if (child.kill()) await once(child, "exit");

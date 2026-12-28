@@ -1,7 +1,8 @@
+import { useForm, useController } from "react-hook-form";
 import { MessageToast } from "@/components/message-toast";
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useState } from "react";
 import { api } from "@/api/resources";
-import { type SecurityStatus } from "@/types/api.generated";
+import { useVerificationStatus } from "@/api/events";
 import {
   Dialog,
   DialogContent,
@@ -15,54 +16,59 @@ import { Button } from "./ui/button";
 import { AccountPasswordField, TextField } from "./forms";
 type Pending = { resolve: () => void; reject: (error: Error) => void };
 export function SecurityVerification() {
-  const formId = useId();
-  const [pending, setPending] = useState<Pending>(),
-    [status, setStatus] = useState<SecurityStatus>(),
-    [password, setPassword] = useState(""),
-    [code, setCode] = useState(""),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
+  const [pending, setPending] = useState<Pending>();
   useEffect(() => {
-    const receive = (event: Event) => {
+    const receive = (event: Event) =>
       setPending((event as CustomEvent<Pending>).detail);
-      setError("");
-      setPassword("");
-      setCode("");
-      setStatus(undefined);
-      void api
-        .securityStatus()
-        .then(setStatus)
-        .catch((e) => setError(e.message));
-    };
     window.addEventListener("ostool:step-up", receive);
     return () => window.removeEventListener("ostool:step-up", receive);
   }, []);
+  useEffect(
+    () => () => pending?.reject(new Error("已取消身份验证")),
+    [pending],
+  );
+  return pending ? (
+    <VerificationDialog pending={pending} close={() => setPending(undefined)} />
+  ) : null;
+}
+
+function VerificationDialog({
+  pending,
+  close,
+}: {
+  pending: Pending;
+  close: () => void;
+}) {
+  const formId = useId();
+  const { status, error: loadError } = useVerificationStatus();
+  const [error, setError] = useState("");
+  const {
+    control,
+    handleSubmit,
+    formState: { isSubmitting: busy },
+  } = useForm({ defaultValues: { password: "", code: "" } });
+  const {
+    field: { value: password, onChange: setPassword },
+  } = useController({ control, name: "password" });
+  const {
+    field: { value: code, onChange: setCode },
+  } = useController({ control, name: "code" });
   function cancel() {
-    if (busy) return;
-    pending?.reject(new Error("已取消身份验证"));
-    setPending(undefined);
-    setPassword("");
-    setCode("");
+    if (!busy) close();
   }
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    setBusy(true);
+  const submit = handleSubmit(async () => {
     setError("");
     try {
       await api.stepUp(password, code);
-      pending?.resolve();
-      setPending(undefined);
-      setPassword("");
-      setCode("");
+      pending.resolve();
+      close();
     } catch (e) {
       setError(e instanceof Error ? e.message : "验证失败");
-    } finally {
-      setBusy(false);
     }
-  }
+  });
   return (
     <Dialog
-      open={!!pending}
+      open
       onOpenChange={(open) => {
         if (!open) cancel();
       }}
@@ -94,7 +100,9 @@ export function SecurityVerification() {
                 required
               />
             )}
-            {error && <MessageToast message={error} />}
+            {(error || loadError) && (
+              <MessageToast message={error || loadError!} />
+            )}
           </form>
         </DialogBody>
         <DialogFooter>

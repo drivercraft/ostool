@@ -180,7 +180,12 @@ function Editor({
           className="contents"
           disabled={editable.saving && (!board || form.id.trim() !== board.id)}
         >
-          <BasicSettings form={form} set={set} saving={editable.saving} />
+          <BasicSettings
+            form={form}
+            editable={editable}
+            set={set}
+            saving={editable.saving}
+          />
           <DeviceBinding
             form={form}
             set={set}
@@ -231,6 +236,7 @@ function Editor({
                 id={board.id}
                 source={data.device_connection}
                 sourceReplaced={data.replaced}
+                confirmingDelete={data.confirmingDelete}
               />
             )}
             <BoardOta boardId={board.id} />

@@ -67,9 +67,9 @@ function TftpForm({
   } = editable;
   const notice = tftpNotice(saved, status);
   const setConfig = (tftp: TftpConfig) =>
-    editable.update((old) => ({ ...old, tftp }));
+    editable.form.setValue("tftp", tftp, { shouldDirty: true });
   const patch = (key: string, value: unknown) =>
-    editable.update((old) => ({ ...old, tftp: { ...old.tftp, [key]: value } }));
+    setConfig({ ...config, [key]: value });
   function provider(provider: TftpConfig["provider"]) {
     if (provider === config.provider) return;
     setConfig(
@@ -132,7 +132,7 @@ function TftpForm({
             type="button"
             variant="outline"
             disabled={editable.saving}
-            onClick={editable.reset}
+            onClick={editable.reload}
           >
             取消
           </Button>

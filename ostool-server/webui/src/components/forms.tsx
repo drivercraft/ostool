@@ -1,3 +1,4 @@
+import { pageEvents } from "@/api/events";
 import {
   createContext,
   useContext,
@@ -364,6 +365,28 @@ export function Notice({
     </Alert>
   );
 }
+/** Form submission state belongs to RHF. Only notify the identity that started the write. */
+export async function runAction(
+  action: () => Promise<unknown>,
+  message: string | false = "操作成功",
+  onError?: (message: string) => void,
+) {
+  const current = pageEvents().mutationScope();
+  try {
+    await action();
+    if (!current()) return false;
+    if (message) toast.success(message);
+    return true;
+  } catch (error) {
+    if (current()) {
+      const reason = error instanceof Error ? error.message : String(error);
+      onError?.(reason);
+      toast.error(reason);
+    }
+    return false;
+  }
+}
+
 export function useAction() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -377,14 +400,7 @@ export function useAction() {
     setPending(true);
     setError("");
     try {
-      await action();
-      if (message) toast.success(message);
-      return true;
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      setError(message);
-      toast.error(message);
-      return false;
+      return await runAction(action, message, setError);
     } finally {
       running.current = false;
       setPending(false);

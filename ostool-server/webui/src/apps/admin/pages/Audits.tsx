@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { RowAction } from "@/components/row-action";
 import { useState } from "react";
 import { Download, Eye, Filter, Trash2 } from "lucide-react";
-import { admin, useErrors, useResource } from "@/api/events";
+import { admin, useErrors, useFilteredResource } from "@/api/events";
 import { api } from "@/api/resources";
 import { PagePanel } from "@/components/page-panel";
 import { ListToolbar } from "@/components/list-toolbar";
@@ -100,7 +100,7 @@ export default function Audits() {
     [from, setFrom] = useState(""),
     [to, setTo] = useState("");
   const error = useErrors().audit;
-  const data = useResource("audit"),
+  const data = useFilteredResource(admin, "audit"),
     [details, setDetails] = useState<AuditEvent | null>(null),
     [detailOpen, setDetailOpen] = useState(false),
     [cleanup, setCleanup] = useState(false),

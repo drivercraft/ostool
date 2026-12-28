@@ -20,7 +20,8 @@ export const boards = {
           revision,
           document,
         } satisfies Wire.DeviceDocumentInput,
-        invalidates: ["device_documents", "device_document"],
+        invalidates: ["device_documents"],
+        fromEvents: true,
       },
     ),
   removeDeviceConnection(
@@ -44,6 +45,7 @@ export const boards = {
         method: "PUT",
         bodyJson: input,
         invalidates: ["boards", "board_editor", "live"],
+        fromEvents: true,
       },
     );
   },
@@ -125,6 +127,7 @@ export const boards = {
       method: "POST",
       bodyJson: payload,
       invalidates: ["boards", "board_editor", "device_documents", "live"],
+      fromEvents: true,
     });
   },
   updateBoard(boardId: string, payload: Wire.AdminBoardUpsertRequest) {
@@ -134,6 +137,7 @@ export const boards = {
         method: "PUT",
         bodyJson: payload,
         invalidates: ["boards", "board_editor", "device_documents", "live"],
+        fromEvents: true,
       },
     );
   },
@@ -153,6 +157,7 @@ export const boards = {
           expected_incarnation: expectedIncarnation,
         } satisfies Wire.SetDisabledRequest,
         invalidates: ["boards", "board_editor", "live"],
+        fromEvents: true,
       },
     );
   },
@@ -172,6 +177,7 @@ export const boards = {
       {
         method: "DELETE",
         invalidates: ["boards", "board_editor", "device_documents", "live"],
+        fromEvents: true,
       },
     );
   },

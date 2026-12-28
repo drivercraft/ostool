@@ -1,8 +1,9 @@
-import { readAuthBootstrap } from "@/auth-session";
+import { authSurface, readAuthBootstrap } from "@/auth-session";
 import { QueriesObserver, hashKey, type QueryKey } from "@tanstack/react-query";
 import { type Capabilities } from "@/types/api.generated";
 import {
   createQueryClient,
+  denied,
   mergeFields,
   owner,
   resourceKey,
@@ -24,14 +25,16 @@ export class AdminStore {
   private scopeGeneration = 0;
   private identity?: string;
   private includeSecurity = false;
-  private get prefix(): Prefix {
+  get prefix(): Prefix {
     return [this.scope, this.identity, this.scopeGeneration];
+  }
+  option(topic: string) {
+    return this.options.find((option) => option.queryKey[3] === owner(topic));
   }
   private key(topic: string) {
     const resource = owner(topic);
     return (
-      this.options.find((option) => option.queryKey[3] === resource)
-        ?.queryKey ?? resourceKey(this.prefix, resource)
+      this.option(resource)?.queryKey ?? resourceKey(this.prefix, resource)
     );
   }
 
@@ -129,6 +132,11 @@ export class AdminStore {
     }),
     receive: (event) => this.apply(event),
     reconnect: () => this.restart(),
+    authenticated: (user) =>
+      this.client.setQueriesData(
+        { queryKey: [authSurface(), "identity"] },
+        user,
+      ),
     status: (status) => {
       if (status === "expired") {
         this.disconnect();
@@ -148,6 +156,11 @@ export class AdminStore {
   get = <K extends Topic>(topic: K): Resources[K] | undefined =>
     this.client.getQueryData<Partial<Resources>>(this.key(topic))?.[topic];
   getConnection = () => this.connection;
+  get subscription() {
+    return this.connection === "connected"
+      ? this.events.subscription
+      : undefined;
+  }
   getErrors = () => {
     const errors: Record<string, string> = {};
     for (const query of this.client.getQueryCache().getAll()) {
@@ -165,6 +178,16 @@ export class AdminStore {
   editingBoard(id: string) {
     return this.boardEditorId === id;
   }
+  confirmDelete(id: string) {
+    // A 204 is not a snapshot. Retain any newer version until the joint GET
+    // or a complete event replaces the editor, including this pending flag.
+    const editor = this.get("board_editor");
+    if (editor?.id === id) {
+      this.client.setQueryData(this.key("board_editor"), {
+        board_editor: { ...editor, confirmingDelete: true },
+      });
+    }
+  }
   cancel(topic: Topic) {
     return this.client.cancelQueries({
       queryKey: this.key(topic),
@@ -173,9 +196,10 @@ export class AdminStore {
   }
   deny(topic: Topic, message: string) {
     void this.cancel(topic);
-    this.client.setQueryData<Snapshot>(this.key(topic), {
-      issues: { [topic]: message },
-    });
+    this.client.setQueryData<Snapshot>(
+      this.key(topic),
+      denied(this.client, topic, message),
+    );
     this.emit();
   }
   publish<K extends Topic>(topic: K, value: Resources[K], supersede = true) {

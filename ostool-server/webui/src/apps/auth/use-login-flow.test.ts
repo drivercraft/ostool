@@ -26,11 +26,11 @@ it("clears the password and finishes sign-in only after the MFA challenge succee
     act(async () => flow.submit({ preventDefault() {} } as FormEvent, true));
   try {
     act(() => root.render(createElement(Harness)));
-    act(() => flow.setPassword("test"));
+    await act(async () => flow.setPassword("test"));
     await submit();
     expect(flow.password).toBe("");
     expect(onAuthenticated).not.toHaveBeenCalled();
-    act(() => flow.setOtp("123456"));
+    await act(async () => flow.setOtp("123456"));
     await submit();
     expect(verify).toHaveBeenCalledOnce();
     expect(verify).toHaveBeenCalledWith("challenge", "123456");

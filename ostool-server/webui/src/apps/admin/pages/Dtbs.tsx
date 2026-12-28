@@ -1,3 +1,4 @@
+import { useForm } from "react-hook-form";
 import { mutateDtb } from "@/api/resources/dtbs";
 import { formatDateTime } from "@/utils/time";
 import { EnableAction } from "@/components/enable-action";
@@ -29,7 +30,7 @@ import {
   ConfirmAction,
   TextField,
   FormGrid,
-  useAction,
+  runAction,
 } from "@/components/forms";
 import type { DtbFileResponse } from "@/types/api.generated";
 export function validateFile(file: File | null) {
@@ -181,14 +182,16 @@ function DtbDialog({
   close: () => void;
   onUploaded?: (name: string) => void;
 }) {
-  const [name, setName] = useState(dtb?.name ?? "");
-  const [file, setFile] = useState<File | null>(null);
+  const form = useForm({
+    defaultValues: { name: dtb?.name ?? "", file: null as File | null },
+  });
+  const { file } = form.watch();
+  const { isSubmitting } = form.formState;
   const [sent, setSent] = useState(0);
   const active = useRef<AbortController | null>(null);
-  const task = useAction();
   useEffect(() => () => active.current?.abort(), []);
 
-  async function save() {
+  async function save({ name, file }: { name: string; file: File | null }) {
     validateFile(file);
     const target = name.trim() || (dtb ? "" : file?.name);
     if (!dtb && !file) throw new Error("请选择 DTB 文件");
@@ -204,11 +207,13 @@ function DtbDialog({
     setSent(0);
     const options = { signal: controller.signal, uploadProgress: setSent };
     try {
+      const current = admin.mutationScope();
       const result = await mutateDtb(admin, dtb?.name ?? target, () =>
         dtb
           ? api.updateDtb(dtb.name, target, file, options)
           : api.createDtb(target, file!, options),
       );
+      if (!current()) return;
       onUploaded?.(result.name);
       close();
     } finally {
@@ -221,10 +226,10 @@ function DtbDialog({
     <Dialog
       open
       onOpenChange={(v) => {
-        if (!v && !task.pending) close();
+        if (!v && !isSubmitting) close();
       }}
     >
-      <DialogContent showCloseButton={!task.pending}>
+      <DialogContent showCloseButton={!isSubmitting}>
         <DialogHeader>
           <DialogTitle>{dtb ? "修改 DTB" : "上传 DTB"}</DialogTitle>
         </DialogHeader>
@@ -237,21 +242,20 @@ function DtbDialog({
               label={dtb ? "替换文件" : "文件"}
               type="file"
               accept=".dtb,application/octet-stream"
-              disabled={task.pending}
+              disabled={isSubmitting}
               onChange={(e) => {
                 const selected = e.target.files?.[0] ?? null;
-                setFile(selected);
-                if (selected) setName(selected.name);
+                form.setValue("file", selected);
+                if (selected) form.setValue("name", selected.name);
               }}
             />
             <TextField
               label="文件名"
-              value={name}
-              onValue={setName}
-              disabled={task.pending}
+              {...form.register("name")}
+              disabled={isSubmitting}
             />
           </FormGrid>
-          {task.pending && (
+          {isSubmitting && (
             <div
               className="grid gap-1 text-sm text-muted-foreground"
               role="status"
@@ -276,18 +280,18 @@ function DtbDialog({
           <Button
             type="button"
             variant="outline"
-            onClick={() => (task.pending ? active.current?.abort() : close())}
+            onClick={() => (isSubmitting ? active.current?.abort() : close())}
           >
-            {task.pending ? "取消请求" : "取消"}
+            {isSubmitting ? "取消请求" : "取消"}
           </Button>
           <Button
             type="button"
-            disabled={task.pending}
-            onClick={() =>
-              void task.run(save, dtb ? "DTB 已更新" : "DTB 已上传")
-            }
+            disabled={isSubmitting}
+            onClick={form.handleSubmit((values) =>
+              runAction(() => save(values), dtb ? "DTB 已更新" : "DTB 已上传"),
+            )}
           >
-            {task.pending
+            {isSubmitting
               ? sending
                 ? "上传中…"
                 : "保存中…"

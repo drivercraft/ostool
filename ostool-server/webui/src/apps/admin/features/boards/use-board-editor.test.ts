@@ -59,10 +59,10 @@ it.each(["create", "rename"] as const)(
       .spyOn(api, mode === "create" ? "createBoard" : "updateBoard")
       .mockReturnValueOnce(first.promise)
       .mockReturnValueOnce(second.promise);
-    function start() {
+    async function start() {
       render(mode === "create" ? undefined : board);
       act(() => fields.setForm({ ...boardToFormState(board), id: "target" }));
-      act(() => {
+      await act(async () => {
         void fields.editable.submit();
         void fields.editable.submit();
       });
@@ -70,7 +70,7 @@ it.each(["create", "rename"] as const)(
     }
     const saved = { ...board, id: "target", revision: 8 };
     try {
-      start();
+      await start();
       expect(write).toHaveBeenCalledOnce();
       const body = write.mock.calls[0].at(-1);
       if (mode === "rename")
@@ -84,7 +84,7 @@ it.each(["create", "rename"] as const)(
       await act(async () => first.resolve(saved));
       expect(navigate).not.toHaveBeenCalled();
       expect(fields.form.id).toBe("other");
-      start();
+      await start();
       await act(async () => second.resolve(saved));
       expect(navigate).toHaveBeenCalledOnce();
       expect(navigate).toHaveBeenCalledWith("/boards/target");

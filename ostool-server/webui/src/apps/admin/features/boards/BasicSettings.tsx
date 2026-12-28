@@ -1,3 +1,4 @@
+import { Controller } from "react-hook-form";
 import { admin } from "@/api/events";
 import {
   Section,
@@ -12,7 +13,8 @@ export function BasicSettings({
   form,
   set,
   saving,
-}: Pick<BoardFields, "form" | "set"> & { saving: boolean }) {
+  editable,
+}: Pick<BoardFields, "form" | "set" | "editable"> & { saving: boolean }) {
   return (
     <Section title="基本信息" columns={3}>
       <TextField
@@ -22,12 +24,20 @@ export function BasicSettings({
         onValue={(v) => set("board_type", v)}
         hint="用于资源分配的板型标签"
       />
-      <TextField
-        label="ID"
-        disabled={saving}
-        value={form.id}
-        onValue={(v) => set("id", v)}
-        hint="留空自动生成"
+      <Controller
+        control={editable.form.control}
+        name="id"
+        render={({ field, fieldState }) => (
+          <TextField
+            label="ID"
+            disabled={saving}
+            value={field.value}
+            onValue={field.onChange}
+            aria-invalid={fieldState.invalid}
+            status={fieldState.error?.message}
+            hint="留空自动生成"
+          />
+        )}
       />
       <FormGrid columns={2} className="board-metadata-fields">
         <TextareaField

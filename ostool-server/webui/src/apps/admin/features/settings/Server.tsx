@@ -50,7 +50,9 @@ function ServerForm({ source }: { source: AdminServerConfigResponse }) {
       return { revision: r.revision, value: r.editable };
     },
   });
-  const { draft: config, update: setConfig, conflict } = editable;
+  const { draft: config, conflict } = editable;
+  const setConfig = (change: (current: typeof config) => typeof config) =>
+    editable.form.setValues(change, { shouldDirty: true });
   return (
     <PagePanel
       footer={
@@ -67,7 +69,7 @@ function ServerForm({ source }: { source: AdminServerConfigResponse }) {
             type="button"
             variant="outline"
             disabled={editable.saving}
-            onClick={editable.reset}
+            onClick={editable.reload}
           >
             取消
           </Button>

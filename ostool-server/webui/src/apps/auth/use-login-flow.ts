@@ -1,3 +1,4 @@
+import { useForm, useController } from "react-hook-form";
 import { useCallback, useState, type FormEvent } from "react";
 import { api } from "@/api/resources";
 import { type HumanProof, type LoginResult } from "@/types/api.generated";
@@ -18,14 +19,23 @@ export function useLoginFlow({
   onAuthenticated,
   onError,
 }: LoginFlowOptions) {
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
+  const {
+    control,
+    handleSubmit,
+    formState: { isSubmitting: busy },
+  } = useForm({ defaultValues: { email: "", password: "", otp: "" } });
+  const {
+    field: { value: email, onChange: setEmail },
+  } = useController({ control, name: "email" });
+  const {
+    field: { value: password, onChange: setPassword },
+  } = useController({ control, name: "password" });
+  const {
+    field: { value: otp, onChange: setOtp },
+  } = useController({ control, name: "otp" });
   const [proof, setProof] = useState<HumanProof>();
   const [refreshKey, setRefreshKey] = useState(0);
   const [challenge, setChallenge] = useState<string>();
-  const [otp, setOtp] = useState("");
-  const [busy, setBusy] = useState(false);
-
   const submit = useCallback(
     async (
       event: FormEvent,
@@ -39,33 +49,41 @@ export function useLoginFlow({
         return;
       }
       if (!valid) return;
-      setBusy(true);
-      try {
-        const result = challenge
-          ? await api.verifyMfa(challenge, otp)
-          : await login(email, password, proof ?? {});
-        if ("mfa_required" in result) {
-          setChallenge(result.challenge_id);
-          setPassword("");
-          setOtp("");
-          return;
+      await handleSubmit(async ({ email, password, otp }) => {
+        try {
+          const result = challenge
+            ? await api.verifyMfa(challenge, otp)
+            : await login(email, password, proof ?? {});
+          if ("mfa_required" in result) {
+            setChallenge(result.challenge_id);
+            setPassword("");
+            setOtp("");
+            return;
+          }
+          await onAuthenticated();
+        } catch (error) {
+          onError(error);
+          if (!challenge) setRefreshKey((value) => value + 1);
         }
-        await onAuthenticated();
-      } catch (error) {
-        onError(error);
-        if (!challenge) setRefreshKey((value) => value + 1);
-      } finally {
-        setBusy(false);
-      }
+      })();
     },
-    [challenge, email, login, onAuthenticated, onError, otp, password, proof],
+    [
+      challenge,
+      handleSubmit,
+      login,
+      onAuthenticated,
+      onError,
+      proof,
+      setPassword,
+      setOtp,
+    ],
   );
 
   const restart = useCallback(() => {
     setChallenge(undefined);
     setOtp("");
     setRefreshKey((value) => value + 1);
-  }, []);
+  }, [setOtp]);
 
   return {
     email,

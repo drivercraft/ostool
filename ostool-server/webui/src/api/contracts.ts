@@ -34,6 +34,7 @@ export interface Resources {
     id: string;
     board: Wire.BoardConfigResponse | null;
     replaced?: boolean;
+    confirmingDelete?: boolean;
     device_connection?: Wire.DeviceConnection;
   };
   sessions: Wire.AdminSession[];

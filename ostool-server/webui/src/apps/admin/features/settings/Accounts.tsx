@@ -1,3 +1,4 @@
+import { useForm, useController } from "react-hook-form";
 import { formatDateTime } from "@/utils/time";
 import { MailSettings } from "@/apps/admin/components/mail-settings";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -225,18 +226,21 @@ function AccountForm({
   const { can } = usePermissions();
   const id = useId(),
     deliveries = useList("mail_deliveries");
-  const [secretDraft, setSecretDraft] = useState<
-    import("@/types/api.generated").SecretUpdates
-  >({});
+  const secrets = useForm<{
+    updates: import("@/types/api.generated").SecretUpdates;
+  }>({ defaultValues: { updates: {} } });
+  const {
+    field: { value: secretDraft, onChange: setSecretDraft },
+  } = useController({ control: secrets.control, name: "updates" });
   const [historyOpen, setHistoryOpen] = useState(false);
   function clearInputs() {
-    setSecretDraft({});
+    secrets.reset();
   }
   const editable = useEditableResource({
     ...useAdminEdit("account_settings", group, "策略已保存"),
     source: { value: accountDraft(source.settings), revision: source.revision },
     refresh: () => admin.refresh(["account_settings"]),
-    secretDirty: Object.keys(secretDraft).length > 0,
+    secretDirty: secrets.formState.isDirty,
     save: async ({ settings: current }, baseline) => {
       const { revision, settings } = await api.updateAccountSettings(
         baseline.revision,
@@ -257,10 +261,13 @@ function AccountForm({
     value: unknown,
     input?: Record<string, string>,
   ) => {
-    editable.update((old) => ({
-      settings: { ...old.settings, [key]: value },
-      text: input ? { ...old.text, ...input } : old.text,
-    }));
+    editable.form.setValues(
+      (old) => ({
+        settings: { ...old.settings, [key]: value },
+        text: input ? { ...old.text, ...input } : old.text,
+      }),
+      { shouldDirty: true },
+    );
   };
   const secretKeys = ["turnstile_secret"] as const;
   const secretConfigured = (key: "turnstile_secret") => source.secrets[key];
@@ -280,7 +287,7 @@ function AccountForm({
             disabled={editable.saving}
             onClick={() => {
               clearInputs();
-              editable.reset();
+              editable.reload();
             }}
           >
             取消
@@ -442,7 +449,7 @@ function AccountForm({
                       !source.secrets.mfa_key || !!secretDraft[`clear_${key}`]
                     }
                     onValue={(value) => {
-                      setSecretDraft((old) => ({ ...old, [key]: value }));
+                      setSecretDraft({ ...secretDraft, [key]: value });
                     }}
                   />
                   <div className="flex items-center gap-2">
@@ -451,11 +458,11 @@ function AccountForm({
                       checked={!!secretDraft[`clear_${key}`]}
                       disabled={!secretConfigured(key)}
                       onCheckedChange={(value) => {
-                        setSecretDraft((old) => ({
-                          ...old,
+                        setSecretDraft({
+                          ...secretDraft,
                           [key]: undefined,
                           [`clear_${key}`]: value === true,
-                        }));
+                        });
                       }}
                     />
                     <Label htmlFor={`${id}-${key}-clear`}>
