@@ -1,6 +1,37 @@
 # PR #224 迁移验证
 
-## 2026-12-28 复审
+## 2026-12-28 配置与关联编辑复审
+
+对应[评审 6525229027](https://github.com/drivercraft/ostool/pull/224#pullrequestreview-6525229027)。本轮沿用现有数据库结构、管理权限和会话生命周期。
+
+### 升级与恢复
+
+- 直接调用 Rust 接口时，`build_app_state` 的第三个参数传入工厂 `build_tftp_manager`。启动时在读取最终配置后构造一次服务实例，保留数据库文件管理层。`runtime.tftp_manager` 直接提供共享实例，读取时无需再获取读锁。个人 Local 仍禁止通过持久化设置开启网络监听。
+- 管理客户端随服务端一起升级。设备认证的 PUT、DELETE 和设备文档的 PUT 都要先读取管理端详情，将该快照的 `incarnation` 作为 `expected_incarnation` 提交。首次创建认证省略 `expected_revision`，首次发布文档使用 `revision=0`。收到 `409 board_incarnation_conflict` 后重新打开设备，禁止替换旧草稿的令牌再提交。详见[设备文档接口](api.md#公开设备文档)。
+- 管理后台用 `tftp` 和 `revision` 编辑已保存的配置，`active_tftp` 表示进程当前配置，实际状态来自 `GET /api/v1/admin/tftp/status`。保存后仍使用当前监听和会话目录。存在差异时协调接口返回 `409 tftp_restart_required`。待会话结束后执行 `sudo systemctl restart ostool-server`。手工维护的 `tftpd-hpa` 需单独检查配置和旧监听。
+- 启动失败时先用 `journalctl -u ostool-server` 查看端口、路径和权限。需要回退配置时，停服并备份数据库，按[离线恢复步骤](admin-ui.md#tftp-offline-recovery)仅更新 `settings.tftp` 和行版本。已在临时 SQLite 和 PostgreSQL 16 表验证两种恢复语句保留其他字段且版本递增。
+
+### 回归范围
+
+- 在修复前先复现了三个问题。双库对缺少父设备标识的请求返回了 200，TFTP 配置保存后服务实例发生替换，编辑器收到父身份冲突后仍能提交。
+- 记录模拟服务的构造、启动及协调次数，验证启用、禁用、切换端口、目录和服务类型、连续编辑、改回原值以及两表单交叉提交。使用 SQLite 延迟外键约束模拟提交失败，另在等待写锁时断开客户端，检查事务结果、内存版本和管理事件。
+- 在回环临时端口启动真实子进程，核对端口占用导致的启动失败、旧目录在重启前继续服务、写请求被拒、新目录在重启后生效、旧端口释放和禁用后无监听。系统服务通过模拟实例覆盖。
+- 两种数据库的同一组 REST 断言覆盖子记录为空、并发首次保存、改名复用旧 ID、删除后重建同名设备、子版本重复、过期更新及删除、父备注变更、权限和公开响应隔离。
+- Web 使用原有编辑器挂载测试和请求、缓存测试。另用临时页面挂载用例验证输入时刷新失败、保存期间继续输入、同名设备替换及权限失效。无真实浏览器视觉验收。
+
+### 本轮本地验证
+
+环境为 Linux x86_64、Rust 1.96.0、Node.js 24.15.0、pnpm 10.33.0、临时 SQLite 与隔离的 PostgreSQL 16。各测试目标按最终汇总计数，不重复统计内部子进程或专项重跑。
+
+- `cargo fmt --all -- --check`、共享服务独立契约与 SQLite 构建检查、客户端和 Linux 全特性 Clippy 通过。`ostool-service` 和 `ostool-server` 还通过全特性、所有目标及 `-D warnings` 检查。
+- 首轮 Linux 工作区 `cargo test --locked --target x86_64-unknown-linux-gnu --no-fail-fast -- --nocapture` 通过 1,107 项，默认跳过 133 项。CI 的 PostgreSQL 专项单独执行 15 个测试目标，通过 130 项。共享服务全特性单元测试通过 206 项，客户端和调度器专项通过 23 项。
+- `pnpm --dir ostool-server/webui install --frozen-lockfile`、`test` 与 `build` 通过。26 个文件共 173 项 Vitest，构建含 TypeScript 类型检查和 Vite 生产构建。涉及的前端源码通过 Prettier 检查。
+- Linux 全特性构建、CLI 独立构建、`tests/local_service.py` 和 `tests/uboot_service.py` 通过。后者覆盖临时串口、本机 Local、SQLite Lab 和 PostgreSQL Lab，使用 QEMU 和伪终端。
+- 去掉服务实例读写锁后重跑工作区测试，模拟电源操作与同时运行的 QEMU 用例发生资源争用，返回 409。为响应安全测试中的模拟电源分配独立资源标识后，`api_response_security` 双库 9 项通过，再与 QEMU 并行复测三轮，每轮 9 项均通过。生产调度和互斥规则未变。
+- 工作区 `cargo publish --workspace --dry-run --locked --allow-dirty` 打包演练通过，没有发布 crate。
+- 未在 Windows 或 macOS 运行，未连接实体板卡、继电器或生产串口，未重启宿主系统服务，未运行需要外部固件的 OVMF 验证。
+
+## 2026-12-28 前一轮架构复审
 
 对应[架构复审](https://github.com/drivercraft/ostool/pull/224#pullrequestreview-6492810262)。本轮使用 Linux x86_64、Rust 1.96.0、Node.js 22.21.0、pnpm 10.33.0 和仓库锁文件。PostgreSQL 16 使用临时容器，每组使用独立 schema。SQLite 使用临时目录。
 
@@ -8,7 +39,7 @@
 
 - 开发板详情从数据库同一行取得配置、版本和实体标识，串口解析只修改返回副本。PUT、PATCH 和 DELETE 校验调用方看到的版本及身份。创建和更新使用数据库返回的配置与版本发布清单。DTB 改名同步推进引用板的版本。
 - 两个客户端用同一版本提交时只有一个成功，另一个收到 `409 board_revision_conflict`。并发详情只能读到完整的旧值或新值。测试还覆盖同 ID 重建、凭据及文档改名回滚、过期启停和强制释放后的会话归属。
-- 运行设置与 TFTP 共用一条记录。事务只合并当前表单可编辑的字段，版本不一致时不启动新服务。服务端先取得配置写锁，再取得数据库写锁。外部 TFTP 服务的系统配置不受数据库事务控制，切换后若数据库提交失败，应核对外部服务状态并按备份恢复。
+- 运行设置与 TFTP 共用一条记录。事务只合并当前表单可编辑的字段。服务端先取得配置写锁，再取得数据库写锁。后续复审将 TFTP 改为重启生效。
 - 设备认证采用持久化的递增版本。删除并重建后，旧 PUT、DELETE 不能覆盖或删除新凭据。账号、站点、角色沿用各自的版本。
 - 补偿任务逐项发布成功结果。测试用屏障挂起慢任务，先检查快任务已经唤醒等待者，并验证旧代次的结果不能删除新条目。限流测试将数据库写锁持有到窗口过期后，验证随后重置的窗口与重试时间。
 - 旧库升级演练使用 `7c77569` 创建禁用的 HTTP Boot 板和设备认证记录，再用当前服务连续启动两次。两个数据库的设备连接地址、运行设置及 TFTP 初始版本均正确，开发板身份在重启后不变。升级前先停服，备份数据库、数据目录、恢复凭据和密钥。回退时同时恢复升级前的程序和完整备份，详见[升级与回退](../README.md#upgrading-an-existing-installation)。
