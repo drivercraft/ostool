@@ -3076,10 +3076,12 @@ mod tests {
         update(&mut config);
         let state = build_lab_fixture(config).await.unwrap();
         state.ensure_data_dirs().await.unwrap();
-        (
-            build_router(state.clone()).layer(axum::Extension(Arc::new(temp))),
-            state,
-        )
+        // Request extraction can drop the last oneshot's extensions before SQLite writes.
+        let temp = Arc::new(temp);
+        let router = build_router(state.clone()).layer(tower::util::MapResponseLayer::new(
+            move |response| (axum::Extension(temp), response),
+        ));
+        (router, state)
     }
 
     #[tokio::test]

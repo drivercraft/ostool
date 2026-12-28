@@ -1167,7 +1167,7 @@ mod tests {
         local.runtime.workers = Arc::new(Runtime::background_tasks(local.clone()));
         local.ensure_data_dirs().await.unwrap();
         let runtime = local.runtime.clone();
-        let router = ostool_service::build_router(local).layer(axum::Extension(Arc::new(temp)));
+        let router = with_fixture_dir(ostool_service::build_router(local), temp);
         let (lab, state) =
             test_router_and_state_with_config(|config| update(&mut config.runtime)).await;
         [(router, runtime), (lab, state.runtime)]
@@ -1267,6 +1267,15 @@ mod tests {
         }
     }
 
+    // A request extension can drop during extraction, before the last oneshot
+    // commits its SQLite transaction. Keep the directory through the response.
+    fn with_fixture_dir(router: Router, temp: tempfile::TempDir) -> Router {
+        let temp = Arc::new(temp);
+        router.layer(tower::util::MapResponseLayer::new(move |response| {
+            (axum::Extension(temp), response)
+        }))
+    }
+
     async fn test_router() -> Router {
         test_router_with_config(|_| {}).await
     }
@@ -1288,13 +1297,10 @@ mod tests {
         let manager: Arc<dyn TftpManager> = build_tftp_manager(&config.tftp);
         let state = build_app_state(config_path, config, manager).await.unwrap();
         state.ensure_data_dirs().await.unwrap();
-        (
-            crate::test_support::authenticated_router(&state)
-                .await
-                .unwrap()
-                .layer(axum::Extension(Arc::new(temp))),
-            state,
-        )
+        let router = crate::test_support::authenticated_router(&state)
+            .await
+            .unwrap();
+        (with_fixture_dir(router, temp), state)
     }
 
     async fn create_board(app: &Router, request: impl Serialize) -> StatusCode {
@@ -1537,9 +1543,7 @@ mod tests {
                 .unwrap()
         ).await.unwrap();
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-        // Keep the router's TempDir alive while the handler commits to SQLite.
         let response = app
-            .clone()
             .oneshot(
                 Request::builder()
                     .method("PUT")
@@ -2105,6 +2109,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            state.data_dir.is_dir(),
+            "fixture dropped before the final response"
+        );
         state.virtual_boards.shutdown().await;
     }
 
