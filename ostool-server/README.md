@@ -549,6 +549,15 @@ independent browser sessions and theme settings, sharing accounts and role check
 `/qcl/login` rejects non-administrators. Logging out of one does not log out of
 the other. Local edition has no browser login or account/rental features.
 
+Register Web request and response DTOs in `src/web_contracts.rs`. Run
+`pnpm --dir ostool-server/webui contracts:generate` and commit the resulting
+TypeScript source. Each app owns a TanStack Query client. Add resource queries
+in `src/api/queries.ts`, declare write invalidations in `src/api/resources/`,
+and subscribe through `src/api/events.ts`. Browser EventSource and the Studio
+eventsource-parser stream share one connection manager in `src/api/transport/sse.ts`.
+Use React Hook Form for input and the admin `useEditableResource` hook for
+revision checks, conflict handling and replaying edits made during a save.
+
 The public website uses a shared header, avatar/theme menus and footer, an initial
 viewport-sized hero, and separate feature sections. The personal workspace keeps
 overview, profile, security, password changes (`/account/password`), rentals,
@@ -859,7 +868,9 @@ and revocation; SSE and serial connections recheck credentials after revocation.
 TOTP MFA uses the same `OSTOOL_MFA_ENCRYPTION_KEY` as other encrypted settings.
 Losing or replacing this key prevents decryption of existing MFA secrets.
 TOTP secrets use AES-256-GCM. The server stores only hashes of the eight
-single-use recovery codes. TOTP uses 30-second steps and rejects replay. Keep clocks in sync.
+single-use recovery codes. The server uses `totp-rs` with the original raw secret, SHA-1, six digits
+and a 30-second period. The transaction consumes the matched step only once,
+including codes from the adjacent steps. Keep clocks in sync.
 Enable **Require administrator MFA** in system settings to restrict unenrolled admins to enrollment; ordinary
 members use their own MFA preference. Changes revoke other sessions/PATs. Public
 deployments must provide and back up the same stable key through their environment.
@@ -1224,6 +1235,7 @@ cargo test -p ostool-server --test auth_postgres --test account_postgres \
   --test security_completion --test access_boundaries --test local_http \
   --test device_documents --test api_response_security --test seed_admin -- --ignored
 pnpm --dir ostool-server/webui install --frozen-lockfile
+pnpm --dir ostool-server/webui contracts:check
 pnpm --dir ostool-server/webui test
 pnpm --dir ostool-server/webui build
 cargo build -p ostool-server
@@ -1235,8 +1247,9 @@ Vitest covers API clients, event streams and business logic. The Chromium smoke
 tests use Node.js 24 and the UI embedded in the debug server. Rebuild that binary
 after UI changes or set `OSTOOL_TEST_SERVER_BIN` to a freshly built server.
 Each test starts a loopback server with temporary SQLite storage. The suite
-checks member and admin login, session isolation, board editing and DTB updates
-across tabs. Check layout and visual changes manually.
+checks member and admin login, session isolation, board editing, DTB updates,
+document focus and scroll position across tabs, connection deletion and
+recreation, and the TFTP restart notice. Check layout and visual changes manually.
 
 Server tests continue to cover authentication, authorization, persistence, session
 lifecycle and hardware transport boundaries with disposable PostgreSQL.

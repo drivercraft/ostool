@@ -1,5 +1,22 @@
 # PR #224 迁移验证
 
+## 2026-12-28 Web 契约、查询、表单及动态码迁移
+
+对应[评审 6526854110](https://github.com/drivercraft/ostool/pull/224#pullrequestreview-6526854110)。代码入口和日常检查见[开发与验证](admin-ui.md#开发与验证)。
+
+| 原实现 | 当前实现 | 回归检查 |
+| --- | --- | --- |
+| 手写 `types/api.ts` | Serde DTO 经 schemars 和 json-schema-to-typescript 生成 `api.generated.ts` | 连续生成结果一致，临时修改公开设备字段名后 `contracts:check` 报告漂移 |
+| Studio 手动拆分 SSE 帧 | `api/studio.ts` 使用 eventsource-parser | 逐字节中文、三种换行、空游标、半帧、取消和过期 |
+| 自研缓存和数据镜像 | `api/queries.ts` 和 `api/mutations.ts` 使用 TanStack Query v5 | 同键去重、身份隔离、推送乱序、取消旧读取和删除后复查 |
+| 编辑器重复保存草稿和提交状态 | React Hook Form 与 `useEditableResource` | 规范化、保存期间继续输入或撤回、同名重建、权限丢失 |
+| 手写 TOTP 截断 | `security/crypto.rs` 使用 totp-rs | RFC 向量、相邻时间步、重放和同一验证码并发消费 |
+
+Chromium 测试统计当前标签页的文档接口请求，不计登录、静态文件和 SSE 连接本身。
+首次打开设备文档时读取摘要和详情各一次。一次保存产生一次 PUT，通知触发摘要和详情各一次 GET。
+另一标签页发布时，原页面再读取摘要和详情各一次，保留输入内容、焦点和输入框在视口中的位置。
+删除设备认证后模拟读取失败，点击重试只读取，重新创建时请求省略 `expected_revision`。
+
 ## 2026-12-28 配置与关联编辑复审
 
 对应[评审 6525229027](https://github.com/drivercraft/ostool/pull/224#pullrequestreview-6525229027)。本轮沿用现有数据库结构、管理权限和会话生命周期。

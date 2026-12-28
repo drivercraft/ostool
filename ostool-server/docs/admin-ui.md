@@ -268,11 +268,23 @@ QEMU 使用已有虚拟设备，保存时校验虚拟设备 ID 与 MAC；允许�
 
 ### REST、SSE 和 WebSocket
 
-页面从 `api/events.ts` 订阅数据。`api/queries.ts` 按页面和权限安排 REST 查询，每种资源只保留当前查询。
-筛选变化时取消旧请求，迟到的响应不会覆盖新结果。写入成功后直接合并 DTB 返回值，
-其他操作只刷新受影响的当前查询。短时间内同一资源的多次变更会合并，没有定时轮询。
+前台和后台各自通过 `QueryClientProvider` 提供稳定的 TanStack Query 客户端。页面通过
+`api/events.ts` 的资源 Hook 订阅数据。新增资源在 `api/queries.ts` 定义查询条件、权限范围和读取方式。
+私有查询键包含应用范围、身份、登录代次及规范化的资源参数。切换身份会取消并移除旧查询。
+切换列表筛选时保留上次已显示的结果直到新查询成功，迟到的响应不会覆盖新结果。权限被撤销时清除相关数据。
 
-SSE 在 `data` 中推送运行状态，
+写操作在 `api/resources/` 声明受影响的资源，由 `api/mutations.ts` 执行一次。
+同一条 SSE 连接持续可用时，开发板和文档写入依靠服务端发布的通知刷新。
+断线或订阅切换时按需重读。删除设备认证后用原开发板详情查询复查，204 本身不携带版本。
+复查失败时页面显示“已删除，状态待确认”，重试只读取状态。没有定时轮询。
+
+新增表单用 React Hook Form 管理字段、校验和提交。后台版本化编辑器复用
+`hooks/use-admin-edit.ts` 和 `hooks/use-editable-resource.ts`。保存成功后以规范化结果为默认值，
+再重放提交期间继续修改的字段。收到更新时保留未保存的草稿，用户载入新版本后再编辑。
+同名设备重建会冻结旧表单并清空凭据，必须显式打开新设备。
+
+浏览器使用原生 `EventSource`，Studio 由 `api/studio.ts` 用 `eventsource-parser` 解析带认证的流。
+两者共用 `api/transport/sse.ts` 管理连接、游标和断线恢复。SSE 在 `data` 中推送运行状态，
 用可选的 `invalidated` 数组通知普通资源变化。普通查询无需等待 SSE 建连。
 初始实时数据在 250 毫秒内未收齐时，后台通过 `GET /api/v1/admin/live?topics=...` 补取一次。
 连接中断期间可以继续使用 REST，其他用户的修改和持续变化的状态可能暂时滞后。
@@ -337,7 +349,8 @@ HTTP 和 SSE 类型由 Rust 的 Serde DTO 生成。共享类型在 `ostool-servi
 前端使用 React、TypeScript、Vite、Tailwind 和官方 shadcn 源码组件，pnpm 固定
 为 10.33.0。Prettier 维护 TSX/样式格式，Vitest 覆盖 API、事件流和业务算法。
 CI 使用 Node.js 24 和 Chromium 运行 `webui/e2e/` 下的 Playwright 冒烟测试。
-覆盖会员和后台登录、权限拦截、会话隔离、复制开发板、跨标签页草稿冲突和 DTB 增删改。
+覆盖会员和后台登录、权限拦截、会话隔离、复制开发板、跨标签页草稿冲突、DTB 增删改、
+设备文档更新时的焦点和滚动位置、设备认证删除重建以及 TFTP 待重启状态。
 布局、窄屏显示及真实硬件交互仍需手动验收。
 构建继续复制前端到 Cargo 输出目录，使用冻结锁文件安装依赖、构建并嵌入资源。
 
