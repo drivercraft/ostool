@@ -15,15 +15,17 @@ const snapshot = (
   revision,
   value: { name, note },
 });
+const deleted = { kind: "deleted" as const, value: { name: "", note: "" } };
+type WriteResult = ReturnType<typeof snapshot> | typeof deleted;
 function mount() {
   const root = createRoot(document.createElement("div"));
   const saved = vi.fn(),
     refresh = vi.fn();
-  let resolve!: (s: ReturnType<typeof snapshot>) => void;
+  let resolve!: (s: WriteResult) => void;
   let reject!: (error: Error) => void;
   const save = vi.fn(
     () =>
-      new Promise<ReturnType<typeof snapshot>>((ok, fail) => {
+      new Promise<WriteResult>((ok, fail) => {
         resolve = ok;
         reject = fail;
       }),
@@ -68,7 +70,7 @@ function mount() {
     change(name: string) {
       act(() => current.update((old) => ({ ...old, name })));
     },
-    finish(s: ReturnType<typeof snapshot>) {
+    finish(s: WriteResult) {
       return act(async () => resolve(s));
     },
     fail(code: string, status = 409) {
@@ -218,3 +220,84 @@ it("rejects retries after permission loss and clears the block for a new identit
   expect(f.current.conflict).toBe(false);
   f.close();
 });
+
+it("keeps a recreated connection when DELETE completes after a newer push", async () => {
+  const f = mount();
+  const recreated = snapshot(11, "https://new.test", "", "A");
+  f.render(snapshot(10, "https://old.test", "", "A"));
+  f.start();
+  f.render(recreated);
+  await f.finish(deleted);
+  f.render(recreated);
+  expect(f.current.draft).toEqual(recreated.value);
+  expect(f.current.saved).toEqual(recreated.value);
+  expect(f.current.revision).toBe(11);
+  f.start();
+  expect(f.save).toHaveBeenLastCalledWith(recreated.value, recreated);
+  f.close();
+});
+
+it.each([false, true])(
+  "accepts DELETE with a prior missing snapshot: %s",
+  async (pushed) => {
+    const f = mount();
+    const missing = snapshot(0, "", "", "A");
+    f.render(snapshot(10, "old", "", "A"));
+    f.start();
+    if (pushed) f.render(missing);
+    await f.finish(deleted);
+    expect(f.current.draft).toEqual(missing.value);
+    expect(f.current.revision).toBe(0);
+    f.change("next");
+    f.start();
+    expect(f.save).toHaveBeenLastCalledWith(
+      { name: "next", note: "" },
+      missing,
+    );
+    await f.finish(snapshot(11, "next", "", "A"));
+    expect(f.current.revision).toBe(11);
+    f.close();
+  },
+);
+
+it("accepts a remote deletion of an existing connection", () => {
+  const f = mount();
+  f.render(snapshot(11, "new", "", "A"));
+  f.render(snapshot(0, "", "", "A"));
+  expect(f.current.revision).toBe(0);
+  expect(f.current.draft).toEqual(deleted.value);
+  f.close();
+});
+
+it("replays later input on the surviving connection after DELETE", async () => {
+  const f = mount();
+  f.render(snapshot(10, "old", "old CA", "A"));
+  f.start();
+  f.change("edited");
+  f.render(snapshot(11, "new", "new CA", "A"));
+  await f.finish(deleted);
+  expect(f.current.draft).toEqual({ name: "edited", note: "new CA" });
+  expect(f.current.revision).toBe(11);
+  expect(f.current.dirty).toBe(true);
+  f.close();
+});
+
+it.each(["board", "other"])(
+  "ignores a late DELETE after changing identity to %s",
+  async (key) => {
+    const f = mount();
+    f.render(snapshot(10, "old", "", "A"));
+    f.start();
+    f.render(snapshot(1, "new", "", key === "board" ? "B" : "A"), key);
+    await f.finish(deleted);
+    expect(f.saved).not.toHaveBeenCalled();
+    expect(f.current.replaced).toBe(key === "board");
+    expect(f.current.saved.name).toBe("new");
+    if (key === "board") {
+      expect(f.current.draft.name).toBe("old");
+      act(() => f.current.reload());
+    }
+    expect(f.current.draft.name).toBe("new");
+    f.close();
+  },
+);

@@ -578,3 +578,58 @@ it("retains the last document on a temporary failure and drops it on denial", as
     expect(!!store.getErrors().device_document).toBe(status !== 200);
   }
 });
+
+it("supersedes reads started before DELETE and coalesces the editor refresh", async () => {
+  const store = setup();
+  let reads = 0,
+    deletes = 0;
+  let finish!: (response: Response) => void;
+  let signal!: AbortSignal;
+  const connection = (revision: number) =>
+    Response.json({
+      board_id: "demo",
+      incarnation: "A",
+      revision,
+      configured: revision > 0,
+    });
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    if (init.method === "DELETE") {
+      deletes++;
+      return new Response(null, { status: 204 });
+    }
+    if (path.endsWith("/device-connection")) {
+      switch (++reads) {
+        case 1:
+          return connection(10);
+        case 2:
+          signal = init.signal!;
+          return new Promise<Response>((resolve) => {
+            finish = resolve;
+          });
+        case 3:
+          return new Response(null, { status: 503 });
+        default:
+          return connection(0);
+      }
+    }
+    return Response.json({ id: "demo", incarnation: "A" });
+  });
+  store.setTopics([], "demo");
+  store.connect();
+  await vi.advanceTimersByTimeAsync(1);
+  store.refresh(["board_editor"]);
+  await vi.advanceTimersByTimeAsync(50);
+  store.refresh(["board_editor"]);
+  await api.removeDeviceConnection("demo", 10, "A");
+  expect(signal.aborted).toBe(true);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(reads).toBe(3);
+  expect(store.getErrors().board_editor).toBeTruthy();
+  store.refresh(["board_editor"]);
+  await vi.advanceTimersByTimeAsync(100);
+  finish(connection(10));
+  await vi.advanceTimersByTimeAsync(100);
+  expect(store.get("board_editor")?.device_connection?.revision).toBe(0);
+  expect(reads).toBe(4);
+  expect(deletes).toBe(1);
+});

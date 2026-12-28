@@ -2,13 +2,14 @@ import { useLayoutEffect, useRef, useState, type SetStateAction } from "react";
 
 type Failure = "missing" | "revision" | "replaced" | "denied" | "retry";
 type Snapshot<T> = { revision: number; incarnation?: string; value: T };
-type Save<T> = (draft: T, baseline: Snapshot<T>) => Promise<Snapshot<T>>;
+type SaveResult<T> = Snapshot<T> | { kind: "deleted"; value: T };
+type Save<T> = (draft: T, baseline: Snapshot<T>) => Promise<SaveResult<T>>;
 type Options<T> = {
   resourceKey: string;
   source: Snapshot<T>;
   save: Save<T>;
   refresh: () => void;
-  onSaved?: (saved: Snapshot<T>) => void;
+  onSaved?: (saved: SaveResult<T>) => void;
   classifyError: (error: unknown) => Failure;
   onError?: (error: unknown, failure: Failure) => void;
   onSuccess?: () => void;
@@ -108,33 +109,17 @@ export function useEditableResource<T extends object>({
     if (running.current || conflict || isCurrent?.() === false) return false;
     running.current = true;
     const id = ++request.current;
+    const active = () => request.current === id && isCurrent?.() !== false;
     setState((old) => ({ ...old, saving: true }));
     try {
       const result = await write(state.draft, state.baseline);
-      if (request.current !== id || isCurrent?.() === false) return false;
-      setState((old) => {
-        const pushed = !sameVersion(old.latest, state.baseline);
-        const newer =
-          pushed &&
-          (older(result, old.latest) ||
-            old.latest.incarnation !== result.incarnation);
-        const latest = newer ? old.latest : result;
-        const changed = !equal(old.draft, state.draft);
-        return {
-          ...old,
-          saving: false,
-          latest,
-          baseline: changed ? result : latest,
-          draft: changed
-            ? replay(state.draft, old.draft, result.value)
-            : latest.value,
-        };
-      });
+      if (!active()) return false;
+      setState((old) => applyWrite(old, state, result));
       onSaved?.(result);
       onSuccess?.();
       return true;
     } catch (error) {
-      if (request.current !== id || isCurrent?.() === false) return false;
+      if (!active()) return false;
       const failure = classifyError(error);
       const blocked = failure === "retry" ? null : failure;
       setState((old) => ({ ...old, saving: false, blocked }));
@@ -160,6 +145,54 @@ export function useEditableResource<T extends object>({
     reload,
     reset: reload,
   };
+}
+
+type EditState<T> = ReturnType<typeof initial<T>>;
+
+function applyWrite<T extends object>(
+  current: EditState<T>,
+  submitted: EditState<T>,
+  result: SaveResult<T>,
+): EditState<T> {
+  const { latest, confirmed } = selectSnapshots(
+    current.latest,
+    submitted.baseline,
+    result,
+  );
+  const changed = !equal(current.draft, submitted.draft);
+  return {
+    ...current,
+    saving: false,
+    latest,
+    baseline: changed ? confirmed : latest,
+    draft: changed
+      ? replay(submitted.draft, current.draft, confirmed.value)
+      : latest.value,
+  };
+}
+
+function selectSnapshots<T>(
+  latest: Snapshot<T>,
+  baseline: Snapshot<T>,
+  result: SaveResult<T>,
+) {
+  if ("kind" in result) {
+    // DELETE confirms only the submitted revision. A newer connection survives it.
+    const confirmed =
+      latest.incarnation !== baseline.incarnation ||
+      latest.revision > baseline.revision
+        ? latest
+        : {
+            revision: 0,
+            incarnation: baseline.incarnation,
+            value: result.value,
+          };
+    return { latest: confirmed, confirmed };
+  }
+  const newer =
+    !sameVersion(latest, baseline) &&
+    (older(result, latest) || latest.incarnation !== result.incarnation);
+  return { latest: newer ? latest : result, confirmed: result };
 }
 
 function sameVersion<T>(a: Snapshot<T>, b: Snapshot<T>) {

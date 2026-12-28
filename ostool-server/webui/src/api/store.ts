@@ -1,7 +1,6 @@
 import { readAuthBootstrap } from "@/auth-session";
 import { observeWrites } from "./transport/http";
 import { type Capabilities } from "@/api/contracts";
-import { type InvalidationTopic } from "@/api/topics";
 import { liveTopics, plan, QueryCache, type Scope, type View } from "./queries";
 import { EventStream } from "./transport/sse";
 import { type Connection, type Envelope, type Resources } from "./contracts";
@@ -335,10 +334,12 @@ export class AdminStore {
   connect = () => {
     if (this.active) return;
     this.active = true;
-    this.unobserve = observeWrites(
-      (invalidates?: readonly InvalidationTopic[]) =>
-        this.queries.invalidate(invalidates ? [...invalidates] : []),
-    );
+    this.unobserve = observeWrites((invalidates = []) => {
+      // A pre-write GET could restore a connection after its DELETE returned 204.
+      if (invalidates.includes("board_editor"))
+        this.queries.supersede("board_editor");
+      this.queries.invalidate([...invalidates]);
+    });
     window.addEventListener("online", this.refreshOnNetwork);
     window.addEventListener("focus", this.onFocus);
     document.addEventListener("visibilitychange", this.visibilityChanged);

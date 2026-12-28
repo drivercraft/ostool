@@ -64,7 +64,7 @@ export function DeviceConnection({
       title="设备认证"
       columns={2}
       hint={
-        source.configured
+        editable.saved.endpoint
           ? "已配置设备连接。凭据留空保留现有凭据。"
           : local
             ? "可通过设备内网 UDP 发现 axloader，也可直接配置 HTTP 地址。"
@@ -139,8 +139,7 @@ export function DeviceConnection({
                 baseline.incarnation!,
               );
               return {
-                revision: 0,
-                incarnation: baseline.incarnation,
+                kind: "deleted",
                 value: { endpoint: "", ca: "" },
               };
             });
