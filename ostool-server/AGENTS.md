@@ -22,6 +22,7 @@
 
 ## 验证
 
+- 服务器改动优先运行 `cargo test -p ostool-server`。
 - 默认 SQLite 测试使用临时目录。PostgreSQL 专项验证使用独立实例，设置 `OSTOOL_TEST_DATABASE_URL`
   和 `RUST_TEST_THREADS=4`，禁止使用生产数据库。
 - 注意：该 crate 的 `build.rs` 会触发 `pnpm install --frozen-lockfile` 和
