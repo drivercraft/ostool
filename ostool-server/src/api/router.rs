@@ -1537,7 +1537,9 @@ mod tests {
                 .unwrap()
         ).await.unwrap();
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        // Keep the router's TempDir alive while the handler commits to SQLite.
         let response = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("PUT")
