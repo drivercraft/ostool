@@ -112,12 +112,18 @@ async fn simulated_import_upgrades_only_untouched_drafts_and_keeps_real_connecti
     let mut draft = boards.load_all().await?.remove("rk3588-a-01").unwrap();
     draft.notes = Some("user modification".into());
     boards.write_board(&draft).await?;
-    db.query(Statement::common(
-        "INSERT INTO device_connections(board_id,endpoint)
-         VALUES('raspberry-pi-4-a-01','http://127.0.0.1:31999')",
-    ))
-    .execute()
-    .await?;
+    let id = "raspberry-pi-4-a-01";
+    let version = boards.version(id).await?.unwrap();
+    db.save_device_connection(
+        id,
+        &version.incarnation,
+        "http://127.0.0.1:31999",
+        &None,
+        None,
+        None,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!("{}", err.message))?;
     for _ in 0..2 {
         let result = import(true).output().await?;
         anyhow::ensure!(
@@ -162,7 +168,7 @@ async fn simulated_import_upgrades_only_untouched_drafts_and_keeps_real_connecti
     let state = ostool_server::build_app_state(
         root.path().join("seed.env"),
         config.clone(),
-        ostool_server::tftp::service::build_tftp_manager(&config.tftp),
+        ostool_server::tftp::service::build_tftp_manager,
     )
     .await?;
     let app = test_database::authenticated_router(&state).await?;

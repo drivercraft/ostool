@@ -490,6 +490,45 @@ SMTP 密码和 Turnstile 服务端密钥在相应配置 TAB 中设置，只显�
 
 自动通过会原子保存申请与正常预约租赁，完整保留用户所选起止时间；结束 CLI 会话或重启服务不缩短预约。前台根据实际返回的 `pending` / `auto_approved` 状态提示结果；免审批用户可在申请前查看设备开放状态和角色时长、并发限制，转入待审核时前后台申请记录均显示具体原因，免审批仅改变审批过程。本地版继续隐藏角色和租赁入口，免登录使用开发板。
 
+<a id="tftp-offline-recovery"></a>
+## TFTP 重启与离线恢复
+
+系统设置分别展示本次启动采用的配置、已保存配置和运行状态。保存或禁用后，
+当前会话继续使用原目录，原监听可继续提供文件。存在差异时暂停协调操作。
+待会话结束后执行 `sudo systemctl restart ostool-server`，容器或本地进程重启相应实例。
+检查 `GET /api/v1/admin/tftp` 的 `restart_required` 是否为 false，再查看运行状态和实际监听。
+默认部署请手工管理 `tftpd-hpa`。切换服务、换端口或禁用后须单独核对旧监听和外部进程。
+仅托管且开启启动协调的系统服务会在启动时自动写入配置并重启。
+
+若保存值导致启动失败，先从 `journalctl -u ostool-server` 查看端口冲突或目录权限错误。
+无法直接排除时，停止所有实例，完整备份数据库，核对数据目录、数据库 URL 和 PostgreSQL schema。
+使用 systemd 时先执行 `sudo systemctl stop ostool-server`，修复后执行 `sudo systemctl start ostool-server`。
+以下示例将 TFTP 恢复为禁用的内置服务。请把根目录替换为实际可写的会话目录。
+执行前确认数据库中存在 `settings` 行。更新应只返回一行，否则回滚并检查数据库选择。
+
+SQLite 使用配置的数据库文件，默认是数据目录下的 `ostool.sqlite3`。
+
+```sql
+BEGIN IMMEDIATE;
+UPDATE server_records
+SET payload=json_set(payload,'$.tftp',json('{"provider":"builtin","enabled":false,"root_dir":"/var/lib/ostool-server/tftp-root","bind_addr":"127.0.0.1:69"}')),
+    revision=revision+1, updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now')
+WHERE name='settings' RETURNING revision;
+```
+
+PostgreSQL 请先核对 `SHOW search_path` 与部署使用的 schema。
+
+```sql
+BEGIN;
+UPDATE server_records
+SET payload=jsonb_set(payload,'{tftp}','{"provider":"builtin","enabled":false,"root_dir":"/var/lib/ostool-server/tftp-root","bind_addr":"127.0.0.1:69"}'::jsonb),
+    revision=revision+1, updated_at=now()
+WHERE name='settings' RETURNING revision;
+```
+
+核对成功后在同一连接执行 `COMMIT;`，异常时执行 `ROLLBACK;`。
+启动服务，检查上传目录和状态，再到管理后台更正配置。不要删除整行或修改部署密钥。
+
 ## 设备认证
 
 HTTP Boot 开发板编辑页的“设备认证”支持固定内网 HTTP 地址，也保留 HTTPS 与可选凭据、CA。
@@ -510,7 +549,9 @@ axloader OTA 使用一行镜像选择框，右侧依次为上传镜像、删除�
 查看需要 `devices.read`，编辑需要 `devices.manage`；本地版按原规则免登录管理。
 字段均明确标为公开内容，设备运维备注、串口和控制命令不作为介绍内容。
 文档保存在数据库中，保存后发布到网站；版本冲突会保留草稿并要求载入最新版本。
-设备重命名保留文档，删除设备会同时删除文档。
+设备重命名保留文档，删除设备会同时删除文档。临时刷新失败时保留输入并允许重试。
+设备认证和文档都绑定到编辑时的设备身份。同名设备被替换时清除凭据并阻止提交，
+确认放弃旧草稿后才能打开新设备。
 
 设备列表采用更大的卡片，底部并排显示“查看详情”和“申请租赁”；本地版保留控制台操作。
 详情地址为 `/devices/:boardId`，使用大幅设备展示、介绍、亮点和规格区块。

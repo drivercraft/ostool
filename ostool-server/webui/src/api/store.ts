@@ -68,6 +68,9 @@ export class AdminStore {
   setDeviceDocument = (id: string | null) => {
     if (id === this.deviceDocumentId) return;
     this.deviceDocumentId = id;
+    delete this.data.device_document;
+    delete this.errors.device_document;
+    this.emit();
     this.syncQueries();
   };
   private filters: Pick<View, "listing" | "editor" | "lease" | "audit"> = {
@@ -169,6 +172,12 @@ export class AdminStore {
     const generation = this.scopeGeneration;
     return () => this.scope === "admin" && generation === this.scopeGeneration;
   }
+  deny(key: keyof Resources, message: string) {
+    this.queries.supersede(key);
+    delete this.data[key];
+    this.errors = { ...this.errors, [key]: message };
+    this.emit();
+  }
   publish<K extends keyof Resources>(
     key: K,
     value: Resources[K],
@@ -194,7 +203,14 @@ export class AdminStore {
   private queries = new QueryCache((key, data, error) => {
     this.merge(data);
     if (error) {
-      if (error.denied) {
+      if (
+        error.failure === "replaced" &&
+        key === "board_editor" &&
+        this.data.board_editor
+      ) {
+        this.data.board_editor = { ...this.data.board_editor, replaced: true };
+      }
+      if (error.failure === "denied") {
         const fields =
           key === "live"
             ? liveTopics

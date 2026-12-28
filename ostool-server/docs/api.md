@@ -717,7 +717,6 @@ DELETE /api/v1/admin/sessions/{session_id}
 
 ### TFTP 管理
 
-
 两种模式支持只读 TFTP；公网版启用时须绑定明确的设备内网 IP，绑定公网或通配地址返回 400。U-Boot 按 `use_tftp` 选择网络加载或 YMODEM；选择 TFTP 后服务不可用会明确报错，不静默改用串口。用户文件 URL 与内网 TFTP 地址仍分离。
 ```http
 GET /api/v1/admin/tftp
@@ -725,8 +724,14 @@ PUT /api/v1/admin/tftp
 Content-Type: application/json
 ```
 
-TFTP 和运行设置共用同一条配置记录。任一表单保存成功后，两处的版本都会递增。客户端应重新读取另一处设置。版本冲突时不会切换 TFTP 服务。
-读取响应使用 `{"tftp": <TftpConfig>, "revision": 1}` 包装，更新请求体使用 `{"tftp": <TftpConfig>, "expected_revision": 1}`。版本不一致返回 `409 Conflict` 和 `server_settings_revision_conflict`。内置 provider 示例：
+TFTP 和运行设置共用同一行及版本。GET 和 PUT 成功时都返回
+`{tftp, active_tftp, restart_required, revision}`。`tftp` 和 `revision` 是同一份数据库快照，
+供下一次编辑使用。`active_tftp` 表示本次启动采用的配置。两者规范化后存在差异时
+`restart_required=true`，改回当前值将自动清除提示。运行健康状态需单独查询。
+
+PUT 请求体为 `{"tftp": <TftpConfig>, "expected_revision": 1}`。
+任一表单保存后，客户端都应重新读取另一表单并保留尚未提交的草稿。
+版本不一致返回 `409 server_settings_revision_conflict`。以下是内置服务的 `tftp` 字段示例。
 
 ```json
 {
@@ -737,7 +742,7 @@ TFTP 和运行设置共用同一条配置记录。任一表单保存成功后，
 }
 ```
 
-systemd `tftpd-hpa` provider 示例：
+以下是系统服务 `tftpd-hpa` 的 `tftp` 字段示例。
 
 ```json
 {
@@ -756,16 +761,21 @@ systemd `tftpd-hpa` provider 示例：
 
 systemd 部署脚本会安装 `ostool-server.service.d/10-tftp.conf`，允许服务写入已存在的 `/srv/tftp`。启用前请创建目录，授予 `ostool` 写权限，并确保 TFTP 用户可以进入该目录。使用自定义根目录时，在单独的 systemd 覆盖文件的 `[Service]` 段中加入 `ReadWritePaths=/实际根目录`，重新加载 systemd 并重启 `ostool-server`。启用外部 `tftpd-hpa` 时，通过校验的会话文件以 `0644` 发布，内置服务及停用状态下的数据库缓存文件保持 `0600`。
 
-保存配置和查询状态时，服务端会在 `root_dir` 下创建所需的 `ostool/.incoming` 和 `ostool/sessions` 目录，并分别创建和删除临时文件。即使关闭 TFTP，上传和会话缓存仍需这些目录。检查失败时，状态中的 `writable` 为 `false`，更新请求返回 `400 Bad Request` 并保留原配置。
-
-检查通过后，服务端启动新 provider，并对 `system_tftpd_hpa` 立即执行协调。启用该服务且 `manage_config=true` 时，协调会覆盖 `config_path` 指定的文件并重启 `service_name` 指定的服务。默认 systemd 部署未授予这些权限，请保持 `manage_config=false` 并手动管理 `tftpd-hpa`。更新时无权写入配置文件会返回 `400 Bad Request`，其他启动或协调错误返回 `503 Service Unavailable`，原 provider 保持生效。成功后持久化配置并返回 `200 OK`。
+保存只校验配置、检查现有目录并更新数据库。服务不创建未来目录，不操作监听或外部服务。
+已建立的会话、文件缓存、HTTP Boot 和 TFTP 地址继续使用本进程的配置。
+请在会话结束后重启 `ostool-server`。启动时实际检查目录写入，启用内置服务时还要绑定端口，失败时退出并报告原因。
+即使禁用 TFTP，上传和文件缓存仍需可写目录。详见[重启和离线恢复](admin-ui.md#tftp-offline-recovery)。
 
 ```http
 GET /api/v1/admin/tftp/status
 POST /api/v1/admin/tftp/reconcile
 ```
 
-状态响应使用 `{"status": <TftpStatus>}` 包装，`TftpStatus` 字段格式与管理概览中的 `tftp_status` 相同。`reconcile` 没有请求体，用于立即应用当前 provider 配置并在成功后返回最新状态；失败返回 `503 Service Unavailable`。
+状态响应使用 `{"status": <TftpStatus>}` 包装，状态来自当前 provider。
+`reconcile` 无请求体，有待重启配置时返回 `409 tftp_restart_required`。
+其余情况下仅协调当前 provider，失败返回 `503`。自动托管的外部服务可在启动时
+按 `reconcile_on_start` 协调。未托管的 `tftpd-hpa` 需要管理员核对配置和旧监听。
+
 ### 服务器配置管理
 
 ```http
@@ -1627,9 +1637,14 @@ SSE 同样逐主题过滤，伪造 `topics/list_view/board_editor_id` 不能取�
 租赁与账号接口仅适用于公网版；本地版返回 404。
 
 `GET/PUT/DELETE /api/v1/admin/boards/{id}/device-connection` 要求 `devices.manage`。
-PUT 字段为 `endpoint`（内网 IP 的 HTTP 来源，或 HTTPS 来源）、`token`（可选，后续空值保留已有凭据）、`ca_pem`（可选 HTTPS CA PEM）和更新已有配置时的 `expected_revision`。删除时通过查询参数提交 `expected_revision`。版本不一致返回 `409 Conflict` 和 `device_connection_revision_conflict`。
+管理端 GET 与 PUT 返回 `{board_id, incarnation, revision, configured, endpoint, ca_pem}`。
+没有认证记录时 `configured=false`、`revision=0`，地址和 CA 均为 `null`。
+每次 PUT 和 DELETE 都必须将 GET 的 `incarnation` 作为 `expected_incarnation` 提交，
+分别放在 JSON 正文和查询参数中。与下方设备文档共用父设备校验规则。
+
+PUT 字段还包括 `endpoint`（内网 IP 的 HTTP 来源，或 HTTPS 来源）、`token`（可选，后续空值保留已有凭据）、`ca_pem`（可选 HTTPS CA PEM）和更新已有配置时的 `expected_revision`。删除时通过查询参数提交 `expected_revision`。版本不一致返回 `409 Conflict` 和 `device_connection_revision_conflict`。
 首次创建省略 `expected_revision`，已有配置不能通过省略版本覆盖。版本由数据库单调分配，删除后重新创建也不会复用旧版本。客户端直接使用返回值，无需推算下一版本。
-接口返回 `endpoint,ca_pem,configured,revision`，从不返回 token 或密文。凭据用部署主密钥加密后写入数据库。
+接口从不返回 token 或密文。凭据用部署主密钥加密后写入数据库。
 设备 HTTP 地址仅接受内网 IP，不跟随重定向或系统代理；HTTPS 仍校验证书。启用 UDP 发现后使用报文来源内网 IP 和上报端口核验当前 v7 设备。v7 内核、initramfs 和 OTA 使用服务器主动 HTTP PUT，不要求固件从公网 HTTPS 下载。
 
 `GET /device-files/{file_id}?token=...` 使用独立随机文件凭据，数据库仅存摘要；凭据绑定文件 ID 并在 60 秒后过期。
@@ -1640,14 +1655,19 @@ PUT 字段为 `endpoint`（内网 IP 的 HTTP 来源，或 HTTPS 来源）、`to
 
 ## 公开设备文档
 
+设备认证和文档客户端升级时，必须重新打开编辑器，读取管理端的父设备身份。
+缺失或空白的 `expected_incarnation` 返回 400，设备不存在返回 404，同名重建返回
+`409 board_incarnation_conflict`。此时禁止用新身份重试旧草稿，必须明确打开新设备。
+仅修改开发板备注等普通字段不会使子版本失效。并发首次创建只允许一个成功。
+
 - `GET /api/v1/site/device-documents/{id}`：匿名读取已登记设备的公开文档；未知设备返回 404。
-- `GET /api/v1/admin/device-documents/{id}`：需要后台 `devices.read`。
+- `GET /api/v1/admin/device-documents/{id}` 需要后台 `devices.read`。返回 `{board_id, incarnation, revision, document}`，未创建时 `revision=0`、`document=null`。
 - `PUT /api/v1/admin/device-documents/{id}`：需要后台 `devices.manage`，请求为
-  `{revision, document}`。首次保存 revision=0，后续提交已读取的版本；冲突返回 409。
+  `{expected_incarnation, revision, document}`。首次保存使用版本 0，后续提交已读取的版本。子版本冲突返回 `409 device_document_revision_conflict`，成功返回与管理端 GET 相同结构的快照。
 - `document` 含 `title`、`summary`、`description`、`image_url`、`highlights: string[]`、
   `specifications: {name,value}[]`。只接受这些公开字段，不序列化 BoardConfig 或内部运维备注。
 - 图片仅允许站内路径或 HTTPS；介绍为纯文本。最多 8 个亮点和 32 个参数，详情最多 16000 字节。
 - `device_documents` 仅通知文档变更。公开摘要通过 `GET /api/v1/site/device-documents` 查询，
-  选中设备的详情接口返回 `{id,revision,document}`。
+  公开详情接口返回 `{id,revision,document}`，省略内部写入令牌。
 
 管理开发板摘要的 `power_management` 仅包含控制类型：`custom` 不返回命令，`zhongsheng_relay` 返回 `key`、`control` 和 `resolved_device_path`，`qemu` 返回 `virtual_device_id`。通信串口和继电器串口在启用配置之间互斥（包括可解析到同一物理端口的别名），禁用配置不占用端口；创建、修改和启用冲突返回 `409` / `serial_port_conflict` 并标明占用方。

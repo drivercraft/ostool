@@ -294,7 +294,8 @@ pub(crate) mod devices {
         "SELECT d.board_id,d.updated_at FROM device_connections d JOIN board_records b ON b.id=d.board_id WHERE COALESCE((b.payload->>'disabled'),false)=false ORDER BY d.board_id LIMIT 4096",
     );
     pub(crate) const CONNECTION_INFO: Statement<'static> = Statement::common(
-        "SELECT endpoint,ca_pem,revision FROM device_connections WHERE board_id=$1",
+        "SELECT b.id AS board_id,b.incarnation,c.endpoint,c.ca_pem,c.board_id IS NOT NULL AS configured,COALESCE(c.revision,0) AS revision
+         FROM board_records b LEFT JOIN device_connections c ON c.board_id=b.id WHERE b.id=$1",
     );
     pub(crate) const OTHER_CONNECTIONS: Statement<'static> =
         Statement::common("SELECT count(*) FROM device_connections WHERE board_id<>$1");

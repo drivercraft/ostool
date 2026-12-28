@@ -62,6 +62,14 @@ async fn main() -> anyhow::Result<()> {
         };
         return run_virtual_lab(&config.virtual_qemu, action).await;
     }
+    let state = build_app_state(
+        cli.env_file.unwrap_or_else(|| PathBuf::from(".env")),
+        config,
+        build_tftp_manager,
+    )
+    .await
+    .context("failed to load saved settings (see docs/admin-ui.md for offline TFTP recovery)")?;
+    let config = state.config.read().await.clone();
     let listen_addr = config.listen_addr;
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await
@@ -92,17 +100,9 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
-    let tftp_manager = build_tftp_manager(&config.tftp);
-    let state = build_app_state(
-        cli.env_file
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(".env")),
-        config,
-        tftp_manager,
-    )
-    .await?;
-    let tftp_manager = state.tftp_manager.read().await.clone();
-    state.ensure_data_dirs().await?;
+    start_tftp(&state, &config.tftp).await.context(
+        "failed to start saved TFTP configuration (see docs/admin-ui.md for offline TFTP recovery)",
+    )?;
     ostool_server::uploads::cleanup_interrupted(&state).await?;
     state.monitor.start(state.clone());
     for (board_id, err) in state.power_off_all_boards_on_startup().await {
@@ -112,12 +112,6 @@ async fn main() -> anyhow::Result<()> {
     }
     let discovery_task = ostool_server::loader::start_udp_discovery(state.clone()).await?;
     let device_task = ostool_server::device::start_authenticated_devices(state.clone());
-    tftp_manager.start_if_needed().await?;
-    if let ostool_server::TftpConfig::SystemTftpdHpa(cfg) = &state.config.read().await.tftp
-        && cfg.reconcile_on_start
-    {
-        tftp_manager.reconcile().await?;
-    }
     let gc_state = state.clone();
     state.monitor.register("session_gc", "会话租约清理", 1);
     tokio::spawn(async move {
@@ -237,6 +231,32 @@ async fn main() -> anyhow::Result<()> {
         let _ = task.await;
     }
     serve_result
+}
+
+async fn start_tftp(
+    state: &ostool_server::AppState,
+    config: &ostool_server::TftpConfig,
+) -> anyhow::Result<()> {
+    let manager = &state.tftp_manager;
+    state.ensure_data_dirs().await.with_context(|| {
+        format!(
+            "failed to prepare storage at {}",
+            manager.root_dir().display()
+        )
+    })?;
+    ostool_server::tftp::service::check_storage_writable(manager.root_dir()).await?;
+    if !config.enabled() {
+        return Ok(());
+    }
+    if let ostool_server::TftpConfig::SystemTftpdHpa(system) = config {
+        if system.manage_config && system.reconcile_on_start {
+            return manager.reconcile().await;
+        }
+        log::warn!(
+            "TFTP startup reconciliation is off. Verify the tftpd-hpa configuration and any old listeners manually."
+        );
+    }
+    manager.start_if_needed().await
 }
 
 async fn start_audit_retention(state: &ostool_server::AppState) {

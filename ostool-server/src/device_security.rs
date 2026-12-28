@@ -11,16 +11,19 @@ use axum::{
 use ostool_core::resource::{BoardOperation, board_operation_denial};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq, sqlx::FromRow)]
 pub struct ConnectionView {
-    pub endpoint: String,
+    pub board_id: String,
+    pub incarnation: String,
+    pub endpoint: Option<String>,
     pub ca_pem: Option<String>,
     pub configured: bool,
-    pub revision: Option<i64>,
+    pub revision: i64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionInput {
+    pub expected_incarnation: Option<String>,
     pub endpoint: String,
     pub token: Option<String>,
     pub ca_pem: Option<String>,
@@ -29,6 +32,7 @@ pub struct ConnectionInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RemoveConnectionQuery {
+    expected_incarnation: Option<String>,
     expected_revision: Option<i64>,
 }
 pub use ostool_service::device::DeviceConnection;
@@ -36,52 +40,29 @@ pub use ostool_service::device::DeviceConnection;
 pub fn routes() -> Router<AppState> {
     Router::new().route(
         "/api/v1/admin/boards/{id}/device-connection",
-        get(view).put(save).delete(remove),
+        get(view)
+            .put(save_device_connection)
+            .delete(remove_device_connection),
     )
-}
-pub async fn projection(state: &AppState, id: &str) -> anyhow::Result<Option<ConnectionView>> {
-    Ok(state
-        .database
-        .connection_info(id)
-        .await?
-        .map(|(endpoint, ca_pem, revision)| ConnectionView {
-            endpoint,
-            ca_pem,
-            configured: true,
-            revision: Some(revision),
-        }))
 }
 async fn view(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<Option<ConnectionView>>, ApiError> {
-    if !state.boards.read().await.contains_key(&id) {
-        return Err(ApiError::not_found("开发板不存在"));
-    }
-    Ok(Json(projection(&state, &id).await?))
+) -> Result<Json<ConnectionView>, ApiError> {
+    state
+        .database
+        .connection_info(&id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("开发板不存在"))
 }
-fn validate_endpoint(value: &str) -> anyhow::Result<url::Url> {
-    let url = url::Url::parse(value)?;
-    if url.scheme() == "http" {
-        return crate::device_network::http_origin(value);
-    }
-    ensure!(
-        url.scheme() == "https"
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && url.path() == "/",
-        "设备地址必须是设备内网 HTTP 或 HTTPS 来源地址，不能包含路径、凭据或查询参数"
-    );
-    Ok(url)
-}
-async fn save(
+async fn save_device_connection(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(input): Json<ConnectionInput>,
 ) -> Result<Json<ConnectionView>, ApiError> {
+    let incarnation =
+        ostool_service::api::router::expected_incarnation(input.expected_incarnation)?;
     let _inventory = state.board_inventory_gate.lock().await;
     let board = state
         .boards
@@ -109,15 +90,7 @@ async fn save(
         reqwest::Certificate::from_pem(ca.as_bytes())
             .map_err(|_| ApiError::bad_request("设备 CA 证书无效"))?;
     }
-    let runtime = state
-        .board_runtime_status(&id)
-        .await
-        .ok_or_else(|| ApiError::not_found("开发板不存在"))?;
-    if let Some((code, message)) =
-        board_operation_denial(&runtime, BoardOperation::DeviceConnection)
-    {
-        return Err(ApiError::new(StatusCode::CONFLICT, code, message));
-    }
+    check_connection_operation(&state, &id).await?;
     let ciphertext = if let Some(token) = input.token.filter(|v| !v.is_empty()) {
         if token.len() < 32 || token.len() > 512 || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(ApiError::bad_request(
@@ -140,31 +113,34 @@ async fn save(
     };
     let revision = state
         .database
-        .save_device_connection(&id, &endpoint, &ca_pem, ciphertext, input.expected_revision)
+        .save_device_connection(
+            &id,
+            &incarnation,
+            &endpoint,
+            &ca_pem,
+            ciphertext,
+            input.expected_revision,
+        )
         .await?;
     state.admin_events.boards_changed(&[&id]);
     Ok(Json(ConnectionView {
-        endpoint,
+        board_id: id,
+        incarnation,
+        endpoint: Some(endpoint),
         ca_pem,
         configured: true,
-        revision: Some(revision),
+        revision,
     }))
 }
-async fn remove(
+async fn remove_device_connection(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<RemoveConnectionQuery>,
 ) -> Result<StatusCode, ApiError> {
+    let incarnation =
+        ostool_service::api::router::expected_incarnation(query.expected_incarnation)?;
     let _inventory = state.board_inventory_gate.lock().await;
-    let runtime = state
-        .board_runtime_status(&id)
-        .await
-        .ok_or_else(|| ApiError::not_found("开发板不存在"))?;
-    if let Some((code, message)) =
-        board_operation_denial(&runtime, BoardOperation::DeviceConnection)
-    {
-        return Err(ApiError::new(StatusCode::CONFLICT, code, message));
-    }
+    check_connection_operation(&state, &id).await?;
     if state.config.read().await.edition.is_public()
         && state
             .boards
@@ -180,11 +156,42 @@ async fn remove(
         .ok_or_else(|| ApiError::bad_request("expected_revision is required"))?;
     state
         .database
-        .remove_device_connection(&id, expected_revision)
+        .remove_device_connection(&id, &incarnation, expected_revision)
         .await?;
     state.admin_events.boards_changed(&[&id]);
     Ok(StatusCode::NO_CONTENT)
 }
+async fn check_connection_operation(state: &AppState, id: &str) -> Result<(), ApiError> {
+    let runtime = state
+        .board_runtime_status(id)
+        .await
+        .ok_or_else(|| ApiError::not_found("开发板不存在"))?;
+    if let Some((code, message)) =
+        board_operation_denial(&runtime, BoardOperation::DeviceConnection)
+    {
+        return Err(ApiError::new(StatusCode::CONFLICT, code, message));
+    }
+    Ok(())
+}
+
+fn validate_endpoint(value: &str) -> anyhow::Result<url::Url> {
+    let url = url::Url::parse(value)?;
+    if url.scheme() == "http" {
+        return crate::device_network::http_origin(value);
+    }
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/",
+        "设备地址必须是设备内网 HTTP 或 HTTPS 来源地址，不能包含路径、凭据或查询参数"
+    );
+    Ok(url)
+}
+
 pub async fn connection(state: &AppState, id: &str) -> anyhow::Result<DeviceConnection> {
     let row = state
         .database
@@ -277,10 +284,19 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let _ = save(
+        let _ = save_device_connection(
             State(state.clone()),
             Path(board.id.clone()),
             Json(ConnectionInput {
+                expected_incarnation: Some(
+                    state
+                        .board_store
+                        .version(&board.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .incarnation,
+                ),
                 endpoint: endpoint.clone(),
                 token: None,
                 ca_pem: None,
@@ -338,10 +354,19 @@ mod tests {
             .write()
             .await
             .insert(board.id.clone(), board.clone());
-        let Json(view) = save(
+        let Json(view) = save_device_connection(
             State(state.clone()),
             Path(board.id.clone()),
             Json(ConnectionInput {
+                expected_incarnation: Some(
+                    state
+                        .board_store
+                        .version(&board.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .incarnation,
+                ),
                 endpoint: "https://board.test".into(),
                 ca_pem: None,
                 token: Some("0123456789abcdef0123456789abcdef".into()),
@@ -353,17 +378,26 @@ mod tests {
         assert!(view.configured);
         state.config.write().await.edition = crate::config::Edition::Public;
         assert!(
-            remove(
+            remove_device_connection(
                 State(state.clone()),
                 Path(board.id.clone()),
                 Query(RemoveConnectionQuery {
+                    expected_incarnation: Some(view.incarnation.clone()),
                     expected_revision: Some(1),
                 }),
             )
             .await
             .is_err()
         );
-        assert!(projection(&state, &board.id).await.unwrap().is_some());
+        assert!(
+            state
+                .database
+                .connection_info(&board.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .configured
+        );
         board.disabled = true;
         state.board_store.write_board(&board).await.unwrap();
         state
@@ -372,10 +406,11 @@ mod tests {
             .await
             .insert(board.id.clone(), board.clone());
         assert_eq!(
-            remove(
+            remove_device_connection(
                 State(state.clone()),
                 Path(board.id.clone()),
                 Query(RemoveConnectionQuery {
+                    expected_incarnation: Some(view.incarnation.clone()),
                     expected_revision: Some(1),
                 }),
             )
@@ -383,7 +418,15 @@ mod tests {
             .unwrap(),
             StatusCode::NO_CONTENT
         );
-        assert!(projection(&state, &board.id).await.unwrap().is_none());
+        assert!(
+            !state
+                .database
+                .connection_info(&board.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .configured
+        );
     }
 
     #[test]

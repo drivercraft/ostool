@@ -30,11 +30,13 @@ pub struct AppState {
 }
 
 #[cfg(test)]
-pub(crate) async fn build_lab_fixture(
-    config: RuntimeConfig,
-    tftp_manager: Arc<dyn TftpManager>,
-) -> anyhow::Result<AppState> {
-    build_with_policy(config, tftp_manager, SessionPolicy::LAB).await
+pub(crate) async fn build_lab_fixture(config: RuntimeConfig) -> anyhow::Result<AppState> {
+    build_with_policy(
+        config,
+        crate::tftp::service::build_tftp_manager,
+        SessionPolicy::LAB,
+    )
+    .await
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -58,7 +60,7 @@ impl From<&RuntimeConfig> for StoredSettings {
 }
 pub(crate) async fn build_with_policy(
     mut config: RuntimeConfig,
-    tftp_manager: Arc<dyn TftpManager>,
+    create_manager: impl FnOnce(&crate::TftpConfig) -> Arc<dyn TftpManager>,
     policy: SessionPolicy,
 ) -> anyhow::Result<AppState> {
     tokio::fs::create_dir_all(&config.data_dir).await?;
@@ -92,13 +94,10 @@ pub(crate) async fn build_with_policy(
     config.upload_limits = settings.upload_limits;
     config.network = settings.network;
     // A private Local service cannot enable a network listener from stored settings.
-    let tftp_manager =
-        if !local && serde_json::to_value(&settings.tftp)? != serde_json::to_value(&config.tftp)? {
-            config.tftp = settings.tftp;
-            crate::tftp::service::build_tftp_manager(&config.tftp)
-        } else {
-            tftp_manager
-        };
+    if !local {
+        config.tftp = settings.tftp;
+    }
+    let tftp_manager = create_manager(&config.tftp);
     let scheduler = if cfg!(test) {
         ResourceScheduler::default()
     } else if local {
@@ -142,8 +141,7 @@ impl SessionHost for AppState {}
 impl Runtime {
     pub async fn ensure_data_dirs(&self) -> anyhow::Result<()> {
         tokio::fs::create_dir_all(&self.data_dir).await?;
-        let root = self.tftp_manager.read().await.root_dir().to_owned();
-        tokio::fs::create_dir_all(root).await?;
+        tokio::fs::create_dir_all(self.tftp_manager.root_dir()).await?;
         Ok(())
     }
     pub async fn persist_settings(
@@ -195,7 +193,7 @@ mod tests {
 
     use super::{
         BoardLeaseState, RELEASE_COMPLETION_TIMEOUT, RELEASE_RETRY_ATTEMPTS, TouchSessionError,
-        ZHONGSHENG_RELEASE_SETTLE_DELAY, build_lab_fixture, release_settle_delay,
+        ZHONGSHENG_RELEASE_SETTLE_DELAY, release_settle_delay,
     };
     use crate::{
         RuntimeConfig,
@@ -335,7 +333,28 @@ mod tests {
     }
 
     async fn test_state_with_policy(root: &Path, policy: super::SessionPolicy) -> super::AppState {
-        let config = RuntimeConfig {
+        super::build_with_policy(test_config(root), build_tftp_manager, policy)
+            .await
+            .unwrap()
+    }
+
+    async fn failing_cleanup(root: &Path, failures: Option<usize>) -> super::AppState {
+        super::build_with_policy(
+            test_config(root),
+            |tftp| {
+                Arc::new(FailingRemoveTftpManager {
+                    root_dir: tftp.root_dir().to_owned(),
+                    failures_remaining: failures.map(AtomicUsize::new),
+                })
+            },
+            super::SessionPolicy::LAB,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn test_config(root: &Path) -> RuntimeConfig {
+        RuntimeConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             data_dir: root.join("data"),
             tftp: crate::TftpConfig::Builtin(crate::BuiltinTftpConfig::default_with_root(
@@ -345,11 +364,7 @@ mod tests {
                 interface: "lo".into(),
             },
             ..RuntimeConfig::default()
-        };
-        let manager: Arc<dyn TftpManager> = build_tftp_manager(&config.tftp);
-        super::build_with_policy(config, manager, policy)
-            .await
-            .unwrap()
+        }
     }
 
     #[cfg(unix)]
@@ -610,17 +625,13 @@ mod tests {
     #[tokio::test]
     async fn locked_database_does_not_block_physical_cleanup_retry() {
         let temp = tempdir().unwrap();
-        let state = test_state(temp.path()).await;
+        let state = failing_cleanup(temp.path(), Some(RELEASE_RETRY_ATTEMPTS)).await;
         state
             .boards
             .write()
             .await
             .insert("board".into(), sample_board("board"));
         let session = state.create_session("demo", &[], None).await.unwrap();
-        *state.tftp_manager.write().await = Arc::new(FailingRemoveTftpManager {
-            root_dir: temp.path().join("tftp"),
-            failures_remaining: Some(AtomicUsize::new(RELEASE_RETRY_ATTEMPTS)),
-        });
         let lock = state.database.begin().await.unwrap();
         state
             .request_session_stop(&session.id, SessionStopReason::ApiDelete)
@@ -874,20 +885,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let root = temp.path().to_path_buf();
         let power_log = root.join("power.log");
-        let config = RuntimeConfig {
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            data_dir: root.join("data"),
-            network: crate::TftpNetworkConfig {
-                interface: "lo".into(),
-            },
-            ..RuntimeConfig::default()
-        };
-        let manager: Arc<dyn TftpManager> = build_tftp_manager(&config.tftp);
-        let state = build_lab_fixture(config, manager).await.unwrap();
-        *state.tftp_manager.write().await = Arc::new(FailingRemoveTftpManager {
-            root_dir: root.join("tftp"),
-            failures_remaining: None,
-        });
+        let state = failing_cleanup(&root, None).await;
 
         let board = BoardConfig {
             allow_instant_use: false,
@@ -993,11 +991,7 @@ mod tests {
     async fn release_recovers_after_transient_tftp_cleanup_failure() {
         let temp = tempdir().unwrap();
         let root = temp.path().to_path_buf();
-        let state = test_state(&root).await;
-        *state.tftp_manager.write().await = Arc::new(FailingRemoveTftpManager {
-            root_dir: root.join("tftp"),
-            failures_remaining: Some(AtomicUsize::new(RELEASE_RETRY_ATTEMPTS)),
-        });
+        let state = failing_cleanup(&root, Some(RELEASE_RETRY_ATTEMPTS)).await;
 
         let board = BoardConfig {
             allow_instant_use: false,

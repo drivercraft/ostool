@@ -335,6 +335,8 @@ export interface AdminSessionsResponse {
 
 export interface AdminTftpConfigResponse {
   tftp: TftpConfig;
+  active_tftp: TftpConfig;
+  restart_required: boolean;
   revision: number;
 }
 export interface AdminTftpConfigUpdateRequest {
@@ -933,10 +935,12 @@ export interface SecretUpdates {
 }
 
 export interface DeviceConnection {
-  endpoint: string;
+  board_id: string;
+  incarnation: string;
+  endpoint: string | null;
   ca_pem: string | null;
   configured: boolean;
-  revision: number | null;
+  revision: number;
 }
 
 /** Authored public information; never includes operational board configuration. */
@@ -950,6 +954,12 @@ export interface DeviceDocument {
 }
 export interface DeviceDocumentView {
   id: string;
+  revision: number;
+  document: DeviceDocument | null;
+}
+export interface AdminDeviceDocumentView {
+  board_id: string;
+  incarnation: string;
   revision: number;
   document: DeviceDocument | null;
 }

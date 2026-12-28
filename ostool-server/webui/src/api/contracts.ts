@@ -49,7 +49,9 @@ export interface Resources {
   >;
   rental_editor: import("@/types/api").RentalEditorData;
   device_documents: Record<string, import("@/types/api").DeviceDocumentSummary>;
-  device_document: import("@/types/api").DeviceDocumentView;
+  device_document:
+    | import("@/types/api").DeviceDocumentView
+    | import("@/types/api").AdminDeviceDocumentView;
   device_catalog: import("@/types/api").PublicDevice[];
   site: import("@/types/api").SiteView;
   legal_history: import("@/types/api").LegalVersion[];
@@ -74,7 +76,8 @@ export interface Resources {
   board_editor: {
     id: string;
     board: BoardConfig | null;
-    device_connection?: import("@/types/api").DeviceConnection | null;
+    replaced?: boolean;
+    device_connection?: import("@/types/api").DeviceConnection;
   };
   sessions: AdminSession[];
   runtimes: Record<string, Runtime>;

@@ -295,6 +295,8 @@ impl From<BoardRuntimeState> for BoardRuntimeStatusResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminTftpConfigResponse {
     pub tftp: TftpConfig,
+    pub active_tftp: TftpConfig,
+    pub restart_required: bool,
     pub revision: i64,
 }
 

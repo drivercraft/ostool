@@ -109,12 +109,7 @@ impl Drop for Slot {
 /// Called before serving requests; interrupted uploads are never published session files.
 pub async fn cleanup_interrupted(state: &crate::runtime::Runtime) -> anyhow::Result<()> {
     state.session_files.cleanup_ended().await?;
-    let root = state
-        .tftp_manager
-        .read()
-        .await
-        .root_dir()
-        .join("ostool/.incoming");
+    let root = state.tftp_manager.root_dir().join("ostool/.incoming");
     tokio::fs::create_dir_all(&root).await?;
     let mut entries = tokio::fs::read_dir(&root).await?;
     while let Some(entry) = entries.next_entry().await? {
@@ -124,12 +119,7 @@ pub async fn cleanup_interrupted(state: &crate::runtime::Runtime) -> anyhow::Res
             tokio::fs::remove_file(entry.path()).await?;
         }
     }
-    let sessions = state
-        .tftp_manager
-        .read()
-        .await
-        .root_dir()
-        .join("ostool/sessions");
+    let sessions = state.tftp_manager.root_dir().join("ostool/sessions");
     if let Ok(mut entries) = tokio::fs::read_dir(&sessions).await {
         let mut ids = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
@@ -378,7 +368,7 @@ pub(crate) async fn receive<T: UploadHost>(
         .clone()
         .try_lock_owned()
         .map_err(|_| ApiError::conflict("该会话已有上传正在进行"))?;
-    let manager = state.tftp_manager.read().await.clone();
+    let manager = state.tftp_manager.clone();
     tokio::fs::create_dir_all(manager.root_dir())
         .await
         .map_err(anyhow::Error::from)?;

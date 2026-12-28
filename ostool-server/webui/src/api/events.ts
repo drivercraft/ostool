@@ -67,5 +67,6 @@ export function useDeviceDocuments() {
   return useAccountResource("device_documents");
 }
 export function useDeviceDocument() {
-  return useAccountResource("device_document");
+  const view = useAccountResource("device_document");
+  return view && "id" in view ? view : undefined;
 }

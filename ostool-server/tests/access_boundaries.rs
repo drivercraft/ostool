@@ -9,7 +9,7 @@ use axum::{
 use ostool_server::{
     config::Edition,
     persistence::{BoardStore, accounts::AccessGrant},
-    tftp::service::{BuiltinTftpManager, TftpManager, build_tftp_manager},
+    tftp::service::{TftpManager, build_tftp_manager},
     *,
 };
 use ostool_service::persistence::query::Statement;
@@ -49,6 +49,12 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(sqlite: bool) -> anyhow::Result<Self> {
+        Self::with_manager(sqlite, build_tftp_manager).await
+    }
+    async fn with_manager(
+        sqlite: bool,
+        create_manager: impl FnOnce(&TftpConfig) -> Arc<dyn TftpManager>,
+    ) -> anyhow::Result<Self> {
         let root = tempfile::tempdir()?;
         let mut config = ServerConfig {
             runtime: ostool_service::RuntimeConfig {
@@ -103,12 +109,7 @@ impl Fixture {
             BoardStore::new(db.clone()).write_board(&board).await?;
             test_database::rent_board(&db, id, user.id).await?;
         }
-        let state = build_app_state(
-            root.path().join("test.env"),
-            config.clone(),
-            build_tftp_manager(&config.tftp),
-        )
-        .await?;
+        let state = build_app_state(root.path().join("test.env"), config, create_manager).await?;
         state.ensure_data_dirs().await?;
         Ok(Self {
             app: build_router(state.clone()),
@@ -190,13 +191,7 @@ impl Fixture {
         Ok((sender, task))
     }
     async fn incoming_empty(&self) -> anyhow::Result<bool> {
-        let root = self
-            .state
-            .tftp_manager
-            .read()
-            .await
-            .root_dir()
-            .join("ostool/.incoming");
+        let root = self.state.tftp_manager.root_dir().join("ostool/.incoming");
         Ok(tokio::fs::read_dir(root)
             .await?
             .next_entry()
@@ -225,8 +220,6 @@ async fn release_cancels_inflight_upload_without_recreating_files(
     assert!(
         f.state
             .tftp_manager
-            .read()
-            .await
             .get_session_file(&sid, "paused.bin")
             .await?
             .is_none()
@@ -307,8 +300,6 @@ async fn quotas_bound_counts_capacity_and_concurrency_but_allow_overwrite(
     let file = f
         .state
         .tftp_manager
-        .read()
-        .await
         .get_session_file(&one, "one.bin")
         .await?
         .unwrap();
@@ -354,65 +345,108 @@ async fn stalled_upload_times_out_and_releases_its_slot_and_tempfile(
 }
 
 #[tokio::test]
-async fn builtin_tftp_rejects_write_requests_and_preserves_downloads() -> anyhow::Result<()> {
-    use std::{
-        net::UdpSocket,
-        process::{Command, Stdio},
-    };
-    if let Ok(port) = std::env::var("OSTOOL_TEST_READONLY_TFTP_PORT") {
-        let manager = BuiltinTftpManager::new(BuiltinTftpConfig {
-            enabled: true,
-            root_dir: std::env::current_dir()?.join("downloads"),
-            bind_addr: format!("127.0.0.1:{port}").parse()?,
-        });
-        manager.start_if_needed().await?;
-        std::future::pending::<()>().await;
-        return Ok(());
-    }
+async fn builtin_tftp_only_changes_at_process_restart() -> anyhow::Result<()> {
+    use std::net::{TcpListener, UdpSocket};
     let root = tempfile::tempdir()?;
-    std::fs::create_dir(root.path().join("downloads"))?;
-    std::fs::write(root.path().join("downloads/known.bin"), b"readonly")?;
-    let probe = UdpSocket::bind("127.0.0.1:0")?;
-    let port = probe.local_addr()?.port();
-    drop(probe);
-    let mut child = Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "builtin_tftp_rejects_write_requests_and_preserves_downloads",
-            "--nocapture",
-        ])
-        .current_dir(root.path())
-        .env("OSTOOL_TEST_READONLY_TFTP_PORT", port.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let result = (|| -> anyhow::Result<()> {
-        let socket = UdpSocket::bind("127.0.0.1:0")?;
-        socket.set_read_timeout(Some(Duration::from_millis(150)))?;
-        let mut buf = [0u8; 512];
-        let mut received = false;
-        for _ in 0..20 {
-            socket.send_to(b"\x00\x02blocked.bin\x00octet\x00", ("127.0.0.1", port))?;
-            if let Ok((n, _)) = socket.recv_from(&mut buf) {
-                assert!(n >= 4);
-                assert_eq!(&buf[..2], &[0, 5]);
-                received = true;
-                break;
+    let listen = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let url = format!("http://{listen}/api/v1/admin/tftp");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let spawn = || {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_ostool-server"))
+            .current_dir(root.path())
+            .env_clear()
+            .env("OSTOOL_EDITION", "local")
+            .env("OSTOOL_DATA_DIR", root.path().join("data"))
+            .env("OSTOOL_LISTEN_ADDR", listen.to_string())
+            .kill_on_drop(true)
+            .spawn()
+    };
+    let start = || async {
+        let mut child = spawn()?;
+        for _ in 0..100 {
+            anyhow::ensure!(child.try_wait()?.is_none(), "server exited during startup");
+            if let Ok(response) = client.get(&url).send().await {
+                let saved = response.error_for_status()?.json::<Value>().await?;
+                assert_eq!(saved["restart_required"], false);
+                return Ok::<_, anyhow::Error>((child, saved));
             }
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        anyhow::ensure!(received, "TFTP did not reject WRQ");
-        socket.send_to(b"\x00\x01known.bin\x00octet\x00", ("127.0.0.1", port))?;
+        anyhow::bail!("server did not start");
+    };
+    let save = |saved: Value, enabled: bool, addr: std::net::SocketAddr, dir: &str| {
+        client.put(&url).json(&json!({
+            "expected_revision":saved["revision"],
+            "tftp":{"provider":"builtin","enabled":enabled,"bind_addr":addr,"root_dir":root.path().join(dir)}
+        })).send()
+    };
+    let first = UdpSocket::bind("127.0.0.1:0")?;
+    let addr = first.local_addr()?;
+    let (mut child, initial) = start().await?;
+    let pending = save(initial, true, addr, "downloads")
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(pending["restart_required"], true);
+    assert_eq!(pending["active_tftp"]["enabled"], false);
+    child.kill().await?;
+    // The port is still occupied. Startup must fail instead of serving defaults.
+    let mut blocked = spawn()?;
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(8), blocked.wait())
+            .await??
+            .success()
+    );
+    drop(first);
+    let (mut child, current) = start().await?;
+    let next = UdpSocket::bind("127.0.0.1:0")?;
+    let new_addr = next.local_addr()?;
+    assert!(UdpSocket::bind(addr).is_err());
+    std::fs::write(root.path().join("downloads/known.bin"), b"readonly")?;
+    save(current, true, new_addr, "next")
+        .await?
+        .error_for_status()?;
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut buf = [0u8; 512];
+    socket.send_to(b"\x00\x02blocked.bin\x00octet\x00", addr)?;
+    let (n, _) = socket.recv_from(&mut buf)?;
+    assert!(n >= 4);
+    assert_eq!(&buf[..2], &[0, 5]);
+    assert!(!root.path().join("downloads/blocked.bin").exists());
+    let download = |server: std::net::SocketAddr, content: &[u8]| -> anyhow::Result<()> {
+        let mut buf = [0u8; 512];
+        socket.send_to(b"\x00\x01known.bin\x00octet\x00", server)?;
         let (n, peer) = socket.recv_from(&mut buf)?;
         assert_eq!(&buf[..4], &[0, 3, 0, 1]);
-        assert_eq!(&buf[4..n], b"readonly");
+        assert_eq!(&buf[4..n], content);
         socket.send_to(&[0, 4, 0, 1], peer)?;
-        assert!(!root.path().join("blocked.bin").exists());
-        assert!(!root.path().join("downloads/blocked.bin").exists());
         Ok(())
-    })();
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    };
+    download(addr, b"readonly")?;
+    child.kill().await?;
+    let _released = UdpSocket::bind(addr)?;
+    drop(next);
+    let (mut child, current) = start().await?;
+    assert_eq!(
+        current["active_tftp"]["root_dir"],
+        json!(root.path().join("next"))
+    );
+    std::fs::write(root.path().join("next/known.bin"), b"new directory")?;
+    save(current, false, new_addr, "next")
+        .await?
+        .error_for_status()?;
+    download(new_addr, b"new directory")?;
+    child.kill().await?;
+    let (mut child, current) = start().await?;
+    assert_eq!(current["active_tftp"]["enabled"], false);
+    let _free = UdpSocket::bind(new_addr)?;
+    child.kill().await?;
+    Ok(())
 }
 
 async fn restoration_failure_keeps_board_reserved_until_baseline_is_restored(
@@ -543,7 +577,7 @@ async fn stale_cleanup_removes_only_owned_ended_session_directories(
         f.put(&sid, "active.bin", vec![1]).await?,
         StatusCode::CREATED
     );
-    let root = f.state.tftp_manager.read().await.root_dir().to_path_buf();
+    let root = f.state.tftp_manager.root_dir().to_path_buf();
     let stage = root.join("ostool/.incoming");
     tokio::fs::write(stage.join("upload-interrupted"), b"partial").await?;
     tokio::fs::write(stage.join("operator-file"), b"keep").await?;
@@ -572,8 +606,6 @@ async fn stale_cleanup_removes_only_owned_ended_session_directories(
     assert!(
         f.state
             .tftp_manager
-            .read()
-            .await
             .get_session_file(&sid, "active.bin")
             .await?
             .is_some()
@@ -939,15 +971,123 @@ async fn public_requires_credentials_and_local_accepts_anonymous_user_routes(
     Ok(())
 }
 
+#[tokio::test]
+async fn saving_tftp_never_touches_the_active_provider() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("test.env");
+    let mut config = ServerConfig {
+        runtime: ostool_service::RuntimeConfig {
+            data_dir: root.path().join("data"),
+            tftp: TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
+                root.path().join("active"),
+            )),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    test_database::prepare_backend(true, &file, &mut config).await?;
+    let calls = Arc::<ProviderCalls>::default();
+    let state = build_app_state(file, config, |active| {
+        calls.created.fetch_add(1, Relaxed);
+        Arc::new(ReadyTftp(build_tftp_manager(active), calls.clone()))
+    })
+    .await?;
+    let app = build_router(state.clone());
+    let original = state.tftp_manager.clone();
+    let active = state.config.read().await.tftp.clone();
+    let request = |method: &str, path: &str, body: Value| {
+        app.clone().oneshot(
+            Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/admin/{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let mut enabled = serde_json::to_value(&active)?;
+    enabled["enabled"] = json!(true);
+    enabled["bind_addr"] = json!("127.0.0.1:1069");
+    let mut other = enabled.clone();
+    other["root_dir"] = json!(root.path().join("future"));
+    let mut port = other.clone();
+    port["bind_addr"] = json!("127.0.0.1:1070");
+    let mut saves = vec![enabled, other, port];
+    if cfg!(target_os = "linux") {
+        saves.push(serde_json::to_value(TftpConfig::SystemTftpdHpa(
+            SystemTftpdHpaConfig {
+                root_dir: root.path().join("system"),
+                config_path: root.path().join("tftpd-hpa"),
+                service_name: "ostool-test-unused".into(),
+                ..Default::default()
+            },
+        ))?);
+    }
+    saves.push(serde_json::to_value(&active)?);
+    let mut revision = 1;
+    for desired in saves {
+        let pending = desired != serde_json::to_value(&active)?;
+        let response = request(
+            "PUT",
+            "tftp",
+            json!({"expected_revision":revision,"tftp":desired}),
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+        revision += 1;
+        assert_eq!(saved["revision"], revision);
+        assert_eq!(saved["restart_required"], pending);
+        assert_eq!(saved["active_tftp"], serde_json::to_value(&active)?);
+        assert_eq!(saved["tftp"], desired);
+        assert!(Arc::ptr_eq(&original, &state.tftp_manager));
+        assert_eq!(state.config.read().await.tftp, active);
+        if pending {
+            assert_eq!(
+                request("POST", "tftp/reconcile", Value::Null)
+                    .await?
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
+    }
+    assert!(!root.path().join("future").exists());
+    assert!(!root.path().join("tftpd-hpa").exists());
+    assert_eq!(calls.created.load(Relaxed), 1);
+    assert_eq!(calls.started.load(Relaxed), 0);
+    assert_eq!(calls.reconciled.load(Relaxed), 0);
+    assert_eq!(
+        request("POST", "tftp/reconcile", Value::Null)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(calls.reconciled.load(Relaxed), 1);
+    Ok(())
+}
+
 // The fixture emulates a running TFTP service while exercising the real file store.
 // UDP RRQ/WRQ behavior is tested separately above, in an isolated server subprocess.
-struct ReadyTftp(Arc<dyn TftpManager>);
+#[derive(Default)]
+struct ProviderCalls {
+    created: std::sync::atomic::AtomicUsize,
+    started: std::sync::atomic::AtomicUsize,
+    reconciled: std::sync::atomic::AtomicUsize,
+}
+struct ReadyTftp(Arc<dyn TftpManager>, Arc<ProviderCalls>);
 #[async_trait::async_trait]
 impl TftpManager for ReadyTftp {
     async fn start_if_needed(&self) -> anyhow::Result<()> {
+        self.1
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
     async fn reconcile(&self) -> anyhow::Result<()> {
+        self.1
+            .reconciled
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
     async fn status(&self) -> anyhow::Result<ostool_server::tftp::status::TftpStatus> {
@@ -1025,7 +1165,15 @@ async fn exercise_managed_boot(
     let _ = env_logger::builder().is_test(true).try_init();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_serial::SerialPort;
-    let f = Fixture::new(sqlite).await?;
+    let f = Fixture::with_manager(sqlite, |active| {
+        let manager = build_tftp_manager(active);
+        if tftp {
+            Arc::new(ReadyTftp(manager, Default::default()))
+        } else {
+            manager
+        }
+    })
+    .await?;
     let (mut master, mut slave) = tokio_serial::SerialStream::pair()?;
     slave.set_exclusive(false)?;
     let path = slave.name().unwrap();
@@ -1059,10 +1207,6 @@ async fn exercise_managed_boot(
             ..Default::default()
         });
         f.state.board_store.write_board(board).await?;
-    }
-    let manager = f.state.tftp_manager.read().await.clone();
-    if tftp {
-        *f.state.tftp_manager.write().await = Arc::new(ReadyTftp(manager.clone()));
     }
     let transcript = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let recorded = transcript.clone();

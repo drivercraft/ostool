@@ -1,4 +1,8 @@
-import { ApiRequestError, readResource } from "@/api/transport/http";
+import {
+  ApiRequestError,
+  readResource,
+  classifyEditError,
+} from "@/api/transport/http";
 import { type Capabilities } from "@/api/contracts";
 import type { Resources } from "./contracts";
 import type {
@@ -176,24 +180,27 @@ export function plan(view: View): Query[] {
       path,
       load: async (signal) => {
         try {
-          const board = await readResource<Resources["board_editor"]["board"]>(
-            path,
-            signal,
+          const board = await readResource<
+            NonNullable<Resources["board_editor"]["board"]>
+          >(path, signal);
+          if (!view.capabilities.device_connections)
+            return { board_editor: { id: boardId, board } };
+          const device_connection = await readResource<
+            import("@/types/api").DeviceConnection
+          >(path + "/device-connection", signal);
+          if (
+            board.incarnation &&
+            device_connection.board_id === boardId &&
+            device_connection.incarnation === board.incarnation
+          )
+            return {
+              board_editor: { id: boardId, board, device_connection },
+            };
+          throw new ApiRequestError(
+            "原设备已被替换，请重新打开设备",
+            "board_incarnation_conflict",
+            409,
           );
-          let device_connection: Resources["board_editor"]["device_connection"] =
-            null;
-          if (view.capabilities.device_connections) {
-            try {
-              device_connection = await readResource<
-                Resources["board_editor"]["device_connection"]
-              >(path + "/device-connection", signal);
-            } catch (error) {
-              // An optional connection can disappear independently of its board.
-              if (!(error instanceof ApiRequestError && error.status === 404))
-                throw error;
-            }
-          }
-          return { board_editor: { id: boardId, board, device_connection } };
         } catch (error) {
           if (error instanceof ApiRequestError && error.status === 404)
             return { board_editor: { id: boardId, board: null } };
@@ -242,7 +249,10 @@ export class QueryCache {
     private publish: (
       key: Query["key"],
       data: Partial<Resources>,
-      error?: { message: string; denied: boolean },
+      error?: {
+        message: string;
+        failure: ReturnType<typeof classifyEditError>;
+      },
     ) => void,
   ) {}
 
@@ -328,24 +338,36 @@ export class QueryCache {
     const controller = (entry.controller = new AbortController());
     if (query.key === "live") entry.pushed ??= new Set();
     try {
-      const data = await query.load(controller.signal);
-      if (controller.signal.aborted) return;
-      for (const key of entry.pushed ?? []) delete data[key as Topic];
-      entry.failed = false;
-      this.publish(query.key, data);
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      entry.failed = true;
-      this.publish(
-        query.key,
-        {},
-        {
-          message: error instanceof Error ? error.message : "数据加载失败",
-          denied:
-            error instanceof ApiRequestError &&
-            [401, 403].includes(error.status),
-        },
-      );
+      // A recreation can split two related reads. Block the old editor before
+      // retrying once, even if the retry subsequently fails offline.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const data = await query.load(controller.signal);
+          if (controller.signal.aborted) return;
+          for (const key of entry.pushed ?? []) delete data[key as Topic];
+          entry.failed = false;
+          this.publish(query.key, data);
+          return;
+        } catch (error) {
+          if (controller.signal.aborted) return;
+          entry.failed = true;
+          const failure = classifyEditError(error);
+          this.publish(
+            query.key,
+            {},
+            {
+              message: error instanceof Error ? error.message : "数据加载失败",
+              failure,
+            },
+          );
+          if (
+            failure !== "replaced" ||
+            attempt !== 0 ||
+            controller.signal.aborted
+          )
+            return;
+        }
+      }
     } finally {
       if (!controller.signal.aborted) this.finish(entry);
     }

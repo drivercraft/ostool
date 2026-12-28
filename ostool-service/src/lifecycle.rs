@@ -281,10 +281,9 @@ pub async fn run() -> anyhow::Result<()> {
         enabled: false,
         ..BuiltinTftpConfig::default_with_root(root.join("tftp"))
     });
-    let manager = build_tftp_manager(&config.tftp);
     let state = crate::state::build_with_policy(
         config,
-        manager,
+        build_tftp_manager,
         SessionPolicy::local(chrono::Duration::seconds(30)),
     )
     .await?;

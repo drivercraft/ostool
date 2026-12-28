@@ -222,17 +222,29 @@ to traverse it. For a different root, add a separate systemd drop-in with
 files with mode `0644`. Built-in and disabled providers keep database cache
 files at `0600`.
 
-Saving TFTP settings and checking status create and remove a temporary file
-in each of `ostool/.incoming` and `ostool/sessions` under the selected root.
-Both directories must be writable even when TFTP is disabled, as uploads and
-session files use them. A failed check rejects the update and leaves the
-previous settings in effect.
+### Applying and recovering TFTP settings
 
-Keep `manage_config=false` with the default systemd unit and configure
-`tftpd-hpa` manually. When the provider and `manage_config` are both enabled,
-reconciliation overwrites the configured file and restarts the TFTP service.
-The default unit does not grant permission to write `/etc/default/tftpd-hpa`
-or restart the service.
+Saving changes only the next startup configuration. Check `active_tftp` and
+`restart_required` in `GET /api/v1/admin/tftp` and use `/api/v1/admin/tftp/status`
+for actual health. Let active transfers and sessions finish, then run
+`sudo systemctl restart ostool-server` or restart the same server process or container.
+Verify the active address, root and health after restart. Startup and status checks
+probe `ostool/.incoming` and `ostool/sessions` in the active root. Both directories
+must be writable even with TFTP disabled.
+
+Keep `manage_config=false` with the default systemd unit. Configure and check
+`tftpd-hpa` independently, including old listeners when changing ports, switching
+providers or disabling TFTP. Restarting ostool does not stop an external daemon.
+With explicit management permissions and `manage_config=true`, an enabled system
+provider can rewrite its configuration and restart its service at startup when
+`reconcile_on_start=true`, or on an explicit reconcile of the active configuration.
+The default unit cannot write `/etc/default/tftpd-hpa` or restart that service.
+
+If the saved configuration prevents startup, inspect `journalctl -u ostool-server`.
+First resolve any port conflict or filesystem permission problem. Otherwise stop
+all instances, back up the database and follow the
+[offline recovery procedure](docs/admin-ui.md#tftp-offline-recovery).
+Only change the TFTP portion of the settings row. Keep the same database and schema.
 
 The default systemd service cannot enter the virtual QEMU network namespace.
 Setting `OSTOOL_VIRTUAL_QEMU_ENABLED=true` alone does not grant this permission.
@@ -1257,7 +1269,9 @@ Administrators retain direct scheduled assignment and application approval.
 HTTPS origin. Native axloader needs no CA or token. Devices that support authentication
 may use an optional token of 32–512 printable characters; leaving it empty preserves
 an existing encrypted token. HTTPS devices may supply a custom CA PEM. Changes require
-an idle board. To modify an existing configuration, pass its current `revision`
+an idle board. Read the connection first, including for initial creation.
+Supply its `incarnation` as `expected_incarnation` in every PUT and DELETE.
+To modify an existing configuration, pass its current `revision`
 as `expected_revision` in the PUT body or the DELETE query string.
 Set and back up `OSTOOL_MFA_ENCRYPTION_KEY` before storing credentials.
 No key is needed for a credential-free HTTP device connection.
@@ -1267,6 +1281,11 @@ No key is needed for a credential-free HTTP device connection.
 
 `/qcl/device-documents` is a dedicated editor for public descriptions, images, highlights and specifications.
 Documents are revisioned database records, preserved on board rename and removed on board deletion.
+Upgrade API clients with the UI. Read `GET /api/v1/admin/device-documents/{id}`
+and send its `incarnation` as `expected_incarnation` along with `revision` and
+`document`, including for the first publication (`revision=0`). On
+`board_incarnation_conflict` reopen the replacement board and discard old credentials.
+Never silently retry an old draft against a new board.
 Readers need `devices.read`; publishing needs `devices.manage` in public edition. Local edition retains anonymous administration.
 `/devices/:boardId` presents only this authored content and the public device projection.
 Device cards have parallel detail/application actions. The application owns one viewport with device information on the left and the form/calendar on the right, stacking on mobile with internal scrolling.

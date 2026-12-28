@@ -185,8 +185,7 @@ async fn process_release_job_inner<H: SessionHost>(host: &H, job: ReleaseJob) {
 impl Runtime {
     async fn cleanup_session_files(&self, session: &SessionState, id: &str) -> anyhow::Result<()> {
         let _files = session.file_gate.lock().await;
-        let manager = self.tftp_manager.read().await.clone();
-        manager.remove_session_dir(id).await
+        self.tftp_manager.remove_session_dir(id).await
     }
     pub async fn force_end_session(&self, id: &str) -> anyhow::Result<Option<Session>> {
         Ok(self

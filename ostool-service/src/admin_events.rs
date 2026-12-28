@@ -155,7 +155,7 @@ impl AdminEvents {
                 "sessions" | "runtimes" => {
                     dirty.extend(["sessions", "runtimes", "overview"]);
                 }
-                "network" | "server" | "tftp" => {
+                "network" => {
                     dirty.extend(["tftp_status", "overview"]);
                 }
                 "tftp_status" => {
@@ -171,7 +171,14 @@ impl AdminEvents {
             }
             if !matches!(
                 *topic,
-                "dashboard" | "audit" | "jobs" | "virtual" | "serial_manager" | "tftp_status"
+                "dashboard"
+                    | "audit"
+                    | "jobs"
+                    | "virtual"
+                    | "serial_manager"
+                    | "tftp_status"
+                    | "tftp"
+                    | "server"
             ) {
                 dirty.insert("dashboard");
             }

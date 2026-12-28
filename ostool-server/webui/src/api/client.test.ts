@@ -39,6 +39,41 @@ class UploadRequest {
 }
 
 describe("api client", () => {
+  it("sends the accepted parent identity for new documents and credential writes", async () => {
+    const fetch = vi.fn(async (_path: string, _options: RequestInit) =>
+      Response.json({}),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const document = {
+      title: "first",
+      summary: "",
+      description: "",
+      image_url: "",
+      highlights: [],
+      specifications: [],
+    };
+    await api.saveDeviceDocument("demo", 0, "A", document);
+    await api.saveDeviceConnection("demo", {
+      endpoint: "https://demo",
+      expected_incarnation: "A",
+    });
+    await api.removeDeviceConnection("demo", 3, "A");
+    const [publish, create, remove] = fetch.mock.calls;
+    expect(JSON.parse(String(publish[1].body))).toEqual({
+      expected_incarnation: "A",
+      revision: 0,
+      document,
+    });
+    expect(JSON.parse(String(create[1].body))).toEqual({
+      endpoint: "https://demo",
+      expected_incarnation: "A",
+    });
+    expect(remove[1].method).toBe("DELETE");
+    expect(remove[0]).toBe(
+      "/api/v1/admin/boards/demo/device-connection?expected_revision=3&expected_incarnation=A",
+    );
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
   });

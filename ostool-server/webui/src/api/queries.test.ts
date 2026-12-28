@@ -103,10 +103,11 @@ it("keeps the stream across page changes, ignores late responses and coalesces n
 it("makes the saved board immediately available to copy and ignores an older read", async () => {
   const store = setup();
   let resolve!: (r: Response) => void;
-  const board = { id: "demo", board_type: "before" };
+  const board = { id: "demo", incarnation: "a", board_type: "before" };
   let reads = 0;
   vi.stubGlobal("fetch", async (path: string) => {
-    if (!path.endsWith("/boards/demo")) return Response.json({});
+    if (!path.endsWith("/boards/demo"))
+      return Response.json({ board_id: "demo", incarnation: "a" });
     if (++reads === 1) return Response.json(board);
     return new Promise<Response>((done) => {
       resolve = done;
@@ -352,7 +353,11 @@ it.each([
     const requests: string[] = [];
     vi.stubGlobal("fetch", async (path: string) => {
       requests.push(path);
-      return Response.json({ id: "demo", notes: "editor only" });
+      return Response.json(
+        path.endsWith("device-connection")
+          ? { board_id: "demo", incarnation: "a" }
+          : { id: "demo", incarnation: "a", notes: "editor only" },
+      );
     });
     store.setTopics([], "demo");
     store.connect();
@@ -408,10 +413,15 @@ it("distinguishes missing credentials, a failed refresh and deletion of the prim
   let status = 200;
   vi.stubGlobal("fetch", async (path: string) => {
     if (path.endsWith("/device-connection"))
-      return new Response(null, { status: 404 });
+      return Response.json({
+        board_id: "demo",
+        incarnation: "a",
+        revision: 0,
+        configured: false,
+      });
     if (path.endsWith("/boards/demo")) {
       if (status === 0) throw new TypeError("offline");
-      return Response.json({ id: "demo" }, { status });
+      return Response.json({ id: "demo", incarnation: "a" }, { status });
     }
     return Response.json({});
   });
@@ -421,8 +431,13 @@ it("distinguishes missing credentials, a failed refresh and deletion of the prim
   const snapshot = store.get("board_editor");
   expect(snapshot).toEqual({
     id: "demo",
-    board: { id: "demo" },
-    device_connection: null,
+    board: { id: "demo", incarnation: "a" },
+    device_connection: {
+      board_id: "demo",
+      incarnation: "a",
+      revision: 0,
+      configured: false,
+    },
   });
   for (status of [503, 0]) {
     store.refresh(["board_editor"]);
@@ -441,7 +456,11 @@ it("clears editor and listing parameters on account or permission changes", asyn
   const requests: string[] = [];
   vi.stubGlobal("fetch", async (path: string) => {
     requests.push(path);
-    return Response.json({ id: "private" });
+    return Response.json({
+      id: "private",
+      board_id: "private",
+      incarnation: "a",
+    });
   });
   store.setScope("admin", "first:devices.manage");
   store.setTopics(["listing"], "private");
@@ -467,7 +486,7 @@ it("drops an editor snapshot immediately when the server revokes access", async 
   vi.stubGlobal("fetch", async (path: string) =>
     revoked && path.endsWith("/boards/demo")
       ? new Response(null, { status: 403 })
-      : Response.json({ id: "demo" }),
+      : Response.json({ id: "demo", board_id: "demo", incarnation: "a" }),
   );
   store.setTopics([], "demo");
   store.connect();
@@ -478,4 +497,84 @@ it("drops an editor snapshot immediately when the server revokes access", async 
   await vi.advanceTimersByTimeAsync(100);
   expect(store.get("board_editor")).toBeUndefined();
   expect(store.getErrors().board_editor).toBeTruthy();
+});
+
+it("discards a mixed board and connection read and reloads both", async () => {
+  const store = setup();
+  let reads = 0;
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path.endsWith("/device-connection"))
+      return Response.json({ board_id: "demo", incarnation: "B", revision: 0 });
+    if (path.endsWith("/boards/demo"))
+      return Response.json({
+        id: "demo",
+        incarnation: ++reads === 1 ? "A" : "B",
+      });
+    return Response.json({});
+  });
+  store.setTopics([], "demo");
+  store.connect();
+  await vi.advanceTimersByTimeAsync(5);
+  expect(store.get("board_editor")?.board?.incarnation).toBe("B");
+  expect(reads).toBe(2);
+});
+it("blocks an old editor if the pair changed and the second read fails", async () => {
+  const store = setup();
+  let reads = 0;
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path.endsWith("/device-connection"))
+      return Response.json({
+        board_id: "demo",
+        incarnation: reads === 1 ? "A" : "B",
+      });
+    if (path.endsWith("/boards/demo"))
+      return Response.json(
+        { id: "demo", incarnation: "A" },
+        { status: ++reads === 3 ? 503 : 200 },
+      );
+    return Response.json({});
+  });
+  store.setTopics([], "demo");
+  store.connect();
+  await vi.advanceTimersByTimeAsync(5);
+  store.refresh(["board_editor"]);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(reads).toBe(3);
+  expect(store.get("board_editor")).toMatchObject({
+    replaced: true,
+    board: { incarnation: "A" },
+  });
+  expect(store.getErrors().board_editor).toBeTruthy();
+});
+
+it("retains the last document on a temporary failure and drops it on denial", async () => {
+  const store = setup();
+  let status = 200;
+  vi.stubGlobal("fetch", async (path: string) =>
+    path.endsWith("device-documents/demo")
+      ? Response.json(
+          {
+            board_id: "demo",
+            incarnation: "A",
+            revision: 1,
+            document: { title: "private" },
+          },
+          { status },
+        )
+      : Response.json({}),
+  );
+  store.setTopics(["device_documents"]);
+  store.setDeviceDocument("demo");
+  store.connect();
+  await vi.advanceTimersByTimeAsync(5);
+  const current = store.get("device_document");
+  expect(current?.document?.title).toBe("private");
+  for (status of [503, 200, 403]) {
+    store.refresh(["device_document"]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(store.get("device_document")).toBe(
+      status === 403 ? undefined : current,
+    );
+    expect(!!store.getErrors().device_document).toBe(status !== 200);
+  }
 });

@@ -182,7 +182,7 @@ impl Fixture {
         let state = build_app_state(
             root.path().join("config.toml"),
             config.clone(),
-            build_tftp_manager(&config.tftp),
+            build_tftp_manager,
         )
         .await
         .unwrap();
@@ -1886,7 +1886,7 @@ async fn durable_browser_sessions_survive_server_state_recreation_and_refresh(
     let path = f._root.path().join("config.toml");
     drop(f.app);
     drop(f.state);
-    let state = build_app_state(path, config.clone(), build_tftp_manager(&config.tftp))
+    let state = build_app_state(path, config.clone(), build_tftp_manager)
         .await
         .unwrap();
     let restarted = Fixture {
@@ -4118,7 +4118,7 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
             "PUT",
             &format!("{http_path}/device-connection"),
             Some(&cookie),
-            json!({"endpoint":"http://192.168.10.20:8080"})
+            json!({"expected_incarnation":http_incarnation,"endpoint":"http://192.168.10.20:8080"})
         )
         .await
         .status,
@@ -5287,7 +5287,7 @@ async fn development_registration_previews_follow_resend_expiry_disabling_and_re
     let restarted = build_app_state(
         f.state.config_path.as_ref().clone(),
         config.clone(),
-        build_tftp_manager(&config.tftp),
+        build_tftp_manager,
     )
     .await
     .unwrap();
@@ -5777,7 +5777,7 @@ async fn audit_retention_runtime_settings_persist_across_restart_and_validate_be
     let restarted = build_app_state(
         f.state.config_path.as_ref().clone(),
         config.clone(),
-        build_tftp_manager(&config.tftp),
+        build_tftp_manager,
     )
     .await
     .unwrap();

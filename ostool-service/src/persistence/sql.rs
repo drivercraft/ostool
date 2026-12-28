@@ -32,17 +32,18 @@ pub(crate) mod ota {
 }
 pub(crate) mod documents {
     use crate::persistence::query::Statement;
-    pub(crate) const DOCUMENT: Statement<'static> =
-        Statement::common("SELECT revision,document FROM device_documents WHERE board_id=$1");
+    pub(crate) const DOCUMENT: Statement<'static> = Statement::common(
+        "SELECT b.incarnation,d.revision,d.document FROM board_records b LEFT JOIN device_documents d ON d.board_id=b.id WHERE b.id=$1",
+    );
     pub(crate) const DOCUMENTS: Statement<'static> = Statement::common(
         "SELECT board_id,revision,updated_at,document->>'title' title,document->>'summary' summary,document->>'image_url' image_url FROM device_documents ORDER BY board_id",
     );
     pub(crate) const UPDATE_DOCUMENT: Statement<'static> = Statement::dialect(
-        "UPDATE device_documents SET revision=revision+1,document=$3,updated_at=now() WHERE board_id=$1 AND revision=$2",
-        "UPDATE device_documents SET revision=revision+1,document=$3,updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE board_id=$1 AND revision=$2",
+        "UPDATE device_documents SET revision=revision+1,document=$3,updated_at=now() WHERE board_id=$1 AND revision=$2 RETURNING revision",
+        "UPDATE device_documents SET revision=revision+1,document=$3,updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE board_id=$1 AND revision=$2 RETURNING revision",
     );
     pub(crate) const CREATE_DOCUMENT: Statement<'static> = Statement::common(
-        "INSERT INTO device_documents(board_id,revision,document) VALUES($1,1,$2) ON CONFLICT(board_id) DO NOTHING",
+        "INSERT INTO device_documents(board_id,revision,document) VALUES($1,1,$2) ON CONFLICT(board_id) DO NOTHING RETURNING revision",
     );
 }
 pub(crate) mod files {

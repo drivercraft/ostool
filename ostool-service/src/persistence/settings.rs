@@ -66,8 +66,8 @@ impl Database {
             .await?;
         Ok(())
     }
-    /// Reserve the new version before applying any provider changes. A failed
-    /// activation drops the transaction without publishing a new snapshot.
+    /// Merge only the edited fields into the accepted settings snapshot.
+    /// Callers publish the shared revision only after committing this transaction.
     pub async fn stage_settings(
         &self,
         expected_revision: i64,

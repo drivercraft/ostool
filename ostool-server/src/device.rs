@@ -15,9 +15,11 @@ pub async fn reconcile(
     );
     let board_id = board_id_for_mac(&*state.boards.read().await, announcement.mac_address);
     let provisioned = if let Some(id) = &board_id {
-        crate::device_security::projection(&state, id)
+        state
+            .database
+            .connection_info(id)
             .await?
-            .is_some()
+            .is_some_and(|v| v.configured)
     } else {
         false
     };

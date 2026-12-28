@@ -44,7 +44,7 @@ impl Fixture {
         test_database::prepare_backend(sqlite, &path, &mut config)
             .await
             .unwrap();
-        let state = build_app_state(path, config.clone(), build_tftp_manager(&config.tftp))
+        let state = build_app_state(path, config.clone(), build_tftp_manager)
             .await
             .unwrap();
         state

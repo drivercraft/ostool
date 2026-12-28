@@ -152,6 +152,11 @@ impl From<anyhow::Error> for ApiError {
         if let Some(error) = value.downcast_ref::<BoardWriteError>() {
             return match error {
                 BoardWriteError::NotFound(_) => Self::not_found(error.to_string()),
+                BoardWriteError::IncarnationConflict => Self::new(
+                    StatusCode::CONFLICT,
+                    "board_incarnation_conflict",
+                    error.to_string(),
+                ),
                 BoardWriteError::RevisionConflict(_) => {
                     Self::revision_conflict("board_revision_conflict")
                 }

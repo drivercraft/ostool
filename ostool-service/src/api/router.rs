@@ -818,15 +818,19 @@ pub async fn set_board_disabled<T: BoardHost>(
     .await
 }
 
+pub fn expected_incarnation(value: Option<String>) -> Result<String, ApiError> {
+    value
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| ApiError::bad_request("expected_incarnation is required"))
+}
+
 fn expected_board_version(
     revision: Option<i64>,
     incarnation: Option<String>,
 ) -> Result<BoardVersion, ApiError> {
     let revision =
         revision.ok_or_else(|| ApiError::bad_request("expected_revision is required"))?;
-    let incarnation = incarnation
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| ApiError::bad_request("expected_incarnation is required"))?;
+    let incarnation = expected_incarnation(incarnation)?;
     Ok(BoardVersion {
         revision,
         incarnation,
@@ -1534,15 +1538,9 @@ async fn delete_admin_session<T: BoardHost>(
 pub async fn get_tftp_status<T: BoardHost>(
     State(state): State<T>,
 ) -> Result<axum::Json<AdminTftpStatusResponse>, ApiError> {
-    let mut status = state
-        .tftp_manager
-        .read()
-        .await
-        .status()
-        .await
-        .map_err(|err| {
-            ApiError::service_unavailable(format!("failed to get TFTP status: {err}"))
-        })?;
+    let mut status = state.tftp_manager.status().await.map_err(|err| {
+        ApiError::service_unavailable(format!("failed to get TFTP status: {err}"))
+    })?;
     let network = resolve_server_network(&state.network_interface().await)?;
     status.resolved_server_ip = network.as_ref().and_then(|n| n.server_ip.clone());
     status.resolved_netmask = network.and_then(|n| n.netmask);
@@ -2245,13 +2243,12 @@ pub async fn get_session_file<T: FileHost>(
 ) -> Result<axum::Json<SharedSessionFileResponse>, ApiError> {
     let relative_path = parse_relative_path(&path)?;
     get_session_or_404(&state, &session_id).await?;
-    let manager = state.tftp_manager.read().await.clone();
     let stored = state
         .session_files
         .get(&session_id, &relative_path)
         .await?
         .ok_or_else(|| ApiError::not_found("session file not found"))?;
-    let file = stored.reference(manager.root_dir())?;
+    let file = stored.reference(state.tftp_manager.root_dir())?;
     Ok(axum::Json(state.describe(&session_id, file).await?))
 }
 
@@ -2274,8 +2271,8 @@ pub async fn delete_session_file<T: FileHost>(
         return Err(ApiError::conflict("会话已结束"));
     }
     ensure_session_file_writable(session.board(), &relative_path)?;
-    let manager = state.tftp_manager.read().await.clone();
-    manager
+    state
+        .tftp_manager
         .remove_session_file(&session_id, &relative_path)
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -2290,7 +2287,7 @@ async fn get_session_tftp_status<T: BoardHost + FileHost>(
         .session_board(&session_id)
         .await
         .ok_or_else(|| ApiError::not_found("session board not found"))?;
-    let status = state.tftp_manager.read().await.status().await?;
+    let status = state.tftp_manager.status().await?;
     let (server_ip, netmask) = if status.enabled {
         state.tftp_network(&board).await?
     } else {
@@ -2345,8 +2342,7 @@ pub async fn session_file_responses(
     state: &impl FileHost,
     session_id: &str,
 ) -> Result<Vec<SharedSessionFileResponse>, ApiError> {
-    let manager = state.tftp_manager.read().await.clone();
-    let files = manager.list_session_files(session_id).await?;
+    let files = state.tftp_manager.list_session_files(session_id).await?;
     let mut responses = Vec::with_capacity(files.len());
     for file in files {
         responses.push(state.describe(session_id, file).await?);
@@ -2937,7 +2933,7 @@ async fn ensure_session_preset_dtb_file(
     };
     ensure_dtb_enabled(state, dtb_name).await?;
     let file_path = session_dtb_file_path(dtb_name);
-    let manager = state.tftp_manager.read().await.clone();
+    let manager = &state.tftp_manager;
     if let Some(existing) = manager.get_session_file(session_id, &file_path).await? {
         return Ok(Some(existing));
     }
@@ -2994,10 +2990,6 @@ pub async fn notify_admin_changes<T: BoardHost>(
         &["sessions", "virtual"]
     } else if path.contains("/virtual-devices") {
         &["virtual", "serial"]
-    } else if path.contains("/tftp") {
-        &["tftp"]
-    } else if path.contains("/server-config") {
-        &["server"]
     } else {
         &[]
     };
@@ -3046,7 +3038,6 @@ mod tests {
         },
         session::SessionLifecycleState,
         state::BoardLeaseState,
-        tftp::service::{TftpManager, build_tftp_manager},
     };
 
     fn test_server_config(root: &std::path::Path) -> RuntimeConfig {
@@ -3083,8 +3074,7 @@ mod tests {
         let root = temp.path().to_path_buf();
         let mut config = test_server_config(&root);
         update(&mut config);
-        let manager: Arc<dyn TftpManager> = build_tftp_manager(&config.tftp);
-        let state = build_lab_fixture(config, manager).await.unwrap();
+        let state = build_lab_fixture(config).await.unwrap();
         state.ensure_data_dirs().await.unwrap();
         (
             build_router(state.clone()).layer(axum::Extension(Arc::new(temp))),

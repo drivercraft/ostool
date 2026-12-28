@@ -126,7 +126,7 @@ async fn audit_contract(sqlite: bool) -> anyhow::Result<()> {
     let state = build_app_state(
         dir.path().join("config.toml"),
         config.clone(),
-        build_tftp_manager(&config.tftp),
+        build_tftp_manager,
     )
     .await
     .unwrap();
@@ -611,7 +611,7 @@ async fn audit_contract(sqlite: bool) -> anyhow::Result<()> {
     let local = build_app_state(
         dir.path().join("local.toml"),
         config.clone(),
-        build_tftp_manager(&config.tftp),
+        build_tftp_manager,
     )
     .await
     .unwrap();

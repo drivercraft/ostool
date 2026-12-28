@@ -13,6 +13,7 @@ import {
 } from "./board-form";
 import type { BoardConfig } from "@/types/api";
 import { getBoardActions } from "./board-status";
+import { useAdminEdit } from "../../hooks/use-admin-edit";
 import { useEditableResource } from "../../hooks/use-editable-resource";
 import { useBoardSerial } from "./use-board-serial";
 
@@ -36,14 +37,14 @@ export function useBoardEditor(
     return form;
   }, [board, mac, requiresConnection]);
   const editable = useEditableResource({
-    resourceKey: board?.id ?? "new",
+    ...useAdminEdit("board_editor", board?.id ?? "new", "已保存开发板"),
+    sourceReplaced: source?.replaced,
     source: {
       value: initial,
       revision: board?.revision ?? 0,
       incarnation: board?.incarnation,
     },
     refresh: () => admin.refresh(["board_editor"]),
-    message: "已保存开发板",
     save: async (form, baseline) => {
       const error = validateForm(form);
       if (error) throw new Error(error);

@@ -42,6 +42,18 @@ export class ApiRequestError extends Error {
     super(message);
   }
 }
+export function classifyEditError(error: unknown) {
+  if (error instanceof ApiRequestError) {
+    if (error.status === 401 || error.status === 403) return "denied";
+    if (error.status === 404) return "missing";
+    if (error.status === 409) {
+      if (error.code === "board_incarnation_conflict") return "replaced";
+      if (error.code.endsWith("_revision_conflict")) return "revision";
+    }
+  }
+  return "retry";
+}
+
 let refreshing: Promise<void> | undefined;
 export async function refreshAuth() {
   const refresh = async () => {

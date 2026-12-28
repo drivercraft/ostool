@@ -152,7 +152,6 @@ async fn main() -> anyhow::Result<()> {
     let db = Database::open(&config.database, &config.data_dir).await?;
     let boards = BoardStore::new(db.clone());
     let dtbs = DtbStore::new(db.clone());
-    let existing = boards.load_all().await?;
     for index in 0..DTB_COUNT {
         let name = dtb_name(index);
         if dtbs.get(&name).await?.is_none() {
@@ -174,7 +173,8 @@ async fn main() -> anyhow::Result<()> {
             original.clone()
         };
         item.validate()?;
-        let untouched = if let Some(current) = existing.get(&item.id) {
+        let existing = boards.record(&item.id).await?;
+        let untouched = if let Some((current, _)) = &existing {
             serde_json::to_value(current)? == serde_json::to_value(&original)?
         } else {
             false
@@ -190,22 +190,33 @@ async fn main() -> anyhow::Result<()> {
         let replace_draft = cli.simulate_devices
             && untouched
             && connection.as_ref().is_none_or(|value| value == &endpoint);
-        if !existing.contains_key(&item.id) || replace_draft {
-            boards.write_board(&item).await?;
-            if cli.simulate_devices {
-                db.query(Statement::common("INSERT INTO device_connections(board_id,endpoint) VALUES($1,$2) ON CONFLICT DO NOTHING"))
-                    .bind(&item.id).bind(&endpoint).execute().await?;
+        let (_, version) = match existing {
+            Some((_, expected)) if replace_draft => {
+                boards
+                    .replace_board_if_revision(&item.id, &item, &expected)
+                    .await?
             }
-        }
-        if !existing.contains_key(&item.id) {
-            db.query(Statement::common(
-                "UPDATE board_records SET created_at=$2,updated_at=$3 WHERE id=$1",
-            ))
-            .bind(&item.id)
-            .bind(Utc::now() - Duration::days(365 - index as i64))
-            .bind(Utc::now() - Duration::days((index % 14) as i64))
-            .execute()
-            .await?;
+            Some(_) => continue,
+            None => {
+                let inserted = boards.insert_board(&item).await?;
+                let updated = db.query(Statement::common(
+                    "UPDATE board_records SET created_at=$2,updated_at=$3 WHERE id=$1 AND incarnation=$4 AND revision=$5",
+                ))
+                .bind(&item.id)
+                .bind(Utc::now() - Duration::days(365 - index as i64))
+                .bind(Utc::now() - Duration::days((index % 14) as i64))
+                .bind(&inserted.1.incarnation)
+                .bind(inserted.1.revision)
+                .execute()
+                .await?;
+                anyhow::ensure!(updated.rows_affected() == 1, "示例设备已被修改");
+                inserted
+            }
+        };
+        if cli.simulate_devices && connection.is_none() {
+            db.save_device_connection(&item.id, &version.incarnation, &endpoint, &None, None, None)
+                .await
+                .map_err(|err| anyhow::anyhow!("{}", err.message))?;
         }
     }
     if config.auth.enabled {

@@ -382,6 +382,13 @@ pub use ostool_service::config::{
     SystemTftpdHpaConfig, TftpConfig, TftpNetworkConfig, UploadLimitsConfig, VirtualQemuConfig,
 };
 pub(crate) fn validate_tftp(tftp: &TftpConfig, edition: Edition) -> anyhow::Result<()> {
+    if let TftpConfig::SystemTftpdHpa(system) = tftp {
+        anyhow::ensure!(cfg!(target_os = "linux"), "system_tftpd_hpa requires Linux");
+        anyhow::ensure!(
+            !system.service_name.is_empty() && !system.address.is_empty(),
+            "TFTP service name and address are required"
+        );
+    }
     if edition.is_public() && tftp.enabled() {
         let addr = match tftp {
             TftpConfig::Builtin(config) => config.bind_addr,

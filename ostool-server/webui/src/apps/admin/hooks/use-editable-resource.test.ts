@@ -1,11 +1,17 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
-import { ApiRequestError } from "@/api/transport/http";
+import { ApiRequestError, classifyEditError } from "@/api/transport/http";
 import { useEditableResource } from "./use-editable-resource";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-const snapshot = (revision: number, name = "initial", note = "") => ({
+const snapshot = (
+  revision: number,
+  name = "initial",
+  note = "",
+  incarnation?: string,
+) => ({
+  incarnation,
   revision,
   value: { name, note },
 });
@@ -35,6 +41,7 @@ function mount() {
     current = useEditableResource({
       source,
       resourceKey: id,
+      classifyError: classifyEditError,
       save,
       onSaved: saved,
       refresh,
@@ -163,5 +170,51 @@ it("keeps the submitted draft after a temporary failure and blocks writes on a m
   f.start();
   expect(f.save).toHaveBeenCalledTimes(2);
   expect(f.refresh).toHaveBeenCalledOnce();
+  f.close();
+});
+
+it("blocks an old draft after parent replacement until explicitly reopened", async () => {
+  const f = mount();
+  f.render(snapshot(2, "first", "", "A"));
+  f.change("private");
+  f.start();
+  expect(f.save).toHaveBeenCalledWith(
+    { name: "private", note: "" },
+    snapshot(2, "first", "", "A"),
+  );
+  await f.fail("board_incarnation_conflict");
+  expect(f.current.conflict).toBe(true);
+  expect(f.refresh).toHaveBeenCalledOnce();
+  f.render(snapshot(1, "replacement", "", "B"));
+  expect(f.current.draft.name).toBe("private");
+  f.start();
+  expect(f.save).toHaveBeenCalledTimes(1);
+  act(() => f.current.reload());
+  expect(f.current.draft.name).toBe("replacement");
+  f.close();
+});
+
+it("keeps a clean editor blocked on replacement and ignores a late save", async () => {
+  const f = mount();
+  f.render(snapshot(2, "first", "", "A"));
+  f.start();
+  f.render(snapshot(1, "other", "", "B"));
+  await f.finish(snapshot(3, "late", "", "A"));
+  expect(f.current.replaced).toBe(true);
+  expect(f.current.draft.name).toBe("first");
+  expect(f.saved).not.toHaveBeenCalled();
+  f.close();
+});
+it("rejects retries after permission loss and clears the block for a new identity", async () => {
+  const f = mount();
+  f.change("old private data");
+  f.start();
+  await f.fail("forbidden", 403);
+  expect(f.current.denied).toBe(true);
+  f.start();
+  expect(f.save).toHaveBeenCalledTimes(1);
+  f.render(snapshot(1, "other"), "other-user");
+  expect(f.current.draft.name).toBe("other");
+  expect(f.current.conflict).toBe(false);
   f.close();
 });

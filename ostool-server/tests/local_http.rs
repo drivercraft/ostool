@@ -104,7 +104,7 @@ async fn editions_share_board_rest_and_serial_contracts(sqlite: bool) -> anyhow:
         let state = build_app_state(
             root.path().join("test.env"),
             config.clone(),
-            build_tftp_manager(&config.tftp),
+            build_tftp_manager,
         )
         .await?;
         state.ensure_data_dirs().await?;
@@ -344,7 +344,7 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
     let state = build_app_state(
         root.path().join("server.env"),
         config.clone(),
-        build_tftp_manager(&config.tftp),
+        build_tftp_manager,
     )
     .await?;
     assert!(!state.config.read().await.auth.enabled);

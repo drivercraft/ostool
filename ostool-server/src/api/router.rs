@@ -20,10 +20,7 @@ use crate::{
     config::{BoardConfig, BootConfig, ServerConfig, TftpConfig, UbootNetworkMode},
     state::AppState,
     static_assets::{serve_admin_asset, serve_page},
-    tftp::{
-        files::TftpFileRef,
-        service::{TftpConfigWriteDenied, build_tftp_manager, check_storage_writable},
-    },
+    tftp::files::TftpFileRef,
 };
 
 pub(crate) use ostool_service::api::router::{append_url_path, board_id_for_mac};
@@ -346,9 +343,11 @@ impl ostool_service::api::router::BoardHost for AppState {
                     "重命名 HTTPboot 开发板时请先禁用保存，再为新 ID 配置设备连接后启用",
                 ));
             }
-            if crate::device_security::projection(self, &board.id)
+            if self
+                .database
+                .connection_info(&board.id)
                 .await?
-                .is_none()
+                .is_none_or(|v| !v.configured)
             {
                 return Err(ApiError::bad_request(
                     "未配置设备地址，且服务器未启用 UDP 自动发现；请在编辑页“设备认证”中保存设备 HTTP/HTTPS 地址，或由管理员启用 UDP 自动发现后再启用开发板",
@@ -378,106 +377,106 @@ impl ostool_service::api::router::BoardHost for AppState {
 async fn get_tftp_config(
     State(state): State<AppState>,
 ) -> Result<axum::Json<AdminTftpConfigResponse>, ApiError> {
-    let config = state.config.read().await;
-    Ok(axum::Json(AdminTftpConfigResponse {
-        tftp: config.runtime.tftp.clone(),
-        revision: state
-            .settings_revision
-            .load(std::sync::atomic::Ordering::Acquire),
-    }))
+    let (mut saved, revision) = state
+        .database
+        .record_with_revision::<ostool_service::state::StoredSettings>("settings")
+        .await?
+        .ok_or_else(|| ApiError::internal("settings missing"))?;
+    saved.tftp.normalize_paths(&state.config_path)?;
+    let active = state.config.read().await.tftp.clone();
+    Ok(axum::Json(tftp_config_response(
+        saved.tftp, active, revision,
+    )))
 }
 
 async fn update_tftp_config(
     State(state): State<AppState>,
     axum::Json(request): axum::Json<AdminTftpConfigUpdateRequest>,
 ) -> Result<axum::Json<AdminTftpConfigResponse>, ApiError> {
-    tokio::spawn(apply_tftp_config(state, request))
+    // A disconnected client must not interrupt publication after commit.
+    tokio::spawn(save_tftp_config(state, request))
         .await
         .map_err(anyhow::Error::from)?
 }
 
-async fn apply_tftp_config(
+async fn save_tftp_config(
     state: AppState,
     request: AdminTftpConfigUpdateRequest,
 ) -> Result<axum::Json<AdminTftpConfigResponse>, ApiError> {
     let AdminTftpConfigUpdateRequest {
-        tftp,
+        mut tftp,
         expected_revision,
     } = request;
-    let _inventory = state.board_inventory_gate.lock().await;
-    if expected_revision
-        != state
-            .settings_revision
-            .load(std::sync::atomic::Ordering::Acquire)
-    {
-        return Err(ApiError::revision_conflict(
-            "server_settings_revision_conflict",
-        ));
-    }
-    if tftp.root_dir() != state.tftp_manager.read().await.root_dir()
-        && !state.sessions.read().await.is_empty()
-    {
-        return Err(ApiError::conflict("请先释放所有会话，再修改文件存储目录"));
-    }
+    let edition = state.config.read().await.edition;
+    tftp.normalize_paths(&state.config_path)
+        .and_then(|_| crate::config::validate_tftp(&tftp, edition))
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    validate_storage_path(tftp.root_dir()).await?;
 
-    crate::config::validate_tftp(&tftp, state.config.read().await.edition)
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    check_storage_writable(tftp.root_dir()).await.map_err(|err| {
-        log::warn!("TFTP storage check failed: {err:#}");
-        ApiError::bad_request("无法在 TFTP 根目录下创建或删除文件，请检查目录权限和 systemd 的 ReadWritePaths 设置")
-    })?;
-    // Match the runtime settings lock order before acquiring the settings row.
-    let mut config = state.config.write().await;
-    let (tx, revision) = state
-        .database
-        .stage_settings(expected_revision, |settings| {
-            settings.tftp = tftp.clone();
-        })
-        .await?;
-    let new_manager = build_tftp_manager(&tftp);
-    new_manager.start_if_needed().await.map_err(|err| {
-        ApiError::service_unavailable(format!("failed to start TFTP provider: {err}"))
-    })?;
-    if matches!(tftp, TftpConfig::SystemTftpdHpa(_))
-        && let Err(err) = new_manager.reconcile().await
-    {
-        if err.is::<TftpConfigWriteDenied>() {
-            log::warn!("TFTP configuration rejected: {err:#}");
-            return Err(ApiError::bad_request(
-                "服务无权写入 TFTP 配置文件，请关闭自动管理并手动配置 tftpd-hpa",
-            ));
-        }
-        return Err(ApiError::service_unavailable(format!(
-            "failed to reconcile TFTP provider: {err}"
-        )));
-    }
-
-    {
-        let mut manager = state.tftp_manager.write().await;
+    let (active, revision) = {
+        let _inventory = state.board_inventory_gate.lock().await;
+        let config = state.config.write().await;
+        let (tx, revision) = state
+            .database
+            .stage_settings(expected_revision, |settings| settings.tftp = tftp.clone())
+            .await?;
         tx.commit().await?;
-        config.tftp = tftp.clone();
         state
             .settings_revision
             .store(revision, std::sync::atomic::Ordering::Release);
-        *manager = std::sync::Arc::new(crate::tftp::service::DatabaseTftpManager::new(
-            new_manager,
-            state.session_files.clone(),
-        ));
-    }
-    drop(config);
+        (config.tftp.clone(), revision)
+    };
     state.admin_events.invalidate(&["server", "tftp"]);
-    Ok(axum::Json(AdminTftpConfigResponse { tftp, revision }))
+    Ok(axum::Json(tftp_config_response(tftp, active, revision)))
+}
+
+// Saving a future directory must never create files. The actual write probe runs at startup.
+async fn validate_storage_path(root: &std::path::Path) -> Result<(), ApiError> {
+    let base = root.join("ostool");
+    for path in [base.join(".incoming"), base.join("sessions")] {
+        match tokio::fs::metadata(path).await {
+            Ok(meta) if meta.is_dir() && !meta.permissions().readonly() => (),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            _ => {
+                return Err(ApiError::bad_request(
+                    "TFTP 存储目录不可用，请检查目录权限和 systemd 的 ReadWritePaths 设置",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tftp_config_response(
+    tftp: TftpConfig,
+    active_tftp: TftpConfig,
+    revision: i64,
+) -> AdminTftpConfigResponse {
+    AdminTftpConfigResponse {
+        restart_required: tftp != active_tftp,
+        tftp,
+        active_tftp,
+        revision,
+    }
 }
 
 async fn reconcile_tftp(
     State(state): State<AppState>,
 ) -> Result<axum::Json<AdminTftpStatusResponse>, ApiError> {
-    {
-        let manager = state.tftp_manager.read().await;
-        manager.reconcile().await.map_err(|err| {
-            ApiError::service_unavailable(format!("failed to reconcile TFTP: {err}"))
-        })?;
+    let axum::Json(config) = get_tftp_config(State(state.clone())).await?;
+    if config.restart_required {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "tftp_restart_required",
+            "请先重启 ostool 服务以应用已保存的 TFTP 配置",
+        ));
     }
+    state
+        .tftp_manager
+        .reconcile()
+        .await
+        .map_err(|err| ApiError::service_unavailable(format!("failed to reconcile TFTP: {err}")))?;
+    state.admin_events.invalidate(&["tftp_status"]);
     get_tftp_status(State(state)).await
 }
 
@@ -1873,6 +1872,7 @@ mod tests {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
+                        "expected_incarnation": request.expected_incarnation,
                         "endpoint": "https://board.test",
                         "token": "0123456789abcdef0123456789abcdef",
                     })
@@ -3202,8 +3202,6 @@ mod tests {
                 );
                 let stored = state
                     .tftp_manager
-                    .read()
-                    .await
                     .get_session_file(&session_id, "future.image")
                     .await
                     .unwrap()
@@ -3255,8 +3253,6 @@ mod tests {
             assert!(
                 state
                     .tftp_manager
-                    .read()
-                    .await
                     .list_session_files(&session_id)
                     .await
                     .unwrap()
@@ -3322,17 +3318,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tftp_update_rejects_unusable_storage_before_switching_providers() {
+    async fn tftp_publication_survives_disconnect_but_not_failed_commit() -> anyhow::Result<()> {
+        use futures_util::{StreamExt, poll};
+        use ostool_service::persistence::query::Statement;
+        use std::sync::atomic::Ordering::Acquire;
+
         let (app, state) = test_router_and_state_with_config(|_| {}).await;
-        let original = state.tftp_manager.read().await.clone();
+        let response = app
+            .clone()
+            .oneshot(Request::get("/api/v1/admin/events?topics=server,tftp").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut events = response.into_body().into_data_stream();
+        let _initial = events.next().await.unwrap()?;
+        // Live projection updates also advance the SSE cursor with an empty payload.
+        let mut events = events.filter(|chunk| {
+            std::future::ready(match chunk {
+                Ok(bytes) => String::from_utf8_lossy(bytes).contains("\"invalidated\""),
+                Err(_) => true,
+            })
+        });
+        let original = state.config.read().await.tftp.clone();
+        let desired = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
+            original.root_dir().join("other"),
+        ));
+        let update = || {
+            super::update_tftp_config(
+                State(state.clone()),
+                Json(super::AdminTftpConfigUpdateRequest {
+                    tftp: desired.clone(),
+                    expected_revision: 1,
+                }),
+            )
+        };
+        // A deferred constraint fails at COMMIT, after the settings UPDATE succeeded.
+        for sql in [
+            "CREATE TABLE fail_commit (id TEXT REFERENCES board_records(id) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TRIGGER fail_settings AFTER UPDATE ON server_records WHEN NEW.name='settings' BEGIN INSERT INTO fail_commit VALUES ('missing'); END",
+        ] {
+            state
+                .database
+                .query(Statement::common(sql))
+                .execute()
+                .await?;
+        }
+        assert!(update().await.is_err());
+        assert_eq!(state.settings_revision.load(Acquire), 1);
+        assert_eq!(
+            state
+                .database
+                .record_with_revision::<serde_json::Value>("settings")
+                .await?
+                .unwrap()
+                .1,
+            1
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), events.next())
+                .await
+                .is_err()
+        );
+        state
+            .database
+            .query(Statement::common("DROP TRIGGER fail_settings"))
+            .execute()
+            .await?;
+        let guard = state.board_inventory_gate.lock().await;
+        {
+            let mut disconnected = Box::pin(update());
+            assert!(poll!(&mut disconnected).is_pending());
+        }
+        drop(guard);
+        let update = tokio::time::timeout(std::time::Duration::from_secs(4), events.next())
+            .await?
+            .unwrap()?;
+        let message = std::str::from_utf8(&update)?;
+        assert!(
+            message.contains("server") && message.contains("tftp"),
+            "{message}"
+        );
+        assert_eq!(state.settings_revision.load(Acquire), 2);
+        let (stored, revision) = state
+            .database
+            .record_with_revision::<ostool_service::state::StoredSettings>("settings")
+            .await?
+            .unwrap();
+        assert_eq!(revision, 2);
+        assert_eq!(stored.tftp, desired);
+        assert_eq!(state.config.read().await.tftp, original);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tftp_update_rejects_unusable_storage_without_switching_providers() {
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        let original = state.tftp_manager.clone();
         let root = tempdir().unwrap();
         let prefix = root.path().join("ostool");
         std::fs::create_dir(&prefix).unwrap();
         std::fs::write(prefix.join("sessions"), b"keep").unwrap();
-        let config = TftpConfig::SystemTftpdHpa(crate::SystemTftpdHpaConfig {
-            root_dir: root.path().into(),
-            ..Default::default()
-        });
+        let config = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.path().into()));
         let response = app
             .oneshot(
                 Request::builder()
@@ -3356,7 +3441,7 @@ mod tests {
             state.config.read().await.tftp.root_dir(),
             original.root_dir()
         );
-        assert!(Arc::ptr_eq(&original, &*state.tftp_manager.read().await));
+        assert!(Arc::ptr_eq(&original, &state.tftp_manager));
     }
 
     #[tokio::test]
@@ -3373,6 +3458,21 @@ mod tests {
             StatusCode::CREATED
         );
         let sid = create_session(&app, "rk3568").await;
+        let mut desired = state.config.read().await.tftp.clone();
+        if let TftpConfig::Builtin(config) = &mut desired {
+            config.root_dir = config.root_dir.join("next");
+            config.enabled = false;
+        }
+        let saved = super::update_tftp_config(
+            State(state.clone()),
+            Json(super::AdminTftpConfigUpdateRequest {
+                tftp: desired,
+                expected_revision: 1,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(saved.restart_required);
         let response = app
             .clone()
             .oneshot(
@@ -3408,7 +3508,7 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
         assert_eq!(payload["server_ip"], "127.0.0.1");
-        let manager = state.tftp_manager.read().await.clone();
+        let manager = &state.tftp_manager;
         let file = manager
             .get_session_file(&sid, "kernel.fit")
             .await

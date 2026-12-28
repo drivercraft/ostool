@@ -164,16 +164,7 @@ impl RuntimeConfig {
         self.virtual_qemu.axloader_efi =
             absolutize_path(&config_dir, &self.virtual_qemu.axloader_efi);
 
-        match &mut self.tftp {
-            TftpConfig::Builtin(cfg) => {
-                cfg.root_dir = absolutize_path(&config_dir, &cfg.root_dir);
-            }
-            TftpConfig::SystemTftpdHpa(cfg) => {
-                cfg.root_dir = absolutize_path(&config_dir, &cfg.root_dir);
-                cfg.config_path = absolutize_path(&config_dir, &cfg.config_path);
-            }
-        }
-
+        self.tftp.normalize_paths(config_path)?;
         Ok(())
     }
 
@@ -397,7 +388,7 @@ impl UploadLimitsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "provider", rename_all = "snake_case")]
 pub enum TftpConfig {
     Builtin(BuiltinTftpConfig),
@@ -405,6 +396,30 @@ pub enum TftpConfig {
 }
 
 impl TftpConfig {
+    pub fn normalize_paths(&mut self, config_path: &Path) -> anyhow::Result<()> {
+        let base = std::path::absolute(config_path)?;
+        let base = base.parent().context("missing config directory")?;
+        anyhow::ensure!(
+            !self.root_dir().as_os_str().is_empty(),
+            "TFTP root_dir is required"
+        );
+        match self {
+            Self::Builtin(cfg) => cfg.root_dir = absolutize_path(base, &cfg.root_dir),
+            Self::SystemTftpdHpa(cfg) => {
+                anyhow::ensure!(
+                    !cfg.config_path.as_os_str().is_empty(),
+                    "TFTP config_path is required"
+                );
+                cfg.root_dir = absolutize_path(base, &cfg.root_dir);
+                cfg.config_path = absolutize_path(base, &cfg.config_path);
+                cfg.address = cfg.address.trim().to_owned();
+                cfg.service_name = cfg.service_name.trim().to_owned();
+                cfg.options = cfg.options.trim().to_owned();
+            }
+        }
+        Ok(())
+    }
+
     pub fn enabled(&self) -> bool {
         match self {
             Self::Builtin(cfg) => cfg.enabled,
@@ -449,7 +464,7 @@ impl TftpNetworkConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BuiltinTftpConfig {
     pub enabled: bool,
     pub root_dir: PathBuf,
@@ -466,7 +481,7 @@ impl BuiltinTftpConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SystemTftpdHpaConfig {
     pub enabled: bool,
     pub root_dir: PathBuf,

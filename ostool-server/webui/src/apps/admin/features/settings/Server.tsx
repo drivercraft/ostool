@@ -12,6 +12,7 @@ import {
   ReloadNotice,
   SelectField,
 } from "@/components/forms";
+import { useAdminEdit } from "../../hooks/use-admin-edit";
 import { useEditableResource } from "../../hooks/use-editable-resource";
 
 export default function Server() {
@@ -32,10 +33,9 @@ function ServerForm({ source }: { source: AdminServerConfigResponse }) {
   const formId = useId();
   const networks = useList("network");
   const editable = useEditableResource({
-    resourceKey: "server",
+    ...useAdminEdit("server", "", "Server 配置已保存"),
     source: { revision: source.revision, value: source.editable },
     refresh: () => admin.refresh(["server"]),
-    message: "Server 配置已保存",
     save: async (config, baseline) => {
       if (
         Object.values(config.upload_limits).some(

@@ -1,9 +1,10 @@
 import { toast } from "sonner";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { admin } from "@/api/events";
 import { api } from "@/api/resources";
 import { Button } from "@/components/ui/button";
 import { usePermissions } from "@/components/permissions";
+import { useAdminEdit } from "../../hooks/use-admin-edit";
 import { useEditableResource } from "../../hooks/use-editable-resource";
 import {
   TextField,
@@ -15,24 +16,28 @@ import {
 } from "@/components/forms";
 import type { DeviceConnection as Connection } from "@/types/api";
 
-function connectionSnapshot(source: Connection | null) {
+function connectionSnapshot(source: Connection) {
   return {
-    revision: source?.revision ?? 0,
-    value: { endpoint: source?.endpoint ?? "", ca: source?.ca_pem ?? "" },
+    revision: source.revision,
+    incarnation: source.incarnation,
+    value: { endpoint: source.endpoint ?? "", ca: source.ca_pem ?? "" },
   };
 }
 export function DeviceConnection({
   id,
   source,
+  sourceReplaced,
 }: {
   id: string;
-  source: Connection | null;
+  source: Connection;
+  sourceReplaced?: boolean;
 }) {
   const { local, can } = usePermissions();
   const [token, setToken] = useState("");
   const editable = useEditableResource({
-    resourceKey: id,
+    ...useAdminEdit("board_editor", "connection:" + id),
     source: connectionSnapshot(source),
+    sourceReplaced,
     refresh: () => admin.refresh(["board_editor"]),
     secretDirty: !!token,
     save: async ({ endpoint, ca }, baseline) =>
@@ -42,6 +47,7 @@ export function DeviceConnection({
           ca_pem: ca || null,
           token: token || undefined,
           expected_revision: baseline.revision || undefined,
+          expected_incarnation: baseline.incarnation!,
         }),
       ),
     onSaved: () => setToken(""),
@@ -50,12 +56,15 @@ export function DeviceConnection({
     conflict,
     draft: { endpoint, ca },
   } = editable;
+  useLayoutEffect(() => {
+    if (editable.replaced || editable.denied) setToken("");
+  }, [editable.replaced, editable.denied]);
   return (
     <Section
       title="设备认证"
       columns={2}
       hint={
-        source?.configured
+        source.configured
           ? "已配置设备连接。凭据留空保留现有凭据。"
           : local
             ? "可通过设备内网 UDP 发现 axloader，也可直接配置 HTTP 地址。"
@@ -68,14 +77,18 @@ export function DeviceConnection({
             setToken("");
             editable.reload();
           }}
-          label="载入最新配置"
+          label={editable.replaced ? "打开新设备" : "载入最新配置"}
         >
-          服务器认证配置已更新，输入已保留。
+          {editable.replaced
+            ? "原设备已被替换。凭据已清除，打开新设备将放弃旧草稿。"
+            : "服务器认证配置已更新，输入已保留。"}
         </ReloadNotice>
       )}
       <fieldset
         className="contents"
-        disabled={editable.saving || !can("devices.manage")}
+        disabled={
+          editable.saving || editable.replaced || !can("devices.manage")
+        }
       >
         <TextField
           label="设备 HTTP / HTTPS 地址"
@@ -120,8 +133,16 @@ export function DeviceConnection({
           disabled={editable.saving || conflict}
           action={async () => {
             const ok = await editable.submit(async (_, baseline) => {
-              await api.removeDeviceConnection(id, baseline.revision);
-              return connectionSnapshot(null);
+              await api.removeDeviceConnection(
+                id,
+                baseline.revision,
+                baseline.incarnation!,
+              );
+              return {
+                revision: 0,
+                incarnation: baseline.incarnation,
+                value: { endpoint: "", ca: "" },
+              };
             });
             if (!ok) throw new Error("未移除设备认证，请检查当前配置");
           }}

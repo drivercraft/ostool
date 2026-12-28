@@ -34,6 +34,7 @@ import {
   CheckField,
   Notice,
 } from "@/components/forms";
+import { useAdminEdit } from "../../hooks/use-admin-edit";
 import { useEditableResource } from "../../hooks/use-editable-resource";
 // 可编辑业务策略与部署密钥分开；页面始终通过 SSE 接收保存结果。
 type PolicyField = {
@@ -230,10 +231,9 @@ function AccountForm({
     setSecretDraft({});
   }
   const editable = useEditableResource({
-    resourceKey: "account-settings",
+    ...useAdminEdit("account_settings", group, "策略已保存"),
     source: { value: accountDraft(source.settings), revision: source.revision },
     refresh: () => admin.refresh(["account_settings"]),
-    message: "策略已保存",
     secretDirty: Object.keys(secretDraft).length > 0,
     save: async ({ settings: current }, baseline) => {
       const { revision, settings } = await api.updateAccountSettings(

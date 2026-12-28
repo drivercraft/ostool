@@ -12,19 +12,24 @@ export const boards = {
   saveDeviceDocument: (
     id: string,
     revision: number,
+    incarnation: string,
     document: import("@/types/api").DeviceDocument,
   ) =>
-    request<import("@/types/api").DeviceDocumentView>(
+    request<import("@/types/api").AdminDeviceDocumentView>(
       `/api/v1/admin/device-documents/${encodeURIComponent(id)}`,
       {
         method: "PUT",
-        bodyJson: { revision, document },
+        bodyJson: { expected_incarnation: incarnation, revision, document },
         invalidates: ["device_documents", "device_document"],
       },
     ),
-  removeDeviceConnection(id: string, expectedRevision: number) {
+  removeDeviceConnection(
+    id: string,
+    expectedRevision: number,
+    incarnation: string,
+  ) {
     return request<void>(
-      `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection?expected_revision=${expectedRevision}`,
+      `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection?expected_revision=${expectedRevision}&expected_incarnation=${encodeURIComponent(incarnation)}`,
       {
         method: "DELETE",
         invalidates: ["boards", "board_editor", "live"],
@@ -34,6 +39,7 @@ export const boards = {
   saveDeviceConnection(
     id: string,
     input: {
+      expected_incarnation: string;
       endpoint: string;
       token?: string;
       ca_pem?: string | null;

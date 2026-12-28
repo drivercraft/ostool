@@ -1,8 +1,6 @@
 import { useLayoutEffect, useRef, useState, type SetStateAction } from "react";
-import { toast } from "sonner";
-import { ApiRequestError } from "@/api/transport/http";
-import { usePermissions } from "@/components/permissions";
 
+type Failure = "missing" | "revision" | "replaced" | "denied" | "retry";
 type Snapshot<T> = { revision: number; incarnation?: string; value: T };
 type Save<T> = (draft: T, baseline: Snapshot<T>) => Promise<Snapshot<T>>;
 type Options<T> = {
@@ -11,8 +9,12 @@ type Options<T> = {
   save: Save<T>;
   refresh: () => void;
   onSaved?: (saved: Snapshot<T>) => void;
-  message?: string;
+  classifyError: (error: unknown) => Failure;
+  onError?: (error: unknown, failure: Failure) => void;
+  onSuccess?: () => void;
+  isCurrent?: () => boolean;
   secretDirty?: boolean;
+  sourceReplaced?: boolean;
 };
 function initial<T>(key: string, source: Snapshot<T>) {
   return {
@@ -22,22 +24,24 @@ function initial<T>(key: string, source: Snapshot<T>) {
     observed: source,
     draft: source.value,
     saving: false,
-    blocked: false,
+    blocked: null as Failure | null,
   };
 }
 
 /** A write owns one accepted version. Pushes never change the version of a draft. */
 export function useEditableResource<T extends object>({
-  resourceKey,
+  resourceKey: key,
   source,
   save,
   refresh,
   onSaved,
-  message,
+  classifyError,
+  onError,
+  onSuccess,
+  isCurrent,
   secretDirty = false,
+  sourceReplaced = false,
 }: Options<T>) {
-  const { user } = usePermissions();
-  const key = `${user?.id ?? "local"}:${resourceKey}`;
   const [state, setState] = useState(() => initial(key, source));
   const request = useRef(0);
   const running = useRef(false);
@@ -46,14 +50,33 @@ export function useEditableResource<T extends object>({
     return () => {
       request.current++;
     };
-  }, [key]);
+  }, [key, source.incarnation, sourceReplaced]);
   const dirty = secretDirty || !equal(state.draft, state.baseline.value);
-  const conflict = state.blocked || !sameVersion(state.latest, state.baseline);
+  const replaced =
+    sourceReplaced ||
+    state.blocked === "replaced" ||
+    state.latest.incarnation !== state.baseline.incarnation;
+  const conflict =
+    replaced || !!state.blocked || !sameVersion(state.latest, state.baseline);
   if (key !== state.key) {
     setState(initial(key, source));
+  } else if (sourceReplaced && state.saving) {
+    setState({ ...state, saving: false });
   } else if (!sameVersion(source, state.observed)) {
     // Revision zero represents a missing optional connection.
-    if (older(source, state.latest)) setState({ ...state, observed: source });
+    if (
+      state.baseline.incarnation &&
+      source.incarnation !== state.baseline.incarnation
+    )
+      setState({
+        ...state,
+        observed: source,
+        latest: source,
+        blocked: "replaced",
+        saving: false,
+      });
+    else if (older(source, state.latest))
+      setState({ ...state, observed: source });
     else if (state.saving || dirty || conflict)
       setState({ ...state, observed: source, latest: source });
     else setState(initial(key, source));
@@ -70,20 +93,25 @@ export function useEditableResource<T extends object>({
   }
   function reload() {
     if (state.saving) return;
-    if (state.blocked && sameVersion(state.latest, state.baseline)) {
+    if (state.blocked === "denied") return;
+    if (
+      sourceReplaced ||
+      (replaced && state.latest.incarnation === state.baseline.incarnation) ||
+      (state.blocked && sameVersion(state.latest, state.baseline))
+    ) {
       refresh();
       return;
     }
     setState(initial(key, state.latest));
   }
   async function submit(write: Save<T> = save) {
-    if (running.current || conflict) return false;
+    if (running.current || conflict || isCurrent?.() === false) return false;
     running.current = true;
     const id = ++request.current;
     setState((old) => ({ ...old, saving: true }));
     try {
       const result = await write(state.draft, state.baseline);
-      if (request.current !== id) return false;
+      if (request.current !== id || isCurrent?.() === false) return false;
       setState((old) => {
         const pushed = !sameVersion(old.latest, state.baseline);
         const newer =
@@ -103,17 +131,15 @@ export function useEditableResource<T extends object>({
         };
       });
       onSaved?.(result);
-      if (message) toast.success(message);
+      onSuccess?.();
       return true;
     } catch (error) {
-      if (request.current !== id) return false;
-      const blocked =
-        error instanceof ApiRequestError &&
-        (error.status === 404 ||
-          (error.status === 409 && error.code.endsWith("_revision_conflict")));
+      if (request.current !== id || isCurrent?.() === false) return false;
+      const failure = classifyError(error);
+      const blocked = failure === "retry" ? null : failure;
       setState((old) => ({ ...old, saving: false, blocked }));
-      if (blocked) refresh();
-      toast.error(error instanceof Error ? error.message : String(error));
+      if (blocked && blocked !== "denied") refresh();
+      onError?.(error, failure);
       return false;
     } finally {
       if (request.current === id) running.current = false;
@@ -122,9 +148,12 @@ export function useEditableResource<T extends object>({
 
   return {
     draft: state.draft,
+    saved: state.latest.value,
     revision: state.baseline.revision,
     dirty,
     conflict,
+    replaced,
+    denied: state.blocked === "denied",
     saving: state.saving,
     update,
     submit,

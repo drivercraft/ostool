@@ -9,7 +9,7 @@ use std::{
     io::{Read, Write},
     net::SocketAddr,
     path::Path,
-    sync::{Arc, mpsc},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -24,8 +24,7 @@ use futures_util::{SinkExt, StreamExt};
 use ostool_server::{
     BoardConfig, BootConfig, BuiltinTftpConfig, CustomPowerManagement, PowerManagementConfig,
     SerialConfig, SerialPortKey, SerialPortKeyKind, ServerConfig, TftpConfig, UbootProfile,
-    UploadLimitsConfig,
-    tftp::service::{TftpManager, build_tftp_manager},
+    UploadLimitsConfig, tftp::service::build_tftp_manager,
 };
 use serialport::{SerialPort, TTYPort};
 use tokio::{net::TcpStream, sync::oneshot};
@@ -173,16 +172,14 @@ fn spawn_test_server_with_power_on(
             ostool_server::persistence::BoardStore::new(database)
                 .write_board(&board)
                 .await?;
-            let tftp_manager: Arc<dyn TftpManager> = build_tftp_manager(&config.tftp);
-            let state =
-                build_app_state(config_path_for_thread, config, tftp_manager.clone()).await?;
+            let state = build_app_state(config_path_for_thread, config, build_tftp_manager).await?;
             state.ensure_data_dirs().await?;
             for (board_id, err) in state.power_off_all_boards_on_startup().await {
                 log::warn!(
                     "failed to power off board `{board_id}` during test server startup: {err}"
                 );
             }
-            tftp_manager.start_if_needed().await?;
+            state.tftp_manager.start_if_needed().await?;
 
             let gc_state = state.clone();
             tokio::spawn(async move {

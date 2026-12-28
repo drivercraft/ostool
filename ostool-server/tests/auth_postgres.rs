@@ -92,7 +92,7 @@ async fn registration_roles_revocation_and_inventory_restart(sqlite: bool) -> an
     let state = build_app_state(
         dir.path().join("config.toml"),
         config.clone(),
-        build_tftp_manager(&config.tftp),
+        build_tftp_manager,
     )
     .await
     .unwrap();
@@ -650,7 +650,7 @@ async fn registration_roles_revocation_and_inventory_restart(sqlite: bool) -> an
     let local_state = build_app_state(
         dir.path().join("local.toml"),
         local.clone(),
-        build_tftp_manager(&local.tftp),
+        build_tftp_manager,
     )
     .await
     .unwrap();
@@ -712,7 +712,7 @@ async fn registration_roles_revocation_and_inventory_restart(sqlite: bool) -> an
         build_app_state(
             dir.path().join("invalid.toml"),
             invalid.clone(),
-            build_tftp_manager(&invalid.tftp)
+            build_tftp_manager
         )
         .await
         .is_err()

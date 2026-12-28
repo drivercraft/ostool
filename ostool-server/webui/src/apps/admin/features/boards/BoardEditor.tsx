@@ -1,6 +1,5 @@
 import { DeleteBoardAction } from "../../components/delete-board-action";
 import { CopyBoardAction } from "./CopyBoardAction";
-import { MessageToast } from "@/components/message-toast";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { useId } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
@@ -27,7 +26,12 @@ export default function BoardEditor() {
   // Keep the editor mounted when a background refresh fails so its draft stays intact.
   if (boardId && data?.id !== boardId)
     return error ? (
-      <MessageToast message={error} />
+      <ReloadNotice
+        label="重试读取"
+        onReload={() => admin.refresh(["board_editor"])}
+      >
+        {error}
+      </ReloadNotice>
     ) : (
       <Skeleton className="h-40 w-full" />
     );
@@ -138,12 +142,23 @@ function Editor({
     >
       {backgroundError && (
         <Notice>
-          {backgroundError}。当前草稿仍保留，网络恢复后可重试读取。
+          {backgroundError}。当前草稿仍保留。
+          <Button
+            variant="link"
+            onClick={() => admin.refresh(["board_editor"])}
+          >
+            重试读取
+          </Button>
         </Notice>
       )}
       {conflict && (
-        <ReloadNotice onReload={editable.reload}>
-          服务器配置已被其他操作修改。你的草稿已保留，请载入最新配置后重新编辑。
+        <ReloadNotice
+          onReload={editable.reload}
+          label={editable.replaced ? "打开新设备" : "载入最新配置"}
+        >
+          {editable.replaced
+            ? "原设备已被替换。打开新设备将放弃旧草稿。"
+            : "服务器配置已被其他操作修改。你的草稿已保留，请载入最新配置后重新编辑。"}
         </ReloadNotice>
       )}
       {serialWarnings.length > 0 && (
@@ -212,9 +227,10 @@ function Editor({
               <Notice>正在读取设备认证配置…</Notice>
             ) : (
               <DeviceConnection
-                key={`${user?.id}:${board.id}:${board.incarnation}`}
+                key={`${user?.id}:${board.id}`}
                 id={board.id}
                 source={data.device_connection}
+                sourceReplaced={data.replaced}
               />
             )}
             <BoardOta boardId={board.id} />

@@ -624,7 +624,7 @@ impl<'a> BootRequest<'a> {
         session_id: &str,
     ) -> anyhow::Result<Vec<(&'static str, BootArtifact)>> {
         let prefix = format!("/boot/sessions/{session_id}/");
-        let manager = state.tftp_manager.read().await.clone();
+        let manager = &state.tftp_manager;
         let mut files = Vec::with_capacity(3);
         if let (Some(bytes), Some(image)) = (&self.command.dtb, &self.manifest.dtb) {
             files.push(("dtb", BootArtifact::snapshot(image.clone(), bytes)));
@@ -1128,7 +1128,7 @@ mod tests {
     use crate::{
         BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
         PowerManagementConfig, RuntimeConfig, TftpConfig, UefiHttpProfile, build_lab_fixture,
-        session::SessionBootCommand, tftp::service::build_tftp_manager,
+        session::SessionBootCommand,
     };
 
     fn hex_sha256(bytes: &[u8]) -> String {
@@ -1394,8 +1394,7 @@ mod tests {
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp")));
         config.http_boot.root_dir = root.join("http-boot");
         config.virtual_qemu.runtime_dir = root.join("qemu");
-        let manager = build_tftp_manager(&config.tftp);
-        let state = build_lab_fixture(config, manager).await.unwrap();
+        let state = build_lab_fixture(config).await.unwrap();
         let board = BoardConfig {
             allow_instant_use: false,
             reset_command: None,
@@ -1430,8 +1429,6 @@ mod tests {
         let kernel = b"opaque future image".to_vec();
         state
             .tftp_manager
-            .read()
-            .await
             .put_session_file(&created.id, "kernel.elf", &kernel)
             .await
             .unwrap();
@@ -1501,8 +1498,6 @@ mod tests {
         let bytes = vec![0x53; 512 * 1024 + 17];
         state
             .tftp_manager
-            .read()
-            .await
             .put_session_file(&sid, "initrd", &bytes)
             .await
             .unwrap();
@@ -1692,8 +1687,7 @@ mod tests {
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp")));
         config.http_boot.root_dir = root.join("http-boot");
         config.virtual_qemu.runtime_dir = root.join("qemu");
-        let manager = build_tftp_manager(&config.tftp);
-        let state = build_lab_fixture(config, manager).await.unwrap();
+        let state = build_lab_fixture(config).await.unwrap();
         state.boards.write().await.insert(
             "board-1".into(),
             BoardConfig {
@@ -1809,8 +1803,6 @@ mod tests {
         let bytes = b"opaque boot image".to_vec();
         state
             .tftp_manager
-            .read()
-            .await
             .clone()
             .put_session_file(&created.id, "kernel.elf", &bytes)
             .await

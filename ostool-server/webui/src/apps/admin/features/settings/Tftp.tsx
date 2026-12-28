@@ -1,3 +1,5 @@
+import { toast } from "sonner";
+import { tftpNotice, savedMessage } from "./tftp-status";
 import { MessageToast } from "@/components/message-toast";
 import { usePermissions } from "@/components/permissions";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
@@ -15,6 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Section,
+  Notice,
   TextField,
   ReloadNotice,
   SelectField,
@@ -22,6 +25,7 @@ import {
   ReadonlyInfo,
   useAction,
 } from "@/components/forms";
+import { useAdminEdit } from "../../hooks/use-admin-edit";
 import { useEditableResource } from "../../hooks/use-editable-resource";
 
 export default function Tftp() {
@@ -44,21 +48,28 @@ function TftpForm({
   const formId = useId();
   const reconcile = useAction();
   const editable = useEditableResource({
-    resourceKey: "tftp",
-    source: { revision: source.revision, value: source.tftp },
+    ...useAdminEdit("tftp"),
+    source: { revision: source.revision, value: source },
     refresh: () => admin.refresh(["tftp"]),
-    message: "TFTP 配置已保存",
-    save: async (tftp, baseline) => {
+    save: async ({ tftp }, baseline) => {
       const r = await api.updateTftpConfig({
         tftp,
         expected_revision: baseline.revision,
       });
-      return { revision: r.revision, value: r.tftp };
+      return { revision: r.revision, value: r };
     },
+    onSaved: ({ value }) => toast.success(savedMessage(value)),
   });
-  const { draft: config, update: setConfig, conflict } = editable;
+  const {
+    draft: { tftp: config },
+    saved,
+    conflict,
+  } = editable;
+  const notice = tftpNotice(saved, status);
+  const setConfig = (tftp: TftpConfig) =>
+    editable.update((old) => ({ ...old, tftp }));
   const patch = (key: string, value: unknown) =>
-    setConfig((c) => ({ ...c, [key]: value }));
+    editable.update((old) => ({ ...old, tftp: { ...old.tftp, [key]: value } }));
   function provider(provider: TftpConfig["provider"]) {
     if (provider === config.provider) return;
     setConfig(
@@ -92,7 +103,9 @@ function TftpForm({
               permission="server.manage"
               type="button"
               variant="outline"
-              disabled={reconcile.pending}
+              disabled={
+                reconcile.pending || editable.saving || saved.restart_required
+              }
               onClick={() =>
                 void reconcile.run(
                   () => api.reconcileTftp(),
@@ -134,6 +147,15 @@ function TftpForm({
         </EditorFooter>
       }
     >
+      {notice && <Notice>{notice}</Notice>}
+      <Section title="本进程配置与已保存配置">
+        <ReadonlyInfo
+          entries={{
+            本进程采用: describeConfig(saved.active_tftp),
+            已保存: describeConfig(saved.tftp),
+          }}
+        />
+      </Section>
       <form
         id={formId}
         onSubmit={(e) => {
@@ -147,7 +169,7 @@ function TftpForm({
           </ReloadNotice>
         )}
         <fieldset disabled={!can("server.manage")}>
-          <Section title="服务配置">
+          <Section title="编辑下次启动配置">
             <SelectField
               label="Provider"
               value={config.provider}
@@ -201,12 +223,12 @@ function TftpForm({
                 ))}
                 <CheckField
                   label="允许服务端写入配置并重启服务"
-                  hint="开启后，保存或执行 Reconcile 会覆盖配置文件并重启 TFTP 服务。默认 systemd 部署没有这些权限，请保持关闭并手动管理 tftpd-hpa。"
+                  hint="保存不会写入系统文件。开启托管后，启动时自动协调或手动执行 Reconcile 可覆盖配置并重启 tftpd-hpa。默认部署请保持关闭。"
                   checked={config.manage_config}
                   onChange={(v) => patch("manage_config", v)}
                 />
                 <CheckField
-                  label="启动时自动 reconcile"
+                  label="启动时自动协调托管服务"
                   checked={config.reconcile_on_start}
                   onChange={(v) => patch("reconcile_on_start", v)}
                 />
@@ -242,5 +264,25 @@ function TftpState({ status }: { status: TftpStatus }) {
       />
       {status.last_error && <MessageToast message={status.last_error} />}
     </>
+  );
+}
+
+function describeConfig(c: TftpConfig) {
+  const params =
+    c.provider === "builtin"
+      ? c.bind_addr
+      : [
+          c.address,
+          c.config_path,
+          c.service_name,
+          c.username,
+          c.options,
+          c.manage_config ? "自动托管" : "手动维护",
+          c.manage_config && c.reconcile_on_start ? "启动时协调" : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+  return [c.provider, c.enabled ? "启用" : "禁用", c.root_dir, params].join(
+    " · ",
   );
 }

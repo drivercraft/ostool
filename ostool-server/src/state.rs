@@ -47,7 +47,7 @@ pub struct AppState {
 pub async fn build_app_state(
     config_path: PathBuf,
     mut config: ServerConfig,
-    mut tftp_manager: Arc<dyn TftpManager>,
+    create_manager: impl FnOnce(&crate::TftpConfig) -> Arc<dyn TftpManager>,
 ) -> anyhow::Result<AppState> {
     config.auth.enabled = config.edition.is_public();
     config.security.validate_deployment(config.auth.enabled)?;
@@ -72,22 +72,17 @@ pub async fn build_app_state(
     let (settings, settings_revision) = database
         .initialize_record_with_revision("settings", &StoredSettings::from(&config))
         .await?;
-    {
-        let tftp_changed =
-            serde_json::to_value(&config.tftp)? != serde_json::to_value(&settings.tftp)?;
-        config.audit.retention_days = settings.audit_retention_days;
-        config.network = settings.network;
-        config.upload_limits = settings.upload_limits;
-        config.tftp = settings.tftp;
-        config.validate()?;
-        if tftp_changed {
-            tftp_manager = crate::tftp::service::build_tftp_manager(&config.tftp);
-        }
-        if config.edition.is_public() {
-            crate::api::site::load_account_settings(&database, &mut config).await?;
-            database.bootstrap_admin(&config.auth).await?;
-        }
+    config.audit.retention_days = settings.audit_retention_days;
+    config.network = settings.network;
+    config.upload_limits = settings.upload_limits;
+    config.tftp = settings.tftp;
+    config.tftp.normalize_paths(&config_path)?;
+    config.validate()?;
+    if config.edition.is_public() {
+        crate::api::site::load_account_settings(&database, &mut config).await?;
+        database.bootstrap_admin(&config.auth).await?;
     }
+    let tftp_manager = create_manager(&config.tftp);
     let policy = ostool_service::policy::SessionPolicy::LAB;
     let scheduler = if cfg!(test) {
         Default::default()

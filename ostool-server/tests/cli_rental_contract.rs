@@ -137,7 +137,7 @@ async fn website_rentals_authorize_real_ostool_clients(sqlite: bool) -> Result<(
     let state = build_app_state(
         root.path().join("config.toml"),
         config.clone(),
-        build_tftp_manager(&config.tftp),
+        build_tftp_manager,
     )
     .await?;
     state.ensure_data_dirs().await?;

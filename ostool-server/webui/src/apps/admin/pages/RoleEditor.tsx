@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
 import { usePermissions } from "@/components/permissions";
+import { useAdminEdit } from "../hooks/use-admin-edit";
 import { useEditableResource } from "../hooks/use-editable-resource";
 export default function RoleEditor() {
   const { roleId } = useParams();
@@ -79,7 +80,7 @@ function Editor({
   };
   const [search, setSearch] = useState("");
   const editable = useEditableResource({
-    resourceKey: role?.id ?? "new",
+    ...useAdminEdit("roles", role?.id ?? "new", "角色已保存"),
     source: {
       value: {
         ...initial,
@@ -88,7 +89,6 @@ function Editor({
       revision: role?.revision ?? 0,
     },
     refresh: () => admin.refresh(["roles"]),
-    message: "角色已保存",
     save: async ({ types, ...fields }, baseline) => {
       const value = {
         ...fields,

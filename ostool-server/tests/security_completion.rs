@@ -80,7 +80,7 @@ impl Fixture {
         let state = build_app_state(
             root.path().join("server.env"),
             config.clone(),
-            build_tftp_manager(&config.tftp),
+            build_tftp_manager,
         )
         .await?;
         state.ensure_data_dirs().await?;
@@ -271,7 +271,7 @@ async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scop
         f.upload(&sid, "second.bin", b"different".to_vec()).await?,
         StatusCode::CREATED
     );
-    let cache = f.state.tftp_manager.read().await.root_dir().to_owned();
+    let cache = f.state.tftp_manager.root_dir().to_owned();
     tokio::fs::remove_dir_all(&cache).await?;
     let file = f
         .state
@@ -341,7 +341,7 @@ async fn database_artifacts_survive_cache_loss_and_download_grants_are_file_scop
         f.call("GET", &old_route, None, Value::Null).await?.0,
         StatusCode::UNAUTHORIZED
     );
-    let manager = f.state.tftp_manager.read().await.clone();
+    let manager = f.state.tftp_manager.clone();
     let cached = manager
         .get_session_file(&sid, "dir/blob.bin")
         .await?
@@ -438,12 +438,19 @@ async fn kernel_upload_admission_and_timeout_cover_receiving_the_request_body(
 ) -> Result<()> {
     let f = Fixture::new(sqlite).await?;
     f.board("kernel", true, false).await?;
+    let incarnation = f
+        .state
+        .board_store
+        .version("kernel")
+        .await?
+        .unwrap()
+        .incarnation;
     assert_eq!(
         f.call(
             "PUT",
             "/api/v1/admin/boards/kernel/device-connection",
             Some(&f.admin.access_token),
-            json!({"endpoint":"https://board.test", "token":"0123456789abcdef0123456789abcdef"})
+            json!({"expected_incarnation":incarnation,"endpoint":"https://board.test", "token":"0123456789abcdef0123456789abcdef"})
         )
         .await?
         .0,
@@ -691,13 +698,20 @@ async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addres
         .await
         .is_err()
     );
+    let incarnation = f
+        .state
+        .board_store
+        .version("secure-device")
+        .await?
+        .unwrap()
+        .incarnation;
     let path = "/api/v1/admin/boards/secure-device/device-connection";
     assert_eq!(
         f.call(
             "PUT",
             path,
             Some(&f.admin.access_token),
-            json!({"endpoint":format!("http://8.8.8.8:{port}"),"token":token})
+            json!({"expected_incarnation":incarnation,"endpoint":format!("http://8.8.8.8:{port}"),"token":token})
         )
         .await?
         .0,
@@ -709,7 +723,7 @@ async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addres
             "PUT",
             path,
             Some(&f.admin.access_token),
-            json!({"endpoint":format!("https://127.0.0.1:{port}"),"token":token,"ca_pem":ca}),
+            json!({"expected_incarnation":incarnation,"endpoint":format!("https://127.0.0.1:{port}"),"token":token,"ca_pem":ca}),
         )
         .await?;
     assert_eq!(status, StatusCode::OK, "{view}");
@@ -737,7 +751,7 @@ async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addres
         "127.0.0.1:12345".parse()?,
     )
     .await?;
-    assert_eq!(f.call("PUT",path,Some(&f.admin.access_token),json!({"endpoint":format!("https://127.0.0.1:{port}"),"token":"wrong-credential-with-more-than-32-characters","ca_pem":ca,"expected_revision":view["revision"]})).await?.0,StatusCode::OK);
+    assert_eq!(f.call("PUT",path,Some(&f.admin.access_token),json!({"expected_incarnation":incarnation,"endpoint":format!("https://127.0.0.1:{port}"),"token":"wrong-credential-with-more-than-32-characters","ca_pem":ca,"expected_revision":view["revision"]})).await?.0,StatusCode::OK);
     assert!(
         device::reconcile(f.state.clone(), announcement, "127.0.0.1:12345".parse()?)
             .await
@@ -775,7 +789,7 @@ async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addres
                 "PUT",
                 path,
                 Some(&f.admin.access_token),
-                json!({"endpoint":endpoint,"token":token,"ca_pem":ca,"expected_revision":current_connection["revision"]})
+                json!({"expected_incarnation":incarnation,"endpoint":endpoint,"token":token,"ca_pem":ca,"expected_revision":current_connection["revision"]})
             )
             .await?
             .0,
@@ -896,8 +910,15 @@ async fn removing_device_credentials_cancels_a_pending_authenticated_callback(
     let mut port = String::new();
     tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut port)).await??;
     let ca = tokio::fs::read_to_string(fixture.join("ca.pem")).await?;
+    let incarnation = f
+        .state
+        .board_store
+        .version("revoked-device")
+        .await?
+        .unwrap()
+        .incarnation;
     let path = "/api/v1/admin/boards/revoked-device/device-connection";
-    let (_, connection) = f.call("PUT",path,Some(&f.admin.access_token),json!({"endpoint":format!("https://127.0.0.1:{}",port.trim()),"token":token,"ca_pem":ca})).await?;
+    let (_, connection) = f.call("PUT",path,Some(&f.admin.access_token),json!({"expected_incarnation":incarnation,"endpoint":format!("https://127.0.0.1:{}",port.trim()),"token":token,"ca_pem":ca})).await?;
     let connection_revision = connection["revision"]
         .as_i64()
         .expect("connection revision");
@@ -937,7 +958,9 @@ async fn removing_device_credentials_cancels_a_pending_authenticated_callback(
     assert_eq!(
         f.call(
             "DELETE",
-            &format!("{path}?expected_revision={connection_revision}"),
+            &format!(
+                "{path}?expected_revision={connection_revision}&expected_incarnation={incarnation}"
+            ),
             Some(&f.admin.access_token),
             Value::Null
         )
@@ -969,7 +992,9 @@ async fn removing_device_credentials_cancels_a_pending_authenticated_callback(
     assert_eq!(
         f.call(
             "DELETE",
-            &format!("{path}?expected_revision={connection_revision}"),
+            &format!(
+                "{path}?expected_revision={connection_revision}&expected_incarnation={incarnation}"
+            ),
             Some(&f.admin.access_token),
             Value::Null
         )

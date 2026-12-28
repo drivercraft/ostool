@@ -34,6 +34,7 @@ import type {
   SiteView,
   LegalDocument,
 } from "@/types/api";
+import { useAdminEdit } from "../../hooks/use-admin-edit";
 import { useEditableResource } from "../../hooks/use-editable-resource";
 
 type Field = {
@@ -242,10 +243,9 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
   const [version, setVersion] = useState<LegalDocument>();
   const [reading, setReading] = useState(false);
   const editable = useEditableResource({
-    resourceKey: `site:${group}`,
+    ...useAdminEdit("site", group, legal ? `${label}已发布` : "站点配置已保存"),
     source: { value: source.settings, revision: source.revision },
     refresh: () => admin.refresh(["site"]),
-    message: legal ? `${label}已发布` : "站点配置已保存",
     save: async (current, baseline) => {
       if (legal && new TextEncoder().encode(current[bodyKey]).length > 100000)
         throw new Error("协议正文不能超过 100 KB");

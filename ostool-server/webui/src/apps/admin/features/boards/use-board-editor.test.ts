@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { vi, it, expect } from "vitest";
+import { admin } from "@/api/events";
 import { api } from "@/api/resources";
 import type { BoardConfig } from "@/types/api";
 import { boardToFormState } from "./board-form";
@@ -34,6 +35,7 @@ it.each(["create", "rename"] as const)(
   "submits %s once and never redirects a different editor",
   async (mode) => {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    admin.setScope("admin", "fixture");
     navigate.mockClear();
     const root = createRoot(document.createElement("div"));
     let fields!: ReturnType<typeof useBoardEditor>;
@@ -84,6 +86,7 @@ it.each(["create", "rename"] as const)(
       expect(navigate).toHaveBeenCalledOnce();
       expect(navigate).toHaveBeenCalledWith("/boards/target");
     } finally {
+      admin.setScope("site");
       write.mockRestore();
       act(() => root.unmount());
     }

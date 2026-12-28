@@ -238,7 +238,7 @@ where
             let load = async {
                 let _files = session.file_gate.lock().await;
                 let id = session.snapshot().await.id;
-                let manager = state.tftp_manager.read().await.clone();
+                let manager = &state.tftp_manager;
                 let file = manager
                     .get_session_file(&id, &boot.path)
                     .await?

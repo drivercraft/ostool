@@ -360,8 +360,6 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
     kernel[58..60].copy_from_slice(&64u16.to_le_bytes());
     state
         .tftp_manager
-        .read()
-        .await
         .put_session_file(&created.id, "kernel.elf", &kernel)
         .await
         .unwrap();
@@ -571,8 +569,6 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
             assert!(
                 state
                     .tftp_manager
-                    .read()
-                    .await
                     .get_session_file(&created.id, "kernel.elf")
                     .await
                     .unwrap()
@@ -707,8 +703,6 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
             assert!(
                 state
                     .tftp_manager
-                    .read()
-                    .await
                     .get_session_file(&created.id, "kernel.elf")
                     .await
                     .unwrap()

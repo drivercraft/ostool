@@ -137,7 +137,7 @@ pub async fn build_test_app_state(
     manager: Arc<dyn TftpManager>,
 ) -> anyhow::Result<AppState> {
     prepare_backend(true, &path, &mut config).await?;
-    ostool_server::build_app_state(path, config, manager).await
+    ostool_server::build_app_state(path, config, |_| manager).await
 }
 
 /// Handler unit tests use a real administrator credential. Authentication-boundary
@@ -236,9 +236,15 @@ pub async fn provision_tls_proxy(
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("test board not found"))?;
     state.board_store.write_board(&board).await?;
+    let incarnation = state
+        .board_store
+        .version(board_id)
+        .await?
+        .unwrap()
+        .incarnation;
     let ca = tokio::fs::read_to_string(fixture.join("ca.pem")).await?;
     let app = authenticated_router(state).await?;
-    let request=axum::http::Request::builder().method("PUT").uri(format!("/api/v1/admin/boards/{board_id}/device-connection")).header("content-type","application/json").body(axum::body::Body::from(serde_json::json!({"endpoint":format!("https://127.0.0.1:{port}"),"token":token,"ca_pem":ca}).to_string()))?;
+    let request=axum::http::Request::builder().method("PUT").uri(format!("/api/v1/admin/boards/{board_id}/device-connection")).header("content-type","application/json").body(axum::body::Body::from(serde_json::json!({"expected_incarnation":incarnation,"endpoint":format!("https://127.0.0.1:{port}"),"token":token,"ca_pem":ca}).to_string()))?;
     let response = app.oneshot(request).await?;
     anyhow::ensure!(
         response.status() == axum::http::StatusCode::OK,

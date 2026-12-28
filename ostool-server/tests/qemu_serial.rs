@@ -158,16 +158,12 @@ async fn ovmf_identity_binds_serial_null_session_and_boots_kernel() -> anyhow::R
     let session = state.session_state(&created.id).await.unwrap();
     state
         .tftp_manager
-        .read()
-        .await
         .put_session_file(&created.id, "kernel.elf", &kernel)
         .await?;
     let initramfs = if let Some(file) = std::env::var_os("OSTOOL_QEMU_INITRAMFS") {
         let bytes = tokio::fs::read(file).await?;
         state
             .tftp_manager
-            .read()
-            .await
             .put_session_file(&created.id, "initramfs.cpio", &bytes)
             .await?;
         Some(BootFile {

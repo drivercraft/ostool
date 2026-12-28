@@ -29,8 +29,7 @@ async fn local_defaults_to_sqlite_and_never_falls_back_from_invalid_urls() {
         ..BuiltinTftpConfig::default_with_root(dir.path().join("cache"))
     });
     let open = |config: ServerConfig| {
-        let manager = build_tftp_manager(&config.tftp);
-        build_app_state(dir.path().join("unused.env"), config, manager)
+        build_app_state(dir.path().join("unused.env"), config, build_tftp_manager)
     };
     let state = open(config.clone()).await.unwrap();
     assert!(config.data_dir.join("ostool.sqlite3").is_file());
@@ -122,13 +121,9 @@ async fn survives_restart_and_edition_switch(sqlite: bool) -> anyhow::Result<()>
         toml::to_string(&board()).unwrap(),
     )
     .unwrap();
-    let state = build_app_state(
-        path.clone(),
-        config.clone(),
-        build_tftp_manager(&config.tftp),
-    )
-    .await
-    .unwrap();
+    let state = build_app_state(path.clone(), config.clone(), build_tftp_manager)
+        .await
+        .unwrap();
     assert!(state.boards.read().await.is_empty());
     let (_, version) = state.board_store.insert_board(&board()).await?;
     state
@@ -162,13 +157,9 @@ async fn survives_restart_and_edition_switch(sqlite: bool) -> anyhow::Result<()>
     config.auth.public_base_url = Some("http://127.0.0.1:2999".into());
     config.auth.bootstrap_admin_email = Some("storage-admin@test.local".into());
     config.auth.bootstrap_admin_password = Some("storage-password-123".into());
-    let public = build_app_state(
-        path.clone(),
-        config.clone(),
-        build_tftp_manager(&config.tftp),
-    )
-    .await
-    .unwrap();
+    let public = build_app_state(path.clone(), config.clone(), build_tftp_manager)
+        .await
+        .unwrap();
     assert_eq!(public.boards.read().await.len(), 1);
     assert_eq!(
         public.dtb_store.read("board.dtb").await.unwrap(),
@@ -207,7 +198,7 @@ async fn survives_restart_and_edition_switch(sqlite: bool) -> anyhow::Result<()>
         .unwrap();
     public.ota.delete_image(&ota_image.sha256).await.unwrap();
     config.edition = Edition::Local;
-    let local = build_app_state(path, config.clone(), build_tftp_manager(&config.tftp))
+    let local = build_app_state(path, config.clone(), build_tftp_manager)
         .await
         .unwrap();
     assert!(local.boards.read().await.is_empty());
@@ -250,7 +241,7 @@ async fn concurrent_editors_use_one_committed_snapshot(sqlite: bool) -> anyhow::
         ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
     });
     test_database::prepare_backend(sqlite, &path, &mut config).await?;
-    let state = build_app_state(path, config.clone(), build_tftp_manager(&config.tftp)).await?;
+    let state = build_app_state(path, config.clone(), build_tftp_manager).await?;
     let app = build_router(state.clone());
     let call = |method: &str, path: &str, body: Value| {
         let request = Request::builder()
@@ -352,12 +343,7 @@ async fn concurrent_editors_use_one_committed_snapshot(sqlite: bool) -> anyhow::
     let mut update = runtime["editable"].clone();
     update["network"]["interface"] = json!("lo");
     update["expected_revision"] = runtime["revision"].clone();
-    let mut transfer = tftp.clone();
-    transfer["expected_revision"] = transfer
-        .as_object_mut()
-        .unwrap()
-        .remove("revision")
-        .unwrap();
+    let mut transfer = json!({"tftp": tftp["tftp"],"expected_revision": tftp["revision"]});
     transfer["tftp"]["root_dir"] = json!(root.path().join("another"));
     let (a, b) = tokio::join!(
         call("PUT", "server-config", update),
@@ -379,9 +365,43 @@ async fn concurrent_editors_use_one_committed_snapshot(sqlite: bool) -> anyhow::
         .unwrap();
     assert_eq!(after["revision"], version);
     assert_eq!(after["tftp"], stored["tftp"]);
+    let active = tftp["tftp"].clone();
+    let save = |config: Value, revision: Value| {
+        call(
+            "PUT",
+            "tftp",
+            json!({"tftp":config,"expected_revision":revision}),
+        )
+    };
+    let mut desired = active.clone();
+    desired["root_dir"] = json!(root.path().join("next"));
+    let manager = state.tftp_manager.clone();
+    let (status, pending) = save(desired.clone(), after["revision"].clone()).await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert!(std::sync::Arc::ptr_eq(&manager, &state.tftp_manager));
+    assert_eq!(pending["active_tftp"], active);
+    assert_eq!(pending["tftp"], desired);
+    assert_eq!(pending["restart_required"], true);
+    assert_eq!(call("GET", "tftp", Value::Null).await.1, pending);
+    assert!(!root.path().join("next").exists());
     assert_eq!(
-        state.tftp_manager.read().await.root_dir(),
-        std::path::Path::new(stored["tftp"]["root_dir"].as_str().unwrap())
+        call("POST", "tftp/reconcile", Value::Null).await.1["code"],
+        "tftp_restart_required"
     );
+    let mut other = runtime["editable"].clone();
+    other["network"]["interface"] = json!("lo");
+    other["expected_revision"] = pending["revision"].clone();
+    let (status, saved) = call("PUT", "server-config", other).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (_, latest) = call("GET", "tftp", Value::Null).await;
+    assert_eq!(latest["tftp"], desired);
+    assert_eq!(latest["revision"], saved["revision"]);
+    assert_eq!(
+        save(active.clone(), pending["revision"].clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    let (_, restored) = save(active, latest["revision"].clone()).await;
+    assert_eq!(restored["restart_required"], false);
+    assert_eq!(restored["tftp"], restored["active_tftp"]);
     Ok(())
 }

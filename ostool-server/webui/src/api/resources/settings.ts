@@ -58,7 +58,7 @@ export const settings = {
     return request<AdminTftpConfigResponse>("/api/v1/admin/tftp", {
       method: "PUT",
       bodyJson: payload,
-      invalidates: ["tftp", "server", "tftp_status", "live"],
+      invalidates: ["tftp", "server"],
     });
   },
   reconcileTftp() {

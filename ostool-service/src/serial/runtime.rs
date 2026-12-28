@@ -703,7 +703,7 @@ mod tests {
     use crate::{
         BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
         PowerManagementConfig, RuntimeConfig, TftpConfig, UefiHttpProfile, build_lab_fixture,
-        session::SessionState, tftp::service::build_tftp_manager,
+        session::SessionState,
     };
     use httpboot_protocol::{SerialFlowControl, SerialParameters, SerialParity, SerialStopBits};
     use tokio::io::AsyncReadExt;
@@ -750,8 +750,7 @@ mod tests {
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(
             root.path().join("tftp"),
         ));
-        let manager = build_tftp_manager(&config.tftp);
-        let state = build_lab_fixture(config, manager).await.unwrap();
+        let state = build_lab_fixture(config).await.unwrap();
         for failure in [
             None,
             Some("kernel ELF architecture does not match declaration"),

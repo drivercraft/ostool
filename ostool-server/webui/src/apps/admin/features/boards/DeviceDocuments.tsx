@@ -1,15 +1,15 @@
 import { formatDateTime } from "@/utils/time";
 import { ListActions } from "@/components/list-actions";
 import { RowAction } from "@/components/row-action";
-import { Pencil, CircuitBoard } from "lucide-react";
+import { Pencil, CircuitBoard, Plus, Trash2 } from "lucide-react";
 import { useListPage } from "@/components/list-pagination";
-import { MessageToast } from "@/components/message-toast";
+import { useEditableResource } from "../../hooks/use-editable-resource";
+import { useAdminEdit } from "../../hooks/use-admin-edit";
 import { useEffect, useId, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { Plus, Trash2 } from "lucide-react";
 import { api } from "@/api/resources";
 import { admin, useList, useResource, useErrors } from "@/api/events";
-import type { DeviceDocument, DeviceDocumentView } from "@/types/api";
+import type { DeviceDocument, AdminDeviceDocumentView } from "@/types/api";
 import { ListToolbar } from "@/components/list-toolbar";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { Button } from "@/components/ui/button";
@@ -23,39 +23,28 @@ import {
   DataTable,
   Row,
   Cell,
-  useAction,
 } from "@/components/forms";
 import { Skeleton } from "@/components/ui/skeleton";
 
 export default function DeviceDocuments() {
   const { boardId } = useParams();
+  return boardId ? (
+    <DocumentDetail key={boardId} id={boardId} />
+  ) : (
+    <DocumentList />
+  );
+}
+
+function DocumentList() {
   const boards = useList("boards");
   const summaries = useResource("device_documents") ?? {};
-  const selected = useResource("device_document");
-  const error = useErrors().device_document;
   const [search, setSearch] = useState("");
-  useEffect(() => {
-    admin.setDeviceDocument(boardId ?? null);
-    return () => admin.setDeviceDocument(null);
-  }, [boardId]);
   const filtered = boards.filter((board) =>
     `${board.id} ${board.board_type}`
       .toLowerCase()
       .includes(search.toLowerCase()),
   );
   const pagination = useListPage(filtered, search);
-  if (boardId) {
-    if (error) return <MessageToast message={error} />;
-    if (!selected || selected.id !== boardId)
-      return <Skeleton className="h-64 w-full" />;
-    if (!selected.document)
-      return (
-        <Notice>
-          开发板不存在或已删除。<Link to="/device-documents">返回设备文档</Link>
-        </Notice>
-      );
-    return <DocumentEditor key={boardId} source={selected} />;
-  }
   return (
     <PagePanel
       table
@@ -106,12 +95,51 @@ export default function DeviceDocuments() {
     </PagePanel>
   );
 }
-function DocumentEditor({ source }: { source: DeviceDocumentView }) {
-  const [draft, setDraft] = useState<DeviceDocument>(() => source.document!);
-  const [revision, setRevision] = useState(source.revision);
+function DocumentDetail({ id }: { id: string }) {
+  const selected = useResource("device_document");
+  const error = useErrors().device_document;
+  useEffect(() => {
+    admin.setDeviceDocument(id);
+    return () => admin.setDeviceDocument(null);
+  }, [id]);
+  if (selected && "id" in selected && selected.id === id)
+    return (
+      <Notice>
+        开发板不存在或已删除。<Link to="/device-documents">返回设备文档</Link>
+      </Notice>
+    );
+  const retry = error && (
+    <ReloadNotice label="重试" onReload={refreshDocument}>
+      {error}
+    </ReloadNotice>
+  );
+  if (!selected || !("board_id" in selected) || selected.board_id !== id)
+    return retry || <Skeleton className="h-64 w-full" />;
+  return (
+    <>
+      {retry}
+      <DocumentEditor source={selected} />
+    </>
+  );
+}
+
+function DocumentEditor({ source }: { source: AdminDeviceDocumentView }) {
   const formId = useId();
-  const task = useAction();
-  const conflict = source.revision > revision;
+  const editable = useEditableResource({
+    ...useAdminEdit("device_document", source.board_id, "设备文档已发布"),
+    source: documentSnapshot(source),
+    refresh: refreshDocument,
+    save: async (draft, baseline) =>
+      documentSnapshot(
+        await api.saveDeviceDocument(
+          source.board_id,
+          baseline.revision,
+          baseline.incarnation!,
+          draft,
+        ),
+      ),
+  });
+  const { draft, update: setDraft, conflict, replaced } = editable;
   const set = <K extends keyof DeviceDocument>(
     key: K,
     value: DeviceDocument[K],
@@ -124,7 +152,7 @@ function DocumentEditor({ source }: { source: DeviceDocumentView }) {
         >
           <Button asChild variant="outline">
             <a
-              href={`/devices/${encodeURIComponent(source.id)}`}
+              href={`/devices/${encodeURIComponent(source.board_id)}`}
               target="_blank"
               rel="noreferrer"
             >
@@ -138,7 +166,7 @@ function DocumentEditor({ source }: { source: DeviceDocumentView }) {
             form={formId}
             type="submit"
             permission="devices.manage"
-            disabled={task.pending || conflict}
+            disabled={editable.saving || conflict}
           >
             保存并发布
           </Button>
@@ -147,32 +175,24 @@ function DocumentEditor({ source }: { source: DeviceDocumentView }) {
     >
       {conflict && (
         <ReloadNotice
-          onReload={() => {
-            setDraft(source.document!);
-            setRevision(source.revision);
-          }}
-          label="载入最新文档"
+          onReload={editable.reload}
+          label={replaced ? "打开新设备" : "载入最新文档"}
         >
-          文档已被其他管理员更新，当前输入已保留。
+          {replaced
+            ? "原设备已被替换。打开新设备将放弃旧草稿。"
+            : "文档已被其他管理员更新，当前输入已保留。"}
         </ReloadNotice>
       )}
       <form
         id={formId}
         onSubmit={(event) => {
           event.preventDefault();
-          void task.run(async () => {
-            const saved = await api.saveDeviceDocument(
-              source.id,
-              revision,
-              draft,
-            );
-            setRevision(saved.revision);
-          }, "设备文档已发布");
+          void editable.submit();
         }}
       >
         <Section
           title="公开介绍"
-          hint={`${source.id} · 以下内容将公开显示在设备详情页。`}
+          hint={`${source.board_id} · 以下内容将公开显示在设备详情页。`}
         >
           <TextField
             label="公开标题"
@@ -310,4 +330,19 @@ function DocumentEditor({ source }: { source: DeviceDocumentView }) {
       </form>
     </PagePanel>
   );
+}
+
+function refreshDocument() {
+  admin.refresh(["device_document"]);
+}
+function documentSnapshot(source: AdminDeviceDocumentView) {
+  const value: DeviceDocument = source.document ?? {
+    title: "",
+    summary: "",
+    description: "",
+    image_url: "",
+    highlights: [],
+    specifications: [],
+  };
+  return { value, revision: source.revision, incarnation: source.incarnation };
 }

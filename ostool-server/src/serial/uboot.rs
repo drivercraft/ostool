@@ -109,8 +109,6 @@ async fn boot(
     let _files = s.file_gate.lock().await;
     if state
         .tftp_manager
-        .read()
-        .await
         .get_session_file(&id, &request.path)
         .await?
         .is_none()

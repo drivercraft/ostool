@@ -1,5 +1,8 @@
 //! Explicitly public device documentation stored alongside board inventory.
-use super::Database;
+use super::{
+    Database,
+    boards::{BoardStore, BoardWriteError},
+};
 use crate::persistence::sql;
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
@@ -23,9 +26,10 @@ pub struct Specification {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct DocumentView {
-    pub id: String,
+    pub board_id: String,
+    pub incarnation: String,
     pub revision: i64,
-    pub document: DeviceDocument,
+    pub document: Option<DeviceDocument>,
 }
 #[derive(Serialize)]
 pub struct DocumentSummary {
@@ -76,24 +80,24 @@ impl DeviceDocument {
 }
 impl Database {
     pub async fn device_document(&self, id: &str) -> anyhow::Result<DocumentView> {
-        let row = self
+        let (incarnation, revision, document) = self
             .query(sql::documents::DOCUMENT)
             .bind(id)
-            .fetch_optional()
-            .await?;
-        match row {
-            Some(row) => Ok(DocumentView {
-                id: id.into(),
-                revision: row.try_get("revision")?,
-                document: serde_json::from_value(row.try_get("document")?)?,
-            }),
-            None => Ok(DocumentView {
-                id: id.into(),
-                revision: 0,
-                document: DeviceDocument::default(),
-            }),
-        }
+            .typed_optional::<(
+                String,
+                Option<i64>,
+                Option<sqlx::types::Json<DeviceDocument>>,
+            )>()
+            .await?
+            .ok_or_else(|| BoardWriteError::NotFound(id.to_owned()))?;
+        Ok(DocumentView {
+            board_id: id.into(),
+            incarnation,
+            revision: revision.unwrap_or(0),
+            document: document.map(|d| d.0),
+        })
     }
+
     pub async fn device_document_summaries(
         &self,
     ) -> anyhow::Result<BTreeMap<String, DocumentSummary>> {
@@ -113,31 +117,29 @@ impl Database {
             })
             .collect()
     }
-    /// A stale editor cannot overwrite a later publication.
     pub async fn save_device_document(
         &self,
         id: &str,
+        incarnation: &str,
         revision: i64,
         document: &DeviceDocument,
-    ) -> anyhow::Result<bool> {
-        document.validate()?;
-        if revision > 0 {
-            return Ok(self
-                .query(sql::documents::UPDATE_DOCUMENT)
+    ) -> anyhow::Result<Option<i64>> {
+        let mut tx = self.begin().await?;
+        BoardStore::check_parent_in(&mut tx, id, incarnation).await?;
+        let query = if revision == 0 {
+            tx.query(sql::documents::CREATE_DOCUMENT).bind(id)
+        } else {
+            tx.query(sql::documents::UPDATE_DOCUMENT)
                 .bind(id)
                 .bind(revision)
-                .bind(serde_json::to_value(document)?)
-                .execute()
-                .await?
-                .rows_affected()
-                == 1);
-        }
-        let result = self
-            .query(sql::documents::CREATE_DOCUMENT)
-            .bind(id)
-            .bind(serde_json::to_value(document)?)
-            .execute()
+        };
+        let revision = query
+            .bind(sqlx::types::Json(document))
+            .scalar_optional()
             .await?;
-        Ok(result.rows_affected() == 1)
+        if revision.is_some() {
+            tx.commit().await?;
+        }
+        Ok(revision)
     }
 }

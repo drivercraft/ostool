@@ -45,7 +45,7 @@ impl Fixture {
         test_database::prepare_backend(sqlite, &path, &mut config)
             .await
             .unwrap();
-        let state = build_app_state(path, config.clone(), build_tftp_manager(&config.tftp))
+        let state = build_app_state(path, config.clone(), build_tftp_manager)
             .await
             .unwrap();
         let board = board();
@@ -257,7 +257,7 @@ async fn local_lease_lifecycle_persists_filters_and_survives_restart(
     let restarted = build_app_state(
         (*f.state.config_path).clone(),
         config.clone(),
-        build_tftp_manager(&config.tftp),
+        build_tftp_manager,
     )
     .await
     .unwrap();
@@ -375,7 +375,7 @@ async fn interrupted_leases_are_not_restored_and_shutdown_and_expiry_have_distin
     let restarted = build_app_state(
         (*f.state.config_path).clone(),
         config.clone(),
-        build_tftp_manager(&config.tftp),
+        build_tftp_manager,
     )
     .await
     .unwrap();
@@ -709,7 +709,7 @@ async fn recovers_completed_sessions_after_storage_outage(sqlite: bool) -> anyho
         assert!(f.state.sessions.read().await.is_empty());
         drop(f.app);
         drop(f.state);
-        let state = build_app_state(path, config.clone(), build_tftp_manager(&config.tftp))
+        let state = build_app_state(path, config.clone(), build_tftp_manager)
             .await
             .unwrap();
         let page = state

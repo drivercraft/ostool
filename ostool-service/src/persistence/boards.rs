@@ -62,7 +62,7 @@ impl BoardStore {
             .await
     }
 
-    pub(crate) async fn record(
+    pub async fn record(
         &self,
         id: &str,
     ) -> Result<Option<(BoardConfig, BoardVersion)>, sqlx::Error> {
@@ -92,7 +92,29 @@ impl BoardStore {
         tx: &mut Transaction,
         id: &str,
     ) -> Result<Option<BoardVersion>, sqlx::Error> {
-        tx.query(Self::VERSION).bind(id).typed_optional().await
+        tx.query(Statement::dialect(
+            "SELECT revision,incarnation FROM board_records WHERE id=$1 FOR UPDATE",
+            "SELECT revision,incarnation FROM board_records WHERE id=$1",
+        ))
+        .bind(id)
+        .typed_optional()
+        .await
+    }
+
+    /// Lock the parent before any child record or revision allocator. SQLite
+    /// already holds the write lock through BEGIN IMMEDIATE.
+    pub async fn check_parent_in(
+        tx: &mut Transaction,
+        id: &str,
+        expected: &str,
+    ) -> anyhow::Result<()> {
+        let current = Self::version_in(tx, id)
+            .await?
+            .ok_or_else(|| BoardWriteError::NotFound(id.to_owned()))?;
+        if current.incarnation != expected {
+            return Err(BoardWriteError::IncarnationConflict.into());
+        }
+        Ok(())
     }
 
     pub async fn load_all(&self) -> anyhow::Result<BTreeMap<String, BoardConfig>> {
@@ -174,6 +196,7 @@ impl BoardStore {
     ) -> anyhow::Result<(BoardConfig, BoardVersion)> {
         let mut tx = self.database.begin().await?;
         if previous_id != board.id {
+            Self::check_parent_in(&mut tx, previous_id, &expected.incarnation).await?;
             // Credentials are bound to the old ID. Documents follow the ID
             // via ON UPDATE CASCADE and need a new revision.
             tx.query(Statement::common(
@@ -253,4 +276,6 @@ pub enum BoardWriteError {
     NotFound(String),
     #[error("board revision conflict: {0}")]
     RevisionConflict(String),
+    #[error("原设备已被替换，请重新打开设备")]
+    IncarnationConflict,
 }

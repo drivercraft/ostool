@@ -1,4 +1,4 @@
-use super::{Database, sql::devices};
+use super::{BoardStore, Database, sql::devices};
 use crate::api::error::ApiError;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ impl Database {
     pub(crate) async fn connection_info(
         &self,
         id: &str,
-    ) -> Result<Option<(String, Option<String>, i64)>, sqlx::Error> {
+    ) -> Result<Option<crate::device_security::ConnectionView>, sqlx::Error> {
         self.query(devices::CONNECTION_INFO)
             .bind(id)
             .typed_optional()
@@ -41,15 +41,17 @@ impl Database {
             .typed_optional()
             .await
     }
-    pub(crate) async fn save_device_connection(
+    pub async fn save_device_connection(
         &self,
         id: &str,
+        incarnation: &str,
         endpoint: &str,
         ca: &Option<String>,
         token: Option<String>,
         expected_revision: Option<i64>,
     ) -> Result<i64, ApiError> {
         let mut tx = self.begin().await?;
+        BoardStore::check_parent_in(&mut tx, id, incarnation).await?;
         // The allocator row also serializes admission at the connection cap.
         let revision = tx.query(devices::NEXT_REVISION).scalar_one::<i64>().await?;
         if expected_revision.is_none() {
@@ -89,19 +91,23 @@ impl Database {
     pub(crate) async fn remove_device_connection(
         &self,
         id: &str,
+        incarnation: &str,
         expected_revision: i64,
     ) -> Result<(), ApiError> {
-        let deleted = self
+        let mut tx = self.begin().await?;
+        BoardStore::check_parent_in(&mut tx, id, incarnation).await?;
+        let deleted = tx
             .query(devices::DELETE_CONNECTION)
             .bind(id)
             .bind(expected_revision)
             .execute()
             .await?;
-        if deleted.rows_affected() == 0 {
+        if deleted.rows_affected() != 1 {
             return Err(ApiError::revision_conflict(
                 "device_connection_revision_conflict",
             ));
         }
+        tx.commit().await?;
         Ok(())
     }
     pub(crate) async fn grant_device_file(
