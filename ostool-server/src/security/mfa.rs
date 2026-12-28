@@ -133,12 +133,8 @@ impl Verifier<'_> {
                 ApiError::service_unavailable("双重验证暂时不可用")
             },
         )?;
-        Ok(crypto::verify_totp(
-            &secret,
-            self.code,
-            Utc::now().timestamp(),
-            last,
-        ))
+        crypto::verify_totp(&secret, self.code, Utc::now().timestamp(), last)
+            .map_err(|_| ApiError::service_unavailable("双重验证暂时不可用"))
     }
     pub(crate) fn recovery_index(&self, user: Uuid, hashes: &[String]) -> Option<usize> {
         let normalized = normalize_recovery(self.code);

@@ -36,6 +36,7 @@ unicode-normalization = "0.1"
 captcha = { version = "1.0", default-features = false }
 ring = "0.17"
 subtle = "2.6"
+totp-rs = { version = "5.7", default-features = false }
 data-encoding = "2.9"
 ipnet = { version = "2", features = ["serde"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }

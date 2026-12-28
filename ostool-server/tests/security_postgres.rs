@@ -676,7 +676,13 @@ async fn totp_enrollment_login_recovery_codes_and_administrator_requirement(
     let secret = data_encoding::BASE32_NOPAD
         .decode(enrollment.body["secret"].as_str().unwrap().as_bytes())
         .unwrap();
-    let confirmation=f.request("POST","/api/v1/auth/security/confirm",Some(&cookies),json!({"challenge_id":enrollment.body["challenge_id"],"code":crypto::totp(&secret,Utc::now().timestamp()/30)})).await;
+    let authenticator = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, secret)?;
+    let confirmation = f.request(
+        "POST",
+        "/api/v1/auth/security/confirm",
+        Some(&cookies),
+        json!({"challenge_id":enrollment.body["challenge_id"], "code":authenticator.generate_current()?}),
+    ).await;
     assert_eq!(confirmation.status, StatusCode::OK, "{}", confirmation.body);
     let recovery = confirmation.body["recovery_codes"].as_array().unwrap();
     assert_eq!(recovery.len(), 8);
@@ -710,13 +716,34 @@ async fn totp_enrollment_login_recovery_codes_and_administrator_requirement(
         )
         .await;
     assert_eq!(invalid.status, StatusCode::UNAUTHORIZED);
-    let authenticated=f.request("POST","/api/v1/auth/mfa/verify",None,json!({"challenge_id":pending.body["challenge_id"],"code":crypto::totp(&secret,Utc::now().timestamp()/30+1)})).await;
-    assert_eq!(
-        authenticated.status,
-        StatusCode::OK,
-        "{}",
-        authenticated.body
+    // Different challenges for the same credential must consume one time step only once.
+    let concurrent = f.login(true).await;
+    assert_eq!(concurrent.status, StatusCode::ACCEPTED);
+    assert_ne!(
+        pending.body["challenge_id"],
+        concurrent.body["challenge_id"]
     );
+    let next = Utc::now().timestamp() as u64 + 30;
+    let code = authenticator.generate(next);
+    let verify = |challenge: &Value| {
+        f.request(
+            "POST",
+            "/api/v1/auth/mfa/verify",
+            None,
+            json!({"challenge_id":challenge["challenge_id"],"code":code}),
+        )
+    };
+    let (one, two) = tokio::join!(verify(&pending.body), verify(&concurrent.body));
+    let mut statuses = [one.status, two.status];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::UNAUTHORIZED]);
+    let consumed: i64 = f
+        .state
+        .database
+        .query(Statement::common("SELECT last_step FROM mfa_credentials"))
+        .scalar_one()
+        .await?;
+    assert_eq!(consumed, (next / 30) as i64);
     let second = f.login(true).await;
     let recovered = f
         .request(

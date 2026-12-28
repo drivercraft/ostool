@@ -4,9 +4,10 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use rand::RngCore;
-use ring::{aead, hmac};
+use ring::aead;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use totp_rs::{Algorithm, TOTP, TotpUrlError};
 
 pub fn random_token() -> String {
     let mut bytes = [0u8; 32];
@@ -87,25 +88,23 @@ pub fn open(key: &str, context: &str, value: &str) -> anyhow::Result<Vec<u8>> {
         .map_err(|_| anyhow::anyhow!("cannot decrypt MFA secret"))?
         .to_vec())
 }
-pub fn totp(secret: &[u8], step: i64) -> String {
-    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret);
-    let tag = hmac::sign(&key, &step.to_be_bytes());
-    let bytes = tag.as_ref();
-    let offset = (bytes[19] & 15) as usize;
-    let value = u32::from_be_bytes(
-        bytes[offset..offset + 4]
-            .try_into()
-            .expect("HMAC SHA1 slice"),
-    ) & 0x7fffffff;
-    format!("{:06}", value % 1_000_000)
-}
-pub fn verify_totp(secret: &[u8], code: &str, now: i64, last: i64) -> Option<i64> {
-    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+pub fn verify_totp(
+    secret: &[u8],
+    code: &str,
+    now: i64,
+    last: i64,
+) -> Result<Option<i64>, TotpUrlError> {
+    if now < 0 || code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
     }
-    ((now / 30 - 1)..=(now / 30 + 1))
-        .filter(|step| *step > last)
-        .find(|step| equal(&totp(secret, *step), code))
+    // Keep the replay window here so the transaction records the step that
+    // actually matched, including when a device clock runs ahead.
+    const PERIOD: i64 = 30;
+    let totp = TOTP::new(Algorithm::SHA1, 6, 0, PERIOD as u64, secret.to_vec())?;
+    let current = now / PERIOD;
+    Ok(((current - 1)..=(current + 1))
+        .filter(|&step| step >= 0 && step > last)
+        .find(|&step| equal(&totp.generate(step as u64 * totp.step), code)))
 }
 
 #[cfg(test)]
@@ -122,12 +121,36 @@ mod tests {
             (2000000000, "279037"),
             (20000000000, "353130"),
         ] {
-            assert_eq!(totp(secret, seconds / 30), code);
-            assert_eq!(verify_totp(secret, code, seconds, -1), Some(seconds / 30));
-            assert_eq!(verify_totp(secret, code, seconds, seconds / 30), None);
+            let step = seconds / 30;
+            assert_eq!(verify_totp(secret, code, seconds, -1).unwrap(), Some(step));
+            assert_eq!(verify_totp(secret, code, seconds, step).unwrap(), None);
         }
-        assert!(verify_totp(secret, "not-a-code", 59, -1).is_none());
     }
+
+    #[test]
+    fn totp_matches_adjacent_steps_once_and_rejects_invalid_inputs() {
+        let secret = b"12345678901234567890";
+        let time = 1_111_111_109;
+        let step = time / 30;
+        for offset in [-1, 1] {
+            let now = time + 30 * offset;
+            assert_eq!(
+                verify_totp(secret, "081804", now, step - 1).unwrap(),
+                Some(step)
+            );
+            assert_eq!(verify_totp(secret, "081804", now, step).unwrap(), None);
+            assert_eq!(
+                verify_totp(secret, "081804", now + 30 * offset, -1).unwrap(),
+                None
+            );
+        }
+        for invalid in ["", "81804", "0081804", " 81804", "08180a", "１２"] {
+            assert_eq!(verify_totp(secret, invalid, time, -1).unwrap(), None);
+        }
+        assert!(verify_totp(b"short", "081804", time, -1).is_err());
+        assert_eq!(verify_totp(secret, "081804", -1, -1).unwrap(), None);
+    }
+
     #[test]
     fn encryption_is_randomized_authenticated_and_bound_to_its_owner() {
         let key = STANDARD.encode([1u8; 32]);
