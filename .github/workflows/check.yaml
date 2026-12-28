@@ -76,6 +76,19 @@ jobs:
         pnpm --dir ostool-server/webui install --frozen-lockfile
         pnpm --dir ostool-server/webui test
         pnpm --dir ostool-server/webui build
+    - name: Install Chromium for Web UI integration tests
+      run: pnpm --dir ostool-server/webui exec playwright install --with-deps --only-shell chromium
+    - name: Web UI integration tests
+      id: webui_e2e
+      env:
+        OSTOOL_TEST_SERVER_BIN: ${{ github.workspace }}/target/${{ matrix.targets }}/debug/ostool-server
+      run: pnpm --dir ostool-server/webui test:e2e
+    - uses: actions/upload-artifact@v4
+      if: failure() && steps.webui_e2e.outcome == 'failure'
+      with:
+        name: webui-test-results
+        path: target/webui-test-results/
+        retention-days: 7
     - name: Server PostgreSQL integration and offline migration
       run: cargo test -p ostool-server --target ${{ matrix.targets }} --test cli_rental_contract --test security_postgres --test auth_postgres --test account_postgres --test audit_postgres --test unified_persistence --test board_migration --test lease_history --test dtb_status --test security_completion --test access_boundaries --test local_http --test device_documents --test api_response_security --test seed_admin -- --ignored
     - uses: actions/upload-artifact@v4

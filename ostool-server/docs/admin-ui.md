@@ -323,15 +323,16 @@ Linux 使用 inotify 监听串口设备节点、netlink 监听网卡/IPv4、syst
 两个应用的路由、登录、会话和主题独立，公共组件、接口与类型分别位于
 `src/components/`、`src/api/` 和 `src/types/api.ts`；不能相互导入私有页面。
 
-全局样式入口为 `src/styles/global.css`。API、事件流、配置转换和业务算法测试与源码同目录；
-不维护界面组件和浏览器测试。构建同时生成两个 HTML 和共享的
+全局样式入口为 `src/styles/global.css`。构建同时生成两个 HTML 和共享的
 带哈希资源；Vite 开发代理默认连接 4175 后端。数据库、域名与密钥不应编入 `VITE_*`。
 
 ## 开发与验证
 
 前端使用 React、TypeScript、Vite、Tailwind 和官方 shadcn 源码组件，pnpm 固定
 为 10.33.0。Prettier 维护 TSX/样式格式，Vitest 覆盖 API、事件流和业务算法。
-界面布局与交互采用手动验证，不维护组件测试、浏览器测试及其专用夹具。
+CI 使用 Node.js 24 和 Chromium 运行 `webui/e2e/` 下的 Playwright 冒烟测试。
+覆盖会员和后台登录、权限拦截、会话隔离、复制开发板、跨标签页草稿冲突和 DTB 增删改。
+布局、窄屏显示及真实硬件交互仍需手动验收。
 构建继续复制前端到 Cargo 输出目录，使用冻结锁文件安装依赖、构建并嵌入资源。
 
 ```bash
@@ -343,7 +344,13 @@ RUST_TEST_THREADS=4 cargo test -p ostool-server
 export OSTOOL_TEST_DATABASE_URL=postgres://ostool:ostool@127.0.0.1:54328/ostool_tests
 RUST_TEST_THREADS=4 cargo test -p ostool-server --test unified_persistence --test lease_history --test dtb_status --test security_postgres -- --ignored
 cargo build -p ostool-server
+pnpm --dir ostool-server/webui exec playwright install --only-shell chromium
+pnpm --dir ostool-server/webui test:e2e
 ```
+
+修改前端后请重新构建服务器，或通过 `OSTOOL_TEST_SERVER_BIN` 指向包含最新前端的二进制文件。
+每个用例使用独立临时目录、SQLite 和动态回环端口，直接访问服务器内嵌页面。
+测试仅在临时库中设置已知的图形验证码答案。失败截图和 Trace 位于 `target/webui-test-results/`。
 
 SQLx 按版本执行增量迁移。升级前停止服务并备份数据库及数据目录，保留原连接和 schema。
 部署、开发启动和旧板卡文件导入脚本保留，服务端测试夹具位于 `ostool-server/tests/fixtures/`。

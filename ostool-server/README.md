@@ -543,10 +543,9 @@ aligned with the React routers when adding pages.
 
 Shared controls are in `src/components/`, API clients/SSE in `src/api/`, contracts
 in `src/types/api.ts`, and styles under `src/styles/` with `global.css` as the
-entry. API, event-stream, configuration and algorithm tests live beside source;
-component and browser test suites are not maintained. Neither app imports the
-other's private pages. Website and console use independent browser sessions and theme settings,
-sharing accounts and role checks. `/login` opens `/account/*`, while
+entry. Unit tests live beside the source. Playwright smoke tests live in
+`webui/e2e/`. Each app keeps its own pages private. The website and console use
+independent browser sessions and theme settings, sharing accounts and role checks. `/login` opens `/account/*`, while
 `/qcl/login` rejects non-administrators. Logging out of one does not log out of
 the other. Local edition has no browser login or account/rental features.
 
@@ -1224,14 +1223,21 @@ cargo test -p ostool-server --test auth_postgres --test account_postgres \
   --test board_migration --test dtb_status --test lease_history --test cli_rental_contract \
   --test security_completion --test access_boundaries --test local_http \
   --test device_documents --test api_response_security --test seed_admin -- --ignored
+pnpm --dir ostool-server/webui install --frozen-lockfile
 pnpm --dir ostool-server/webui test
 pnpm --dir ostool-server/webui build
 cargo build -p ostool-server
+pnpm --dir ostool-server/webui exec playwright install --only-shell chromium
+pnpm --dir ostool-server/webui test:e2e
 ```
 
-The web test command covers API clients, event streams and business algorithms.
-UI component and browser tests, their fixtures and their dependencies have been
-removed. Verify visual changes manually and keep the production web build passing.
+Vitest covers API clients, event streams and business logic. The Chromium smoke
+tests use Node.js 24 and the UI embedded in the debug server. Rebuild that binary
+after UI changes or set `OSTOOL_TEST_SERVER_BIN` to a freshly built server.
+Each test starts a loopback server with temporary SQLite storage. The suite
+checks member and admin login, session isolation, board editing and DTB updates
+across tabs. Check layout and visual changes manually.
+
 Server tests continue to cover authentication, authorization, persistence, session
 lifecycle and hardware transport boundaries with disposable PostgreSQL.
 

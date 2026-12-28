@@ -147,26 +147,8 @@ Linux 使用 inotify 监听串口设备节点、netlink 监听网卡/IPv4、syst
 
 ## 开发与验证
 
-前端使用 React、TypeScript、Vite、Tailwind 和官方 shadcn 源码组件，pnpm 固定
-为 10.33.0。Prettier 用于维护 TSX/样式的一致格式；测试采用 Vitest、React Testing
-Library 和 Playwright。构建继续复制前端到 Cargo 输出目录、冻结锁文件安装、
-构建并嵌入资源；不提交依赖目录或构建产物。
-
-```bash
-pnpm --dir ostool-server/webui install --frozen-lockfile
-pnpm --dir ostool-server/webui test
-pnpm --dir ostool-server/webui build
-cargo test -p ostool-server
-cargo build -p ostool-server
-pnpm --dir ostool-server/webui exec playwright install chromium
-pnpm --dir ostool-server/webui test:e2e
-```
-
-浏览器测试启动临时目录下的真实服务器及 Vite 代理，使用 TCP 4174/4175、UDP
-2998，要求端口空闲；不会修改宿主服务或 `/etc/ostool-server`。自定义服务器二进制
-使用 `OSTOOL_TEST_SERVER_BIN`，已有 Chromium 可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE`。
-测试覆盖真实电源提交、UDP/HTTP 发现、SSE 更新、双客户端冲突、Loader 无请求
-离线、DTB 管理、会话释放、配置保存和移动端布局。
+前端使用 Vitest 验证业务逻辑，使用 Playwright 和 Chromium 验证嵌入式页面。
+构建、测试命令和临时服务器配置见[管理界面开发与验证](../ostool-server/docs/admin-ui.md#开发与验证)。
 
 ## 开发板清单和编辑
 
