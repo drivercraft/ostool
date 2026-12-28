@@ -10,7 +10,7 @@ import { PagePanel } from "@/components/page-panel";
 import { useServerList } from "@/components/server-list";
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import { useList } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { ListToolbar } from "@/components/list-toolbar";

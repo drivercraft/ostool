@@ -41,6 +41,7 @@ pub struct AppState {
     pub config_path: Arc<PathBuf>,
     pub config: Arc<RwLock<ServerConfig>>,
     pub(crate) rental_changed: Arc<tokio::sync::Notify>,
+    pub settings_revision: Arc<std::sync::atomic::AtomicI64>,
 }
 
 pub async fn build_app_state(
@@ -68,10 +69,10 @@ pub async fn build_app_state(
         ))
     });
     database.initialize_site().await?;
+    let (settings, settings_revision) = database
+        .initialize_record_with_revision("settings", &StoredSettings::from(&config))
+        .await?;
     {
-        let settings = database
-            .initialize_record("settings", &StoredSettings::from(&config))
-            .await?;
         let tftp_changed =
             serde_json::to_value(&config.tftp)? != serde_json::to_value(&settings.tftp)?;
         config.audit.retention_days = settings.audit_retention_days;
@@ -120,6 +121,7 @@ pub async fn build_app_state(
         config_path: Arc::new(config_path),
         config: Arc::new(RwLock::new(config)),
         rental_changed: Arc::new(tokio::sync::Notify::new()),
+        settings_revision: Arc::new(std::sync::atomic::AtomicI64::new(settings_revision)),
     };
 
     state.refresh_serial_exclusions().await?;
@@ -204,8 +206,11 @@ impl AppState {
         network: crate::TftpNetworkConfig,
         upload_limits: crate::UploadLimitsConfig,
         audit_retention_days: Option<u32>,
+        expected_revision: i64,
         can_manage_audit: bool,
-    ) -> Result<(), crate::api::error::ApiError> {
+    ) -> Result<ostool_service::api::models::AdminServerConfigResponse, crate::api::error::ApiError>
+    {
+        let _inventory = self.board_inventory_gate.lock().await;
         let mut config = self.config.write().await;
         let retention = audit_retention_days.unwrap_or(config.audit.retention_days.unwrap_or(0));
         if config.edition.is_public()
@@ -222,12 +227,22 @@ impl AppState {
         next.audit.retention_days = (retention > 0).then_some(retention);
         next.validate()
             .map_err(|error| crate::api::error::ApiError::bad_request(error.to_string()))?;
-        self.persist_settings(&next, next.audit.retention_days, next.edition.is_public())
+        let revision = self
+            .persist_settings(
+                &next,
+                next.audit.retention_days,
+                next.edition.is_public(),
+                expected_revision,
+            )
             .await?;
         *config = next;
-        drop(config);
-        self.admin_events.invalidate(&["server", "audit"]);
-        Ok(())
+        self.settings_revision
+            .store(revision, std::sync::atomic::Ordering::Release);
+        Ok(ostool_service::api::router::server_config_response(
+            &config,
+            Some(retention),
+            revision,
+        ))
     }
 }
 
@@ -832,6 +847,19 @@ mod tests {
                 .active_session_id
                 .as_deref(),
             Some(replacement.id.as_str())
+        );
+        let version = state.board_store.version(&board.id).await.unwrap().unwrap();
+        assert!(
+            state
+                .force_end_owned_session(&snapshot.id, Some((&board.id, &version)))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.get_session(&replacement.id).await.is_some());
+        assert_eq!(
+            state.board_store.version(&board.id).await.unwrap(),
+            Some(version)
         );
         state.force_end_session(&replacement.id).await.unwrap();
     }

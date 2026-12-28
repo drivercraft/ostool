@@ -1,4 +1,4 @@
-import type { AuthConfig } from "@/api/client";
+import type { AuthConfig } from "@/api/contracts";
 export function readAuthBootstrap(): AuthConfig | undefined {
   const element = document.getElementById("ostool-bootstrap");
   if (!element?.textContent) return;

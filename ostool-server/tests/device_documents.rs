@@ -199,15 +199,62 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
         .status(),
         StatusCode::OK
     );
+    // Old requests must not target a newly provisioned connection.
+    let connection = "/api/v1/admin/boards/doc-board/device-connection";
+    let old = device_security::projection(&state, "doc-board")
+        .await?
+        .unwrap();
+    let stale = format!("{connection}?expected_revision={}", old.revision.unwrap());
+    let token = Some(admin.access_token.as_str());
+    assert_eq!(
+        call("DELETE", &stale, token, Value::Null).await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            "PUT",
+            connection,
+            token,
+            json!({"endpoint":"https://new.example.com"})
+        )
+        .await?
+        .status(),
+        StatusCode::OK
+    );
+    for response in [
+        call("DELETE", &stale, token, Value::Null).await?,
+        call(
+            "PUT",
+            connection,
+            token,
+            json!({"endpoint":old.endpoint,"expected_revision":old.revision}),
+        )
+        .await?,
+    ] {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let error: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+        assert_eq!(error["code"], "device_connection_revision_conflict");
+    }
+    assert_eq!(
+        device_security::projection(&state, "doc-board")
+            .await?
+            .unwrap()
+            .endpoint,
+        "https://new.example.com"
+    );
     // An occupied target ID must roll back the connection deletion as well.
     let mut conflict = state.boards.read().await["doc-board"].clone();
     conflict.id = "occupied".into();
     conflict.network_identity.as_mut().unwrap().mac_address = "02:00:00:00:11:28".parse()?;
-    state.board_store.write_board(&conflict).await?;
+    let (_, occupied) = state.board_store.insert_board(&conflict).await?;
     assert!(
         state
             .board_store
-            .replace_board("doc-board", &conflict)
+            .replace_board_if_revision(
+                "doc-board",
+                &conflict,
+                &state.board_store.version("doc-board").await?.unwrap()
+            )
             .await
             .is_err()
     );
@@ -220,8 +267,20 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
         db.device_document("doc-board").await?.revision,
         original.revision
     );
-    state.board_store.delete_board("occupied").await?;
-    board["expected_revision"] = json!(1);
+    state
+        .board_store
+        .delete_board("occupied", &occupied)
+        .await?;
+    let detail = call(
+        "GET",
+        "/api/v1/admin/boards/doc-board",
+        Some(&admin.access_token),
+        Value::Null,
+    )
+    .await?;
+    let detail: Value = serde_json::from_slice(&to_bytes(detail.into_body(), 65536).await?)?;
+    board["expected_revision"] = detail["revision"].clone();
+    board["expected_incarnation"] = detail["incarnation"].clone();
     board["id"] = json!("renamed-doc-board");
     assert_eq!(
         call(
@@ -256,10 +315,18 @@ async fn authored_documents_are_public_revisioned_and_follow_board_lifecycle(
         .status(),
         StatusCode::NOT_FOUND
     );
+    let version = state
+        .board_store
+        .version("renamed-doc-board")
+        .await?
+        .expect("renamed board version");
     assert_eq!(
         call(
             "DELETE",
-            "/api/v1/admin/boards/renamed-doc-board",
+            &format!(
+                "/api/v1/admin/boards/renamed-doc-board?expected_revision={}&expected_incarnation={}",
+                version.revision, version.incarnation
+            ),
             Some(&admin.access_token),
             Value::Null
         )

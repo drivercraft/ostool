@@ -26,7 +26,7 @@ impl Database {
     pub(crate) async fn connection_info(
         &self,
         id: &str,
-    ) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    ) -> Result<Option<(String, Option<String>, i64)>, sqlx::Error> {
         self.query(devices::CONNECTION_INFO)
             .bind(id)
             .typed_optional()
@@ -47,42 +47,61 @@ impl Database {
         endpoint: &str,
         ca: &Option<String>,
         token: Option<String>,
-    ) -> Result<(), ApiError> {
+        expected_revision: Option<i64>,
+    ) -> Result<i64, ApiError> {
         let mut tx = self.begin().await?;
-        tx.postgres_only("LOCK TABLE device_connections IN SHARE ROW EXCLUSIVE MODE")
-            .await?;
-        let count: i64 = tx
-            .query(devices::OTHER_CONNECTIONS)
-            .bind(id)
-            .scalar_one()
-            .await?;
-        if count >= 4096 {
-            return Err(ApiError::conflict("设备认证配置数量已达上限"));
-        }
-        let token = match token {
-            Some(value) => Some(value),
-            None => tx
-                .query(devices::TOKEN)
+        // The allocator row also serializes admission at the connection cap.
+        let revision = tx.query(devices::NEXT_REVISION).scalar_one::<i64>().await?;
+        if expected_revision.is_none() {
+            let count = tx
+                .query(devices::OTHER_CONNECTIONS)
                 .bind(id)
-                .scalar_optional::<Option<String>>()
-                .await?
-                .flatten(),
+                .scalar_one::<i64>()
+                .await?;
+            if count >= 4096 {
+                return Err(ApiError::conflict("设备认证配置数量已达上限"));
+            }
+        }
+        let statement = if expected_revision.is_some() {
+            devices::UPDATE_CONNECTION
+        } else {
+            devices::INSERT_CONNECTION
         };
-        tx.query(devices::UPSERT_CONNECTION)
+        let query = tx
+            .query(statement)
             .bind(id)
             .bind(endpoint)
             .bind(ca)
             .bind(token)
-            .execute()
-            .await?;
+            .bind(revision);
+        let changed = match expected_revision {
+            Some(expected) => query.bind(Utc::now()).bind(expected).execute().await?,
+            None => query.execute().await?,
+        };
+        if changed.rows_affected() != 1 {
+            return Err(ApiError::revision_conflict(
+                "device_connection_revision_conflict",
+            ));
+        }
         tx.commit().await?;
-        Ok(())
+        Ok(revision)
     }
-    pub(crate) async fn remove_device_connection(&self, id: &str) -> Result<(), sqlx::Error> {
-        self.query(devices::DELETE_CONNECTION)
+    pub(crate) async fn remove_device_connection(
+        &self,
+        id: &str,
+        expected_revision: i64,
+    ) -> Result<(), ApiError> {
+        let deleted = self
+            .query(devices::DELETE_CONNECTION)
             .bind(id)
+            .bind(expected_revision)
             .execute()
             .await?;
+        if deleted.rows_affected() == 0 {
+            return Err(ApiError::revision_conflict(
+                "device_connection_revision_conflict",
+            ));
+        }
         Ok(())
     }
     pub(crate) async fn grant_device_file(

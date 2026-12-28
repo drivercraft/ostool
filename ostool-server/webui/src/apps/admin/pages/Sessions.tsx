@@ -9,7 +9,7 @@ import { ListToolbar } from "@/components/list-toolbar";
 import { useEffect, useState } from "react";
 import { formatDateTime, formatLeaseRemaining } from "@/utils/time";
 import { admin, useList, useResource } from "@/api/events";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import {
   DataTable,
   Row,

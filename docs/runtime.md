@@ -218,7 +218,7 @@ python3 tests/uboot_service.py target/debug/ostool target/debug/ostool-server
 
 ## 项目工作台接入
 
-`ostool board schema` 返回实体板的 JSON Schema，`ostool board local` 只查询当前用户的本机服务。登记时用 `ostool board local --create` 从标准输入读取一份 JSON 配置，更新时用 `ostool board local --update ID`，板卡 ID 必须与原记录一致。两种写入都经过现有服务的权限与资源检查。
+`ostool board schema` 返回实体板的 JSON Schema，`ostool board local` 只查询当前用户的本机服务。登记时用 `ostool board local --create` 从标准输入读取一份 JSON 配置，更新时用 `ostool board local --update ID`，板卡 ID 必须与原记录一致。更新时在完整配置里加入 `expected_revision` 和 `expected_incarnation`，取值来自开始编辑时清单或详情中的 `revision` 和 `incarnation`。例如，版本为 3 的记录需要附上 `"expected_revision": 3` 以及对应的身份标识。冲突后保留草稿并核对最新配置，再决定如何合并。两种写入都经过现有服务的权限与资源检查。
 
 `ostool board types` 使用已有服务配置列出板型、标签、总数和空闲数。可用 `--server` 显式选择服务。项目工作台不需要读取租约人员信息。
 

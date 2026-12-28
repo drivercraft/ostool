@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { queryKey, useViewFilters } from "@/api/use-view-filters";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { admin, account } from "@/api/events";
 import type {
   ListFilters,
@@ -8,17 +9,6 @@ import type {
   RentalRequest,
 } from "@/types/api";
 import { ListPagination } from "./list-pagination";
-
-export const queryKey = (query: object) =>
-  JSON.stringify(
-    Object.entries(query)
-      .filter(([, v]) => v !== undefined && v !== null && v !== "")
-      .map(([k, v]) => [
-        k,
-        k === "from" || k === "to" ? Date.parse(String(v)) : v,
-      ])
-      .sort(([a], [b]) => String(a).localeCompare(String(b))),
-  );
 
 type Rows = {
   users: ManagedUser;
@@ -47,21 +37,7 @@ export function useServerList<K extends keyof Rows>(
     page,
     page_size: selection.size,
   };
-  const identity = queryKey(filters);
-  const previousSearch = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    const delayed =
-      previousSearch.current !== undefined &&
-      previousSearch.current !== search.q;
-    previousSearch.current = search.q;
-    if (!delayed) {
-      store.setListingFilters(filters);
-      return;
-    }
-    const timer = setTimeout(() => store.setListingFilters(filters), 300);
-    return () => clearTimeout(timer);
-  }, [identity]);
-  useEffect(() => () => store.setListingFilters(null), []);
+  const identity = useViewFilters(store, "listing", filters);
   const raw = useSyncExternalStore(store.subscribe, () => store.get("listing"));
   const data =
     raw?.query?.view === view ? (raw as ListPage<Rows[K]>) : undefined;

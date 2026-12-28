@@ -1,3 +1,4 @@
+import { mutateDtb } from "@/api/resources/dtbs";
 import { formatDateTime } from "@/utils/time";
 import { EnableAction } from "@/components/enable-action";
 import { Badge } from "@/components/ui/badge";
@@ -9,7 +10,7 @@ import { PagePanel } from "@/components/page-panel";
 import { useListPage } from "@/components/list-pagination";
 import { ListToolbar } from "@/components/list-toolbar";
 import { useEffect, useRef, useState } from "react";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import { admin, useList } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import {
@@ -129,7 +130,7 @@ export default function Dtbs() {
                       name={`DTB ${d.name}`}
                       permission="dtbs.manage"
                       action={(enabled) =>
-                        admin.mutateDtb(d.name, () =>
+                        mutateDtb(admin, d.name, () =>
                           api.setDtbDisabled(d.name, !enabled),
                         )
                       }
@@ -149,7 +150,7 @@ export default function Dtbs() {
                     label="删除"
                     description={`删除 DTB ${d.name}？已被板卡引用的文件不能删除。`}
                     action={() =>
-                      admin.mutateDtb(d.name, async () => {
+                      mutateDtb(admin, d.name, async () => {
                         await api.deleteDtb(d.name);
                         return null;
                       })
@@ -203,7 +204,7 @@ function DtbDialog({
     setSent(0);
     const options = { signal: controller.signal, uploadProgress: setSent };
     try {
-      const result = await admin.mutateDtb(dtb?.name ?? target, () =>
+      const result = await mutateDtb(admin, dtb?.name ?? target, () =>
         dtb
           ? api.updateDtb(dtb.name, target, file, options)
           : api.createDtb(target, file!, options),

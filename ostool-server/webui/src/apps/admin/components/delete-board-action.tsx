@@ -1,17 +1,21 @@
 import type { LucideIcon } from "lucide-react";
-import { api } from "@/api/client";
-import { canDeleteBoard } from "../board-status";
+import { api } from "@/api/resources";
+import { canDeleteBoard } from "@/apps/admin/features/boards/board-status";
 import { admin, type Runtime } from "@/api/events";
 import { ConfirmAction } from "@/components/forms";
 import { usePermissions } from "@/components/permissions";
 
 export function DeleteBoardAction({
   id,
+  revision,
+  incarnation,
   icon,
   runtime,
   onDeleted,
 }: {
   id: string;
+  revision: number;
+  incarnation: string;
   icon?: LucideIcon;
   runtime: Runtime | undefined;
   onDeleted?: () => void;
@@ -32,9 +36,11 @@ export function DeleteBoardAction({
           ? `删除开发板 ${id}？将强制结束其会话${rentals ? "并取消未结束的租赁" : ""}，不等待设备恢复。历史记录将保留。`
           : `删除开发板 ${id} 的配置？`
       }
-      disabled={!canDeleteBoard(runtime, force, can)}
+      disabled={
+        !revision || !incarnation || !canDeleteBoard(runtime, force, can)
+      }
       action={async () => {
-        await api.deleteBoard(id, force);
+        await api.deleteBoard(id, force, revision, incarnation);
         onDeleted?.();
       }}
     />

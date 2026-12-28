@@ -186,6 +186,13 @@ unchanged so SQLx can verify their checksums. Restrict public access during the 
 until outstanding security windows have expired. Existing credentials and
 proofs stay in the database.
 
+Both databases migrate existing boards in place. Each board receives a persistent
+`incarnation` and a `revision`. Runtime and TFTP settings share a revision.
+Device connection revisions advance even after deletion and recreation.
+Upgrade the embedded UI and API clients together. Reload open editors before
+saving and use the versions from the new API. For a downgrade, restore the
+pre-upgrade database along with the old application.
+
 PostgreSQL migrations stop on inconsistent inventory. Check the reported board
 ID against the payload, supply the missing board type or restore the referenced
 DTB from a known-good backup. Verify its byte length and SHA-256 before retrying.
@@ -544,8 +551,12 @@ same number separately. Record IDs remain unchanged.
 Board, user and custom-role lists provide quick enable/disable actions in both
 table and card layouts. Updates retain permission checks, activation validation,
 self-account protection and role revision checks. SSE notifies other pages of changes.
-Board and user status updates use `PATCH` on their admin item routes with a
-`{"disabled": boolean}` body; role actions reuse the revisioned role `PUT`.
+Board status updates use `PATCH` with `disabled`, `expected_revision` and
+`expected_incarnation` from the list or detail snapshot. Board `PUT` requires
+the same pair. Board `DELETE` takes both as query parameters, including forced
+deletion. On a version conflict, keep the draft and reload the record before
+retrying. User status updates use `PATCH` with `disabled`. Role actions reuse the
+revisioned role `PUT`.
 Current sessions show one primary status; terminal connection is secondary text
 and automatic serial diagnostics are available on demand. Releasing sessions no
 longer display unrelated connection or default device-wait badges.
@@ -1246,8 +1257,10 @@ Administrators retain direct scheduled assignment and application approval.
 HTTPS origin. Native axloader needs no CA or token. Devices that support authentication
 may use an optional token of 32–512 printable characters; leaving it empty preserves
 an existing encrypted token. HTTPS devices may supply a custom CA PEM. Changes require
-an idle board. Set and back up `OSTOOL_MFA_ENCRYPTION_KEY` before storing credentials;
-no key is needed for a credential-free HTTP device connection.
+an idle board. To modify an existing configuration, pass its current `revision`
+as `expected_revision` in the PUT body or the DELETE query string.
+Set and back up `OSTOOL_MFA_ENCRYPTION_KEY` before storing credentials.
+No key is needed for a credential-free HTTP device connection.
 
 
 ### Public device documentation

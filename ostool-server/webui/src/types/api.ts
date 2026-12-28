@@ -168,6 +168,7 @@ export type BootConfig = UbootProfile | PxeProfile | UefiHttpProfile;
 
 export interface BoardConfig {
   revision: number;
+  incarnation: string;
   allow_instant_use?: boolean;
   reset_command?: string | null;
   id: string;
@@ -196,6 +197,7 @@ export interface AdminBoardSummary {
   created_at?: string | null;
   updated_at?: string | null;
   revision: number;
+  incarnation: string;
   power_management: AdminPowerSummary;
   allow_instant_use?: boolean;
   id: string;
@@ -208,6 +210,7 @@ export interface AdminBoardSummary {
 }
 export interface AdminBoardUpsertRequest {
   expected_revision?: number;
+  expected_incarnation?: string;
   allow_instant_use?: boolean;
   reset_command?: string | null;
   id: string | null;
@@ -332,6 +335,11 @@ export interface AdminSessionsResponse {
 
 export interface AdminTftpConfigResponse {
   tftp: TftpConfig;
+  revision: number;
+}
+export interface AdminTftpConfigUpdateRequest {
+  tftp: TftpConfig;
+  expected_revision: number;
 }
 
 export interface AdminTftpStatusResponse {
@@ -365,9 +373,11 @@ export interface AdminServerConfigEditable {
 export interface AdminServerConfigResponse {
   readonly: AdminServerConfigReadonly;
   editable: AdminServerConfigEditable;
+  revision: number;
 }
 
 export interface UpdateServerConfigRequest {
+  expected_revision: number;
   audit_retention_days?: number;
   network: TftpNetworkConfig;
   upload_limits: UploadLimitsConfig;
@@ -926,6 +936,7 @@ export interface DeviceConnection {
   endpoint: string;
   ca_pem: string | null;
   configured: boolean;
+  revision: number | null;
 }
 
 /** Authored public information; never includes operational board configuration. */

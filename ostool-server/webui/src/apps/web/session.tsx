@@ -5,7 +5,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { api, type AuthUser } from "@/api/client";
+import { api } from "@/api/resources";
+import { type AuthUser } from "@/api/contracts";
 import { account, useAccountResource } from "@/api/events";
 import { useEdition } from "@/edition";
 import { sessionSignalKey } from "@/auth-session";

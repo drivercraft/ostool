@@ -90,9 +90,31 @@ kind="uboot"
         assert "notes" not in summary and "reset_command" not in summary
         detail = json.loads(request("admin/boards/fixture"))
         assert summary["id"] == detail["id"] == "fixture"
+        assert summary["revision"] == detail["revision"] == 1
+        # Each installation created its own board. Only compare the identity within it.
+        incarnation = summary.pop("incarnation")
+        assert incarnation and incarnation == detail.pop("incarnation")
         live = json.loads(request("admin/live?topics=jobs"))
         assert set(live) == {"jobs"} and isinstance(live["jobs"], list)
         return summary, detail
+
+    def check_local_update():
+        board = json.loads(request("admin/boards/fixture"))
+        args = [binary, "board", "local", "--update", "fixture"]
+        def update():
+            return subprocess.run(args, cwd=guest, input=json.dumps(board).encode(),
+                                  capture_output=True, timeout=10)
+        assert update().returncode != 0
+        board["expected_revision"] = board.pop("revision")
+        board["expected_incarnation"] = board.pop("incarnation")
+        board["notes"] = "saved"
+        saved = update()
+        assert saved.returncode == 0, saved.stderr
+        assert json.loads(saved.stdout)["revision"] == board["expected_revision"] + 1
+        board["notes"] = "stale"
+        conflict = update()
+        assert conflict.returncode != 0 and b"board_revision_conflict" in conflict.stderr
+        assert json.loads(request("admin/boards/fixture"))["notes"] == "saved"
 
     def start_lab(backend):
         global lab_url, lab
@@ -152,6 +174,7 @@ kind="uboot"
             if mode == "local":
                 subprocess.run([binary, "board", "setup", "board.toml"], cwd=guest, check=True, timeout=10)
                 local_contract = board_contract()
+                check_local_update()
                 created = json.loads(request("sessions", "POST", {"board_type": "virt"}))
                 path = "sessions/" + created["session_id"]
                 retained = json.loads(request(path + "/retain", "POST"))

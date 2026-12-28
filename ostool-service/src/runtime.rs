@@ -21,7 +21,7 @@ use crate::{
     },
     persistence::{
         Database,
-        boards::BoardStore,
+        boards::{BoardStore, BoardVersion},
         dtbs::{DtbStore, board_preset_dtb_name},
         leases::{Admission, Decision},
     },
@@ -323,41 +323,31 @@ impl Runtime {
     pub async fn save_board_locked(
         &self,
         board: &BoardConfig,
-        previous: Option<&str>,
-    ) -> anyhow::Result<i64> {
-        self.save_board_locked_with_revision(board, previous, None)
-            .await
-    }
-
-    pub async fn save_board_locked_with_revision(
-        &self,
-        board: &BoardConfig,
-        previous: Option<&str>,
-        expected_revision: Option<i64>,
-    ) -> anyhow::Result<i64> {
-        self.prepare_board_serial_exclusions(board, previous)
+        previous: Option<(&str, &BoardVersion)>,
+    ) -> anyhow::Result<(BoardConfig, BoardVersion)> {
+        self.prepare_board_serial_exclusions(board, previous.map(|(id, _)| id))
             .await?;
         let result = match previous {
-            Some(id) => {
+            Some((id, expected)) => {
                 self.board_store
-                    .replace_board_if_revision(id, board, expected_revision)
+                    .replace_board_if_revision(id, board, expected)
                     .await
             }
             None => self.board_store.insert_board(board).await,
         };
-        let revision = match result {
-            Ok(revision) => revision,
+        let (board, version) = match result {
+            Ok(saved) => saved,
             Err(error) => {
                 self.refresh_serial_exclusions().await?;
                 return Err(error);
             }
         };
         let mut boards = self.boards.write().await;
-        if let Some(id) = previous {
+        if let Some((id, _)) = previous {
             boards.remove(id);
         }
         boards.insert(board.id.clone(), board.clone());
-        Ok(revision)
+        Ok((board, version))
     }
 
     pub async fn dtb_in_use(&self, name: &str) -> bool {
@@ -374,22 +364,18 @@ impl Runtime {
         target: &str,
         content: Option<&[u8]>,
     ) -> anyhow::Result<Option<(crate::DtbFile, Vec<String>)>> {
-        let Some(file) = self
+        let Some((file, changed)) = self
             .dtb_store
             .rename_with_content(current, target, content)
             .await?
         else {
             return Ok(None);
         };
-        let mut changed = Vec::new();
-        if current != target {
+        if !changed.is_empty() {
             let mut boards = self.boards.write().await;
-            for board in boards.values_mut() {
-                if let Some(name) = board.boot.dtb_name_mut()
-                    && name.as_deref() == Some(current)
-                {
+            for id in &changed {
+                if let Some(name) = boards.get_mut(id).and_then(|b| b.boot.dtb_name_mut()) {
                     *name = Some(target.to_owned());
-                    changed.push(board.id.clone());
                 }
             }
         }
@@ -626,6 +612,7 @@ impl Runtime {
                             Some((record.created_at, record.updated_at)),
                         );
                         summary.revision = record.revision;
+                        summary.incarnation = record.incarnation;
                         summary.dtb_disabled = record.dtb_disabled.or(summary.dtb_disabled);
                         summary
                     })
@@ -650,11 +637,13 @@ impl Runtime {
         Ok(boards)
     }
 
-    pub async fn board_detail(&self, board_id: &str) -> anyhow::Result<Option<(BoardConfig, i64)>> {
-        let Some(record) = self.board_store.record(board_id).await? else {
+    pub async fn board_detail(
+        &self,
+        board_id: &str,
+    ) -> anyhow::Result<Option<(BoardConfig, BoardVersion)>> {
+        let Some((mut board, version)) = self.board_store.record(board_id).await? else {
             return Ok(None);
         };
-        let mut board = record.config;
         if let Some(mut serial) = board.serial {
             let resolved = tokio::task::spawn_blocking(move || {
                 BoardPorts::default().resolve_serial(&mut serial);
@@ -664,7 +653,7 @@ impl Runtime {
             .map_err(anyhow::Error::from)?;
             board.serial = Some(resolved);
         }
-        Ok(Some((board, record.revision)))
+        Ok(Some((board, version)))
     }
 
     pub async fn get_session(&self, session_id: &str) -> Option<Session> {

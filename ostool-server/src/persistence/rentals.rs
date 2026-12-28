@@ -3,7 +3,10 @@
 use super::{Database, accounts::User, auto_approval, sql};
 use crate::{BoardConfig, api::error::ApiError, security::permissions::Access};
 use chrono::{DateTime, Utc};
-use ostool_service::persistence::{boards::BoardStore, query::Query};
+use ostool_service::persistence::{
+    boards::{BoardStore, BoardVersion},
+    query::Query,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -464,11 +467,19 @@ impl Database {
         board: &str,
         force: bool,
         public: bool,
+        expected: &BoardVersion,
     ) -> Result<(), ApiError> {
         let mut tx = self.begin().await.map_err(db_error)?;
         tx.advisory_lock(board, BOARD_LOCK)
             .await
             .map_err(db_error)?;
+        let current = BoardStore::version_in(&mut tx, board)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| ApiError::not_found("开发板不存在"))?;
+        if &current != expected {
+            return Err(ApiError::revision_conflict("board_revision_conflict"));
+        }
         if force {
             tx.query(sql::rentals::CANCEL_FUTURE)
                 .bind(board)
@@ -478,7 +489,7 @@ impl Database {
         } else if public {
             Self::check_reservations(tx.query(sql::rentals::HAS_FUTURE), board).await?;
         }
-        BoardStore::delete_in(&mut tx, board).await?;
+        BoardStore::delete_in(&mut tx, board, expected).await?;
         tx.commit().await.map_err(db_error)
     }
 

@@ -1,6 +1,7 @@
 import { MessageToast } from "@/components/message-toast";
 import { useEffect, useId, useState, type FormEvent } from "react";
-import { api, type SecurityStatus } from "@/api/client";
+import { api } from "@/api/resources";
+import { type SecurityStatus } from "@/api/contracts";
 import {
   Dialog,
   DialogContent,

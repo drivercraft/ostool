@@ -20,9 +20,9 @@ import {
 } from "@/components/ui/dialog";
 import { DataTable, Row, Cell } from "@/components/forms";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
-import { useEffect, useId, useState } from "react";
-import { api } from "@/api/client";
-import { useResource, useList } from "@/api/events";
+import { useId, useState } from "react";
+import { api } from "@/api/resources";
+import { admin, useResource, useList } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -33,10 +33,8 @@ import {
   SelectField,
   CheckField,
   Notice,
-  useAction,
 } from "@/components/forms";
-import { useEditableResource } from "../hooks/use-editable-resource";
-export { Server, Tftp, TftpState } from "./SettingsServices";
+import { useEditableResource } from "../../hooks/use-editable-resource";
 // 可编辑业务策略与部署密钥分开；页面始终通过 SSE 接收保存结果。
 type PolicyField = {
   key: keyof import("@/types/api").AccountSettings;
@@ -198,13 +196,22 @@ function DevelopmentRegistrationCode({
 export function Accounts({ group }: { group: "security" | "email" }) {
   const source = useResource("account_settings");
   return source ? (
-    <AccountForm source={source} group={group} />
+    <AccountForm key={group} source={source} group={group} />
   ) : (
     <PagePanel>
       <Skeleton className="h-40 w-full" />
     </PagePanel>
   );
 }
+function accountDraft(settings: import("@/types/api").AccountSettings) {
+  return {
+    settings,
+    text: {} as Partial<
+      Record<keyof typeof settings | keyof typeof settings.name_policy, string>
+    >,
+  };
+}
+
 function AccountForm({
   source,
   group,
@@ -214,78 +221,47 @@ function AccountForm({
 }) {
   const { can } = usePermissions();
   const id = useId(),
-    task = useAction(),
     deliveries = useList("mail_deliveries");
-  const [draft, setDraft] = useState<
-    Partial<import("@/types/api").AccountSettings>
-  >({});
-  const [keywordDraft, setKeywordDraft] = useState<
-    Partial<Record<keyof import("@/types/api").NamePolicy, string>>
-  >({});
-  const [listDraft, setListDraft] = useState<
-    Partial<Record<"admin_allowed_networks" | "turnstile_hostnames", string>>
-  >({});
   const [secretDraft, setSecretDraft] = useState<
     import("@/types/api").SecretUpdates
   >({});
-  const [baselineRevision, setBaselineRevision] = useState(source.revision);
-  const [baseline, setBaseline] = useState(source.settings),
-    [awaiting, setAwaiting] = useState(0),
-    [historyOpen, setHistoryOpen] = useState(false);
-  const dirty =
-    (Object.keys(draft).length > 0 || Object.keys(secretDraft).length > 0) &&
-    !awaiting;
-  const current = {
-    ...source.settings,
-    ...(dirty || awaiting > source.revision ? draft : {}),
-  };
-  const secretDirty = Object.keys(secretDraft).length > 0;
-  const policyConflict =
-    (secretDirty && source.revision !== baselineRevision) ||
-    (dirty &&
-      (Object.keys(draft) as (keyof typeof draft)[]).some(
-        (key) =>
-          JSON.stringify(source.settings[key]) !==
-          JSON.stringify(baseline[key]),
-      ));
+  const [historyOpen, setHistoryOpen] = useState(false);
+  function clearInputs() {
+    setSecretDraft({});
+  }
   const editable = useEditableResource({
-    source: JSON.stringify({
-      revision: source.revision,
-      settings: source.settings,
-    }),
-    draft: JSON.stringify({ settings: current, secret_updates: secretDraft }),
     resourceKey: "account-settings",
+    source: { value: accountDraft(source.settings), revision: source.revision },
+    refresh: () => admin.refresh(["account_settings"]),
+    message: "策略已保存",
+    secretDirty: Object.keys(secretDraft).length > 0,
+    save: async ({ settings: current }, baseline) => {
+      const { revision, settings } = await api.updateAccountSettings(
+        baseline.revision,
+        current,
+        secretDraft,
+      );
+      return { revision, value: accountDraft(settings) };
+    },
+    onSaved: clearInputs,
   });
-  const conflict = policyConflict || editable.conflict;
-  useEffect(() => {
-    if (awaiting && source.revision >= awaiting) {
-      setBaselineRevision(source.revision);
-      setDraft({});
-      setKeywordDraft({});
-      setListDraft({});
-      setSecretDraft({});
-      setAwaiting(0);
-    }
-  }, [awaiting, source.revision]);
-  const change = (key: keyof typeof current, value: unknown) => {
-    if (awaiting) {
-      setAwaiting(0);
-      setBaseline(current);
-    } else if (!dirty) {
-      setBaseline(source.settings);
-      setBaselineRevision(source.revision);
-    }
-    setDraft((d) => ({ ...d, [key]: value }));
+  const {
+    dirty,
+    draft: { settings: current, text },
+    conflict,
+  } = editable;
+  const change = (
+    key: keyof typeof current,
+    value: unknown,
+    input?: Record<string, string>,
+  ) => {
+    editable.update((old) => ({
+      settings: { ...old.settings, [key]: value },
+      text: input ? { ...old.text, ...input } : old.text,
+    }));
   };
   const secretKeys = ["turnstile_secret"] as const;
   const secretConfigured = (key: "turnstile_secret") => source.secrets[key];
-  const changeSecrets = (updates: import("@/types/api").SecretUpdates) => {
-    if (!dirty) {
-      setBaseline(source.settings);
-      setBaselineRevision(source.revision);
-    }
-    setSecretDraft(updates);
-  };
   return (
     <PagePanel
       footer={
@@ -299,15 +275,10 @@ function AccountForm({
         >
           <Button
             variant="outline"
-            disabled={task.pending}
+            disabled={editable.saving}
             onClick={() => {
-              setDraft({});
-              setKeywordDraft({});
-              setListDraft({});
-              setSecretDraft({});
-              setAwaiting(0);
-              setBaseline(source.settings);
-              setBaselineRevision(source.revision);
+              clearInputs();
+              editable.reset();
             }}
           >
             取消
@@ -316,9 +287,9 @@ function AccountForm({
             permission="security.manage"
             type="submit"
             form={id}
-            disabled={!dirty || conflict || task.pending}
+            disabled={!dirty || conflict || editable.saving}
           >
-            {task.pending ? "保存中…" : "保存配置"}
+            {editable.saving ? "保存中…" : "保存配置"}
           </Button>
         </EditorFooter>
       }
@@ -332,20 +303,11 @@ function AccountForm({
         id={id}
         onSubmit={(event) => {
           event.preventDefault();
-          if (!conflict)
-            void task.run(async () => {
-              await api.updateAccountSettings(
-                secretDirty ? baselineRevision : source.revision,
-                current,
-                secretDraft,
-              );
-              setSecretDraft({});
-              setAwaiting(source.revision + 1);
-            }, "策略已保存");
+          if (can("security.manage")) void editable.submit();
         }}
       >
         <fieldset
-          disabled={task.pending || !can("security.manage")}
+          disabled={editable.saving || !can("security.manage")}
           className="settings-fields"
         >
           {group === "email" && (
@@ -354,9 +316,9 @@ function AccountForm({
               secrets={source.secrets}
               updates={secretDraft}
               onChange={change}
-              onSecretsChange={changeSecrets}
-              revision={secretDirty ? baselineRevision : source.revision}
-              disabled={conflict || task.pending || !can("security.manage")}
+              onSecretsChange={setSecretDraft}
+              revision={editable.revision}
+              disabled={conflict || editable.saving || !can("security.manage")}
             />
           )}
           {policySections[group].map((section) => (
@@ -397,18 +359,11 @@ function AccountForm({
                     step={field.type === "number" ? 1 : undefined}
                     value={
                       field.type === "list"
-                        ? (listDraft[
-                            field.key as
-                              "admin_allowed_networks" | "turnstile_hostnames"
-                          ] ?? (Array.isArray(value) ? value.join(", ") : ""))
+                        ? (text[field.key] ??
+                          (Array.isArray(value) ? value.join(", ") : ""))
                         : String(value ?? "")
                     }
                     onValue={(v) => {
-                      if (field.type === "list")
-                        setListDraft((current) => ({
-                          ...current,
-                          [field.key]: v,
-                        }));
                       change(
                         field.key,
                         field.type === "number"
@@ -416,6 +371,7 @@ function AccountForm({
                           : field.type === "list"
                             ? parseVerificationHostnames(v)
                             : v || null,
+                        field.type === "list" ? { [field.key]: v } : undefined,
                       );
                     }}
                     required={field.type === "number"}
@@ -437,18 +393,19 @@ function AccountForm({
                       rows={5}
                       maxLength={16384}
                       placeholder="每行一个或用逗号分隔，最多 128 个，每个不超过 64 字。忽略大小写、全角和分隔符，包含即禁止；留空表示不限制。只检查新名称，已有账号不改名不受影响。"
-                      value={
-                        keywordDraft[key] ?? current.name_policy[key].join("\n")
-                      }
+                      value={text[key] ?? current.name_policy[key].join("\n")}
                       onValue={(value) => {
-                        setKeywordDraft((old) => ({ ...old, [key]: value }));
-                        change("name_policy", {
-                          ...current.name_policy,
-                          [key]: value
-                            .split(/[\n,，]/)
-                            .map((word) => word.trim())
-                            .filter(Boolean),
-                        });
+                        change(
+                          "name_policy",
+                          {
+                            ...current.name_policy,
+                            [key]: value
+                              .split(/[\n,，]/)
+                              .map((word) => word.trim())
+                              .filter(Boolean),
+                          },
+                          { [key]: value },
+                        );
                       }}
                     />
                   ))}
@@ -483,10 +440,6 @@ function AccountForm({
                       !source.secrets.mfa_key || !!secretDraft[`clear_${key}`]
                     }
                     onValue={(value) => {
-                      if (!dirty) {
-                        setBaseline(source.settings);
-                        setBaselineRevision(source.revision);
-                      }
                       setSecretDraft((old) => ({ ...old, [key]: value }));
                     }}
                   />
@@ -496,10 +449,6 @@ function AccountForm({
                       checked={!!secretDraft[`clear_${key}`]}
                       disabled={!secretConfigured(key)}
                       onCheckedChange={(value) => {
-                        if (!dirty) {
-                          setBaseline(source.settings);
-                          setBaselineRevision(source.revision);
-                        }
                         setSecretDraft((old) => ({
                           ...old,
                           [key]: undefined,
@@ -596,12 +545,7 @@ function AccountForm({
       {group === "security" && (
         <HumanVerificationTest
           revision={source.revision}
-          disabled={
-            dirty ||
-            task.pending ||
-            awaiting > source.revision ||
-            !can("security.manage")
-          }
+          disabled={dirty || editable.saving || !can("security.manage")}
         />
       )}
       {group === "email" && source.settings.dev_registration_codes && (

@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import { useResource } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";

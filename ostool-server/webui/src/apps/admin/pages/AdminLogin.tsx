@@ -11,7 +11,8 @@ import {
   CalendarClock,
   ScrollText,
 } from "lucide-react";
-import { api, notifyAuthChanged } from "@/api/client";
+import { api } from "@/api/resources";
+import { notifyAuthChanged } from "@/auth-session";
 import { HumanVerification } from "@/components/human-verification";
 import { safeAdminRedirect } from "@/auth-session";
 import { ThemeMenu } from "@/components/theme-menu";

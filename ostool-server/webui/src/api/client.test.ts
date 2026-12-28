@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-
-import { api, refreshAuth, ApiRequestError, observeWrites } from "./client";
+import { api } from "@/api/resources";
+import {
+  refreshAuth,
+  ApiRequestError,
+  observeWrites,
+} from "@/api/transport/http";
 
 class UploadRequest {
   static requests: UploadRequest[] = [];
@@ -274,7 +278,7 @@ describe("api client", () => {
       .mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetch);
     await api.deleteSession("stuck/id", true);
-    await api.deleteBoard("board/id", true);
+    await api.deleteBoard("board/id", true, 3, "incarnation");
     await api.deleteSession("normal");
     expect(fetch).toHaveBeenNthCalledWith(
       1,
@@ -283,7 +287,7 @@ describe("api client", () => {
     );
     expect(fetch).toHaveBeenNthCalledWith(
       2,
-      "/api/v1/admin/boards/board%2Fid?force=true",
+      "/api/v1/admin/boards/board%2Fid?force=true&expected_revision=3&expected_incarnation=incarnation",
       expect.objectContaining({ method: "DELETE" }),
     );
     expect(fetch).toHaveBeenNthCalledWith(
@@ -350,14 +354,14 @@ describe("api client", () => {
       .fn()
       .mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetch);
-    await api.setBoardDisabled("board/id", true, 3);
+    await api.setBoardDisabled("board/id", true, 3, "incarnation");
     await api.setUserDisabled("user-id", false);
     expect(fetch).toHaveBeenNthCalledWith(
       1,
       "/api/v1/admin/boards/board%2Fid",
       expect.objectContaining({
         method: "PATCH",
-        body: '{"disabled":true,"expected_revision":3}',
+        body: '{"disabled":true,"expected_revision":3,"expected_incarnation":"incarnation"}',
       }),
     );
     expect(fetch).toHaveBeenNthCalledWith(

@@ -345,11 +345,19 @@ async fn registration_roles_revocation_and_inventory_restart(sqlite: bool) -> an
         .unwrap()["id"]
         .as_str()
         .unwrap();
+    let board_version = state
+        .board_store
+        .version("test-board")
+        .await?
+        .expect("test board version");
     assert_eq!(
         call(
             &app,
             "DELETE",
-            "/api/v1/admin/boards/test-board",
+            &format!(
+                "/api/v1/admin/boards/test-board?expected_revision={}&expected_incarnation={}",
+                board_version.revision, board_version.incarnation
+            ),
             Some(admin),
             Value::Null
         )
@@ -605,7 +613,10 @@ async fn registration_roles_revocation_and_inventory_restart(sqlite: bool) -> an
         StatusCode::NO_CONTENT
     );
     // Deletion remains authoritative after reopening the PostgreSQL repository.
-    state.board_store.delete_board("test-board").await.unwrap();
+    state
+        .board_store
+        .delete_board("test-board", &board_version)
+        .await?;
     let restarted = BoardStore::new(state.database.clone());
     assert!(restarted.load_all().await.unwrap().is_empty());
 
@@ -620,6 +631,7 @@ async fn registration_roles_revocation_and_inventory_restart(sqlite: bool) -> an
             config.network.clone(),
             config.upload_limits.clone(),
             None,
+            1,
             false,
         )
         .await

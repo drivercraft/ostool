@@ -1,5 +1,5 @@
 import { Unplug } from "lucide-react";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import { ConfirmAction } from "./forms";
 
 export function ForceReleaseAction({

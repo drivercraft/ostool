@@ -10,8 +10,14 @@ import { loginUrl } from "@/auth-session";
 import { NotFound } from "@/components/not-found";
 import { SecuritySettings } from "@/components/security-settings";
 import { PagePanel } from "@/components/page-panel";
-import AdminLogin from "@/apps/admin/features/auth";
-import { Suspense, useEffect, useState, type ReactNode } from "react";
+import AdminLogin from "./pages/AdminLogin";
+import {
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   BrowserRouter,
   NavLink,
@@ -31,7 +37,8 @@ import {
   ScrollTextIcon,
 } from "lucide-react";
 import { EditionProvider, useEdition } from "@/edition";
-import { api, type AuthUser } from "@/api/client";
+import { api } from "@/api/resources";
+import { type AuthUser } from "@/api/contracts";
 import { ThemeProvider } from "next-themes";
 import { AdminTopbar } from "@/apps/admin/components/admin-topbar";
 import { admin, useErrors, useResource } from "@/api/events";
@@ -155,10 +162,26 @@ function AdminEntry() {
       local={!config.enabled}
       trusted={config.capabilities?.trusted_permissions}
     >
-      <AdminConsole user={currentUser} pending={gate === "checking"} />
+      <AdminConsole
+        key={accessKey(currentUser)}
+        user={currentUser}
+        pending={gate === "checking"}
+      />
     </PermissionsProvider>
   );
 }
+function accessKey(user?: AuthUser) {
+  return (
+    user &&
+    [
+      user.id,
+      user.role_id,
+      user.is_admin,
+      ...(user.permissions ?? []).slice().sort(),
+    ].join(":")
+  );
+}
+
 function AdminConsole({
   user,
   pending = false,
@@ -173,11 +196,12 @@ function AdminConsole({
   const home = firstPage(can, local);
   const { navigation, elements } = useAdminRoutes(labRoutes);
   const [menu, setMenu] = useState(false);
-  useEffect(() => {
+  const identity = accessKey(user);
+  useLayoutEffect(() => {
     if (pending) return;
-    admin.setScope("admin", user?.id);
+    admin.setScope("admin", identity);
     return () => admin.setScope("site");
-  }, [pending, user?.id]);
+  }, [pending, identity]);
   return (
     <BrowserRouter basename={publicEdition ? "/qcl" : "/admin"}>
       <div className="app-shell">

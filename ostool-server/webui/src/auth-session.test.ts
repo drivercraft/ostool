@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, clearBrowserSession, notifyAuthChanged } from "./api/client";
+import { api } from "@/api/resources";
+import { clearBrowserSession, notifyAuthChanged } from "@/auth-session";
 import {
   sessionSignalKey,
   safeAdminRedirect,
@@ -89,8 +90,8 @@ it("website login preserves application selection and rejects external or escape
   expect(safeWebsiteRedirect("/rental-request?board=rk%20board%2F1")).toBe(
     "/rental-request?board=rk%20board%2F1",
   );
-  expect(safeWebsiteRedirect("/account/requests/new?board=board-1")).toBe(
-    "/account/requests/new?board=board-1",
+  expect(safeWebsiteRedirect("/account/requests?page=2")).toBe(
+    "/account/requests?page=2",
   );
   for (const value of [
     null,

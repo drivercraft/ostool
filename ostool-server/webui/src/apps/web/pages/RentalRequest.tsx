@@ -13,7 +13,8 @@ import { toast } from "sonner";
 import { MessageToast } from "@/components/message-toast";
 import { useCallback, useEffect, useId, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
-import { api, type AuthUser } from "@/api/client";
+import { api } from "@/api/resources";
+import { type AuthUser } from "@/api/contracts";
 import {
   account,
   useAccountConnection,
@@ -34,7 +35,7 @@ import {
   useAction,
 } from "@/components/forms";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
-import { queryKey } from "@/components/server-list";
+import { queryKey, useViewFilters } from "@/api/use-view-filters";
 import type { PublicDevice } from "@/types/api";
 import { RentalCalendar } from "@/components/rental-calendar";
 import {
@@ -144,8 +145,6 @@ function RentalRequestForm({
   setBoard: (board: string) => void;
 }) {
   const selectedDocument = useDeviceDocument();
-  const catalog = useAccountResource("catalog");
-  const availability = useAccountResource("availability") ?? [];
   const navigate = useNavigate(),
     formId = useId(),
     task = useAction();
@@ -156,36 +155,16 @@ function RentalRequestForm({
       new Date(Date.now() + 7200000).toISOString(),
     ),
     [notes, setNotes] = useState("");
-  const [range, setRange] = useState<{ from?: string; to?: string }>({});
-  const onRangeChange = useCallback(
-    (from: Date, to: Date) =>
-      setRange((old) =>
-        old.from === from.toISOString() && old.to === to.toISOString()
-          ? old
-          : { from: from.toISOString(), to: to.toISOString() },
-      ),
-    [],
-  );
   const selectedBoard = devices.find((item) => item.id === board);
-  const boardEnabled = !!selectedBoard && !selectedBoard.disabled;
-  const filters = boardEnabled ? { board, ...range } : null;
-  const identity = filters ? queryKey(filters) : "";
-  useEffect(() => {
-    account.setEditorFilters(filters);
-  }, [identity]);
-  useEffect(() => () => account.setEditorFilters(null), []);
-  const query = useAccountResource("availability_query");
-  const errors = useAccountErrors();
-  const error = errors.profile || errors.availability;
-  const accountBoards = new Map(catalog?.map((item) => [item.id, item]));
-  const accountBoard = boardEnabled ? accountBoards.get(board) : undefined;
-  const ready =
-    !!accountBoard &&
-    !!range.from &&
-    !!query &&
-    queryKey(query) === identity &&
-    !error;
-  const bookings = availability.filter((item) => item.board_id === board);
+  const {
+    onRangeChange,
+    boardEnabled,
+    error,
+    ready,
+    bookings,
+    accountBoard,
+    accountBoards,
+  } = useRentalAvailability(board, selectedBoard);
   const startMs = Date.parse(start),
     endMs = Date.parse(end);
   const conflicts = rentalConflicts(bookings, startMs, endMs);
@@ -452,4 +431,47 @@ function RentalRequestForm({
       </PagePanel>
     </div>
   );
+}
+
+function useRentalAvailability(
+  board: string,
+  selectedBoard: PublicDevice | undefined,
+) {
+  const catalog = useAccountResource("catalog");
+  const availability = useAccountResource("availability") ?? [];
+  const [range, setRange] = useState<{ from?: string; to?: string }>({});
+  const onRangeChange = useCallback(
+    (from: Date, to: Date) =>
+      setRange((old) =>
+        old.from === from.toISOString() && old.to === to.toISOString()
+          ? old
+          : { from: from.toISOString(), to: to.toISOString() },
+      ),
+    [],
+  );
+
+  const boardEnabled = !!selectedBoard && !selectedBoard.disabled;
+  const filters = boardEnabled ? { board, ...range } : null;
+  const identity = useViewFilters(account, "editor", filters);
+  const query = useAccountResource("availability_query");
+  const errors = useAccountErrors();
+  const error = errors.profile || errors.availability;
+  const accountBoards = new Map(catalog?.map((item) => [item.id, item]));
+  const accountBoard = boardEnabled ? accountBoards.get(board) : undefined;
+  const ready =
+    !!accountBoard &&
+    !!range.from &&
+    !!query &&
+    queryKey(query) === identity &&
+    !error;
+  const bookings = availability.filter((item) => item.board_id === board);
+  return {
+    onRangeChange,
+    boardEnabled,
+    error,
+    ready,
+    bookings,
+    accountBoard,
+    accountBoards,
+  };
 }

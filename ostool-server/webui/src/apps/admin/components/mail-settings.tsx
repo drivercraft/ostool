@@ -1,6 +1,6 @@
 import { splitMailSender, formatMailSender } from "@/apps/admin/mail-sender";
 import { useId, useState } from "react";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import {
   CheckField,
   FormGrid,

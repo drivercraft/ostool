@@ -18,6 +18,7 @@ function board(id: string, key = usb): AdminBoardSummary {
   return {
     id,
     revision: 1,
+    incarnation: "incarnation",
     board_type: "demo",
     tags: [],
     disabled: false,
@@ -35,7 +36,10 @@ it("finds communication and relay aliases in board order without duplicates", ()
     key: { kind: "usb_path", value: "other" },
     resolved_device_path: "tty0",
   };
-  const { matches, portOwners } = indexSerialPorts([relay, board("console")], ports);
+  const { matches, portOwners } = indexSerialPorts(
+    [relay, board("console")],
+    ports,
+  );
   const shared: SerialPortKey = { kind: "serial_number", value: "shared" };
   expect(matches(shared)).toEqual(ports);
   expect(portOwners(shared)).toEqual(["relay", "console"]);
@@ -65,7 +69,10 @@ it("ignores disabled, edited and HTTPboot communication ports but keeps relays",
 
 it("requires an exact configured key for offline and virtual devices", () => {
   const vm: SerialPortKey = { kind: "qemu", value: usb.value };
-  const { portOwners } = indexSerialPorts([board("offline"), board("vm", vm)], []);
+  const { portOwners } = indexSerialPorts(
+    [board("offline"), board("vm", vm)],
+    [],
+  );
   expect(portOwners(usb)).toEqual(["offline"]);
   expect(portOwners(vm)).toEqual(["vm"]);
   expect(portOwners({ kind: "usb_path", value: usb.value })).toEqual([]);

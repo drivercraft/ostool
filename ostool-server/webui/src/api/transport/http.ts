@@ -133,8 +133,6 @@ function uploadResponse(
   });
 }
 
-type DtbUploadOptions = Pick<RequestOptions, "signal" | "uploadProgress">;
-
 // One deadline covers connection queueing, sending, a possible shared login
 // refresh and reading the reply. Never cancel another request's shared refresh.
 export async function writeDtb(path: string, options: RequestOptions) {

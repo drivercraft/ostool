@@ -1,6 +1,8 @@
+import { mutateDtb } from "@/api/resources/dtbs";
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { AdminStore } from "./events";
-import * as client from "./client";
+import * as client from "./transport/http";
+import { api } from "./resources";
 import type { AdminBoardSummary, BoardConfig } from "@/types/api";
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -133,7 +135,7 @@ describe("management event projection", () => {
     }
     vi.stubGlobal("EventSource", Source);
     vi.spyOn(client, "isPublicEdition").mockReturnValue(true);
-    const me = vi.spyOn(client.api, "me").mockResolvedValue({
+    const me = vi.spyOn(api, "me").mockResolvedValue({
       id: "a",
       username: "admin",
       email: "admin@test.local",
@@ -255,7 +257,7 @@ it("queries lease pages without reopening the stream or discarding data", () => 
     data: { boards: [] },
   });
   const old = store.get("boards");
-  store.setLeaseFilters({
+  store.setFilters("lease", {
     board: "device/one",
     q: "user_%",
     page: 2,
@@ -266,7 +268,7 @@ it("queries lease pages without reopening the stream or discarding data", () => 
     expect.anything(),
   );
   expect(store.get("boards")).toBe(old);
-  store.setLeaseFilters(null);
+  store.setFilters("lease", null);
   expect(close).not.toHaveBeenCalled();
   expect(urls).toEqual(["/api/v1/admin/events?topics=session_history"]);
   store.disconnect();
@@ -500,10 +502,10 @@ describe("DTB mutation responses", () => {
       kind: "snapshot",
       data: { dtbs: [] },
     });
-    await store.mutateDtb(file.name, async () => file);
+    await mutateDtb(store, file.name, async () => file);
     expect(store.get("dtbs")).toEqual([file]);
     const renamed = { ...file, name: "b.dtb" };
-    await store.mutateDtb(file.name, async () => renamed);
+    await mutateDtb(store, file.name, async () => renamed);
     expect(store.get("dtbs")).toEqual([renamed]);
     store.apply({
       epoch: "e",
@@ -512,7 +514,7 @@ describe("DTB mutation responses", () => {
       data: { dtbs: [renamed] },
     });
     expect(store.get("dtbs")?.[0]).toBe(renamed);
-    await store.mutateDtb(renamed.name, async () => null);
+    await mutateDtb(store, renamed.name, async () => null);
     expect(store.get("dtbs")).toEqual([]);
   });
   it("keeps newer pushes and leaves failures untouched", async () => {
@@ -523,7 +525,7 @@ describe("DTB mutation responses", () => {
       kind: "snapshot",
       data: { dtbs: [file] },
     });
-    const pending = store.mutateDtb(file.name, async () => ({
+    const pending = mutateDtb(store, file.name, async () => ({
       ...file,
       size: 4,
     }));
@@ -536,7 +538,7 @@ describe("DTB mutation responses", () => {
     await pending;
     expect(store.get("dtbs")?.[0].size).toBe(5);
     await expect(
-      store.mutateDtb(file.name, async () => {
+      mutateDtb(store, file.name, async () => {
         throw new Error("cancelled");
       }),
     ).rejects.toThrow("cancelled");

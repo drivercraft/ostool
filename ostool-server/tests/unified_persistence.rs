@@ -85,6 +85,7 @@ fn image() -> Vec<u8> {
 
 test_database::contracts! {
     survives_restart_and_edition_switch,
+    concurrent_editors_use_one_committed_snapshot,
 }
 
 async fn survives_restart_and_edition_switch(sqlite: bool) -> anyhow::Result<()> {
@@ -129,7 +130,7 @@ async fn survives_restart_and_edition_switch(sqlite: bool) -> anyhow::Result<()>
     .await
     .unwrap();
     assert!(state.boards.read().await.is_empty());
-    state.board_store.write_board(&board()).await.unwrap();
+    let (_, version) = state.board_store.insert_board(&board()).await?;
     state
         .dtb_store
         .write("board.dtb", b"database payload")
@@ -152,7 +153,7 @@ async fn survives_restart_and_edition_switch(sqlite: bool) -> anyhow::Result<()>
     let mut limits = config.upload_limits.clone();
     limits.session_file_max_mib = 17;
     state
-        .update_runtime_settings(config.network.clone(), limits, None, false)
+        .update_runtime_settings(config.network.clone(), limits, None, 1, false)
         .await
         .unwrap();
     assert!(!path.exists());
@@ -194,7 +195,10 @@ async fn survives_restart_and_edition_switch(sqlite: bool) -> anyhow::Result<()>
         17
     );
     assert!(!config.data_dir.exists());
-    public.board_store.delete_board("board-one").await.unwrap();
+    public
+        .board_store
+        .delete_board("board-one", &version)
+        .await?;
     public.dtb_store.delete("board.dtb").await.unwrap();
     public
         .ota
@@ -229,6 +233,155 @@ async fn survives_restart_and_edition_switch(sqlite: bool) -> anyhow::Result<()>
     assert_eq!(
         json!(public.ota.job("board-one").await.unwrap().phase),
         "cancelled"
+    );
+    Ok(())
+}
+
+async fn concurrent_editors_use_one_committed_snapshot(sqlite: bool) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("server.env");
+    let mut config = ServerConfig {
+        edition: Edition::Local,
+        ..Default::default()
+    };
+    config.data_dir = root.path().join("data");
+    config.tftp = TftpConfig::Builtin(BuiltinTftpConfig {
+        enabled: false,
+        ..BuiltinTftpConfig::default_with_root(root.path().join("tftp"))
+    });
+    test_database::prepare_backend(sqlite, &path, &mut config).await?;
+    let state = build_app_state(path, config.clone(), build_tftp_manager(&config.tftp)).await?;
+    let app = build_router(state.clone());
+    let call = |method: &str, path: &str, body: Value| {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/admin/{path}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap()
+            };
+            (status, body)
+        }
+    };
+    let mut first = serde_json::to_value(board())?;
+    first["disabled"] = json!(true);
+    let (status, created) = call("POST", "boards", first.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = "boards/board-one";
+    for path in [
+        id.to_owned(),
+        format!("{id}?expected_revision={}", created["revision"]),
+    ] {
+        assert_eq!(
+            call("DELETE", &path, Value::Null).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let delete_path = |board: &Value| {
+        format!(
+            "{id}?expected_revision={}&expected_incarnation={}",
+            board["revision"],
+            board["incarnation"].as_str().unwrap()
+        )
+    };
+    let mut edit = first.clone();
+    edit["expected_revision"] = created["revision"].clone();
+    edit["expected_incarnation"] = created["incarnation"].clone();
+    let barrier = tokio::sync::Barrier::new(3);
+    let submit = |note: &'static str| {
+        let mut body = edit.clone();
+        body["notes"] = json!(note);
+        let request = call("PUT", id, body);
+        let gate = &barrier;
+        async move {
+            gate.wait().await;
+            request.await
+        }
+    };
+    let (a, b, read) = tokio::join!(submit("one"), submit("two"), async {
+        barrier.wait().await;
+        call("GET", id, Value::Null).await
+    });
+    let (winner, loser) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(winner.0, StatusCode::OK);
+    assert_eq!(loser.1["code"], "board_revision_conflict");
+    assert!(
+        read.1 == created || read.1 == winner.1,
+        "mixed snapshot: {:?}",
+        read.1
+    );
+    assert_eq!(
+        state.boards.read().await["board-one"].notes.as_deref(),
+        winner.1["notes"].as_str()
+    );
+    let patch = json!({"disabled":false,"expected_revision":created["revision"],"expected_incarnation":created["incarnation"]});
+    assert_eq!(
+        call("PATCH", id, patch).await.1["code"],
+        "board_revision_conflict"
+    );
+    assert_eq!(
+        call("DELETE", &delete_path(&winner.1), Value::Null).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, new) = call("POST", "boards", first).await;
+    assert_ne!(created["incarnation"], new["incarnation"]);
+    assert_eq!(
+        call("DELETE", &delete_path(&created), Value::Null).await.1["code"],
+        "board_revision_conflict"
+    );
+    assert_eq!(call("GET", id, Value::Null).await.1, new);
+
+    let (_, runtime) = call("GET", "server-config", Value::Null).await;
+    let (_, tftp) = call("GET", "tftp", Value::Null).await;
+    assert_eq!(runtime["revision"], tftp["revision"]);
+    let mut update = runtime["editable"].clone();
+    update["network"]["interface"] = json!("lo");
+    update["expected_revision"] = runtime["revision"].clone();
+    let mut transfer = tftp.clone();
+    transfer["expected_revision"] = transfer
+        .as_object_mut()
+        .unwrap()
+        .remove("revision")
+        .unwrap();
+    transfer["tftp"]["root_dir"] = json!(root.path().join("another"));
+    let (a, b) = tokio::join!(
+        call("PUT", "server-config", update),
+        call("PUT", "tftp", transfer)
+    );
+    let (winner, loser) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(winner.0, StatusCode::OK, "{winner:?}");
+    assert_eq!(loser.0, StatusCode::CONFLICT, "{loser:?}");
+    assert_eq!(loser.1["code"], "server_settings_revision_conflict");
+    let (_, after) = call("GET", "tftp", Value::Null).await;
+    let (stored, version) = state
+        .database
+        .record_with_revision::<Value>("settings")
+        .await?
+        .unwrap();
+    assert_eq!(after["revision"], version);
+    assert_eq!(after["tftp"], stored["tftp"]);
+    assert_eq!(
+        state.tftp_manager.read().await.root_dir(),
+        std::path::Path::new(stored["tftp"]["root_dir"].as_str().unwrap())
     );
     Ok(())
 }

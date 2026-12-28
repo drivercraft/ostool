@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AuthUser } from "@/api/client";
+import type { AuthUser } from "@/api/contracts";
 import { hasPermission } from "./permissions";
 
 const administrator: AuthUser = {

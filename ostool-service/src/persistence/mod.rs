@@ -79,4 +79,5 @@ pub mod import;
 pub mod leases;
 pub mod query;
 mod settings;
+pub use settings::SettingsRevisionError;
 pub(crate) mod sql;

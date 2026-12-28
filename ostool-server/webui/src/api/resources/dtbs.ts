@@ -1,0 +1,82 @@
+import type { DtbFileResponse } from "@/types/api";
+import { request, writeDtb, type RequestOptions } from "../transport/http";
+import type { AdminStore } from "../store";
+
+export type DtbUploadOptions = Pick<
+  RequestOptions,
+  "signal" | "uploadProgress"
+>;
+
+export const dtbs = {
+  createDtb(dtbName: string, file: Blob, options?: DtbUploadOptions) {
+    return writeDtb("/api/v1/admin/dtbs", {
+      ...options,
+      method: "POST",
+      invalidates: ["dtbs", "boards", "board_editor", "live"],
+      headers: {
+        "X-Dtb-Name": dtbName,
+      },
+      body: file,
+    });
+  },
+  updateDtb(
+    currentName: string,
+    nextName?: string | null,
+    file?: Blob | null,
+    options?: DtbUploadOptions,
+  ) {
+    const headers = new Headers();
+    if (nextName) {
+      headers.set("X-Dtb-Name", nextName);
+    }
+    return writeDtb(`/api/v1/admin/dtbs/${encodeURIComponent(currentName)}`, {
+      ...options,
+      method: "PUT",
+      invalidates: ["dtbs", "boards", "board_editor", "live"],
+      headers,
+      body: file ?? undefined,
+    });
+  },
+  setDtbDisabled(name: string, disabled: boolean) {
+    return request<DtbFileResponse>(
+      `/api/v1/admin/dtbs/${encodeURIComponent(name)}`,
+      {
+        method: "PATCH",
+        bodyJson: { disabled },
+        invalidates: ["dtbs", "boards", "board_editor", "live"],
+      },
+    );
+  },
+  deleteDtb(dtbName: string) {
+    return request<void>(`/api/v1/admin/dtbs/${encodeURIComponent(dtbName)}`, {
+      method: "DELETE",
+      invalidates: ["dtbs", "boards", "board_editor", "live"],
+    });
+  },
+};
+
+// Apply confirmed mutations immediately, without advancing the SSE cursor.
+// Reconciliation keeps the same row reference until a newer event changes it.
+export async function mutateDtb<T extends DtbFileResponse | null>(
+  store: AdminStore,
+  name: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  const before = store.get("dtbs");
+  const active = store.mutationScope();
+  const result = await write();
+  const current = store.get("dtbs") ?? [];
+  const affected = new Set([name, result?.name ?? name]);
+  if (!active()) return result;
+  for (const key of affected) {
+    const matches = (row: DtbFileResponse) => row.name === key;
+    if (before?.find(matches) !== current.find(matches)) return result;
+  }
+  const next = current.filter((row) => !affected.has(row.name));
+  if (result) {
+    next.push(result);
+    next.sort((a, b) => a.name.localeCompare(b.name));
+  }
+  store.publish("dtbs", next, !!before);
+  return result;
+}

@@ -26,6 +26,7 @@ pub use ostool_core::resource::{
 pub struct AppState {
     pub runtime: Runtime,
     pub config: Arc<RwLock<RuntimeConfig>>,
+    pub settings_revision: Arc<std::sync::atomic::AtomicI64>,
 }
 
 #[cfg(test)]
@@ -84,8 +85,8 @@ pub(crate) async fn build_with_policy(
     }
     let database = crate::persistence::Database::sqlite(&path).await?;
     let local = policy.is_local();
-    let settings = database
-        .initialize_record("settings", &StoredSettings::from(&config))
+    let (settings, settings_revision) = database
+        .initialize_record_with_revision("settings", &StoredSettings::from(&config))
         .await?;
     settings.upload_limits.validate(false)?;
     config.upload_limits = settings.upload_limits;
@@ -120,6 +121,7 @@ pub(crate) async fn build_with_policy(
     let mut state = AppState {
         runtime,
         config: Arc::new(RwLock::new(config)),
+        settings_revision: Arc::new(std::sync::atomic::AtomicI64::new(settings_revision)),
     };
 
     state.refresh_serial_exclusions().await?;
@@ -149,7 +151,8 @@ impl Runtime {
         config: &RuntimeConfig,
         audit_retention_days: Option<u32>,
         public: bool,
-    ) -> Result<(), crate::api::error::ApiError> {
+        expected_revision: i64,
+    ) -> Result<i64, crate::api::error::ApiError> {
         use crate::api::error::ApiError;
         config
             .network
@@ -159,12 +162,16 @@ impl Runtime {
             .upload_limits
             .validate(public)
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        let settings = StoredSettings {
-            audit_retention_days,
-            ..StoredSettings::from(config)
-        };
-        self.database.save_record("settings", &settings).await?;
-        Ok(())
+        let (tx, revision) = self
+            .database
+            .stage_settings(expected_revision, |settings| {
+                settings.network = config.network.clone();
+                settings.upload_limits = config.upload_limits.clone();
+                settings.audit_retention_days = audit_retention_days;
+            })
+            .await?;
+        tx.commit().await?;
+        Ok(revision)
     }
 }
 
@@ -462,7 +469,11 @@ mod tests {
             .await
             .unwrap();
             first.disabled = true;
-            state.save_board_locked(&first, Some("a")).await.unwrap();
+            let version = state.board_store.version("a").await.unwrap().unwrap();
+            state
+                .save_board_locked(&first, Some(("a", &version)))
+                .await
+                .unwrap();
             state
                 .save_board_locked(&sample_board("b"), None)
                 .await

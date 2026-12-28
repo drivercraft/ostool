@@ -7,6 +7,7 @@ import { useEffect } from "react";
 import {
   BrowserRouter,
   Navigate,
+  Outlet,
   Route,
   Routes,
   useLocation,
@@ -15,7 +16,10 @@ import { EditionProvider, useEdition } from "@/edition";
 import MemberWorkspace from "@/apps/web/pages/MemberWorkspace";
 import DeviceDetail from "@/apps/web/pages/DeviceDetail";
 import RentalRequest from "@/apps/web/pages/RentalRequest";
-import { Devices, Docs, About, Login } from "@/apps/web/pages/PublicPages";
+import { Devices } from "./pages/Devices";
+import { Docs } from "./pages/Docs";
+import { About } from "./pages/About";
+import { Login } from "./pages/Login";
 import Home from "@/apps/web/pages/Home";
 import {
   PublicLayout,
@@ -68,22 +72,20 @@ function LegalPage() {
     ? s.privacy_contact_email || s.support_email
     : s.support_email;
   return (
-    <PublicLayout>
-      <main className="legal-reader">
-        <h1>{privacy ? s.privacy_title : s.terms_title}</h1>
-        <p className="muted">
-          版本 {privacy ? view.privacy_version : view.terms_version}
-          {published ? " · " + new Date(published).toLocaleDateString() : ""}
+    <main className="legal-reader">
+      <h1>{privacy ? s.privacy_title : s.terms_title}</h1>
+      <p className="muted">
+        版本 {privacy ? view.privacy_version : view.terms_version}
+        {published ? " · " + new Date(published).toLocaleDateString() : ""}
+      </p>
+      <article>{privacy ? s.privacy_body : s.terms_body}</article>
+      {contact && (
+        <p>
+          联系邮箱：
+          <a href={"mailto:" + contact}>{contact}</a>
         </p>
-        <article>{privacy ? s.privacy_body : s.terms_body}</article>
-        {contact && (
-          <p>
-            联系邮箱：
-            <a href={"mailto:" + contact}>{contact}</a>
-          </p>
-        )}
-      </main>
-    </PublicLayout>
+      )}
+    </main>
   );
 }
 function PublicRoutes() {
@@ -103,79 +105,26 @@ function PublicRoutes() {
           }
         />
         <Route path="/docs" element={<Docs />} />
-        <Route
-          path="/legal/terms"
-          element={publicEdition ? <LegalPage /> : <Navigate replace to="/" />}
-        />
-        <Route
-          path="/legal/privacy"
-          element={publicEdition ? <LegalPage /> : <Navigate replace to="/" />}
-        />
         <Route path="/about" element={<About />} />
         <Route
-          path="/login"
           element={
             publicEdition ? (
               <PublicLayout>
-                <Login />
+                <Outlet />
               </PublicLayout>
             ) : (
               <Navigate replace to="/" />
             )
           }
-        />
-        <Route
-          path="/password-reset"
-          element={
-            publicEdition ? (
-              <PublicLayout>
-                <Login />
-              </PublicLayout>
-            ) : (
-              <Navigate replace to="/" />
-            )
-          }
-        />
-        <Route
-          path="/register"
-          element={
-            publicEdition ? (
-              <PublicLayout>
-                <Login />
-              </PublicLayout>
-            ) : (
-              <Navigate replace to="/" />
-            )
-          }
-        />
-        <Route
-          path="/rental-request"
-          element={
-            publicEdition ? (
-              <PublicLayout>
-                <RentalRequest />
-              </PublicLayout>
-            ) : (
-              <Navigate replace to="/" />
-            )
-          }
-        />
-        <Route
-          path="/account/requests/new"
-          element={<LegacyRentalRequestRedirect />}
-        />
-        <Route
-          path="/account/*"
-          element={
-            publicEdition ? (
-              <PublicLayout>
-                <MemberWorkspace />
-              </PublicLayout>
-            ) : (
-              <Navigate replace to="/" />
-            )
-          }
-        />
+        >
+          <Route path="/legal/terms" element={<LegalPage />} />
+          <Route path="/legal/privacy" element={<LegalPage />} />
+          <Route path="/login" element={<Login />} />
+          <Route path="/password-reset" element={<Login />} />
+          <Route path="/register" element={<Login />} />
+          <Route path="/rental-request" element={<RentalRequest />} />
+          <Route path="/account/*" element={<MemberWorkspace />} />
+        </Route>
         <Route
           path="*"
           element={
@@ -189,9 +138,4 @@ function PublicRoutes() {
       </Routes>
     </BrowserRouter>
   );
-}
-
-function LegacyRentalRequestRedirect() {
-  const location = useLocation();
-  return <Navigate replace to={`/rental-request${location.search}`} />;
 }

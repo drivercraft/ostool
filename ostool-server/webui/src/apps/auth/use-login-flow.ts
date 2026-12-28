@@ -1,5 +1,6 @@
 import { useCallback, useState, type FormEvent } from "react";
-import { api, type HumanProof, type LoginResult } from "@/api/client";
+import { api } from "@/api/resources";
+import { type HumanProof, type LoginResult } from "@/api/contracts";
 
 type LoginFlowOptions = {
   login: (

@@ -293,18 +293,25 @@ pub(crate) mod devices {
         "SELECT d.board_id,d.updated_at FROM device_connections d JOIN board_records b ON b.id=d.board_id WHERE COALESCE((b.payload->>'disabled')::boolean,false)=false ORDER BY d.board_id LIMIT 4096",
         "SELECT d.board_id,d.updated_at FROM device_connections d JOIN board_records b ON b.id=d.board_id WHERE COALESCE((b.payload->>'disabled'),false)=false ORDER BY d.board_id LIMIT 4096",
     );
-    pub(crate) const CONNECTION_INFO: Statement<'static> =
-        Statement::common("SELECT endpoint,ca_pem FROM device_connections WHERE board_id=$1");
+    pub(crate) const CONNECTION_INFO: Statement<'static> = Statement::common(
+        "SELECT endpoint,ca_pem,revision FROM device_connections WHERE board_id=$1",
+    );
     pub(crate) const OTHER_CONNECTIONS: Statement<'static> =
         Statement::common("SELECT count(*) FROM device_connections WHERE board_id<>$1");
-    pub(crate) const TOKEN: Statement<'static> =
-        Statement::common("SELECT token_ciphertext FROM device_connections WHERE board_id=$1");
-    pub(crate) const UPSERT_CONNECTION: Statement<'static> = Statement::dialect(
-        "INSERT INTO device_connections(board_id,endpoint,ca_pem,token_ciphertext) VALUES($1,$2,$3,$4) ON CONFLICT(board_id) DO UPDATE SET endpoint=excluded.endpoint,ca_pem=excluded.ca_pem,token_ciphertext=excluded.token_ciphertext,updated_at=now()",
-        "INSERT INTO device_connections(board_id,endpoint,ca_pem,token_ciphertext) VALUES($1,$2,$3,$4) ON CONFLICT(board_id) DO UPDATE SET endpoint=excluded.endpoint,ca_pem=excluded.ca_pem,token_ciphertext=excluded.token_ciphertext,updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now')",
+    pub(crate) const NEXT_REVISION: Statement<'static> = Statement::common(
+        "UPDATE device_connection_clock SET revision=revision+1 WHERE singleton=1 RETURNING revision",
+    );
+    pub(crate) const INSERT_CONNECTION: Statement<'static> = Statement::common(
+        "INSERT INTO device_connections(board_id,endpoint,ca_pem,token_ciphertext,revision)
+         VALUES($1,$2,$3,$4,$5) ON CONFLICT(board_id) DO NOTHING",
+    );
+    pub(crate) const UPDATE_CONNECTION: Statement<'static> = Statement::common(
+        "UPDATE device_connections SET endpoint=$2,ca_pem=$3,
+         token_ciphertext=COALESCE($4,token_ciphertext),revision=$5,updated_at=$6
+         WHERE board_id=$1 AND revision=$7",
     );
     pub(crate) const DELETE_CONNECTION: Statement<'static> =
-        Statement::common("DELETE FROM device_connections WHERE board_id=$1");
+        Statement::common("DELETE FROM device_connections WHERE board_id=$1 AND revision=$2");
     pub(crate) const CONNECTION: Statement<'static> = Statement::common(
         "SELECT endpoint,ca_pem,token_ciphertext FROM device_connections WHERE board_id=$1",
     );

@@ -1,29 +1,18 @@
-import { DeleteBoardAction } from "../components/delete-board-action";
 import { formatDateTime } from "@/utils/time";
-import { Copy, Terminal, Calendar, FileText } from "lucide-react";
-import { ListActions } from "@/components/list-actions";
 import { queryFilter, useListQuery } from "@/components/list-query";
 import { usePermissions } from "@/components/permissions";
-import {
-  Pencil as ActionEdit,
-  Trash2 as ActionDelete,
-  Plus as ActionCreate,
-} from "lucide-react";
-import { RowAction } from "@/components/row-action";
-import { EnableAction } from "@/components/enable-action";
-import { ForceReleaseAction } from "@/components/force-release-action";
 import { PagePanel } from "@/components/page-panel";
 import { useListPage } from "@/components/list-pagination";
 import { ListToolbar } from "@/components/list-toolbar";
 import { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { ArrowLeft, Radar, Monitor, PlusIcon } from "lucide-react";
-import { api, ApiRequestError } from "@/api/client";
-import { admin, type Runtime, useList, useResource } from "@/api/events";
+import { Link } from "react-router-dom";
+import { Radar, Monitor, PlusIcon } from "lucide-react";
+import { api } from "@/api/resources";
+import { type Runtime, useList, useResource } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
-import { SerialPort } from "../components/serial-port";
+import { SerialPort } from "../../components/serial-port";
 import {
   DataTable,
   Row,
@@ -31,12 +20,14 @@ import {
   ConfirmAction,
   SelectField,
   TextField,
-  useAction,
 } from "@/components/forms";
-import { boardLabels, boardStatus, getBoardActions } from "../board-status";
+import { boardLabels, boardStatus } from "./board-status";
+import { BoardActions } from "./BoardActions";
+import { Discovery } from "./Discovery";
+import { VirtualBoards } from "./VirtualBoards";
+
 export default function Boards() {
   const { can } = usePermissions();
-  const navigate = useNavigate();
   const boards = useList("boards"),
     loaders = useList("loaders"),
     runtimes = useResource("runtimes") ?? {},
@@ -67,28 +58,6 @@ export default function Boards() {
   const [search, setSearch] = useState("");
   const [type, setType] = useState(""),
     [tag, setTag] = useState("");
-  const [virtualMac, setVirtualMac] = useState("");
-  const [discoverySearch, setDiscoverySearch] = useState("");
-  const [virtualSearch, setVirtualSearch] = useState("");
-  const filteredLoaders = loaders.filter(
-    (d) =>
-      `${d.mac_address} ${d.ip_address} ${d.hardware.product ?? ""}`
-        .toLowerCase()
-        .includes(discoverySearch.toLowerCase()) &&
-      (!discoveryStatus ||
-        (discoveryStatus === "online"
-          ? d.online
-          : discoveryStatus === "offline"
-            ? !d.online
-            : d.conflict)),
-  );
-  const filteredVirtual =
-    virtual?.devices.filter((d) =>
-      `${d.id} ${d.mac_address} ${d.tap}`
-        .toLowerCase()
-        .includes(virtualSearch.toLowerCase()),
-    ) ?? [];
-  const task = useAction();
   const filtered = boards.filter(
     (b) =>
       (!search ||
@@ -103,11 +72,6 @@ export default function Boards() {
     filtered,
     JSON.stringify([search, type, tag, status]),
   );
-  const discoveryPage = useListPage(
-    filteredLoaders,
-    JSON.stringify([discoverySearch, discoveryStatus]),
-  );
-  const virtualPage = useListPage(filteredVirtual, virtualSearch);
   return (
     <>
       <Tabs
@@ -312,84 +276,7 @@ export default function Boards() {
                     <small>更新 {formatDateTime(b.updated_at)}</small>
                   </Cell>
                   <Cell>
-                    <ListActions
-                      edit={
-                        <RowAction
-                          key="修改"
-                          label="修改"
-                          permission="devices.manage"
-                          icon={ActionEdit}
-                          to={`/boards/${encodeURIComponent(b.id)}`}
-                        />
-                      }
-                      enable={
-                        <EnableAction
-                          enabled={!b.disabled}
-                          name={`开发板 ${b.id}`}
-                          onError={(error) => {
-                            if (
-                              error instanceof ApiRequestError &&
-                              error.code === "serial_port_conflict"
-                            )
-                              navigate(`/boards/${encodeURIComponent(b.id)}`);
-                          }}
-                          permission="devices.manage"
-                          disabled={
-                            !getBoardActions(b, runtimes[b.id], {
-                              canForceDelete: admin.capabilities.force_end,
-                              can,
-                            }).enable.allowed
-                          }
-                          action={(enabled) =>
-                            api.setBoardDisabled(b.id, !enabled, b.revision)
-                          }
-                        />
-                      }
-                    >
-                      <RowAction
-                        key="基于此新建"
-                        label="基于此新建"
-                        icon={Copy}
-                        permission="devices.manage"
-                        to={`/boards/new?copy=${encodeURIComponent(b.id)}`}
-                      />
-                      <RowAction
-                        key="转到会话"
-                        label="转到会话"
-                        icon={Terminal}
-                        permission="sessions.read"
-                        to={`/sessions?board=${encodeURIComponent(b.id)}`}
-                      />
-                      <RowAction
-                        key="转到租赁"
-                        label="转到租赁"
-                        icon={Calendar}
-                        permission="rentals.read"
-                        to={`/rentals?board=${encodeURIComponent(b.id)}`}
-                      />
-                      {admin.capabilities.device_documents && (
-                        <RowAction
-                          key="转到设备文档"
-                          label="转到设备文档"
-                          icon={FileText}
-                          permission="devices.read"
-                          to={`/device-documents/${encodeURIComponent(b.id)}`}
-                        />
-                      )}
-                      <DeleteBoardAction
-                        icon={ActionDelete}
-                        id={b.id}
-                        runtime={runtimes[b.id]}
-                      />
-                      {admin.capabilities.force_end &&
-                        runtimes[b.id]?.active_session_id && (
-                          <ForceReleaseAction
-                            key="force-release"
-                            sessionId={runtimes[b.id].active_session_id!}
-                            boardId={b.id}
-                          />
-                        )}
-                    </ListActions>
+                    <BoardActions b={b} runtime={runtimes[b.id]} />
                   </Cell>
                 </Row>
               ))}
@@ -397,224 +284,15 @@ export default function Boards() {
           </PagePanel>
         </TabsContent>
         <TabsContent value="discovery" aria-label="发现设备">
-          <PagePanel
-            layoutKey="discovery"
-            table
-            toolbar={
-              <ListToolbar
-                actions={
-                  <>
-                    <Button variant="outline" onClick={() => setView("boards")}>
-                      <ArrowLeft size={16} />
-                      设备列表
-                    </Button>
-                    <Button asChild variant="outline">
-                      <Link to="/boards/new">新建开发板</Link>
-                    </Button>
-                  </>
-                }
-                count={`${filteredLoaders.length} 台`}
-              >
-                <TextField
-                  label="搜索发现设备"
-                  value={discoverySearch}
-                  onValue={setDiscoverySearch}
-                  placeholder="MAC、IP 或硬件"
-                />
-                <SelectField
-                  label="发现设备状态"
-                  value={discoveryStatus}
-                  onValue={setStatus}
-                  options={[
-                    { value: "", label: "全部状态" },
-                    { value: "online", label: "在线" },
-                    { value: "offline", label: "离线" },
-                    { value: "conflict", label: "MAC 冲突" },
-                  ]}
-                />
-              </ListToolbar>
-            }
-            footer={discoveryPage.footer}
-            scrollKey={discoveryPage.viewKey}
-          >
-            <DataTable
-              rowOffset={discoveryPage.rowOffset}
-              headers={[
-                "MAC / IP",
-                "硬件",
-                "架构 / Loader",
-                "状态",
-                "最后上报时间",
-                "操作",
-              ]}
-              empty={!filteredLoaders.length}
-            >
-              {discoveryPage.rows.map((d) => (
-                <Row key={d.mac_address}>
-                  <Cell className="mono">
-                    {d.mac_address}
-                    <small>{d.ip_address}</small>
-                  </Cell>
-                  <Cell>
-                    {[d.hardware.manufacturer, d.hardware.product]
-                      .filter(Boolean)
-                      .join(" / ") || "—"}
-                    <small>
-                      {[d.hardware.version, d.hardware.serial]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </small>
-                  </Cell>
-                  <Cell>
-                    {d.arch}
-                    <small>{d.loader_version}</small>
-                  </Cell>
-                  <Cell>
-                    <Badge
-                      variant={
-                        d.conflict
-                          ? "destructive"
-                          : d.online
-                            ? "success"
-                            : "destructive"
-                      }
-                    >
-                      {d.conflict ? "MAC 冲突" : d.online ? "在线" : "离线"}
-                    </Badge>
-                    <small>
-                      {d.bound_board_id
-                        ? `已绑定 ${d.bound_board_id}`
-                        : "未绑定"}
-                    </small>
-                  </Cell>
-                  <Cell>{formatDateTime(d.last_seen_at)}</Cell>
-                  <Cell>
-                    <ListActions
-                      primary={[
-                        d.bound_board_id ? (
-                          <RowAction
-                            key="修改"
-                            label="修改"
-                            icon={ActionEdit}
-                            permission="devices.manage"
-                            to={`/boards/${encodeURIComponent(d.bound_board_id)}`}
-                          />
-                        ) : (
-                          <RowAction
-                            key="创建配置"
-                            label="创建配置"
-                            icon={ActionCreate}
-                            permission="devices.manage"
-                            disabled={d.conflict}
-                            to={`/boards/new?mac=${encodeURIComponent(d.mac_address)}`}
-                          />
-                        ),
-                      ]}
-                    />
-                  </Cell>
-                </Row>
-              ))}
-            </DataTable>
-          </PagePanel>
+          <Discovery
+            setView={setView}
+            setStatus={setStatus}
+            discoveryStatus={discoveryStatus}
+          />
         </TabsContent>
         {virtual?.enabled && (
           <TabsContent value="virtual">
-            <PagePanel
-              layoutKey="virtual"
-              table
-              toolbar={
-                <ListToolbar
-                  actions={
-                    <>
-                      <Button
-                        variant="outline"
-                        onClick={() => setView("boards")}
-                      >
-                        <ArrowLeft size={16} />
-                        设备列表
-                      </Button>
-                      <Button
-                        disabled={task.pending}
-                        onClick={() =>
-                          void task.run(
-                            () => api.createVirtualDevice(virtualMac),
-                            "已启动虚拟设备，等待真实网络发现",
-                          )
-                        }
-                      >
-                        启动虚拟设备
-                      </Button>
-                      <TextField
-                        label="MAC 地址（可选）"
-                        value={virtualMac}
-                        onValue={setVirtualMac}
-                        placeholder="留空自动生成"
-                      />
-                    </>
-                  }
-                  count={`${filteredVirtual.length} 台`}
-                >
-                  <TextField
-                    label="搜索虚拟设备"
-                    value={virtualSearch}
-                    onValue={setVirtualSearch}
-                    placeholder="名称、MAC 或 TAP"
-                  />
-                </ListToolbar>
-              }
-              footer={virtualPage.footer}
-              scrollKey={virtualPage.viewKey}
-            >
-              <DataTable
-                rowOffset={virtualPage.rowOffset}
-                headers={[
-                  "设备",
-                  "MAC / TAP",
-                  "电源 / 串口",
-                  "创建时间",
-                  "操作",
-                ]}
-                empty={!filteredVirtual.length}
-              >
-                {virtualPage.rows.map((d) => (
-                  <Row key={d.id}>
-                    <Cell className="mono">
-                      {d.id}
-                      <small>代次 {d.generation}</small>
-                    </Cell>
-                    <Cell>
-                      {d.mac_address}
-                      <small>{d.tap}</small>
-                    </Cell>
-                    <Cell>
-                      {d.powered ? "运行中" : "已停止"}
-                      <small>
-                        {d.serial_connected ? "串口已连接" : "串口未连接"}
-                      </small>
-                    </Cell>
-                    <Cell>{formatDateTime(d.created_at)}</Cell>
-                    <Cell>
-                      <ListActions
-                        primary={[
-                          <ConfirmAction
-                            permission="devices.manage"
-                            icon={ActionDelete}
-                            label="清理"
-                            description="停止并清理这个未绑定的虚拟设备？"
-                            action={() => api.deleteVirtualDevice(d.id)}
-                            disabled={boards.some(
-                              (b) =>
-                                b.power_management.kind === "qemu" &&
-                                b.power_management.virtual_device_id === d.id,
-                            )}
-                          />,
-                        ]}
-                      />
-                    </Cell>
-                  </Row>
-                ))}
-              </DataTable>
-            </PagePanel>
+            <VirtualBoards setView={setView} />
           </TabsContent>
         )}
       </Tabs>

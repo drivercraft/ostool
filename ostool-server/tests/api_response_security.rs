@@ -270,6 +270,7 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
             "created_at",
             "updated_at",
             "revision",
+            "incarnation",
             "allow_instant_use",
             "disabled",
             "dtb_disabled",
@@ -419,6 +420,7 @@ async fn inventory_and_unscoped_events_never_return_commands_but_selected_editor
         .await
         .body;
     detail["expected_revision"] = detail["revision"].clone();
+    detail["expected_incarnation"] = detail["incarnation"].clone();
     detail["notes"] = json!("changed editor notes");
     let saved = f
         .request(

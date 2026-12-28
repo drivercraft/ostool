@@ -7,7 +7,7 @@ import {
   validateForm,
   buildPowerManagementConfig,
   type BoardEditorFormState,
-} from "@/apps/admin/board-form";
+} from "./board-form";
 import type { BoardConfig } from "@/types/api";
 describe("board configuration contracts", () => {
   it("loads a board only when editing or copying it", () => {
@@ -125,6 +125,7 @@ describe("board configuration contracts", () => {
   it("serializes only the current HTTPboot profile shape", () => {
     const current = {
       revision: 1,
+      incarnation: "incarnation",
       id: "current",
       board_type: "firmware-board",
       tags: [],
@@ -137,7 +138,11 @@ describe("board configuration contracts", () => {
         power_off_cmd: "true",
       },
       network_identity: { mac_address: "02:00:00:00:00:21" },
-      boot: { kind: "httpboot" as const, serial_parameters: null, dtb_name: "board.dtb" },
+      boot: {
+        kind: "httpboot" as const,
+        serial_parameters: null,
+        dtb_name: "board.dtb",
+      },
     };
     const form = boardToFormState(current);
     expect(validateForm(form)).toBe("");
@@ -175,6 +180,7 @@ describe("board configuration contracts", () => {
   it("round trips all existing U-Boot and power fields", () => {
     const b: BoardConfig = {
       revision: 1,
+      incarnation: "incarnation",
       reset_command: "restore-board --baseline",
       id: "a",
       board_type: "arm",
@@ -201,7 +207,7 @@ describe("board configuration contracts", () => {
         gatewayip: "10.0.0.1",
       },
     };
-    const { revision: _revision, ...request } = b;
+    const { revision: _revision, incarnation: _incarnation, ...request } = b;
     expect(buildRequestPayload(boardToFormState(b))).toEqual({
       ...request,
       power_management: { ...b.power_management, control: { mode: "switch" } },

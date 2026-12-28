@@ -324,10 +324,13 @@ async fn update_account_settings(
             Ok(next)
         })
         .await?;
+    let settings = crate::security::config::AccountSettings::from_config(&next);
     *config = next;
     drop(config);
     state
         .admin_events
         .invalidate(&["account_settings", "site", "deployment", "mail_deliveries"]);
-    Ok(Json(json!({"saved":true,"revision":revision})))
+    Ok(Json(
+        json!({"saved":true,"revision":revision,"settings":settings}),
+    ))
 }

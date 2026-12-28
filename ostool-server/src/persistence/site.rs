@@ -258,9 +258,7 @@ impl Database {
         let mut tx = self.begin().await?;
         let row = tx.query(sql::site::SITE_FOR_UPDATE).fetch_one().await?;
         if input.revision != row.try_get::<i64, _>("revision")? {
-            return Err(ApiError::conflict(
-                "配置已被其他管理员修改，请载入最新版本后重试",
-            ));
+            return Err(ApiError::revision_conflict("site_revision_conflict"));
         }
         let old: SiteSettings =
             serde_json::from_value(row.try_get("content")?).map_err(anyhow::Error::from)?;
@@ -425,7 +423,9 @@ impl Database {
         let current: AccountSettingsRecord =
             serde_json::from_value(payload).map_err(anyhow::Error::from)?;
         if current.revision != revision {
-            return Err(ApiError::conflict("配置已更新，请保留草稿后载入最新版本"));
+            return Err(ApiError::revision_conflict(
+                "account_settings_revision_conflict",
+            ));
         }
         // Stale drafts must be rejected before applying secret updates.
         let next = build()?;

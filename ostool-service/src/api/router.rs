@@ -20,6 +20,7 @@ use httpboot_protocol::{
 use serde::Serialize;
 use url::Url;
 
+use crate::persistence::boards::BoardVersion;
 use crate::{
     api::{
         error::ApiError,
@@ -52,7 +53,7 @@ use crate::{
     },
     session::SessionStopReason,
     session::{SessionBootCommand, SessionState},
-    state::{AppState, BoardLeaseState, TouchSessionError},
+    state::{AppState, TouchSessionError},
     tftp::{
         files::{TftpFileRef, normalize_relative_path},
         status::resolve_interface_ipv4,
@@ -66,28 +67,9 @@ pub const DTB_UPLOAD_MAX_MIB: u32 = 10;
 #[derive(Debug, Serialize)]
 pub struct BoardConfigResponse {
     #[serde(flatten)]
-    board: BoardConfig,
-    revision: i64,
-}
-
-impl BoardConfigResponse {
-    fn new(board: BoardConfig, revision: i64) -> Self {
-        Self { board, revision }
-    }
-}
-
-impl std::ops::Deref for BoardConfigResponse {
-    type Target = BoardConfig;
-
-    fn deref(&self) -> &Self::Target {
-        &self.board
-    }
-}
-
-impl std::ops::DerefMut for BoardConfigResponse {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.board
-    }
+    pub board: BoardConfig,
+    #[serde(flatten)]
+    pub version: BoardVersion,
 }
 
 fn require_board_operation(
@@ -362,11 +344,11 @@ pub async fn get_board<T: crate::runtime::SessionHost>(
     Path(board_id): Path<String>,
     State(state): State<T>,
 ) -> Result<axum::Json<BoardConfigResponse>, ApiError> {
-    let (board, revision) = state
+    let (board, version) = state
         .board_detail(&board_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
-    Ok(axum::Json(BoardConfigResponse::new(board, revision)))
+    Ok(axum::Json(BoardConfigResponse { board, version }))
 }
 
 pub async fn get_board_power_status<T: crate::runtime::SessionHost>(
@@ -508,7 +490,7 @@ pub trait BoardHost: UploadHost {
         &self,
         request: UpdateServerConfigRequest,
         actor: Option<Self::Actor>,
-    ) -> Result<(), ApiError>;
+    ) -> Result<AdminServerConfigResponse, ApiError>;
     async fn overview_config(
         &self,
     ) -> Result<(AdminServerConfigReadonly, crate::tftp::status::TftpStatus), ApiError> {
@@ -516,7 +498,11 @@ pub trait BoardHost: UploadHost {
         Ok((self.server_config().await.readonly, status))
     }
 
-    async fn force_end(&self, _id: &str) -> Result<(), ApiError> {
+    async fn force_end(
+        &self,
+        _id: &str,
+        _target: Option<(&str, &BoardVersion)>,
+    ) -> Result<Option<BoardVersion>, ApiError> {
         Err(ApiError::bad_request(
             "force release is unavailable locally",
         ))
@@ -532,7 +518,12 @@ pub trait BoardHost: UploadHost {
     async fn authorize_force_delete(&self, _actor: Option<Self::Actor>) -> Result<(), ApiError> {
         Err(ApiError::bad_request("force delete is unavailable locally"))
     }
-    async fn delete_board_record(&self, board_id: &str, force: bool) -> Result<(), ApiError>;
+    async fn delete_board_record(
+        &self,
+        board_id: &str,
+        force: bool,
+        expected: &BoardVersion,
+    ) -> Result<(), ApiError>;
     const REQUIRE_DISCOVERY: bool = false;
     async fn validate_edit(
         &self,
@@ -670,13 +661,19 @@ impl BoardHost for AppState {
         ))
     }
     async fn server_config(&self) -> AdminServerConfigResponse {
-        server_config_response(&*self.config.read().await, None)
+        server_config_response(
+            &*self.config.read().await,
+            None,
+            self.settings_revision
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
     async fn save_settings(
         &self,
         request: UpdateServerConfigRequest,
         _actor: Option<Self::Actor>,
-    ) -> Result<(), ApiError> {
+    ) -> Result<AdminServerConfigResponse, ApiError> {
+        let _inventory = self.board_inventory_gate.lock().await;
         let mut config = self.config.write().await;
         if request.audit_retention_days.is_some()
             || request.upload_limits.user_max_concurrent_uploads
@@ -688,12 +685,21 @@ impl BoardHost for AppState {
         let mut next = config.clone();
         next.network = request.network;
         next.upload_limits = request.upload_limits;
-        self.persist_settings(&next, None, false).await?;
+        let revision = self
+            .persist_settings(&next, None, false, request.expected_revision)
+            .await?;
         *config = next;
-        Ok(())
+        self.settings_revision
+            .store(revision, std::sync::atomic::Ordering::Release);
+        Ok(server_config_response(&config, None, revision))
     }
-    async fn delete_board_record(&self, board_id: &str, _force: bool) -> Result<(), ApiError> {
-        self.board_store.delete_board(board_id).await?;
+    async fn delete_board_record(
+        &self,
+        board_id: &str,
+        _force: bool,
+        expected: &BoardVersion,
+    ) -> Result<(), ApiError> {
+        self.board_store.delete_board(board_id, expected).await?;
         Ok(())
     }
     const REQUIRE_DISCOVERY: bool = true;
@@ -767,7 +773,7 @@ pub async fn create_board<T: BoardHost>(
     }
 
     commit_inventory(guard, async move {
-        let revision = state
+        let (board, version) = state
             .save_board_locked(&board, None)
             .await
             .map_err(serial_exclusion_error)?;
@@ -775,7 +781,7 @@ pub async fn create_board<T: BoardHost>(
         Ok((
             StatusCode::CREATED,
             axum::extract::Extension(crate::api::Target(board.id.clone())),
-            axum::Json(BoardConfigResponse::new(board, revision)),
+            axum::Json(BoardConfigResponse { board, version }),
         ))
     })
     .await
@@ -784,10 +790,18 @@ pub async fn create_board<T: BoardHost>(
 pub async fn update_board<T: BoardHost>(
     Path(board_id): Path<String>,
     State(state): State<T>,
-    axum::Json(request): axum::Json<AdminBoardUpsertRequest>,
+    axum::Json(mut request): axum::Json<AdminBoardUpsertRequest>,
 ) -> Result<axum::Json<BoardConfigResponse>, ApiError> {
-    let guard = state.board_inventory_gate.clone().lock_owned().await;
-    update_board_locked(state, guard, board_id, request).await
+    let expected = expected_board_version(
+        request.expected_revision,
+        request.expected_incarnation.take(),
+    )?;
+    update_board_locked(state, board_id, expected, move |current| {
+        let mut request = normalize_board_upsert_request(request)?;
+        let id = request.id.take().unwrap_or_else(|| current.id.clone());
+        Ok(request.into_board_config(id))
+    })
+    .await
 }
 
 pub async fn set_board_disabled<T: BoardHost>(
@@ -795,58 +809,55 @@ pub async fn set_board_disabled<T: BoardHost>(
     State(state): State<T>,
     axum::Json(request): axum::Json<super::models::SetDisabledRequest>,
 ) -> Result<axum::Json<BoardConfigResponse>, ApiError> {
-    let guard = state.board_inventory_gate.clone().lock_owned().await;
-    let board = state
-        .boards
-        .read()
-        .await
-        .get(&board_id)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
-    let request = AdminBoardUpsertRequest {
-        expected_revision: request.expected_revision,
-        id: Some(board.id),
-        board_type: board.board_type,
-        tags: board.tags,
-        notes: board.notes,
-        disabled: request.disabled,
-        serial: board.serial,
-        power_management: board.power_management,
-        boot: board.boot,
-        network_identity: board.network_identity,
-        allow_instant_use: board.allow_instant_use,
-        reset_command: board.reset_command,
-    };
-    update_board_locked(state, guard, board_id, request).await
+    let expected = expected_board_version(request.expected_revision, request.expected_incarnation)?;
+    update_board_locked(state, board_id, expected, move |current| {
+        let mut board = current.clone();
+        board.disabled = request.disabled;
+        Ok(board)
+    })
+    .await
+}
+
+fn expected_board_version(
+    revision: Option<i64>,
+    incarnation: Option<String>,
+) -> Result<BoardVersion, ApiError> {
+    let revision =
+        revision.ok_or_else(|| ApiError::bad_request("expected_revision is required"))?;
+    let incarnation = incarnation
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ApiError::bad_request("expected_incarnation is required"))?;
+    Ok(BoardVersion {
+        revision,
+        incarnation,
+    })
 }
 
 // Both full edits and status-only edits hold board_inventory_gate.
 async fn update_board_locked<T: BoardHost>(
     state: T,
-    guard: tokio::sync::OwnedMutexGuard<()>,
     board_id: String,
-    request: AdminBoardUpsertRequest,
+    expected: BoardVersion,
+    prepare: impl FnOnce(&BoardConfig) -> Result<BoardConfig, ApiError>,
 ) -> Result<axum::Json<BoardConfigResponse>, ApiError> {
-    let expected_revision = request
-        .expected_revision
-        .ok_or_else(|| ApiError::bad_request("expected_revision is required for board updates"))?;
-    let mut board = build_board_config_for_update(&state, &board_id, request).await?;
+    let guard = state.board_inventory_gate.clone().lock_owned().await;
+    // Check before validating references. A DTB may already have been renamed.
+    // The transaction still compares the version when it commits the update.
+    let existing_board = state
+        .board_store
+        .checked_config(&board_id, &expected)
+        .await?;
+    let mut board = prepare(&existing_board)?;
     state.validate_edit(&mut board, Some(&board_id)).await?;
     validate_board_config(&board)?;
     if state.admin_power.is_busy(&board.power_management) {
         return Err(ApiError::conflict("power resource has a running action"));
     }
-    let existing_board = state.boards.read().await.get(&board_id).cloned();
-    validate_board_dtb(&state, &board, existing_board.as_ref()).await?;
-    if existing_board
-        .as_ref()
-        .is_some_and(|b| state.admin_power.is_busy(&b.power_management))
-    {
+    validate_board_dtb(&state, &board, Some(&existing_board)).await?;
+    if state.admin_power.is_busy(&existing_board.power_management) {
         return Err(ApiError::conflict("power resource has a running action"));
     }
-    let changes = existing_board
-        .as_ref()
-        .is_none_or(|old| virtual_binding(old) != virtual_binding(&board));
+    let changes = virtual_binding(&existing_board) != virtual_binding(&board);
     validate_virtual_binding(&state, &board, T::REQUIRE_DISCOVERY && changes).await?;
 
     {
@@ -871,31 +882,13 @@ async fn update_board_locked<T: BoardHost>(
     require_board_operation(&runtime, BoardOperation::Edit)?;
 
     commit_inventory(guard, async move {
-        let revision = state
-            .save_board_locked_with_revision(&board, Some(&board_id), Some(expected_revision))
+        let (board, version) = state
+            .save_board_locked(&board, Some((&board_id, &expected)))
             .await
-            .map_err(|error| {
-                if error
-                    .downcast_ref::<crate::persistence::boards::BoardWriteError>()
-                    .is_some_and(|error| {
-                        matches!(
-                            error,
-                            crate::persistence::boards::BoardWriteError::RevisionConflict(_)
-                        )
-                    })
-                {
-                    ApiError::new(
-                        StatusCode::CONFLICT,
-                        "board_revision_conflict",
-                        "开发板配置已被其他操作修改，请刷新后重试",
-                    )
-                } else {
-                    serial_exclusion_error(error)
-                }
-            })?;
+            .map_err(serial_exclusion_error)?;
         state.admin_events.boards_changed(&[&board_id, &board.id]);
 
-        Ok(axum::Json(BoardConfigResponse::new(board, revision)))
+        Ok(axum::Json(BoardConfigResponse { board, version }))
     })
     .await
 }
@@ -1138,19 +1131,6 @@ async fn build_board_config_for_create(
         .id
         .take()
         .unwrap_or_else(|| allocate_board_id(&boards, &request.board_type));
-    Ok(request.into_board_config(board_id))
-}
-
-async fn build_board_config_for_update(
-    _state: &crate::runtime::Runtime,
-    current_board_id: &str,
-    request: AdminBoardUpsertRequest,
-) -> Result<BoardConfig, ApiError> {
-    let mut request = normalize_board_upsert_request(request)?;
-    let board_id = request
-        .id
-        .take()
-        .unwrap_or_else(|| current_board_id.to_string());
     Ok(request.into_board_config(board_id))
 }
 
@@ -1448,6 +1428,8 @@ pub async fn delete_dtb<T: crate::runtime::SessionHost>(
 struct ForceDelete {
     #[serde(default)]
     force: bool,
+    expected_revision: Option<i64>,
+    expected_incarnation: Option<String>,
 }
 
 async fn delete_board<T: BoardHost>(
@@ -1456,9 +1438,10 @@ async fn delete_board<T: BoardHost>(
     axum::extract::Query(options): axum::extract::Query<ForceDelete>,
     actor: Option<axum::Extension<T::Actor>>,
 ) -> Result<StatusCode, ApiError> {
+    let mut expected =
+        expected_board_version(options.expected_revision, options.expected_incarnation)?;
     // Authorize before disabling anything. A slow release must never retain
     // the admission or inventory gates. Recheck ownership under both gates below.
-    let mut expected = None;
     if options.force {
         state.authorize_force_delete(actor.map(|v| v.0)).await?;
         let runtime = state
@@ -1466,24 +1449,11 @@ async fn delete_board<T: BoardHost>(
             .await
             .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
         require_board_operation(&runtime, BoardOperation::ForceDelete)?;
-        if let Some(id) = state
-            .board_runtime_status(&board_id)
-            .await
-            .and_then(|s| s.active_session_id)
-        {
-            let mut board = state
-                .boards
-                .read()
-                .await
-                .get(&board_id)
-                .cloned()
-                .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
-            if state.admin_power.is_busy(&board.power_management) {
-                return Err(ApiError::conflict("power resource has a running action"));
-            }
-            state.force_end(&id).await?;
-            board.disabled = true;
-            expected = Some(board);
+        if let Some(session_id) = runtime.active_session_id {
+            expected = state
+                .force_end(&session_id, Some((&board_id, &expected)))
+                .await?
+                .ok_or_else(|| ApiError::conflict("会话归属或设备状态已改变，请刷新后重试"))?;
         }
     }
     let rentals = state.admission_gate.clone().lock_owned().await;
@@ -1499,32 +1469,12 @@ async fn delete_board<T: BoardHost>(
             .board_runtime_status(&board_id)
             .await
             .ok_or_else(|| ApiError::not_found(format!("board `{board_id}` not found")))?;
-        require_board_operation(
-            &runtime,
-            if options.force {
-                BoardOperation::ForceDelete
-            } else {
-                BoardOperation::Delete
-            },
-        )?;
-        if runtime.lease_state == BoardLeaseState::Using && runtime.active_session_id.is_none() {
-            return Err(ApiError::conflict("board is undergoing maintenance"));
-        }
-        // Removing an abandoned entry leaves its recovery marker intact.
-        let abandoned =
-            runtime.lease_state == BoardLeaseState::Error && runtime.active_session_id.is_none();
-        if let Some(board) = expected
-            && (!abandoned || state.boards.read().await.get(&board_id) != Some(&board))
-        {
-            return Err(ApiError::conflict("board changed during forced release"));
-        }
-        if runtime.lease_state != BoardLeaseState::Idle && !abandoned {
-            return Err(ApiError::conflict(format!(
-                "board `{board_id}` is not idle"
-            )));
-        }
-
-        state.delete_board_record(&board_id, options.force).await?;
+        // Force only authorizes releasing the original lease. Never delete a
+        // newly acquired board, even if the original cleanup succeeded.
+        require_board_operation(&runtime, BoardOperation::Delete)?;
+        state
+            .delete_board_record(&board_id, options.force, &expected)
+            .await?;
         state.boards.write().await.remove(&board_id);
         state.refresh_serial_exclusions().await?;
         state.admin_events.boards_changed(&[&board_id]);
@@ -1567,7 +1517,7 @@ async fn delete_admin_session<T: BoardHost>(
     axum::extract::Query(options): axum::extract::Query<ForceDelete>,
 ) -> Result<StatusCode, ApiError> {
     if options.force {
-        state.force_end(&session_id).await?;
+        state.force_end(&session_id, None).await?;
         return Ok(StatusCode::NO_CONTENT);
     }
     let removed = state
@@ -2710,13 +2660,18 @@ async fn update_server_config<T: BoardHost>(
     actor: Option<axum::Extension<T::Actor>>,
     axum::Json(request): axum::Json<UpdateServerConfigRequest>,
 ) -> Result<axum::Json<AdminServerConfigResponse>, ApiError> {
-    state.save_settings(request, actor.map(|e| e.0)).await?;
-    state.invalidate(&["server", "network"]);
-    Ok(axum::Json(state.server_config().await))
+    tokio::spawn(async move {
+        let saved = state.save_settings(request, actor.map(|e| e.0)).await?;
+        state.invalidate(&["server", "network", "tftp", "audit"]);
+        Ok(axum::Json(saved))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
 }
 pub fn server_config_response(
     config: &crate::RuntimeConfig,
     audit_retention_days: Option<u32>,
+    revision: i64,
 ) -> AdminServerConfigResponse {
     AdminServerConfigResponse {
         readonly: readonly_server_config(config),
@@ -2725,6 +2680,7 @@ pub fn server_config_response(
             network: config.network.clone(),
             upload_limits: config.upload_limits.clone(),
         },
+        revision,
     }
 }
 fn readonly_server_config(config: &crate::config::RuntimeConfig) -> AdminServerConfigReadonly {
@@ -3737,6 +3693,7 @@ mod tests {
     fn normalize_board_upsert_request_trims_uboot_load_addresses() {
         let request = AdminBoardUpsertRequest {
             expected_revision: None,
+            expected_incarnation: None,
             allow_instant_use: false,
             reset_command: None,
             id: Some("demo".into()),

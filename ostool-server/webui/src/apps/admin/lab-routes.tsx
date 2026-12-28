@@ -3,7 +3,7 @@ import { PagePanel } from "@/components/page-panel";
 import { SecuritySettings } from "@/components/security-settings";
 import { sharedRoutes, visible, type Entry } from "./routes";
 
-const Overview = lazy(() => import("@/apps/admin/pages/Overview"));
+const Overview = lazy(() => import("./features/overview/Overview"));
 const Audits = lazy(() => import("@/apps/admin/pages/Audits"));
 const Rentals = lazy(() => import("@/apps/admin/pages/Rentals"));
 const RentalEditor = lazy(() => import("@/apps/admin/pages/RentalEditor"));

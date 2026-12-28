@@ -1,3 +1,4 @@
+import { admin } from "@/api/events";
 import { usePermissions } from "@/components/permissions";
 import { Notice } from "@/components/forms";
 import {
@@ -9,7 +10,9 @@ import { useLayoutEffect, useState } from "react";
 import { useEdition } from "@/edition";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import SiteSettings from "./SiteSettings";
-import { Server, Tftp, Accounts } from "./Settings";
+import Server from "./Server";
+import Tftp from "./Tftp";
+import { Accounts } from "./Accounts";
 
 export default function SystemSettings() {
   const publicEdition = useEdition().enabled;
@@ -19,7 +22,9 @@ export default function SystemSettings() {
     ...(can("site.read")
       ? ["site", ...(publicEdition ? ["terms", "privacy"] : [])]
       : []),
-    ...["server", "tftp"].filter(() => can("server.read")),
+    ...(can("server.read")
+      ? ["server", ...(admin.capabilities.tftp_management ? ["tftp"] : [])]
+      : []),
     ...(publicEdition && can("security.read") ? ["security", "email"] : []),
   ];
   const routeTab = tabs.includes(params.get("tab") ?? "")
@@ -82,22 +87,28 @@ export default function SystemSettings() {
               <SiteSettings group={group} />
             </TabsContent>
           ))}
-        {publicEdition && (
-          <TabsContent value="email" forceMount hidden={tab !== "email"}>
-            <Accounts group="email" />
+        {tabs.includes("server") && (
+          <TabsContent value="server" forceMount hidden={tab !== "server"}>
+            <Server />
           </TabsContent>
         )}
-        <TabsContent value="server" forceMount hidden={tab !== "server"}>
-          <Server />
-        </TabsContent>
-        <TabsContent value="tftp" forceMount hidden={tab !== "tftp"}>
-          <Tftp />
-        </TabsContent>
-        {publicEdition && (
-          <TabsContent value="security" forceMount hidden={tab !== "security"}>
-            <Accounts group="security" />
+        {tabs.includes("tftp") && (
+          <TabsContent value="tftp" forceMount hidden={tab !== "tftp"}>
+            <Tftp />
           </TabsContent>
         )}
+        {(["email", "security"] as const)
+          .filter((group) => tabs.includes(group))
+          .map((group) => (
+            <TabsContent
+              key={group}
+              value={group}
+              forceMount
+              hidden={tab !== group}
+            >
+              <Accounts group={group} />
+            </TabsContent>
+          ))}
       </Tabs>
     </>
   );

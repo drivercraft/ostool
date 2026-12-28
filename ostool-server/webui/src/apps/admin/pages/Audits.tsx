@@ -1,13 +1,14 @@
+import { queryKey, useViewFilters } from "@/api/use-view-filters";
 import { formatDateTime as date } from "@/utils/time";
 import { ListActions } from "@/components/list-actions";
 import { ListPagination } from "@/components/list-pagination";
 import { MessageToast } from "@/components/message-toast";
 import { Badge } from "@/components/ui/badge";
 import { RowAction } from "@/components/row-action";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useState } from "react";
 import { Download, Eye, Filter, Trash2 } from "lucide-react";
 import { admin, useErrors, useResource } from "@/api/events";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import { PagePanel } from "@/components/page-panel";
 import { ListToolbar } from "@/components/list-toolbar";
 import { Button } from "@/components/ui/button";
@@ -90,16 +91,6 @@ const validIp = (value: string) => {
       )
   );
 };
-const key = (filters: AuditFilters) =>
-  JSON.stringify(
-    Object.entries(filters)
-      .filter(([, value]) => value != null && value !== "")
-      .map(([name, value]) => [
-        name,
-        name === "from" || name === "to" ? Date.parse(String(value)) : value,
-      ])
-      .sort(([a], [b]) => String(a).localeCompare(String(b))),
-  );
 export default function Audits() {
   const [filters, setFilters] = useState<AuditFilters>({
       page: 1,
@@ -109,7 +100,6 @@ export default function Audits() {
     [from, setFrom] = useState(""),
     [to, setTo] = useState("");
   const error = useErrors().audit;
-  const previousSearch = useRef<string | undefined>(undefined);
   const data = useResource("audit"),
     [details, setDetails] = useState<AuditEvent | null>(null),
     [detailOpen, setDetailOpen] = useState(false),
@@ -122,24 +112,8 @@ export default function Audits() {
       : filters.ip && !validIp(filters.ip.trim())
         ? "请输入有效的 IPv4 或 IPv6 地址"
         : "";
-  const identity = useMemo(() => key(filters), [filters]);
-  useEffect(() => {
-    if (filterError) return;
-    const delayed =
-      previousSearch.current !== undefined &&
-      previousSearch.current !== filters.q;
-    previousSearch.current = filters.q;
-    if (!delayed) {
-      admin.setAuditFilters(filters);
-      return;
-    }
-    const timer = setTimeout(() => admin.setAuditFilters(filters), 300);
-    return () => clearTimeout(timer);
-  }, [identity, filterError]);
-  useEffect(() => {
-    return () => admin.setAuditFilters(null);
-  }, []);
-  const ready = !!data?.active && key(data.query ?? {}) === identity,
+  const identity = useViewFilters(admin, "audit", filters, !!filterError);
+  const ready = !!data?.active && queryKey(data.query ?? {}) === identity,
     rows = data?.active ? (data?.items ?? []) : [],
     total = data?.total ?? 0,
     page = data?.page ?? 1,

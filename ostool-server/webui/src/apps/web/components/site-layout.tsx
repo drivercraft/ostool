@@ -30,7 +30,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 const publicNavigation = [
   ["/", "首页"],
   ["/devices", "设备"],

@@ -49,6 +49,7 @@ test_database::contracts! {
     legal_publication_consent_and_configuration_are_atomic_and_versioned,
     public_site_stream_cannot_expose_management_or_identity_data,
     shared_fixed_windows_are_atomic,
+    limit_window_starts_after_waiting_for_a_writer,
     hardware_access_rejects_external_and_invalid_proxy_sources,
     account_settings_are_validated_private_versioned_persistent_and_enforced,
     explicit_origins_preserve_auth_and_reject_unlisted_websites,
@@ -1461,6 +1462,29 @@ async fn shared_fixed_windows_are_atomic(sqlite: bool) -> anyhow::Result<()> {
             .unwrap_err()
             .status,
         StatusCode::TOO_MANY_REQUESTS
+    );
+    // At capacity, concurrent clear and admission must have a serial outcome.
+    let (cleared, admitted) = tokio::join!(
+        next.clear(Scope::MailGlobal, "restart"),
+        next.limit(Scope::WebLogin, "new", 1, 60),
+    );
+    cleared.unwrap();
+    if let Err(error) = admitted {
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        next.limit(Scope::WebLogin, "new", 1, 60).await.unwrap();
+    }
+    assert_eq!(
+        next.limit(Scope::WebLogin, "new", 1, 60)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::TOO_MANY_REQUESTS,
+    );
+    assert_eq!(
+        db.query(Statement::common("SELECT COUNT(*) FROM risk_windows"))
+            .scalar_one::<i64>()
+            .await?,
+        10_000,
     );
     db.query(Statement::common("UPDATE risk_windows SET expires_at=0"))
         .execute()
@@ -3988,13 +4012,14 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
     let path = "/api/v1/admin/boards/quick-board";
     let mut expected = created.body;
     let mut revision = expected["revision"].as_i64().unwrap();
+    let incarnation = expected["incarnation"].clone();
     for disabled in [true, false] {
         let changed = f
             .request(
                 "PATCH",
                 path,
                 Some(&cookie),
-                json!({"disabled":disabled,"expected_revision":revision}),
+                json!({"disabled":disabled,"expected_revision":revision,"expected_incarnation":incarnation}),
             )
             .await;
         assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
@@ -4010,7 +4035,7 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
             "PATCH",
             path,
             Some(&cookie),
-            json!({"disabled":true,"notes":"overwrite","expected_revision":revision})
+            json!({"disabled":true,"notes":"overwrite","expected_revision":revision,"expected_incarnation":incarnation})
         )
         .await
         .status,
@@ -4033,7 +4058,7 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
             "PATCH",
             path,
             Some(&cookie),
-            json!({"disabled":true,"expected_revision":revision}),
+            json!({"disabled":true,"expected_revision":revision,"expected_incarnation":incarnation}),
         )
         .await
         .status,
@@ -4053,13 +4078,14 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
         .await;
     assert_eq!(http.status, StatusCode::CREATED, "{}", http.body);
     let mut http_revision = http.body["revision"].as_i64().unwrap();
+    let http_incarnation = http.body["incarnation"].clone();
     f.state.config.write().await.loader_network.enabled = false;
     let rejected = f
         .request(
             "PATCH",
             "/api/v1/admin/boards/quick-http",
             Some(&cookie),
-            json!({"disabled":false,"expected_revision":http_revision}),
+            json!({"disabled":false,"expected_revision":http_revision,"expected_incarnation":http_incarnation}),
         )
         .await;
     assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
@@ -4078,7 +4104,7 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
                 "PATCH",
                 http_path,
                 Some(&cookie),
-                json!({"disabled":disabled,"expected_revision":http_revision})
+                json!({"disabled":disabled,"expected_revision":http_revision,"expected_incarnation":http_incarnation})
             )
             .await
             .status,
@@ -4105,7 +4131,7 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
                 "PATCH",
                 http_path,
                 Some(&cookie),
-                json!({"disabled":disabled,"expected_revision":http_revision})
+                json!({"disabled":disabled,"expected_revision":http_revision,"expected_incarnation":http_incarnation})
             )
             .await
             .status,
@@ -4120,7 +4146,7 @@ async fn quick_status_board_patch_preserves_configuration_and_activation_guards(
             "PATCH",
             http_path,
             Some(&cookie),
-            json!({"disabled":false,"expected_revision":http_revision}),
+            json!({"disabled":false,"expected_revision":http_revision,"expected_incarnation":http_incarnation}),
         )
         .await;
     assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
@@ -4364,10 +4390,20 @@ async fn force_release_admin_ends_disconnected_session_and_requires_recovery_bef
                     .any(|row| row.session_id == sid
                         && row.end_reason.as_deref() == Some("admin_forced"))
             );
+            let version = f
+                .state
+                .board_store
+                .version(id)
+                .await
+                .unwrap()
+                .expect("board version after force release");
             assert_eq!(
                 f.request(
                     "DELETE",
-                    &format!("/api/v1/admin/boards/{id}"),
+                    &format!(
+                        "/api/v1/admin/boards/{id}?expected_revision={}&expected_incarnation={}",
+                        version.revision, version.incarnation
+                    ),
                     Some(&cookie),
                     Value::Null
                 )
@@ -4381,10 +4417,21 @@ async fn force_release_admin_ends_disconnected_session_and_requires_recovery_bef
             test_database::rent_board(&f.state.database, id, actor.id)
                 .await
                 .unwrap();
+            let version = f
+                .state
+                .board_store
+                .version(id)
+                .await
+                .unwrap()
+                .expect("board version before delete");
+            let delete_query = format!(
+                "?expected_revision={}&expected_incarnation={}",
+                version.revision, version.incarnation
+            );
             assert_eq!(
                 f.request(
                     "DELETE",
-                    &format!("/api/v1/admin/boards/{id}"),
+                    &format!("/api/v1/admin/boards/{id}{delete_query}"),
                     Some(&cookie),
                     Value::Null
                 )
@@ -4395,7 +4442,10 @@ async fn force_release_admin_ends_disconnected_session_and_requires_recovery_bef
             let deleted = f
                 .request(
                     "DELETE",
-                    &format!("/api/v1/admin/boards/{id}?force=true"),
+                    &format!(
+                        "/api/v1/admin/boards/{id}?force=true&expected_revision={}&expected_incarnation={}",
+                        version.revision, version.incarnation
+                    ),
                     Some(&cookie),
                     Value::Null,
                 )
@@ -4457,10 +4507,17 @@ async fn force_release_requires_explicit_session_and_rental_management_permissio
     let editor_cookie = test_security::cookie_header(&login.headers);
     let create = f.request("POST", "/api/v1/admin/boards", Some(&cookie), json!({"id":"force-protected","board_type":"force-protected","disabled":true,"boot":{"kind":"pxe"},"power_management":{"kind":"custom","power_on_cmd":"true","power_off_cmd":"true"}})).await;
     assert_eq!(create.status, StatusCode::CREATED);
+    let force_query = format!(
+        "?force=true&expected_revision={}&expected_incarnation={}",
+        create.body["revision"].as_i64().expect("board revision"),
+        create.body["incarnation"]
+            .as_str()
+            .expect("board incarnation")
+    );
     assert_eq!(
         f.request(
             "DELETE",
-            "/api/v1/admin/boards/force-protected?force=true",
+            &format!("/api/v1/admin/boards/force-protected{force_query}"),
             Some(&editor_cookie),
             Value::Null
         )
@@ -5670,11 +5727,12 @@ async fn audit_retention_runtime_settings_persist_across_restart_and_validate_be
     let admin = f.login(true).await;
     let cookies = test_security::cookie_header(&admin.headers);
     let endpoint = "/api/v1/admin/server-config";
-    let mut editable = f
+    let server_config = f
         .request("GET", endpoint, Some(&cookies), Value::Null)
         .await
-        .body["editable"]
-        .clone();
+        .body;
+    let mut editable = server_config["editable"].clone();
+    editable["expected_revision"] = server_config["revision"].clone();
     assert_eq!(editable["audit_retention_days"], 0);
     editable["audit_retention_days"] = json!(30);
     let saved = f
@@ -5682,6 +5740,7 @@ async fn audit_retention_runtime_settings_persist_across_restart_and_validate_be
         .await;
     assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
     assert_eq!(f.state.config.read().await.audit.retention_days, Some(30));
+    let revision = saved.body["revision"].as_i64().unwrap();
     let current = f.state.config.read().await.clone();
     let denied = f
         .state
@@ -5689,6 +5748,7 @@ async fn audit_retention_runtime_settings_persist_across_restart_and_validate_be
             current.network.clone(),
             current.upload_limits.clone(),
             Some(60),
+            revision,
             false,
         )
         .await;
@@ -5698,6 +5758,7 @@ async fn audit_retention_runtime_settings_persist_across_restart_and_validate_be
             current.runtime.network,
             current.runtime.upload_limits,
             None,
+            revision,
             false,
         )
         .await
@@ -6433,13 +6494,62 @@ async fn force_delete_rolls_back_rental_cancellation_on_failure(
     let db = &f.f.state.database;
     test_database::reject_write(db, "DELETE", "board_records", "true").await?;
     let delete = |path| f.f.request("DELETE", path, Some(&f.cookie), Value::Null);
-    let forced = "/api/v1/admin/boards/shared-3?force=true";
-    let normal = "/api/v1/admin/boards/shared-3";
-    let failed = delete(forced).await;
+    let version =
+        f.f.state
+            .board_store
+            .version("shared-3")
+            .await?
+            .expect("board version before forced delete");
+    let forced = format!(
+        "/api/v1/admin/boards/shared-3?force=true&expected_revision={}&expected_incarnation={}",
+        version.revision, version.incarnation
+    );
+    let normal = format!(
+        "/api/v1/admin/boards/shared-3?expected_revision={}&expected_incarnation={}",
+        version.revision, version.incarnation
+    );
+    let failed = delete(&forced).await;
     assert!(failed.status.is_server_error(), "{}", failed.body);
     test_database::restore_writes(db, "board_records").await?;
-    assert_eq!(delete(normal).await.status, StatusCode::CONFLICT);
-    assert_eq!(delete(forced).await.status, StatusCode::NO_CONTENT);
-    assert_eq!(delete(normal).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(delete(&normal).await.status, StatusCode::CONFLICT);
+    assert_eq!(delete(&forced).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(delete(&normal).await.status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+async fn limit_window_starts_after_waiting_for_a_writer(sqlite: bool) -> anyhow::Result<()> {
+    use ostool_server::security::rate_limit::{RateLimiter, Scope};
+    use ostool_service::persistence::query::Statement;
+    use std::time::Duration;
+    let f = Fixture::new(true, sqlite).await;
+    let db = &f.state.database;
+    let limiter = RateLimiter::new(db.clone());
+    limiter
+        .limit(Scope::LoginAccount, "locked", 1, 60)
+        .await
+        .unwrap();
+    let mut tx = db.begin().await?;
+    let deadline = chrono::Utc::now().timestamp_millis() + 350;
+    tx.query(Statement::common(
+        "UPDATE risk_windows SET expires_at=$1 WHERE scope='login-account'",
+    ))
+    .bind(deadline)
+    .execute()
+    .await?;
+    let wait = limiter.limit(Scope::LoginAccount, "locked", 1, 60);
+    tokio::pin!(wait);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(450), &mut wait)
+            .await
+            .is_err()
+    );
+    tx.commit().await?;
+    wait.await.unwrap();
+    let denied = limiter
+        .limit(Scope::LoginAccount, "locked", 1, 60)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(matches!(denied.retry_after, Some(59..=60)));
     Ok(())
 }

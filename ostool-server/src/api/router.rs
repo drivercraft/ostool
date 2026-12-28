@@ -5,15 +5,16 @@ use axum::{
     extract::State,
     routing::{get, post},
 };
+use ostool_service::persistence::boards::BoardVersion;
 use url::Url;
 
 use crate::{
     api::{
         error::ApiError,
         models::{
-            AdminServerConfigResponse, AdminTftpConfigResponse, AdminTftpStatusResponse,
-            BootProfileResponse, CreateSessionRequest, SharedSessionFileResponse,
-            UpdateServerConfigRequest,
+            AdminServerConfigResponse, AdminTftpConfigResponse, AdminTftpConfigUpdateRequest,
+            AdminTftpStatusResponse, BootProfileResponse, CreateSessionRequestWithBoardId,
+            SharedSessionFileResponse, UpdateServerConfigRequest,
         },
     },
     config::{BoardConfig, BootConfig, ServerConfig, TftpConfig, UbootNetworkMode},
@@ -150,7 +151,7 @@ impl ostool_service::api::router::BoardHost for AppState {
     async fn admission(
         &self,
         credential: Option<Self::Credential>,
-        request: &CreateSessionRequest,
+        request: &CreateSessionRequestWithBoardId,
     ) -> Result<Option<Box<dyn ostool_service::persistence::leases::Admission>>, ApiError> {
         let access = match credential {
             Some(crate::security::web::CurrentCredential(credential)) => {
@@ -235,13 +236,15 @@ impl ostool_service::api::router::BoardHost for AppState {
         ostool_service::api::router::server_config_response(
             &config,
             Some(config.audit.retention_days.unwrap_or(0)),
+            self.settings_revision
+                .load(std::sync::atomic::Ordering::Acquire),
         )
     }
     async fn save_settings(
         &self,
         request: UpdateServerConfigRequest,
         actor: Option<Self::Actor>,
-    ) -> Result<(), ApiError> {
+    ) -> Result<AdminServerConfigResponse, ApiError> {
         let audit = if let Some(actor) = actor {
             crate::security::permissions::access(&self.database, &actor.0)
                 .await?
@@ -253,12 +256,17 @@ impl ostool_service::api::router::BoardHost for AppState {
             request.network,
             request.upload_limits,
             request.audit_retention_days,
+            request.expected_revision,
             audit,
         )
         .await
     }
-    async fn force_end(&self, id: &str) -> Result<(), ApiError> {
-        if let Some(snapshot) = self.force_end_session(id).await? {
+    async fn force_end(
+        &self,
+        id: &str,
+        target: Option<(&str, &BoardVersion)>,
+    ) -> Result<Option<BoardVersion>, ApiError> {
+        if let Some((snapshot, version)) = self.force_end_owned_session(id, target).await? {
             self.rental_changed.notify_one();
             crate::audit::system_event(
                 self,
@@ -270,8 +278,9 @@ impl ostool_service::api::router::BoardHost for AppState {
                 serde_json::json!({"board_id":snapshot.board_id,"hardware_cleanup_confirmed":false}),
             )
             .await;
+            return Ok(Some(version));
         }
-        Ok(())
+        Ok(None)
     }
     async fn attach_owners(
         &self,
@@ -295,10 +304,15 @@ impl ostool_service::api::router::BoardHost for AppState {
         }
         Ok(())
     }
-    async fn delete_board_record(&self, board_id: &str, force: bool) -> Result<(), ApiError> {
+    async fn delete_board_record(
+        &self,
+        board_id: &str,
+        force: bool,
+        expected: &BoardVersion,
+    ) -> Result<(), ApiError> {
         let public = self.config.read().await.edition.is_public();
         self.database
-            .delete_board_record(board_id, force, public)
+            .delete_board_record(board_id, force, public, expected)
             .await
     }
 
@@ -364,17 +378,42 @@ impl ostool_service::api::router::BoardHost for AppState {
 async fn get_tftp_config(
     State(state): State<AppState>,
 ) -> Result<axum::Json<AdminTftpConfigResponse>, ApiError> {
-    let config = state.config.read().await.clone();
+    let config = state.config.read().await;
     Ok(axum::Json(AdminTftpConfigResponse {
-        tftp: config.runtime.tftp,
+        tftp: config.runtime.tftp.clone(),
+        revision: state
+            .settings_revision
+            .load(std::sync::atomic::Ordering::Acquire),
     }))
 }
 
 async fn update_tftp_config(
     State(state): State<AppState>,
-    axum::Json(tftp): axum::Json<TftpConfig>,
+    axum::Json(request): axum::Json<AdminTftpConfigUpdateRequest>,
 ) -> Result<axum::Json<AdminTftpConfigResponse>, ApiError> {
+    tokio::spawn(apply_tftp_config(state, request))
+        .await
+        .map_err(anyhow::Error::from)?
+}
+
+async fn apply_tftp_config(
+    state: AppState,
+    request: AdminTftpConfigUpdateRequest,
+) -> Result<axum::Json<AdminTftpConfigResponse>, ApiError> {
+    let AdminTftpConfigUpdateRequest {
+        tftp,
+        expected_revision,
+    } = request;
     let _inventory = state.board_inventory_gate.lock().await;
+    if expected_revision
+        != state
+            .settings_revision
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(ApiError::revision_conflict(
+            "server_settings_revision_conflict",
+        ));
+    }
     if tftp.root_dir() != state.tftp_manager.read().await.root_dir()
         && !state.sessions.read().await.is_empty()
     {
@@ -387,6 +426,14 @@ async fn update_tftp_config(
         log::warn!("TFTP storage check failed: {err:#}");
         ApiError::bad_request("无法在 TFTP 根目录下创建或删除文件，请检查目录权限和 systemd 的 ReadWritePaths 设置")
     })?;
+    // Match the runtime settings lock order before acquiring the settings row.
+    let mut config = state.config.write().await;
+    let (tx, revision) = state
+        .database
+        .stage_settings(expected_revision, |settings| {
+            settings.tftp = tftp.clone();
+        })
+        .await?;
     let new_manager = build_tftp_manager(&tftp);
     new_manager.start_if_needed().await.map_err(|err| {
         ApiError::service_unavailable(format!("failed to start TFTP provider: {err}"))
@@ -406,23 +453,20 @@ async fn update_tftp_config(
     }
 
     {
-        let mut config = state.config.write().await;
-        let mut next = config.clone();
-        next.tftp = tftp.clone();
+        let mut manager = state.tftp_manager.write().await;
+        tx.commit().await?;
+        config.tftp = tftp.clone();
         state
-            .database
-            .save_record(
-                "settings",
-                &ostool_service::state::StoredSettings::from(&next),
-            )
-            .await?;
-        *config = next;
+            .settings_revision
+            .store(revision, std::sync::atomic::Ordering::Release);
+        *manager = std::sync::Arc::new(crate::tftp::service::DatabaseTftpManager::new(
+            new_manager,
+            state.session_files.clone(),
+        ));
     }
-    *state.tftp_manager.write().await = std::sync::Arc::new(
-        crate::tftp::service::DatabaseTftpManager::new(new_manager, state.session_files.clone()),
-    );
-
-    Ok(axum::Json(AdminTftpConfigResponse { tftp }))
+    drop(config);
+    state.admin_events.invalidate(&["server", "tftp"]);
+    Ok(axum::Json(AdminTftpConfigResponse { tftp, revision }))
 }
 
 async fn reconcile_tftp(
@@ -572,8 +616,8 @@ mod tests {
     use super::http_boot_public_base_url;
     use crate::{
         api::models::{
-            BoardRuntimeStatusResponse, BootProfileResponse, CreateSessionRequest,
-            SessionCreatedResponse, SharedSessionFileResponse,
+            AdminBoardUpsertRequest, BoardRuntimeStatusResponse, BootProfileResponse,
+            CreateSessionRequestWithBoardId, SessionCreatedResponse, SharedSessionFileResponse,
         },
         config::{
             BoardConfig, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
@@ -1108,9 +1152,18 @@ mod tests {
         )
         .await
         .unwrap();
+        let (_, settings_revision) = runtime
+            .database
+            .initialize_record_with_revision(
+                "settings",
+                &ostool_service::state::StoredSettings::from(&config),
+            )
+            .await
+            .unwrap();
         let mut local = ostool_service::AppState {
             runtime,
             config: Arc::new(tokio::sync::RwLock::new(config)),
+            settings_revision: Arc::new(std::sync::atomic::AtomicI64::new(settings_revision)),
         };
         local.runtime.workers = Arc::new(Runtime::background_tasks(local.clone()));
         local.ensure_data_dirs().await.unwrap();
@@ -1177,9 +1230,14 @@ mod tests {
             let mut value: serde_json::Value =
                 serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                     .unwrap();
-            let settings = &mut value["editable"];
-            settings["upload_limits"]["session_file_max_mib"] = json!(17);
-            let update = request("PUT", config, Body::from(settings.to_string()))
+            let revision = value["revision"].clone();
+            {
+                let settings = &mut value["editable"];
+                settings["upload_limits"]["session_file_max_mib"] = json!(17);
+            }
+            let mut update_value = value["editable"].clone();
+            update_value["expected_revision"] = revision;
+            let update = request("PUT", config, Body::from(update_value.to_string()))
                 .await
                 .unwrap();
             assert_eq!(update.status(), StatusCode::OK);
@@ -1195,10 +1253,12 @@ mod tests {
                 .unwrap();
             assert_eq!(stored.upload_limits.session_file_max_mib, 17);
             if state.policy.is_local() {
-                assert!(settings.get("audit_retention_days").is_none());
-                settings["audit_retention_days"] = json!(7);
+                let mut invalid = value["editable"].clone();
+                assert!(invalid.get("audit_retention_days").is_none());
+                invalid["audit_retention_days"] = json!(7);
+                invalid["expected_revision"] = json!(2);
                 assert_eq!(
-                    request("PUT", config, Body::from(settings.to_string()))
+                    request("PUT", config, Body::from(invalid.to_string()))
                         .await
                         .unwrap()
                         .status(),
@@ -1254,7 +1314,7 @@ mod tests {
     }
 
     async fn create_session(app: &Router, board_type: &str) -> String {
-        let request = CreateSessionRequest {
+        let request = CreateSessionRequestWithBoardId {
             wait_timeout_ms: None,
             board_id: None,
             board_type: board_type.to_string(),
@@ -1474,7 +1534,7 @@ mod tests {
         let invalid = app.clone().oneshot(
             Request::builder().method("PUT").uri("/api/v1/admin/server-config")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"network":{"interface":"missing-interface-for-ostool-tests"},"upload_limits":{"session_file_max_mib":32}}"#))
+                .body(Body::from(r#"{"expected_revision":1,"network":{"interface":"missing-interface-for-ostool-tests"},"upload_limits":{"session_file_max_mib":32}}"#))
                 .unwrap()
         ).await.unwrap();
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
@@ -1485,7 +1545,7 @@ mod tests {
                     .uri("/api/v1/admin/server-config")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"network":{"interface":"lo"},"upload_limits":{"session_file_max_mib":32}}"#,
+                        r#"{"expected_revision":1,"network":{"interface":"lo"},"upload_limits":{"session_file_max_mib":32}}"#,
                     ))
                     .unwrap(),
             )
@@ -1606,6 +1666,7 @@ mod tests {
                 .unwrap();
         let mut request = serde_json::to_value(board).unwrap();
         request["expected_revision"] = current["revision"].clone();
+        request["expected_incarnation"] = current["incarnation"].clone();
         app.clone()
             .oneshot(
                 Request::builder()
@@ -1618,6 +1679,20 @@ mod tests {
             .await
             .unwrap()
             .status()
+    }
+
+    async fn board_version(app: &Router, id: &str) -> serde_json::Value {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/admin/boards/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -1760,30 +1835,28 @@ mod tests {
         let (app, state) = test_router_and_state_with_config(|_| {}).await;
         state.config.write().await.edition = crate::config::Edition::Public;
         let board = sample_httpboot_board("public-draft");
-        let (_, _, Json(mut saved)) = ostool_service::api::router::create_board(
-            State(state.clone()),
-            Json(serde_json::from_value(serde_json::to_value(board).unwrap()).unwrap()),
-        )
-        .await
-        .unwrap();
-        assert!(saved.disabled);
+        let mut request: AdminBoardUpsertRequest =
+            serde_json::from_value(serde_json::to_value(board).unwrap()).unwrap();
+        let (_, _, Json(saved)) =
+            ostool_service::api::router::create_board(State(state.clone()), Json(request.clone()))
+                .await
+                .unwrap();
+        let board = saved.board;
+        assert!(board.disabled);
         assert!(
             state
-                .create_session(&saved.board_type, &[], None)
+                .create_session(&board.board_type, &[], None)
                 .await
                 .is_err()
         );
-        saved.disabled = false;
-        let request = || {
-            let mut value = serde_json::to_value(&saved).unwrap();
-            value["expected_revision"] = json!(1);
-            serde_json::from_value(value).unwrap()
-        };
+        request.disabled = false;
+        request.expected_revision = Some(saved.version.revision);
+        request.expected_incarnation = Some(saved.version.incarnation);
         assert!(
             ostool_service::api::router::update_board(
-                Path(saved.id.clone()),
+                Path(board.id.clone()),
                 State(state.clone()),
-                Json(request())
+                Json(request.clone())
             )
             .await
             .is_err()
@@ -1795,7 +1868,7 @@ mod tests {
             .oneshot(
                 Request::put(format!(
                     "/api/v1/admin/boards/{}/device-connection",
-                    saved.id
+                    board.id
                 ))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
@@ -1810,17 +1883,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        crate::device_security::connection(&state, &saved.id)
+        crate::device_security::connection(&state, &board.id)
             .await
             .expect("saved device connection must be usable");
         let Json(enabled) = ostool_service::api::router::update_board(
-            Path(saved.id.clone()),
+            Path(board.id.clone()),
             State(state.clone()),
-            Json(request()),
+            Json(request),
         )
         .await
         .expect("enabling HTTP Boot after provisioning credentials");
-        assert!(!enabled.disabled);
+        assert!(!enabled.board.disabled);
     }
 
     #[tokio::test]
@@ -2015,7 +2088,9 @@ mod tests {
         );
 
         let mut update = board.clone();
-        update["expected_revision"] = json!(1);
+        let version = board_version(&app, "qemu-discovery-test").await;
+        update["expected_revision"] = version["revision"].clone();
+        update["expected_incarnation"] = version["incarnation"].clone();
         let response = app
             .oneshot(
                 Request::builder()
@@ -2100,6 +2175,7 @@ mod tests {
                 StatusCode::CREATED
             );
 
+            let version = board_version(&app, "demo-board").await;
             let response = app
             .clone()
             .oneshot(
@@ -2109,7 +2185,8 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({
-                            "expected_revision": 1,
+                            "expected_revision": version["revision"],
+                            "expected_incarnation": version["incarnation"],
                             "id": " ",
                             "board_type": "rk3568",
                             "tags": ["usb"],
@@ -2144,8 +2221,10 @@ mod tests {
                 StatusCode::CREATED
             );
 
+            let version = board_version(&app, "demo-board").await;
             let update = json!({
-                "expected_revision": 1,
+                "expected_revision": version["revision"],
+                "expected_incarnation": version["incarnation"],
                 "id": "demo-board-renamed",
                 "board_type": "rk3568",
                 "tags": ["lab"],
@@ -2772,8 +2851,9 @@ mod tests {
                 .unwrap();
             let board_value: serde_json::Value = serde_json::from_slice(&board_body).unwrap();
             assert_eq!(board_value["revision"].as_i64(), Some(initial_revision + 1));
-            let mut stale_update = board_value.clone();
+            let mut stale_update = initial.clone();
             stale_update["expected_revision"] = json!(initial_revision);
+            stale_update["expected_incarnation"] = initial["incarnation"].clone();
             let stale_response = app
                 .clone()
                 .oneshot(
@@ -2786,13 +2866,17 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(stale_response.status(), StatusCode::CONFLICT);
-            let stale_body: serde_json::Value = serde_json::from_slice(
-                &to_bytes(stale_response.into_body(), usize::MAX)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
+            let stale_status = stale_response.status();
+            let stale_bytes = to_bytes(stale_response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                stale_status,
+                StatusCode::CONFLICT,
+                "{}",
+                String::from_utf8_lossy(&stale_bytes)
+            );
+            let stale_body: serde_json::Value = serde_json::from_slice(&stale_bytes).unwrap();
             assert_eq!(stale_body["code"], "board_revision_conflict");
             let board: BoardConfig = serde_json::from_value(board_value).unwrap();
             match board.boot {
@@ -3255,7 +3339,9 @@ mod tests {
                     .method("PUT")
                     .uri("/api/v1/admin/tftp")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_vec(&config).unwrap()))
+                    .body(Body::from(
+                        serde_json::json!({"tftp": config, "expected_revision": 1}).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -3734,7 +3820,7 @@ mod tests {
                     .uri("/api/v1/admin/server-config")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"network":{"interface":"lo"},"upload_limits":{"session_file_max_mib":1}}"#,
+                        r#"{"expected_revision":1,"network":{"interface":"lo"},"upload_limits":{"session_file_max_mib":1}}"#,
                     ))
                     .unwrap(),
             )
@@ -4194,12 +4280,18 @@ mod tests {
         second.id = "port-draft".into();
         second.disabled = true;
         assert_eq!(create_board(&app, &second).await, StatusCode::CREATED);
+        let version = board_version(&app, "port-draft").await;
         let enable = || {
+            let body = json!({
+                "disabled": false,
+                "expected_revision": version["revision"],
+                "expected_incarnation": version["incarnation"],
+            });
             Request::builder()
                 .method("PATCH")
                 .uri("/api/v1/admin/boards/port-draft")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"disabled":false,"expected_revision":1}"#))
+                .body(Body::from(body.to_string()))
                 .unwrap()
         };
         let response = app.clone().oneshot(enable()).await.unwrap();

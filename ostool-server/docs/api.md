@@ -366,23 +366,24 @@ GET /api/v1/admin/boards
 GET /api/v1/admin/boards/{board_id}
 ```
 
-列表接口返回 `AdminBoardSummary` 数组，包含 `id`、`revision`、`board_type`、`tags`、`disabled`、
+列表接口返回 `AdminBoardSummary` 数组，包含 `id`、`revision`、`incarnation`、`board_type`、`tags`、`disabled`、
 `allow_instant_use`、`serial`、`network_identity`、`boot.kind`、`power_management` 摘要、
 `created_at` 和 `updated_at`，不包含电源/恢复命令、备注和完整启动网络配置。
 列表从同一数据库快照读取板卡、时间和预设 DTB 状态。查询失败或超时时回退到内存清单，两个时间字段均为 `null`。正常时间采用 RFC 3339，重命名保留创建时间。
 `dtb_disabled` 为 `true` 表示预设已禁用，为 `false` 表示预设已启用或未绑定，为 `null` 表示已绑定但暂时无法确认。选择不存在的 DTB 返回 404，新增禁用引用或删除仍被引用的 DTB 返回 409。
-单板接口返回一个带 `revision` 的 `BoardConfig`，仅供已授权管理员维护当前设备。`revision` 从 1 开始递增，用于防止并发编辑覆盖。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
+单板接口返回一个带 `revision` 和 `incarnation` 的 `BoardConfig`，仅供已授权管理员维护当前设备。`revision` 从 1 开始递增，`incarnation` 在记录创建时生成并持久化，两者一起用于防止并发编辑覆盖旧记录。axloader 写入时将 `serial` 规范化为 `null`。读取手动串口配置时服务端会尝试解析串口稳定标识；解析成功后，`serial` 中会额外出现 `resolved_device_path` 和可选的 `resolved_usb_path`。
 
 `GET /api/v1/admin/events?topics=board_editor&board_editor_id={board_id}` 订阅当前设备的变更通知。
 收到 `board_editor` 时通过单板接口读取配置。完整配置不会进入事件缓存或历史重放。
 创建和更新响应仍提供当前设备配置，以便保留编辑和保存行为。
 
 快捷启用/禁用使用 `PATCH /api/v1/admin/boards/{board_id}`，请求体包含
-`{"disabled": true, "expected_revision": 3}`，其中版本来自列表或详情响应。
+`{"disabled": true, "expected_revision": 3, "expected_incarnation": "opaque-token"}`，其中版本来自列表或详情响应。
 成功返回 `200` 和更新后的 `BoardConfig`。需要 `devices.manage`，服务端在库存锁内
 校验调用方版本，只变更状态并沿用完整更新的空闲状态、串口、设备认证和资源校验。
 
-创建和更新使用相同请求结构。创建时忽略 `expected_revision`，更新时必须提交详情响应中的 `revision`。缺少版本号返回 `400 Bad Request`，版本不一致返回 `409 Conflict` 和 `board_revision_conflict`，客户端应刷新详情并保留本地草稿。
+创建时忽略版本字段。PUT 和 PATCH 在请求体中提交 `expected_revision` 和 `expected_incarnation`，DELETE（含强删）通过查询参数提交这两个字段。取值必须来自同一次读取的 `revision` 和 `incarnation`。改名保留原身份，删除后重建同名开发板会生成新身份。
+缺少版本字段返回 `400 Bad Request`，记录不存在返回 `404 Not Found`，版本或身份不一致返回 `409 Conflict` 和 `board_revision_conflict`。客户端应保留草稿并重读详情，待用户确认重载或合并后再提交。
 
 ```http
 POST /api/v1/admin/boards
@@ -392,6 +393,7 @@ Content-Type: application/json
 {
   "id": null,
   "expected_revision": 3,
+  "expected_incarnation": "opaque-token",
   "board_type": "OrangePi-5-Plus",
   "tags": ["arm64", "lab"],
   "notes": "RK3588 development board",
@@ -472,10 +474,10 @@ Content-Type: application/json
 
 升级可读取不含 `control` 的旧 JSON；旧服务器回滚时不识别 `control`。旧版启动时会遍历全部板卡执行 Off，`disabled` 不能隔离按键板。回滚前必须先隔离继电器物理连接，或准备不含按键板的独立配置；不要删除生产记录。
 
-创建成功返回 `201 Created` 和规范化后的 `BoardConfig`；更新成功返回 `200 OK`。删除请求没有请求体，成功返回 `204 No Content`：
+创建成功返回 `201 Created` 和规范化后的 `BoardConfig`；更新成功返回 `200 OK`。删除请求通过查询参数提交详情或列表中的 `expected_revision` 和 `expected_incarnation`，成功返回 `204 No Content`：
 
 ```http
-DELETE /api/v1/admin/boards/{board_id}
+DELETE /api/v1/admin/boards/{board_id}?expected_revision=3&expected_incarnation=opaque-token
 ```
 
 ### 开发板状态与硬件发现
@@ -629,7 +631,7 @@ Content-Type: application/octet-stream
 <optional replacement bytes>
 ```
 
-只重命名时允许空请求体；未提供 `X-Dtb-Name` 且没有替换内容时返回 `400 Bad Request`。重命名、可选的内容替换以及所有开发板 U-Boot 和 HTTP Boot 配置中的 `dtb_name` 引用更新在同一条数据库语句中完成。目标名称被其他 DTB 占用时返回 `409 Conflict`，原文件和引用保持不变。成功返回更新后的 DTB 元数据。
+只重命名时允许空请求体；未提供 `X-Dtb-Name` 且没有替换内容时返回 `400 Bad Request`。重命名、可选的内容替换以及所有开发板 U-Boot 和 HTTP Boot 配置中的 `dtb_name` 引用更新在同一数据库事务中完成。目标名称被其他 DTB 占用时返回 `409 Conflict`，原文件和引用保持不变。成功返回更新后的 DTB 元数据。
 
 ```http
 DELETE /api/v1/admin/dtbs/{dtb_name}
@@ -683,7 +685,7 @@ DELETE /api/v1/admin/sessions/{session_id}
 历史以 `admin_forced` 结束并保留清理错误，开发板持久化为禁用，断电和恢复不视为已确认。
 需要 `sessions.manage`；普通客户端 DELETE 的行为保持不变。
 
-`DELETE /api/v1/admin/boards/{board_id}?force=true` 只允许强制结束仍处于 `using`
+`DELETE /api/v1/admin/boards/{board_id}?force=true&expected_revision=3&expected_incarnation=opaque-token` 只允许强制结束仍处于 `using`
 且拥有活动会话的开发板。释放完成后服务会再次核对设备、租约代次和持久化状态，若
 期间设备发生变更则返回 `409`。处于 `error` 且没有活动会话的开发板可以删除清单，
 但恢复 marker 会保留。待会话记录补偿、凭据写入失败、共享资源占用、释放中或恢复中
@@ -723,7 +725,8 @@ PUT /api/v1/admin/tftp
 Content-Type: application/json
 ```
 
-读取响应使用 `{"tftp": <TftpConfig>}` 包装；更新请求体直接是 `TftpConfig`。内置 provider 示例：
+TFTP 和运行设置共用同一条配置记录。任一表单保存成功后，两处的版本都会递增。客户端应重新读取另一处设置。版本冲突时不会切换 TFTP 服务。
+读取响应使用 `{"tftp": <TftpConfig>, "revision": 1}` 包装，更新请求体使用 `{"tftp": <TftpConfig>, "expected_revision": 1}`。版本不一致返回 `409 Conflict` 和 `server_settings_revision_conflict`。内置 provider 示例：
 
 ```json
 {
@@ -779,6 +782,7 @@ GET /api/v1/admin/server-config
     "http_boot_public_base_url": null,
     "dtb_upload_max_mib": 10
   },
+  "revision": 1,
   "editable": {
     "network": {
       "interface": "eth0"
@@ -790,13 +794,14 @@ GET /api/v1/admin/server-config
 }
 ```
 
-更新请求只接受可编辑部分：
+更新请求只接受可编辑部分，并提交 GET 响应中的 `revision`：
 
 ```http
 PUT /api/v1/admin/server-config
 Content-Type: application/json
 
 {
+  "expected_revision": 1,
   "network": {
     "interface": "eth0"
   },
@@ -806,7 +811,7 @@ Content-Type: application/json
 }
 ```
 
-`network.interface` 必须是有 IPv4 地址的本机网卡或回环接口 `lo`，`session_file_max_mib` 必须大于 0。成功后配置立即持久化，并返回与 GET 相同的完整响应。`readonly` 中的监听地址、数据目录、HTTP Boot 公网地址和 DTB 上传上限不能通过此接口修改。
+`network.interface` 必须是有 IPv4 地址的本机网卡或回环接口 `lo`，`session_file_max_mib` 必须大于 0。成功后配置立即持久化，并返回与 GET 相同的完整响应。版本不一致返回 `409 Conflict` 和 `server_settings_revision_conflict`。`readonly` 中的监听地址、数据目录、HTTP Boot 公网地址和 DTB 上传上限不能通过此接口修改。
 
 ## Board REST API
 
@@ -1483,7 +1488,7 @@ Cookie 写请求拒绝不匹配/缺失的 Origin。配置、部署与升级说�
 - 两个参数默认关闭。切换订阅范围时新建连接，不携带旧订阅的 `Last-Event-ID`。
 
 管理页保存使用 PUT /api/v1/admin/site-settings，提交 revision 和完整 settings；
-版本冲突返回 409。协议正文与标题发布新版本，旧版本不可改写。
+版本冲突返回 `409 site_revision_conflict`。协议正文与标题发布新版本，旧版本不可改写。
 
 注册请求新增 legal 对象，其中 accepted 必须为 true，terms_version 和 privacy_version
 必须匹配当前已发布版本；缺失同意时拒绝注册，版本变化返回 409 legal_changed。
@@ -1525,7 +1530,7 @@ Cookie 写请求拒绝不匹配/缺失的 Origin。配置、部署与升级说�
 
 仅公网版管理员可使用 `GET /api/v1/admin/account-settings` 和
 `PUT /api/v1/admin/account-settings`。写请求检查后台管理员会话及请求来源，提交
-`{revision, settings}`；版本冲突返回 409，非法范围或缺少 SMTP/Turnstile/MFA 所需部署凭据
+`{revision, settings}`。成功响应包含新 `revision` 和规范化的 `settings`，不会回显写入的密钥。版本冲突返回 `409 account_settings_revision_conflict`，非法范围或缺少 SMTP/Turnstile/MFA 所需部署凭据
 返回 400。此账号策略接口仅在公网版开放，CLI 凭据不能访问。
 
 配置涵盖注册、找回密码、登录限流、会话上限、令牌时效、SMTP 非密钥参数、人机验证与
@@ -1588,7 +1593,7 @@ MFA 主加密密钥、数据库连接不接受此接口修改；SMTP 密码和 T
 ## 角色能力与自动分配
 
 `GET /api/v1/admin/permissions` 返回固定能力目录：`code/name/description/group/requires`。
-角色新增请求使用 `{name,description,permissions,allocation_policy}`，编辑还必须提交当前 `revision`（冲突返回 409），不再用单个布尔开关编辑全部权限。
+角色新增请求使用 `{name,description,permissions,allocation_policy}`，编辑还必须提交当前 `revision`（冲突返回 `409 role_revision_conflict`），不再用单个布尔开关编辑全部权限。
 `allocation_policy` 为 `{max_duration_minutes,max_concurrent_sessions,min_available_minutes,board_types}`，
 默认最长 480 分钟、每用户同板型并发 2 台、最少 30 分钟、板型不限；时长允许 1–1440，并发允许 1–16，最短时长不能超过最大时长。并发统计整个申请时段内同一板型的预约峰值，包含人工批准的预约，不同板型分别计算。
 能力代码、依赖及使用限制均由后端验证；未知代码拒绝，新增操作能力会自动包含其只读依赖。
@@ -1622,8 +1627,9 @@ SSE 同样逐主题过滤，伪造 `topics/list_view/board_editor_id` 不能取�
 租赁与账号接口仅适用于公网版；本地版返回 404。
 
 `GET/PUT/DELETE /api/v1/admin/boards/{id}/device-connection` 要求 `devices.manage`。
-PUT 字段为 `endpoint`（内网 IP 的 HTTP 来源，或 HTTPS 来源）、`token`（可选，后续空值保留已有凭据）和 `ca_pem`（可选 HTTPS CA PEM）。
-接口返回 `endpoint,ca_pem,configured`，从不返回 token 或密文。凭据用部署主密钥加密后写入数据库。
+PUT 字段为 `endpoint`（内网 IP 的 HTTP 来源，或 HTTPS 来源）、`token`（可选，后续空值保留已有凭据）、`ca_pem`（可选 HTTPS CA PEM）和更新已有配置时的 `expected_revision`。删除时通过查询参数提交 `expected_revision`。版本不一致返回 `409 Conflict` 和 `device_connection_revision_conflict`。
+首次创建省略 `expected_revision`，已有配置不能通过省略版本覆盖。版本由数据库单调分配，删除后重新创建也不会复用旧版本。客户端直接使用返回值，无需推算下一版本。
+接口返回 `endpoint,ca_pem,configured,revision`，从不返回 token 或密文。凭据用部署主密钥加密后写入数据库。
 设备 HTTP 地址仅接受内网 IP，不跟随重定向或系统代理；HTTPS 仍校验证书。启用 UDP 发现后使用报文来源内网 IP 和上报端口核验当前 v7 设备。v7 内核、initramfs 和 OTA 使用服务器主动 HTTP PUT，不要求固件从公网 HTTPS 下载。
 
 `GET /device-files/{file_id}?token=...` 使用独立随机文件凭据，数据库仅存摘要；凭据绑定文件 ID 并在 60 秒后过期。

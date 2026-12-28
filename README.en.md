@@ -85,7 +85,7 @@ ostool job --server local://service/ log JOB_ID
 ostool service stop
 ```
 
-Run `ostool device scan`, verify the device identity, then register the board with `ostool board setup board.toml`. Use `ostool board run --board ID --wait-timeout 60s` to wait for that board. Optional `ostool studio` uses the prebuilt admin UI. See [architecture, deployment and migration](docs/runtime.md).
+Run `ostool device scan`, verify the device identity, then register the board with `ostool board setup board.toml`. For `ostool board local --update ID`, include `expected_revision` and `expected_incarnation` in the complete JSON configuration. Use the `revision` and `incarnation` from the `ostool board local` listing you started editing. Use `ostool board run --board ID --wait-timeout 60s` to wait for that board. Optional `ostool studio` uses the prebuilt admin UI. See [architecture, deployment and migration](docs/runtime.md).
 
 ### Basic Usage
 

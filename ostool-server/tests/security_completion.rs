@@ -242,7 +242,10 @@ async fn public_requires_authentication_while_local_keeps_anonymous_board_access
             "PUT",
             "/api/v1/admin/tftp",
             Some(&f.admin.access_token),
-            serde_json::to_value(&disabled.tftp)?
+            serde_json::json!({
+                "tftp": disabled.tftp,
+                "expected_revision": 1,
+            })
         )
         .await?
         .0,
@@ -449,13 +452,14 @@ async fn kernel_upload_admission_and_timeout_cover_receiving_the_request_body(
     let mut board = f.state.boards.read().await.get("kernel").cloned().unwrap();
     board.disabled = false;
     let mut board_request = serde_json::to_value(board)?;
-    board_request["expected_revision"] = json!(
-        f.state
-            .board_store
-            .revision("kernel")
-            .await?
-            .expect("fixture board revision")
-    );
+    let version = f
+        .state
+        .board_store
+        .version("kernel")
+        .await?
+        .expect("fixture board version");
+    board_request["expected_revision"] = json!(version.revision);
+    board_request["expected_incarnation"] = json!(version.incarnation);
     assert_eq!(
         f.call(
             "PUT",
@@ -733,7 +737,7 @@ async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addres
         "127.0.0.1:12345".parse()?,
     )
     .await?;
-    assert_eq!(f.call("PUT",path,Some(&f.admin.access_token),json!({"endpoint":format!("https://127.0.0.1:{port}"),"token":"wrong-credential-with-more-than-32-characters","ca_pem":ca})).await?.0,StatusCode::OK);
+    assert_eq!(f.call("PUT",path,Some(&f.admin.access_token),json!({"endpoint":format!("https://127.0.0.1:{port}"),"token":"wrong-credential-with-more-than-32-characters","ca_pem":ca,"expected_revision":view["revision"]})).await?.0,StatusCode::OK);
     assert!(
         device::reconcile(f.state.clone(), announcement, "127.0.0.1:12345".parse()?)
             .await
@@ -763,12 +767,15 @@ async fn configured_devices_validate_optional_tls_and_ignore_udp_callback_addres
         )
         .await??;
         let endpoint = format!("https://127.0.0.1:{}", port.trim());
+        let (_, current_connection) = f
+            .call("GET", path, Some(&f.admin.access_token), Value::Null)
+            .await?;
         assert_eq!(
             f.call(
                 "PUT",
                 path,
                 Some(&f.admin.access_token),
-                json!({"endpoint":endpoint,"token":token,"ca_pem":ca})
+                json!({"endpoint":endpoint,"token":token,"ca_pem":ca,"expected_revision":current_connection["revision"]})
             )
             .await?
             .0,
@@ -890,7 +897,10 @@ async fn removing_device_credentials_cancels_a_pending_authenticated_callback(
     tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut port)).await??;
     let ca = tokio::fs::read_to_string(fixture.join("ca.pem")).await?;
     let path = "/api/v1/admin/boards/revoked-device/device-connection";
-    assert_eq!(f.call("PUT",path,Some(&f.admin.access_token),json!({"endpoint":format!("https://127.0.0.1:{}",port.trim()),"token":token,"ca_pem":ca})).await?.0,StatusCode::OK);
+    let (_, connection) = f.call("PUT",path,Some(&f.admin.access_token),json!({"endpoint":format!("https://127.0.0.1:{}",port.trim()),"token":token,"ca_pem":ca})).await?;
+    let connection_revision = connection["revision"]
+        .as_i64()
+        .expect("connection revision");
     let mut board = f
         .state
         .boards
@@ -901,13 +911,14 @@ async fn removing_device_credentials_cancels_a_pending_authenticated_callback(
         .unwrap();
     board.disabled = false;
     let mut board_request = serde_json::to_value(&board)?;
-    board_request["expected_revision"] = json!(
-        f.state
-            .board_store
-            .revision("revoked-device")
-            .await?
-            .expect("fixture board revision")
-    );
+    let version = f
+        .state
+        .board_store
+        .version("revoked-device")
+        .await?
+        .expect("fixture board version");
+    board_request["expected_revision"] = json!(version.revision);
+    board_request["expected_incarnation"] = json!(version.incarnation);
     assert_eq!(
         f.call(
             "PUT",
@@ -924,20 +935,26 @@ async fn removing_device_credentials_cancels_a_pending_authenticated_callback(
     tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut authenticated)).await??;
     assert_eq!(authenticated.trim(), "authenticated");
     assert_eq!(
-        f.call("DELETE", path, Some(&f.admin.access_token), Value::Null)
-            .await?
-            .0,
+        f.call(
+            "DELETE",
+            &format!("{path}?expected_revision={connection_revision}"),
+            Some(&f.admin.access_token),
+            Value::Null
+        )
+        .await?
+        .0,
         StatusCode::CONFLICT
     );
     board.disabled = true;
     let mut board_request = serde_json::to_value(&board)?;
-    board_request["expected_revision"] = json!(
-        f.state
-            .board_store
-            .revision("revoked-device")
-            .await?
-            .expect("fixture board revision")
-    );
+    let version = f
+        .state
+        .board_store
+        .version("revoked-device")
+        .await?
+        .expect("fixture board version");
+    board_request["expected_revision"] = json!(version.revision);
+    board_request["expected_incarnation"] = json!(version.incarnation);
     assert_eq!(
         f.call(
             "PUT",
@@ -950,9 +967,14 @@ async fn removing_device_credentials_cancels_a_pending_authenticated_callback(
         StatusCode::OK
     );
     assert_eq!(
-        f.call("DELETE", path, Some(&f.admin.access_token), Value::Null)
-            .await?
-            .0,
+        f.call(
+            "DELETE",
+            &format!("{path}?expected_revision={connection_revision}"),
+            Some(&f.admin.access_token),
+            Value::Null
+        )
+        .await?
+        .0,
         StatusCode::NO_CONTENT
     );
     let mut closed = String::new();

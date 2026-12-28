@@ -8,7 +8,8 @@ import {
   type ReactNode,
 } from "react";
 import { pageEvents, useSiteResource } from "@/api/events";
-import { api, type AuthConfig } from "@/api/client";
+import { api } from "@/api/resources";
+import { type AuthConfig } from "@/api/contracts";
 import { readAuthBootstrap } from "@/auth-session";
 import { Skeleton } from "@/components/ui/skeleton";
 

@@ -14,9 +14,28 @@ pub(crate) struct BoardRecord {
     #[sqlx(json, rename = "payload")]
     pub config: BoardConfig,
     pub revision: i64,
+    pub incarnation: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub dtb_disabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, sqlx::FromRow)]
+pub struct BoardVersion {
+    pub revision: i64,
+    pub incarnation: String,
+}
+
+type BoardRow = (sqlx::types::Json<BoardConfig>, i64, String);
+
+fn snapshot((board, revision, incarnation): BoardRow) -> (BoardConfig, BoardVersion) {
+    (
+        board.0,
+        BoardVersion {
+            revision,
+            incarnation,
+        },
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -35,7 +54,7 @@ impl BoardStore {
     pub(crate) async fn records(&self) -> Result<Vec<BoardRecord>, sqlx::Error> {
         self.database
             .query(Statement::common(
-                "SELECT b.id,b.payload,b.revision,b.created_at,b.updated_at,d.disabled AS dtb_disabled
+                "SELECT b.id,b.payload,b.revision,b.incarnation,b.created_at,b.updated_at,d.disabled AS dtb_disabled
                  FROM board_records b LEFT JOIN dtb_records d ON d.name=b.dtb_name
                  ORDER BY b.id",
             ))
@@ -43,16 +62,37 @@ impl BoardStore {
             .await
     }
 
-    pub(crate) async fn record(&self, id: &str) -> Result<Option<BoardRecord>, sqlx::Error> {
-        self.database
+    pub(crate) async fn record(
+        &self,
+        id: &str,
+    ) -> Result<Option<(BoardConfig, BoardVersion)>, sqlx::Error> {
+        let row = self
+            .database
             .query(Statement::common(
-                "SELECT b.id,b.payload,b.revision,b.created_at,b.updated_at,d.disabled AS dtb_disabled
-                 FROM board_records b LEFT JOIN dtb_records d ON d.name=b.dtb_name
-                 WHERE b.id=$1",
+                "SELECT payload,revision,incarnation FROM board_records WHERE id=$1",
             ))
+            .bind(id)
+            .typed_optional::<BoardRow>()
+            .await?;
+        Ok(row.map(snapshot))
+    }
+
+    const VERSION: Statement<'static> =
+        Statement::common("SELECT revision,incarnation FROM board_records WHERE id=$1");
+
+    pub async fn version(&self, id: &str) -> Result<Option<BoardVersion>, sqlx::Error> {
+        self.database
+            .query(Self::VERSION)
             .bind(id)
             .typed_optional()
             .await
+    }
+
+    pub async fn version_in(
+        tx: &mut Transaction,
+        id: &str,
+    ) -> Result<Option<BoardVersion>, sqlx::Error> {
+        tx.query(Self::VERSION).bind(id).typed_optional().await
     }
 
     pub async fn load_all(&self) -> anyhow::Result<BTreeMap<String, BoardConfig>> {
@@ -78,49 +118,60 @@ impl BoardStore {
         Ok(boards)
     }
 
-    pub async fn insert_board(&self, board: &BoardConfig) -> anyhow::Result<i64> {
+    pub async fn insert_board(
+        &self,
+        board: &BoardConfig,
+    ) -> anyhow::Result<(BoardConfig, BoardVersion)> {
+        let incarnation = uuid::Uuid::new_v4().to_string();
         self.database
             .query(Statement::common(
-                "INSERT INTO board_records(id,payload) VALUES($1,$2) RETURNING revision",
+                "INSERT INTO board_records(id,payload,incarnation) VALUES($1,$2,$3) RETURNING payload,revision,incarnation",
             ))
             .bind(&board.id)
             .bind(sqlx::types::Json(board))
-            .scalar_one()
-            .await
-            .map_err(Into::into)
+            .bind(&incarnation)
+            .typed_optional::<BoardRow>()
+            .await?
+            .map(snapshot)
+            .context("board insert returned no record")
     }
 
     pub async fn write_board(&self, board: &BoardConfig) -> anyhow::Result<()> {
         self.database
             .query(Statement::common(
-                "INSERT INTO board_records(id,payload) VALUES($1,$2)
-             ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,revision=board_records.revision+1,updated_at=$3",
+                "INSERT INTO board_records(id,payload,incarnation) VALUES($1,$2,$3)
+             ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,revision=board_records.revision+1,updated_at=$4",
             ))
             .bind(&board.id)
             .bind(sqlx::types::Json(board))
+            .bind(uuid::Uuid::new_v4().to_string())
             .bind(Utc::now())
             .execute()
             .await?;
         Ok(())
     }
 
-    /// Preserve the public document when an administrator renames a board.
-    pub async fn replace_board(
+    pub(crate) async fn checked_config(
         &self,
-        previous_id: &str,
-        board: &BoardConfig,
-    ) -> anyhow::Result<()> {
-        self.replace_board_if_revision(previous_id, board, None)
-            .await
-            .map(|_| ())
+        id: &str,
+        expected: &BoardVersion,
+    ) -> anyhow::Result<BoardConfig> {
+        let (board, version) = self
+            .record(id)
+            .await?
+            .ok_or_else(|| BoardWriteError::NotFound(id.to_owned()))?;
+        if &version != expected {
+            return Err(BoardWriteError::RevisionConflict(id.to_owned()).into());
+        }
+        Ok(board)
     }
 
     pub async fn replace_board_if_revision(
         &self,
         previous_id: &str,
         board: &BoardConfig,
-        expected_revision: Option<i64>,
-    ) -> anyhow::Result<i64> {
+        expected: &BoardVersion,
+    ) -> anyhow::Result<(BoardConfig, BoardVersion)> {
         let mut tx = self.database.begin().await?;
         if previous_id != board.id {
             // Credentials are bound to the old ID. Documents follow the ID
@@ -141,65 +192,58 @@ impl BoardStore {
         }
         // Updating in place keeps the MAC unique throughout the rename.
         let updated = tx
-            .query(Statement::common(if expected_revision.is_some() {
-                "UPDATE board_records SET id=$2,payload=$3,revision=revision+1,updated_at=$4 WHERE id=$1 AND revision=$5 RETURNING revision"
-            } else {
-                "UPDATE board_records SET id=$2,payload=$3,revision=revision+1,updated_at=$4 WHERE id=$1 RETURNING revision"
-            }))
+            .query(Statement::common(
+                "UPDATE board_records SET id=$2,payload=$3,revision=revision+1,updated_at=$4
+             WHERE id=$1 AND revision=$5 AND incarnation=$6 RETURNING payload,revision,incarnation",
+            ))
             .bind(previous_id)
             .bind(&board.id)
             .bind(sqlx::types::Json(board))
-            .bind(Utc::now());
-        let updated: Option<(i64,)> = if let Some(revision) = expected_revision {
-            updated.bind(revision).typed_optional().await?
-        } else {
-            updated.typed_optional().await?
-        };
-        let Some((revision,)) = updated else {
-            if expected_revision.is_some() {
-                let exists: Option<(i64,)> = tx
-                    .query(Statement::common(
-                        "SELECT revision FROM board_records WHERE id=$1",
-                    ))
-                    .bind(previous_id)
-                    .typed_optional()
-                    .await?;
-                if exists.is_some() {
-                    return Err(BoardWriteError::RevisionConflict(previous_id.to_owned()).into());
-                }
-            }
-            return Err(BoardWriteError::NotFound(previous_id.to_owned()).into());
+            .bind(Utc::now())
+            .bind(expected.revision)
+            .bind(&expected.incarnation)
+            .typed_optional::<BoardRow>()
+            .await?;
+        let Some(row) = updated else {
+            return Err(Self::write_failure(&mut tx, previous_id).await?);
         };
         tx.commit().await?;
-        Ok(revision)
+        Ok(snapshot(row))
     }
 
-    pub async fn revision(&self, id: &str) -> Result<Option<i64>, sqlx::Error> {
-        self.database
+    pub async fn delete_board(&self, id: &str, expected: &BoardVersion) -> anyhow::Result<()> {
+        let mut tx = self.database.begin().await?;
+        Self::delete_in(&mut tx, id, expected).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn delete_in(
+        tx: &mut Transaction,
+        id: &str,
+        expected: &BoardVersion,
+    ) -> anyhow::Result<()> {
+        let deleted = tx
             .query(Statement::common(
-                "SELECT revision FROM board_records WHERE id=$1",
+                "DELETE FROM board_records WHERE id=$1 AND revision=$2 AND incarnation=$3",
             ))
             .bind(id)
-            .typed_optional::<(i64,)>()
-            .await
-            .map(|row| row.map(|(revision,)| revision))
-    }
-
-    pub async fn delete_board(&self, id: &str) -> anyhow::Result<()> {
-        let mut tx = self.database.begin().await?;
-        Self::delete_in(&mut tx, id).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    pub async fn delete_in(tx: &mut Transaction, id: &str) -> anyhow::Result<()> {
-        let deleted = tx
-            .query(Statement::common("DELETE FROM board_records WHERE id=$1"))
-            .bind(id)
+            .bind(expected.revision)
+            .bind(&expected.incarnation)
             .execute()
             .await?;
-        anyhow::ensure!(deleted.rows_affected() == 1, "board not found: {id}");
-        Ok(())
+        if deleted.rows_affected() == 1 {
+            return Ok(());
+        }
+        Err(Self::write_failure(tx, id).await?)
+    }
+
+    async fn write_failure(tx: &mut Transaction, id: &str) -> Result<anyhow::Error, sqlx::Error> {
+        Ok(match Self::version_in(tx, id).await? {
+            Some(_) => BoardWriteError::RevisionConflict(id.to_owned()),
+            None => BoardWriteError::NotFound(id.to_owned()),
+        }
+        .into())
     }
 }
 

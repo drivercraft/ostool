@@ -268,11 +268,15 @@ async fn local_lease_lifecycle_persists_filters_and_survives_restart(
         .unwrap();
     assert_eq!(saved.items[0].end_reason.as_deref(), Some("admin_released"));
     assert_eq!(saved.total, 1);
+    let version = restarted
+        .board_store
+        .version("history-board")
+        .await?
+        .unwrap();
     restarted
         .board_store
-        .delete_board("history-board")
-        .await
-        .unwrap();
+        .delete_board("history-board", &version)
+        .await?;
     assert_eq!(
         restarted
             .history

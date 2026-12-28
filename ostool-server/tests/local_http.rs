@@ -608,15 +608,34 @@ async fn local_anonymous_http_allocates_exclusively_and_persists_files_without_a
         .status(),
         StatusCode::CREATED
     );
-    assert_eq!(
-        call(
-            "DELETE",
-            "/api/v1/admin/boards/local?force=true",
-            Value::Null
+    let boards: Value = serde_json::from_slice(
+        &to_bytes(
+            call("GET", "/api/v1/admin/boards", Value::Null)
+                .await?
+                .into_body(),
+            1024 * 1024,
         )
-        .await?
-        .status(),
-        StatusCode::NO_CONTENT
+        .await?,
+    )?;
+    let board = boards
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "local")
+        .unwrap();
+    let delete_path = format!(
+        "/api/v1/admin/boards/local?force=true&expected_revision={}&expected_incarnation={}",
+        board["revision"].as_i64().unwrap(),
+        board["incarnation"].as_str().unwrap(),
+    );
+    let deleted = call("DELETE", &delete_path, Value::Null).await?;
+    let deleted_status = deleted.status();
+    let deleted_body = to_bytes(deleted.into_body(), 1024 * 1024).await?;
+    assert_eq!(
+        deleted_status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&deleted_body)
     );
     assert!(state.sessions.read().await.is_empty());
     assert!(!state.boards.read().await.contains_key("local"));

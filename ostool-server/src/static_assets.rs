@@ -68,7 +68,6 @@ fn is_document_path(path: &str, public: bool) -> bool {
             "account",
             "profile" | "security" | "password" | "rentals" | "requests" | "tokens",
         ] => true,
-        ["", "account", "allocations" | "requests", "new"] => true,
         _ => false,
     }
 }
@@ -190,8 +189,8 @@ mod tests {
             "/",
             "/devices/demo",
             "/account/profile",
-            "/account/allocations/new",
-            "/account/requests/new",
+            "/account/requests",
+            "/rental-request",
             "/qcl/",
             "/qcl/login/",
             "/qcl/overview",
@@ -219,6 +218,8 @@ mod tests {
             "/about/missing",
             "/devices/demo/missing",
             "/account/missing",
+            "/account/allocations/new",
+            "/account/requests/new",
             "/qcl/missing",
             "/qcl/boards/demo/missing",
             "/qcl/runtime-jobs/demo/missing",

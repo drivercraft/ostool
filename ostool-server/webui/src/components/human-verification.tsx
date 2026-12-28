@@ -1,12 +1,12 @@
 import { loadTurnstile, type TurnstileApi } from "@/turnstile";
 import { MessageToast } from "@/components/message-toast";
 import { useEffect, useId, useRef, useState } from "react";
+import { api } from "@/api/resources";
 import {
-  api,
   type HumanAction,
   type HumanChallenge,
   type HumanProof,
-} from "@/api/client";
+} from "@/api/contracts";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Field, FieldLabel } from "./ui/field";

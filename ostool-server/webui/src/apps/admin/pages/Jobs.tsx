@@ -1,3 +1,4 @@
+import { useCancellationRefresh } from "../hooks/use-cancellation-refresh";
 import { formatDateTime } from "@/utils/time";
 import {
   memo,
@@ -10,8 +11,8 @@ import {
 import { Link, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { ArrowLeft, CircleStop, Copy, Download, Terminal } from "lucide-react";
-import { api } from "@/api/client";
-import { admin, useErrors, useResource, type Resources } from "@/api/events";
+import { api } from "@/api/resources";
+import { useErrors, useResource, type Resources } from "@/api/events";
 import {
   Cell,
   ConfirmAction,
@@ -75,13 +76,6 @@ function JobStatus({ job }: { job: Job }) {
 }
 
 function CancelJob({ job, compact = false }: { job: Job; compact?: boolean }) {
-  useEffect(() => {
-    if (job.phase !== "canceling") return;
-    const timers = [250, 750, 1500, 3000].map((delay) =>
-      setTimeout(() => admin.refresh(["live"]), delay),
-    );
-    return () => timers.forEach(clearTimeout);
-  }, [job.phase]);
   if (job.phase !== "running" && job.phase !== "queued") return null;
   return (
     <ConfirmAction
@@ -111,6 +105,11 @@ export default function Jobs() {
     )
     .reverse();
   const pagination = useListPage(filtered, JSON.stringify([query, phase]));
+
+  const visible = jobId
+    ? (jobs?.filter((job) => job.id === jobId) ?? [])
+    : pagination.rows;
+  useCancellationRefresh(visible);
 
   if (jobId) {
     const job = jobs?.find((item) => item.id === jobId);

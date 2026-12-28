@@ -9,7 +9,6 @@ import type {
   DtbFileResponse,
   SerialPortSummary,
   NetworkInterfaceSummary,
-  TftpConfig,
   TftpStatus,
 } from "@/types/api";
 
@@ -55,12 +54,12 @@ export interface Resources {
   site: import("@/types/api").SiteView;
   legal_history: import("@/types/api").LegalVersion[];
   mail_deliveries: import("@/types/api").MailDelivery[];
-  security: import("./client").SecurityStatus;
-  security_sessions: { sessions: import("./client").SecuritySession[] };
+  security: SecurityStatus;
+  security_sessions: { sessions: SecuritySession[] };
   audit: import("@/types/api").AuditPage;
   session_history: import("@/types/api").LeasePage;
   dashboard: import("@/types/api").DashboardInfo;
-  profile: import("./client").AuthUser;
+  profile: AuthUser;
   catalog: import("@/types/api").CatalogBoard[];
   availability_query: import("@/types/api").RentalEditorFilters;
   availability: import("@/utils/rental-calendar").RentalWindow[];
@@ -87,7 +86,7 @@ export interface Resources {
   serial_manager: { pending: number; candidates: number; leased: number };
   network: NetworkInterfaceSummary[];
   server: AdminServerConfigResponse;
-  tftp: TftpConfig;
+  tftp: import("@/types/api").AdminTftpConfigResponse;
   tftp_status: TftpStatus;
   power_actions: PowerResult[];
 }
@@ -100,3 +99,109 @@ export interface Envelope {
 }
 export type Connection =
   "connecting" | "connected" | "reconnecting" | "expired";
+
+export type Capabilities = {
+  mode: "local" | "lab";
+  jobs: boolean;
+  session_history: boolean;
+  runtime_settings: boolean;
+  tftp_management: boolean;
+  host_qemu: boolean;
+  site: boolean;
+  device_connections: boolean;
+  device_documents: boolean;
+  force_delete: boolean;
+  force_end: boolean;
+  board_recovery: boolean;
+  rentals: boolean;
+  http_boot_requires_connection: boolean;
+  trusted_permissions: string[];
+  power_off_on_release: boolean;
+};
+export type AuthConfig = {
+  capabilities?: Capabilities;
+  site?: import("@/types/api").SiteView;
+  edition: "local" | "public";
+  enabled: boolean;
+  allow_registration: boolean;
+  database_available: boolean;
+  captcha_required: boolean;
+  registration_email_verification: boolean;
+  email_security_available: boolean;
+  password_reset_available?: boolean;
+};
+
+export type HumanAction =
+  | "login"
+  | "admin_login"
+  | "register"
+  | "registration_email"
+  | "password_reset"
+  | "configuration_test";
+export interface HumanProof {
+  captcha_id?: string;
+  captcha_code?: string;
+}
+export interface HumanChallenge {
+  id: string;
+  action: HumanAction;
+  provider: "image" | "turnstile";
+  image_data_url?: string;
+  site_key?: string;
+  cdata?: string;
+  expires_in: number;
+}
+export type LoginResult =
+  | { authenticated: true; enrollment_required?: boolean; mfa_required?: false }
+  | { mfa_required: true; challenge_id: string; expires_in: number };
+export interface SecurityStatus {
+  enabled: boolean;
+  available: boolean;
+  recovery_codes_remaining: number;
+  email_verified: boolean;
+  email_verification_available: boolean;
+  require_admin_mfa: boolean;
+}
+export interface MfaEnrollment {
+  challenge_id: string;
+  secret: string;
+  otpauth_uri: string;
+  qr_image: string;
+  expires_in: number;
+}
+export interface SecuritySession {
+  id: string;
+  client: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  ip: string | null;
+  user_agent: string | null;
+  current: boolean;
+}
+export interface EmailChallenge {
+  challenge_id: string;
+  expires_in: number;
+  resend_after: number;
+  message: string;
+}
+
+export interface AuthUser {
+  role_id?: string;
+  permissions?: string[];
+  can_access_admin?: boolean;
+  allocation_policy?: import("@/types/api").AllocationPolicy;
+  id: string;
+  username: string;
+  email: string;
+  display_name: string | null;
+  is_admin: boolean;
+  mfa_enrollment_required?: boolean;
+}
+
+export interface PersonalAccessToken {
+  id: string;
+  token: string;
+  name: string;
+  expires_at: string | null;
+}

@@ -167,13 +167,13 @@ async fn simulated_import_upgrades_only_untouched_drafts_and_keeps_real_connecti
     .await?;
     let app = test_database::authenticated_router(&state).await?;
     for disabled in [true, false] {
-        let revision: i64 = state
-            .database
-            .query(Statement::common(
-                "SELECT revision FROM board_records WHERE id='visionfive2-b-01'",
-            ))
-            .scalar_one()
-            .await?;
+        let version = state
+            .board_store
+            .version("visionfive2-b-01")
+            .await?
+            .expect("seed board version");
+        let revision = version.revision;
+        let incarnation = version.incarnation;
         let response = app
             .clone()
             .oneshot(
@@ -182,7 +182,7 @@ async fn simulated_import_upgrades_only_untouched_drafts_and_keeps_real_connecti
                     .uri("/api/v1/admin/boards/visionfive2-b-01")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        serde_json::json!({"disabled":disabled,"expected_revision":revision})
+                        serde_json::json!({"disabled":disabled,"expected_revision":revision,"expected_incarnation":incarnation})
                             .to_string(),
                     ))?,
             )

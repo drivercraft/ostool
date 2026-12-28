@@ -5,8 +5,8 @@ import {
   useParams,
   useSearchParams,
 } from "react-router-dom";
-import { useList } from "@/api/events";
-import { api } from "@/api/client";
+import { admin, useList } from "@/api/events";
+import { api } from "@/api/resources";
 import type { RoleInput, UserRole, PermissionCapability } from "@/types/api";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { ListToolbar } from "@/components/list-toolbar";
@@ -18,7 +18,6 @@ import {
   Section,
   FieldHelp,
   Notice,
-  useAction,
 } from "@/components/forms";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -60,9 +59,8 @@ function Editor({
 }) {
   const { can, user } = usePermissions(),
     navigate = useNavigate(),
-    id = useId(),
-    task = useAction();
-  const initial = (): RoleInput => ({
+    id = useId();
+  const initial: RoleInput = {
     revision: role?.revision,
     code: role?.code ?? "",
     enabled: (role ?? template)?.enabled ?? true,
@@ -78,20 +76,41 @@ function Editor({
         min_available_minutes: 30,
         board_types: [],
       },
+  };
+  const [search, setSearch] = useState("");
+  const editable = useEditableResource({
+    resourceKey: role?.id ?? "new",
+    source: {
+      value: {
+        ...initial,
+        types: initial.allocation_policy.board_types.join(", "),
+      },
+      revision: role?.revision ?? 0,
+    },
+    refresh: () => admin.refresh(["roles"]),
+    message: "角色已保存",
+    save: async ({ types, ...fields }, baseline) => {
+      const value = {
+        ...fields,
+        allocation_policy: {
+          ...fields.allocation_policy,
+          board_types: types
+            .split(/[,，\n]/)
+            .map((v) => v.trim())
+            .filter(Boolean),
+        },
+      };
+      if (role)
+        await api.updateRole(role.id, {
+          ...value,
+          revision: baseline.revision,
+        });
+      else await api.createRole(value);
+      return baseline;
+    },
+    onSaved: () => navigate("/users/roles"),
   });
-  const [draft, setDraft] = useState<RoleInput>(initial),
-    [search, setSearch] = useState("");
-  const [types, setTypes] = useState(() =>
-    initial().allocation_policy.board_types.join(", "),
-  );
-  const current = JSON.stringify(initial()),
-    editable = useEditableResource({
-      source: current,
-      draft: JSON.stringify(draft),
-      resourceKey: role?.id ?? "new",
-      enabled: !!role,
-    }),
-    { conflict } = editable;
+  const { draft, update: setDraft, conflict } = editable;
   const readonly = !can("roles.manage"),
     fixed =
       readonly || !!role?.builtin || (!!role && role.id === user?.role_id);
@@ -170,21 +189,19 @@ function Editor({
             <Link to="/users/roles">取消</Link>
           </Button>
           {!readonly && (
-            <Button form={id} type="submit" disabled={task.pending || conflict}>
-              {task.pending ? "保存中…" : "保存角色"}
+            <Button
+              form={id}
+              type="submit"
+              disabled={editable.saving || conflict}
+            >
+              {editable.saving ? "保存中…" : "保存角色"}
             </Button>
           )}
         </EditorFooter>
       }
     >
       {conflict && (
-        <ReloadNotice
-          onReload={() => {
-            setDraft(initial());
-            setTypes(initial().allocation_policy.board_types.join(", "));
-            editable.setBaseline(current);
-          }}
-        >
+        <ReloadNotice onReload={editable.reload}>
           角色配置已更新，草稿已保留。
         </ReloadNotice>
       )}
@@ -192,19 +209,10 @@ function Editor({
         id={id}
         onSubmit={(event) => {
           event.preventDefault();
-          if (!conflict && !readonly)
-            void task
-              .run(
-                () =>
-                  role ? api.updateRole(role.id, draft) : api.createRole(draft),
-                "角色已保存",
-              )
-              .then((ok) => {
-                if (ok) navigate("/users/roles");
-              });
+          if (!readonly) void editable.submit();
         }}
       >
-        <fieldset disabled={readonly || task.pending}>
+        <fieldset disabled={readonly || editable.saving}>
           <Section title="角色信息">
             <TextField
               label="角色编码"
@@ -257,7 +265,7 @@ function Editor({
             </label>
           </div>
           <fieldset
-            disabled={fixed || task.pending}
+            disabled={fixed || editable.saving}
             className="role-permission-matrix"
           >
             {groups.map((group) => {
@@ -327,7 +335,7 @@ function Editor({
             !draft.permissions.includes("system.admin") && (
               <fieldset
                 className="role-permission-limits"
-                disabled={fixed || task.pending}
+                disabled={fixed || editable.saving}
               >
                 <Section title="免审批使用权限参数">
                   <TextField
@@ -364,17 +372,8 @@ function Editor({
                   />
                   <TextareaField
                     label="可用板型范围"
-                    value={types}
-                    onValue={(value) => {
-                      setTypes(value);
-                      policy(
-                        "board_types",
-                        value
-                          .split(/[,，\n]/)
-                          .map((v) => v.trim())
-                          .filter(Boolean),
-                      );
-                    }}
+                    value={draft.types}
+                    onValue={(types) => setDraft((old) => ({ ...old, types }))}
                     placeholder="用逗号或换行分隔；留空允许所有允许自动审批的设备。"
                   />
                 </Section>

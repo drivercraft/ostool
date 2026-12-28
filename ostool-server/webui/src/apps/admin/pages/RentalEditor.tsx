@@ -17,9 +17,9 @@ import {
   useAction,
 } from "@/components/forms";
 import { RentalCalendar } from "@/components/rental-calendar";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import { admin, useErrors, useResource } from "@/api/events";
-import { queryKey } from "@/components/server-list";
+import { queryKey, useViewFilters } from "@/api/use-view-filters";
 import {
   editRentalTime,
   localDateTime,
@@ -39,8 +39,8 @@ export default function RentalEditor() {
     error = useErrors().rental_editor;
   useEffect(() => {
     if (!context || (context.query.id ?? undefined) !== rentalId)
-      admin.setEditorFilters({ id: rentalId });
-    return () => admin.setEditorFilters(null);
+      admin.setFilters("editor", { id: rentalId });
+    return () => admin.setFilters("editor", null);
   }, [rentalId]);
   if (error && !context)
     return (
@@ -122,18 +122,7 @@ function RentalForm({
     board: draft.board_id,
     ...range,
   };
-  const identity = queryKey(filters);
-  const previousSearch = useRef(userSearch);
-  useEffect(() => {
-    const delayed = previousSearch.current !== userSearch;
-    previousSearch.current = userSearch;
-    if (!delayed) {
-      admin.setEditorFilters(filters);
-      return;
-    }
-    const timer = setTimeout(() => admin.setEditorFilters(filters), 300);
-    return () => clearTimeout(timer);
-  }, [identity]);
+  const identity = useViewFilters(admin, "editor", filters);
   const ready = queryKey(context.query) === identity;
   const error = useErrors().rental_editor;
   const task = useAction(),

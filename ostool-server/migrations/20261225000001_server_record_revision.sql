@@ -1,0 +1,1 @@
+ALTER TABLE server_records ADD COLUMN revision BIGINT NOT NULL DEFAULT 1;

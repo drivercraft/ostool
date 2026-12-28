@@ -1,4 +1,4 @@
-import type { HumanAction, HumanChallenge } from "@/api/client";
+import type { HumanAction, HumanChallenge } from "@/api/contracts";
 
 /** Reject stale/wrong-purpose or incomplete provider responses before enabling submission. */
 export function parseHumanChallenge(

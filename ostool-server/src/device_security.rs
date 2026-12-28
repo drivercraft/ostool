@@ -4,7 +4,7 @@ use crate::{AppState, api::error::ApiError, security::crypto};
 use anyhow::{Context, ensure};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::get,
 };
@@ -16,6 +16,7 @@ pub struct ConnectionView {
     pub endpoint: String,
     pub ca_pem: Option<String>,
     pub configured: bool,
+    pub revision: Option<i64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +24,12 @@ pub struct ConnectionInput {
     pub endpoint: String,
     pub token: Option<String>,
     pub ca_pem: Option<String>,
+    pub expected_revision: Option<i64>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveConnectionQuery {
+    expected_revision: Option<i64>,
 }
 pub use ostool_service::device::DeviceConnection;
 
@@ -37,10 +44,11 @@ pub async fn projection(state: &AppState, id: &str) -> anyhow::Result<Option<Con
         .database
         .connection_info(id)
         .await?
-        .map(|(endpoint, ca_pem)| ConnectionView {
+        .map(|(endpoint, ca_pem, revision)| ConnectionView {
             endpoint,
             ca_pem,
             configured: true,
+            revision: Some(revision),
         }))
 }
 async fn view(
@@ -130,20 +138,22 @@ async fn save(
     } else {
         None
     };
-    state
+    let revision = state
         .database
-        .save_device_connection(&id, &endpoint, &ca_pem, ciphertext)
+        .save_device_connection(&id, &endpoint, &ca_pem, ciphertext, input.expected_revision)
         .await?;
     state.admin_events.boards_changed(&[&id]);
     Ok(Json(ConnectionView {
         endpoint,
         ca_pem,
         configured: true,
+        revision: Some(revision),
     }))
 }
 async fn remove(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<RemoveConnectionQuery>,
 ) -> Result<StatusCode, ApiError> {
     let _inventory = state.board_inventory_gate.lock().await;
     let runtime = state
@@ -165,7 +175,13 @@ async fn remove(
     {
         return Err(ApiError::conflict("请先禁用开发板再移除设备认证"));
     }
-    state.database.remove_device_connection(&id).await?;
+    let expected_revision = query
+        .expected_revision
+        .ok_or_else(|| ApiError::bad_request("expected_revision is required"))?;
+    state
+        .database
+        .remove_device_connection(&id, expected_revision)
+        .await?;
     state.admin_events.boards_changed(&[&id]);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -268,6 +284,7 @@ mod tests {
                 endpoint: endpoint.clone(),
                 token: None,
                 ca_pem: None,
+                expected_revision: None,
             }),
         )
         .await
@@ -328,6 +345,7 @@ mod tests {
                 endpoint: "https://board.test".into(),
                 ca_pem: None,
                 token: Some("0123456789abcdef0123456789abcdef".into()),
+                expected_revision: None,
             }),
         )
         .await
@@ -335,9 +353,15 @@ mod tests {
         assert!(view.configured);
         state.config.write().await.edition = crate::config::Edition::Public;
         assert!(
-            remove(State(state.clone()), Path(board.id.clone()))
-                .await
-                .is_err()
+            remove(
+                State(state.clone()),
+                Path(board.id.clone()),
+                Query(RemoveConnectionQuery {
+                    expected_revision: Some(1),
+                }),
+            )
+            .await
+            .is_err()
         );
         assert!(projection(&state, &board.id).await.unwrap().is_some());
         board.disabled = true;
@@ -348,9 +372,15 @@ mod tests {
             .await
             .insert(board.id.clone(), board.clone());
         assert_eq!(
-            remove(State(state.clone()), Path(board.id.clone()))
-                .await
-                .unwrap(),
+            remove(
+                State(state.clone()),
+                Path(board.id.clone()),
+                Query(RemoveConnectionQuery {
+                    expected_revision: Some(1),
+                }),
+            )
+            .await
+            .unwrap(),
             StatusCode::NO_CONTENT
         );
         assert!(projection(&state, &board.id).await.unwrap().is_none());

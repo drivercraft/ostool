@@ -1,18 +1,10 @@
-import { isStudio, studioEvents } from "./studio";
-import { loginUrl, authSurface, readAuthBootstrap } from "@/auth-session";
-import {
-  api,
-  observeWrites,
-  refreshAuth,
-  isPublicEdition,
-  ApiRequestError,
-  type Capabilities,
-  type InvalidationTopic,
-} from "./client";
-import { liveTopics, plan, QueryCache, type Scope } from "./queries";
-import { openEventSource } from "./transport/sse";
+import { readAuthBootstrap } from "@/auth-session";
+import { observeWrites } from "./transport/http";
+import { type Capabilities } from "@/api/contracts";
+import { type InvalidationTopic } from "@/api/topics";
+import { liveTopics, plan, QueryCache, type Scope, type View } from "./queries";
+import { EventStream } from "./transport/sse";
 import { type Connection, type Envelope, type Resources } from "./contracts";
-import type { BoardConfig, DtbFileResponse } from "@/types/api";
 
 function reconcile(previous: unknown, next: unknown): unknown {
   if (Object.is(previous, next)) return previous;
@@ -78,43 +70,20 @@ export class AdminStore {
     this.deviceDocumentId = id;
     this.syncQueries();
   };
-  boardSaved(previous: BoardConfig, saved: BoardConfig) {
-    if (saved.id !== previous.id) return;
-    // Only replace the version we edited. A newer response may already have arrived.
-    const editor = this.data.board_editor;
-    if (editor?.board !== previous) return;
-    this.queries.supersede("board_editor");
-    this.merge({ board_editor: { ...editor, board: saved } });
-    this.emit();
-  }
-  private listingFilters: import("@/types/api").ListFilters | null = null;
-  setListingFilters = (filters: import("@/types/api").ListFilters | null) => {
-    if (JSON.stringify(filters) === JSON.stringify(this.listingFilters)) return;
-    const changed = this.listingFilters?.view !== filters?.view;
-    this.listingFilters = filters;
-    if (changed) this.resubscribe();
-    else this.syncQueries();
+  private filters: Pick<View, "listing" | "editor" | "lease" | "audit"> = {
+    listing: null,
+    editor: null,
+    lease: null,
+    audit: null,
   };
-  private editorFilters: import("@/types/api").RentalEditorFilters | null =
-    null;
-  setEditorFilters = (
-    filters: import("@/types/api").RentalEditorFilters | null,
+  setFilters = <K extends keyof typeof this.filters>(
+    key: K,
+    filters: View[K],
   ) => {
-    if (JSON.stringify(filters) === JSON.stringify(this.editorFilters)) return;
-    this.editorFilters = filters;
-    this.syncQueries();
-  };
-  private leaseFilters: import("@/types/api").LeaseFilters | null = null;
-  setLeaseFilters = (filters: import("@/types/api").LeaseFilters | null) => {
-    if (JSON.stringify(filters) === JSON.stringify(this.leaseFilters)) return;
-    this.leaseFilters = filters;
-    this.syncQueries();
-  };
-  private auditFilters: import("@/types/api").AuditFilters | null = null;
-  setAuditFilters = (filters: import("@/types/api").AuditFilters | null) => {
-    if (JSON.stringify(filters) === JSON.stringify(this.auditFilters)) return;
-    this.auditFilters = filters;
-    this.syncQueries();
+    const oldView = this.filters.listing?.view;
+    this.filters[key] = filters;
+    if (oldView !== this.filters.listing?.view) this.resubscribe();
+    else this.syncQueries();
   };
   constructor(
     private scope: Scope = "admin",
@@ -125,15 +94,22 @@ export class AdminStore {
   private includeSecurity = false;
   setScope = (scope: Scope, identity?: string) => {
     if (this.scope === scope && this.identity === identity) return;
-    this.close();
+    this.events.reset();
     this.queries.clearPrivate();
+    this.scopeGeneration++;
+    if (this.scope !== "site") {
+      // Never issue requests for an old user's filters under the new identity.
+      this.topics = [];
+      this.boardEditorId = null;
+      this.deviceDocumentId = null;
+      this.filters = { listing: null, editor: null, lease: null, audit: null };
+      this.includeSecurity = false;
+    }
     this.scope = scope;
     this.identity = identity;
     // Keep branding stable while dropping all previous private projections.
     this.data = { site: this.data.site };
     this.errors = this.errors.site ? { site: this.errors.site } : {};
-    this.epoch = "";
-    this.revision = 0;
     this.connection = "connecting";
     this.emit();
     this.open();
@@ -152,15 +128,30 @@ export class AdminStore {
   };
   private data: Partial<Resources> = {};
   private listeners = new Set<() => void>();
-  private source?: EventSource;
-  private stream?: AbortController;
-  private epoch = "";
-  private revision = 0;
+  private events = new EventStream({
+    view: () => ({
+      scope: this.scope,
+      topics: this.topics,
+      security: this.includeSecurity,
+      boardId: this.boardEditorId,
+      listing: this.filters.listing,
+    }),
+    receive: (event) => this.apply(event),
+    reconnect: () => this.restart(),
+    status: (status) => {
+      if (status === "expired") {
+        this.disconnect();
+        this.queries.clearPrivate();
+        this.scopeGeneration++;
+        this.data = {};
+        this.errors = {};
+      }
+      this.connection = status;
+      this.emit();
+    },
+  });
   private connection: Connection = "connecting";
   private errors: Record<string, string> = {};
-  private retryTimer?: ReturnType<typeof setTimeout>;
-  private retryDelay = 1000;
-  private generation = 0;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => {
@@ -171,32 +162,24 @@ export class AdminStore {
     this.data[topic];
   getConnection = () => this.connection;
   getErrors = () => this.errors;
-  // Apply confirmed mutations immediately, without advancing the SSE cursor.
-  // Reconciliation keeps the same row reference until a newer event changes it.
-  async mutateDtb<T extends DtbFileResponse | null>(
-    name: string,
-    write: () => Promise<T>,
-  ): Promise<T> {
-    const before = this.data.dtbs;
-    const identity = this.identity;
-    const result = await write();
-    const current = this.data.dtbs ?? [];
-    const affected = new Set([name, result?.name ?? name]);
-    if (this.scope !== "admin" || this.identity !== identity) return result;
-    for (const key of affected) {
-      const matches = (row: DtbFileResponse) => row.name === key;
-      if (before?.find(matches) !== current.find(matches)) return result;
-    }
-    const next = current.filter((row) => !affected.has(row.name));
-    if (result) {
-      next.push(result);
-      next.sort((a, b) => a.name.localeCompare(b.name));
-    }
-    if (before) this.queries.supersede("dtbs");
-    else this.queries.invalidate(["dtbs"]);
-    this.data = { ...this.data, dtbs: next };
+  // A captured scope expires on any identity change, including a logout/login
+  // round trip that ultimately returns to the same user.
+  private scopeGeneration = 0;
+  mutationScope() {
+    const generation = this.scopeGeneration;
+    return () => this.scope === "admin" && generation === this.scopeGeneration;
+  }
+  publish<K extends keyof Resources>(
+    key: K,
+    value: Resources[K],
+    supersede = true,
+  ) {
+    if (supersede) this.queries.supersede(key);
+    else this.queries.invalidate([key]);
+    this.data = { ...this.data, [key]: value };
+    const { [key]: _, ...remaining } = this.errors;
+    this.errors = remaining;
     this.emit();
-    return result;
   }
   private readers = { device_catalog: 0, device_documents: 0 };
   watchPublic = (resource: keyof typeof this.readers) => {
@@ -238,10 +221,7 @@ export class AdminStore {
         capabilities: this.capabilities,
         boardId: this.boardEditorId,
         documentId: this.deviceDocumentId,
-        listing: this.listingFilters,
-        editor: this.editorFilters,
-        audit: this.auditFilters,
-        lease: this.leaseFilters,
+        ...this.filters,
         security: this.includeSecurity,
         catalog: this.readers.device_catalog > 0,
         summaries: this.readers.device_documents > 0,
@@ -257,16 +237,7 @@ export class AdminStore {
     this.listeners.forEach((fn) => fn());
   }
   apply = (event: Envelope) => {
-    if (
-      event.kind === "update" &&
-      (event.epoch !== this.epoch || event.revision !== this.revision + 1)
-    ) {
-      if (event.epoch === this.epoch && event.revision <= this.revision) return;
-      this.restart();
-      return;
-    }
-    this.epoch = event.epoch;
-    this.revision = event.revision;
+    if (!this.events.accept(event)) return;
     const keys = Object.keys(event.data);
     // Filtered updates advance the shared cursor without changing this page.
     if (
@@ -296,7 +267,6 @@ export class AdminStore {
       this.queries.invalidate(event.invalidated);
     if (event.kind === "snapshot") this.queries.retryFailed();
     this.connection = "connected";
-    this.retryDelay = 1000;
     this.emit();
   };
   private merge(values: Partial<Resources>) {
@@ -321,7 +291,7 @@ export class AdminStore {
     clearTimeout(this.hideTimer);
     this.suspended = true;
     this.queries.sync([]);
-    this.close();
+    this.events.close();
   };
   private visibilityChanged = () => {
     clearTimeout(this.hideTimer);
@@ -331,7 +301,7 @@ export class AdminStore {
       const [navigation] = (performance.getEntriesByType?.("navigation") ??
         []) as PerformanceNavigationTiming[];
       if (
-        this.source &&
+        this.events.browser &&
         ["h2", "h3"].includes(navigation?.nextHopProtocol ?? "")
       ) {
         this.hideTimer = setTimeout(this.suspend, 15000);
@@ -372,12 +342,11 @@ export class AdminStore {
     document.removeEventListener("visibilitychange", this.visibilityChanged);
     window.removeEventListener("pagehide", this.suspend);
     window.removeEventListener("pageshow", this.visibilityChanged);
-    this.close();
+    this.events.close();
   };
   private resubscribe() {
-    if (!this.source && !this.stream && !this.retryTimer)
-      return this.syncQueries();
-    this.close();
+    if (!this.events.active) return this.syncQueries();
+    this.events.close();
     // Retained queries may have missed updates while the old stream was down.
     if (this.connection === "reconnecting") this.queries.sync([]);
     // A replacement stream always starts a fresh snapshot. Mark it connecting
@@ -387,139 +356,13 @@ export class AdminStore {
     this.emit();
     this.open();
   }
-  private open(cursor = "") {
-    if (!this.active || this.suspended || this.source || this.stream) return;
+  private open() {
+    if (!this.active || this.suspended) return;
     this.syncQueries();
-    const parameters = new URLSearchParams();
-    const privateView = this.scope === "account" || this.scope === "admin";
-    if (this.scope === "account" || this.scope === "auth/security")
-      parameters.set("include_site", "1");
-    if (privateView && this.includeSecurity)
-      parameters.set("include_security", "1");
-    if (this.scope === "admin" && this.topics)
-      parameters.set("topics", this.topics.join(","));
-    if (isPublicEdition() && this.scope !== "site")
-      parameters.set("surface", authSurface());
-    if (privateView && this.listingFilters)
-      parameters.set("list_view", this.listingFilters.view);
-    if (this.scope === "admin" && this.boardEditorId)
-      parameters.set("board_editor_id", this.boardEditorId);
-    const url =
-      "/api/v1/" +
-      this.scope +
-      "/events" +
-      (parameters.size ? "?" + parameters : "");
-    if (isStudio) {
-      const stream = (this.stream = new AbortController());
-      void studioEvents(url, stream.signal, cursor, (data, id) => {
-        // Request a fresh snapshot if parsing or applying an event fails.
-        cursor = "";
-        this.apply(JSON.parse(data));
-        cursor = id;
-      }).then((connection) => {
-        if (stream.signal.aborted) return;
-        if (connection === "expired") {
-          this.disconnect();
-          this.queries.clearPrivate();
-          this.data = {};
-          this.errors = {};
-        } else {
-          this.close();
-          this.retry(cursor);
-        }
-        this.connection = connection;
-        this.emit();
-      });
-      return;
-    }
-
-    if (typeof EventSource === "undefined") {
-      this.connection = "reconnecting";
-      this.emit();
-      return;
-    }
-    try {
-      const receive = (event: MessageEvent) => {
-        if (this.source !== source) return;
-        try {
-          this.apply(JSON.parse(event.data));
-        } catch {
-          this.restart();
-        }
-      };
-      const source = openEventSource(url, {
-        onSnapshot: receive,
-        onUpdate: receive,
-        onExpired: () => {
-          void this.recover(source, true);
-        },
-        onError: (source) => {
-          if (this.source !== source) return;
-          this.connection = "reconnecting";
-          this.emit();
-          if (source.readyState === EventSource.CLOSED) {
-            if (isPublicEdition() && this.scope !== "site") {
-              void this.recover(source, false);
-            } else {
-              this.close();
-              this.retry();
-            }
-          }
-        },
-      });
-      this.source = source;
-    } catch {
-      this.connection = "reconnecting";
-      this.emit();
-      this.retry();
-      return;
-    }
-  }
-  private retry(cursor = "") {
-    const generation = this.generation;
-    this.retryTimer = setTimeout(() => {
-      this.retryTimer = undefined;
-      if (generation === this.generation) this.open(cursor);
-    }, this.retryDelay);
-    this.retryDelay = Math.min(this.retryDelay * 2, 30000);
-  }
-  private async recover(source: EventSource, refresh: boolean) {
-    if (this.source !== source) return;
-    this.close();
-    const generation = this.generation;
-    this.connection = "reconnecting";
-    this.emit();
-    try {
-      if (refresh) await refreshAuth();
-      const user = await api.me();
-      if (generation !== this.generation) return;
-      if (this.scope === "admin" && !(user.can_access_admin ?? user.is_admin)) {
-        window.location.assign("/qcl/login");
-        return;
-      }
-      if (refresh) this.open();
-      else this.retry();
-    } catch (error) {
-      if (generation !== this.generation) return;
-      if (error instanceof ApiRequestError && error.status === 401) {
-        window.location.assign(loginUrl(authSurface()));
-      } else {
-        // A restart/outage must not erase a valid persistent login or editor draft.
-        this.retry();
-      }
-    }
-  }
-  private close() {
-    this.stream?.abort();
-    this.stream = undefined;
-    ++this.generation;
-    clearTimeout(this.retryTimer);
-    this.retryTimer = undefined;
-    this.source?.close();
-    this.source = undefined;
+    this.events.open();
   }
   restart = () => {
-    this.close();
+    this.events.close();
     this.queries.retryFailed();
     this.connection = "reconnecting";
     this.emit();

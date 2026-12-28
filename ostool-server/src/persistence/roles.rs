@@ -372,9 +372,7 @@ impl Database {
             .await?
             .ok_or_else(|| ApiError::not_found("角色不存在"))?;
         if input.revision != Some(row.try_get::<i64, _>("revision")?) {
-            return Err(ApiError::conflict(
-                "角色已被其他管理员修改，请保留草稿并载入最新版本",
-            ));
+            return Err(ApiError::revision_conflict("role_revision_conflict"));
         }
         if input.code != row.try_get::<String, _>("code")? {
             return Err(ApiError::conflict("角色编码创建后不可修改"));

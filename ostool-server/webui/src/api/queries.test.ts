@@ -1,6 +1,7 @@
+import { boardSaved } from "@/api/resources/boards";
 import { afterEach, expect, it, vi } from "vitest";
 import { AdminStore } from "./events";
-import { api } from "./client";
+import { api } from "@/api/resources";
 import { QueryCache } from "./queries";
 
 const stores: AdminStore[] = [];
@@ -32,7 +33,7 @@ it("loads ordinary and live resources with SSE unavailable and refreshes only th
     return Response.json({});
   });
   store.setTopics(["dtbs", "runtimes", "listing", "site"]);
-  store.setListingFilters({ view: "rentals", q: "a b", page: 2 });
+  store.setFilters("listing", { view: "rentals", q: "a b", page: 2 });
   store.connect();
   await vi.advanceTimersByTimeAsync(1);
   expect(store.getConnection()).toBe("reconnecting");
@@ -75,10 +76,10 @@ it("keeps the stream across page changes, ignores late responses and coalesces n
     return Response.json({ page: 2 });
   });
   store.setTopics(["listing", "roles"]);
-  store.setListingFilters({ view: "users", page: 1, q: "private-filter" });
+  store.setFilters("listing", { view: "users", page: 1, q: "private-filter" });
   store.connect();
   store.apply({ kind: "snapshot", epoch: "test", revision: 1, data: {} });
-  store.setListingFilters({ view: "users", page: 2, q: "private-filter" });
+  store.setFilters("listing", { view: "users", page: 2, q: "private-filter" });
   expect(old.aborted).toBe(true);
   resolve(Response.json({ page: 1 }));
   await vi.advanceTimersByTimeAsync(10);
@@ -126,11 +127,11 @@ it("makes the saved board immediately available to copy and ignores an older rea
   });
   await vi.advanceTimersByTimeAsync(100);
   const saved = { ...previous, board_type: "after" };
-  store.boardSaved(previous, saved);
+  boardSaved(store, previous, saved);
   expect(store.get("board_editor")).toEqual({ ...editor, board: saved });
   resolve(Response.json(board));
   await vi.advanceTimersByTimeAsync(1);
-  store.boardSaved(previous, previous);
+  boardSaved(store, previous, previous);
   expect(store.get("board_editor")?.board).toEqual(saved);
 });
 
@@ -172,8 +173,8 @@ it("scopes availability and rental requests to the member and drops private data
       });
     return Response.json({});
   });
-  store.setEditorFilters({ board: "a" });
-  store.setListingFilters({ view: "rental_requests", page: 1 });
+  store.setFilters("editor", { board: "a" });
+  store.setFilters("listing", { view: "rental_requests", page: 1 });
   store.connect();
   await vi.advanceTimersByTimeAsync(10);
   expect(requests).toContain("/api/v1/account/rental-requests?page=1");
@@ -375,7 +376,7 @@ it.each([false, true])(
       return Response.json({ page: 2, items: [] });
     });
     store.setTopics(["session_history", "dtbs"]);
-    store.setLeaseFilters({ page: 2, board: "test board" });
+    store.setFilters("lease", { page: 2, board: "test board" });
     store.connect();
     store.apply({ kind: "snapshot", epoch: "test", revision: 1, data: {} });
     await vi.advanceTimersByTimeAsync(10);
@@ -401,3 +402,80 @@ it.each([false, true])(
     expect(store.get("session_history")?.page).toBe(2);
   },
 );
+
+it("distinguishes missing credentials, a failed refresh and deletion of the primary board", async () => {
+  const store = setup();
+  let status = 200;
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path.endsWith("/device-connection"))
+      return new Response(null, { status: 404 });
+    if (path.endsWith("/boards/demo")) {
+      if (status === 0) throw new TypeError("offline");
+      return Response.json({ id: "demo" }, { status });
+    }
+    return Response.json({});
+  });
+  store.setTopics([], "demo");
+  store.connect();
+  await vi.advanceTimersByTimeAsync(1);
+  const snapshot = store.get("board_editor");
+  expect(snapshot).toEqual({
+    id: "demo",
+    board: { id: "demo" },
+    device_connection: null,
+  });
+  for (status of [503, 0]) {
+    store.refresh(["board_editor"]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(store.get("board_editor")).toBe(snapshot);
+    expect(store.getErrors().board_editor).toBeTruthy();
+  }
+  status = 404;
+  store.refresh(["board_editor"]);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(store.get("board_editor")).toEqual({ id: "demo", board: null });
+});
+
+it("clears editor and listing parameters on account or permission changes", async () => {
+  const store = setup();
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (path: string) => {
+    requests.push(path);
+    return Response.json({ id: "private" });
+  });
+  store.setScope("admin", "first:devices.manage");
+  store.setTopics(["listing"], "private");
+  store.setFilters("listing", { view: "users", q: "private-filter", page: 1 });
+  store.connect();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(store.get("board_editor")?.id).toBe("private");
+  const sameScope = store.mutationScope();
+  requests.length = 0;
+  store.setScope("admin", "first:devices.read");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(requests.some((path) => path.includes("private"))).toBe(false);
+  expect(store.get("board_editor")).toBeUndefined();
+  expect(sameScope()).toBe(false);
+  store.setScope("admin", "second:devices.manage");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(requests.some((path) => path.includes("private"))).toBe(false);
+});
+
+it("drops an editor snapshot immediately when the server revokes access", async () => {
+  const store = setup();
+  let revoked = false;
+  vi.stubGlobal("fetch", async (path: string) =>
+    revoked && path.endsWith("/boards/demo")
+      ? new Response(null, { status: 403 })
+      : Response.json({ id: "demo" }),
+  );
+  store.setTopics([], "demo");
+  store.connect();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(store.get("board_editor")?.id).toBe("demo");
+  revoked = true;
+  store.refresh(["board_editor"]);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(store.get("board_editor")).toBeUndefined();
+  expect(store.getErrors().board_editor).toBeTruthy();
+});

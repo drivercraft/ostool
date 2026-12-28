@@ -2,21 +2,13 @@ import { lazy, useEffect } from "react";
 import { matchPath, Route, useLocation } from "react-router-dom";
 import { usePermissions } from "@/components/permissions";
 import { admin, type Resources } from "@/api/events";
-import type { Capabilities } from "@/api/client";
-import { boardEditorId } from "./board-form";
+import type { Capabilities } from "@/api/contracts";
+import { boardEditorId } from "./features/boards/board-form";
 
-const DocumentEditor = lazy(() =>
-  import("./features/boards").then(({ DeviceDocuments }) => ({ default: DeviceDocuments })),
-);
-const BoardEditor = lazy(() =>
-  import("./features/boards").then(({ BoardEditor }) => ({ default: BoardEditor })),
-);
-const Settings = lazy(() =>
-  import("./features/settings").then(({ Settings }) => ({ default: Settings })),
-);
-const RuntimeSettings = lazy(() =>
-  import("./features/settings").then(({ Server }) => ({ default: Server })),
-);
+const DocumentEditor = lazy(() => import("./features/boards/DeviceDocuments"));
+const BoardEditor = lazy(() => import("./features/boards/BoardEditor"));
+const Settings = lazy(() => import("./features/settings/SystemSettings"));
+const RuntimeSettings = lazy(() => import("./features/settings/Server"));
 
 type Capability = keyof Capabilities;
 export type Entry = {
@@ -44,9 +36,7 @@ export const sharedRoutes: Entry[] = [
     permission: "devices.read",
     label: "设备列表",
     group: "boards",
-    component: lazy(() =>
-      import("./features/boards").then(({ Boards }) => ({ default: Boards })),
-    ),
+    component: lazy(() => import("./features/boards/Boards")),
     topic: "boards",
     topics: ["boards", "loaders", "virtual"],
   },
@@ -219,7 +209,10 @@ export function usePageTopics(routes = sharedRoutes) {
         ...common,
         ...(allowed
           ? topics.filter((key) => {
-              if (!caps.site && ["loaders", "virtual", "ota"].includes(key))
+              if (
+                (key === "virtual" && caps.mode !== "lab") ||
+                (["loaders", "ota"].includes(key) && !caps.device_connections)
+              )
                 return false;
               if (key === "server" || key === "tftp_status")
                 return can("runtime.read") || can("server.read");

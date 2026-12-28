@@ -85,7 +85,7 @@ ostool service stop
 
 `local://service/` 将本机开发板和 DTB 保存在当前用户状态目录的 `ostool.sqlite3` 中。旧版文件清单需要[离线导入](docs/runtime.md#迁移本机开发板和-dtb)。通过 HTTP(S) 连接 `ostool-server` 时，服务器的本地版和公网版默认使用 SQLite，也可通过数据库 URL 选择 PostgreSQL。公网版按账号权限和租用时段分配板卡。详见[实验室服务部署](ostool-server/README.md)。
 
-`ostool device scan` 列出本机设备。核对身份后用 `ostool board setup board.toml` 登记。用 `ostool board run --board ID --wait-timeout 60s` 等待指定板卡。可选的 `ostool studio` 使用预编译的管理界面。详见[架构、部署与迁移](docs/runtime.md)。
+`ostool device scan` 列出本机设备。核对身份后用 `ostool board setup board.toml` 登记。通过 `ostool board local --update ID` 更新时，在完整 JSON 配置中附上编辑时的 `expected_revision` 和 `expected_incarnation`，取值来自 `ostool board local` 返回的 `revision` 和 `incarnation`。用 `ostool board run --board ID --wait-timeout 60s` 等待指定板卡。可选的 `ostool studio` 使用预编译的管理界面。详见[架构、部署与迁移](docs/runtime.md)。
 
 ### 基本使用
 

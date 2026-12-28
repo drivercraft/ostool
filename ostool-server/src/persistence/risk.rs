@@ -13,8 +13,6 @@ impl Database {
         seconds: i64,
     ) -> Result<WindowResult, Error> {
         let mut tx = self.begin().await?;
-        let now = chrono::Utc::now().timestamp_millis();
-        let expires = now + seconds * 1000;
         let mut current: Option<(i32, i64)> = tx
             .query(Statement::dialect(
                 "SELECT count,expires_at FROM risk_windows WHERE scope=$1 AND identity_hash=$2 FOR UPDATE",
@@ -42,13 +40,12 @@ impl Database {
                 .typed_optional()
                 .await?;
         }
-        let mut window = if let Some((count, expires)) = current {
-            Window { count, expires }
-        } else {
+        if current.is_none() {
+            // Pruning can itself wait on another transaction's row lock.
             tx.query(Statement::common(
                 "DELETE FROM risk_windows WHERE expires_at <= $1",
             ))
-            .bind(now)
+            .bind(chrono::Utc::now().timestamp_millis())
             .execute()
             .await?;
             let keys: i64 = tx
@@ -59,7 +56,13 @@ impl Database {
                 tx.commit().await?;
                 return Ok(WindowResult::Full);
             }
-            Window { count: 0, expires }
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let expires = now + seconds * 1000;
+        let (count, deadline) = current.unwrap_or((0, expires));
+        let mut window = Window {
+            count,
+            expires: deadline,
         };
         if !window.advance(now, expires, max) {
             tx.commit().await?;

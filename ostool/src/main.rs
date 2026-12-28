@@ -293,6 +293,7 @@ enum BoardSubCommands {
     Local {
         #[arg(long, conflicts_with = "update")]
         create: bool,
+        /// Update ID using JSON with expected_revision and expected_incarnation.
         #[arg(long)]
         update: Option<String>,
     },
@@ -622,24 +623,29 @@ async fn try_main() -> Result<()> {
                 let local = ostool_service::lifecycle::connect(true).await?;
                 let client = local.client()?;
                 let url = format!("{}/api/v1/admin/boards", local.url());
-                let request = if create || update.is_some() {
+                let request = if let Some(id) = update {
+                    let board: ostool_service::api::models::AdminBoardUpsertRequest =
+                        serde_json::from_reader(std::io::stdin().lock())?;
+                    anyhow::ensure!(
+                        board.id.as_deref() == Some(id.as_str())
+                            && !matches!(id.as_str(), "" | "." | ".."),
+                        "invalid board identity"
+                    );
+                    anyhow::ensure!(
+                        board.expected_revision.is_some() && board.expected_incarnation.is_some(),
+                        "board update requires expected_revision and expected_incarnation from the edited snapshot"
+                    );
+                    let mut target = url::Url::parse(&url)?;
+                    target
+                        .path_segments_mut()
+                        .map_err(|_| anyhow::anyhow!("invalid local endpoint"))?
+                        .push(&id);
+                    client.put(target).json(&board)
+                } else if create {
                     let board: ostool_service::BoardConfig =
                         serde_json::from_reader(std::io::stdin().lock())?;
                     board.validate()?;
-                    if let Some(id) = update {
-                        anyhow::ensure!(
-                            id == board.id && !matches!(id.as_str(), "" | "." | ".."),
-                            "invalid board identity"
-                        );
-                        let mut target = url::Url::parse(&url)?;
-                        target
-                            .path_segments_mut()
-                            .map_err(|_| anyhow::anyhow!("invalid local endpoint"))?
-                            .push(&id);
-                        client.put(target).json(&board)
-                    } else {
-                        client.post(url).json(&board)
-                    }
+                    client.post(url).json(&board)
                 } else {
                     client.get(url)
                 };

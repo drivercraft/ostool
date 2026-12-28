@@ -98,14 +98,18 @@ pub(crate) mod files {
 }
 pub(crate) mod settings {
     use crate::persistence::query::Statement;
-    pub(crate) const RECORD: Statement<'static> =
-        Statement::common("SELECT payload FROM server_records WHERE name=$1");
+    pub(crate) const RECORD_WITH_REVISION: Statement<'static> =
+        Statement::common("SELECT payload,revision FROM server_records WHERE name=$1");
     pub(crate) const INITIALIZE_RECORD: Statement<'static> = Statement::common(
         "INSERT INTO server_records (name,payload) VALUES ($1,$2) ON CONFLICT DO NOTHING",
     );
     pub(crate) const SAVE_RECORD: Statement<'static> = Statement::dialect(
-        "INSERT INTO server_records (name,payload) VALUES ($1,$2) ON CONFLICT (name) DO UPDATE SET payload=excluded.payload,updated_at=now()",
-        "INSERT INTO server_records (name,payload) VALUES ($1,$2) ON CONFLICT (name) DO UPDATE SET payload=excluded.payload,updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now')",
+        "INSERT INTO server_records (name,payload) VALUES ($1,$2) ON CONFLICT (name) DO UPDATE SET payload=excluded.payload,revision=server_records.revision+1,updated_at=now()",
+        "INSERT INTO server_records (name,payload) VALUES ($1,$2) ON CONFLICT (name) DO UPDATE SET payload=excluded.payload,revision=server_records.revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now')",
+    );
+    pub(crate) const SAVE_RECORD_IF_REVISION: Statement<'static> = Statement::dialect(
+        "UPDATE server_records SET payload=$2,revision=revision+1,updated_at=now() WHERE name=$1 AND revision=$3 RETURNING revision",
+        "UPDATE server_records SET payload=$2,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE name=$1 AND revision=$3 RETURNING revision",
     );
     pub(crate) const RECORDS_WITH_PREFIX: Statement<'static> = Statement::dialect(
         "SELECT payload FROM server_records WHERE starts_with(name, $1)",

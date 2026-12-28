@@ -4,7 +4,7 @@ import { ListActions } from "@/components/list-actions";
 import { Pencil, Trash2 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useState } from "react";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import { useList } from "@/api/events";
 import { useListPage } from "@/components/list-pagination";
 import { ListToolbar } from "@/components/list-toolbar";

@@ -12,7 +12,7 @@ import { PagePanel } from "@/components/page-panel";
 import { useServerList } from "@/components/server-list";
 import { ListToolbar } from "@/components/list-toolbar";
 import { useEffect, useId, useState } from "react";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import { useList, useResource } from "@/api/events";
 import type { ManagedUser, UserInput } from "@/types/api";
 import { Button } from "@/components/ui/button";

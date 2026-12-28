@@ -1,17 +1,17 @@
+import { queryKey, useViewFilters } from "@/api/use-view-filters";
 import { formatDateTime as date } from "@/utils/time";
 import { ListActions } from "@/components/list-actions";
 import { ListPagination } from "@/components/list-pagination";
 import { MessageToast } from "@/components/message-toast";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useState } from "react";
 import { Eye, CircuitBoard, Trash2 } from "lucide-react";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import { useEdition } from "@/edition";
 import { admin, useErrors, useResource } from "@/api/events";
 import type { LeaseFilters, LeaseRecord } from "@/types/api";
 import { PagePanel } from "@/components/page-panel";
 import { ListToolbar } from "@/components/list-toolbar";
 import { RowAction } from "@/components/row-action";
-import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
   Dialog,
@@ -45,16 +45,6 @@ const reasons: Record<string, string> = {
   server_interrupted: "服务中断后恢复",
   session_dropped: "会话被回收",
 };
-const key = (filters: LeaseFilters) =>
-  JSON.stringify(
-    Object.entries(filters)
-      .filter(([, value]) => value != null && value !== "")
-      .map(([name, value]) => [
-        name,
-        name === "from" || name === "to" ? Date.parse(String(value)) : value,
-      ])
-      .sort(([a], [b]) => String(a).localeCompare(String(b))),
-  );
 function duration(record: LeaseRecord) {
   if (!record.ended_at) return "—";
   const seconds = Math.max(
@@ -77,27 +67,12 @@ export default function LeaseHistory() {
   const [details, setDetails] = useState<LeaseRecord | null>(null);
   const data = useResource("session_history");
   const error = useErrors().session_history;
-  const previousSearch = useRef<string | undefined>(undefined);
-  const identity = useMemo(() => key(filters), [filters]);
   const filterError =
     from && to && Date.parse(from) >= Date.parse(to)
       ? "起始时间必须早于截止时间"
       : "";
-  useEffect(() => {
-    if (filterError) return;
-    const delayed =
-      previousSearch.current !== undefined &&
-      previousSearch.current !== filters.q;
-    previousSearch.current = filters.q;
-    if (!delayed) {
-      admin.setLeaseFilters(filters);
-      return;
-    }
-    const timer = setTimeout(() => admin.setLeaseFilters(filters), 300);
-    return () => clearTimeout(timer);
-  }, [identity, filterError]);
-  useEffect(() => () => admin.setLeaseFilters(null), []);
-  const ready = !!data?.active && key(data.query ?? {}) === identity;
+  const identity = useViewFilters(admin, "lease", filters, !!filterError);
+  const ready = !!data?.active && queryKey(data.query ?? {}) === identity;
   const rows = data?.active ? (data.items ?? []) : [];
   const total = data?.total ?? 0,
     page = data?.page ?? 1,

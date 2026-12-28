@@ -277,6 +277,7 @@ export function buildPowerManagementConfig(
 export function buildRequestPayload(
   form: BoardEditorFormState,
   expectedRevision?: number,
+  expectedIncarnation?: string,
 ): AdminBoardUpsertRequest {
   const payload: AdminBoardUpsertRequest = {
     id: trimToNull(form.id),
@@ -303,9 +304,13 @@ export function buildRequestPayload(
         ? { mac_address: form.network_mac.trim() }
         : null,
   };
-  return expectedRevision === undefined
+  return expectedRevision === undefined || expectedIncarnation === undefined
     ? payload
-    : { ...payload, expected_revision: expectedRevision };
+    : {
+        ...payload,
+        expected_revision: expectedRevision,
+        expected_incarnation: expectedIncarnation,
+      };
 }
 
 export function validateForm(form: BoardEditorFormState): string {

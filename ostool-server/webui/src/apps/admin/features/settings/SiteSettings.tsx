@@ -3,8 +3,8 @@ import { ListActions } from "@/components/list-actions";
 import { usePermissions } from "@/components/permissions";
 import { useEffect, useId, useState } from "react";
 import { Eye, History, Maximize, Minimize, RotateCcw } from "lucide-react";
-import { useResource, useList } from "@/api/events";
-import { api } from "@/api/client";
+import { admin, useResource, useList } from "@/api/events";
+import { api } from "@/api/resources";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { RowAction } from "@/components/row-action";
 import {
@@ -34,7 +34,7 @@ import type {
   SiteView,
   LegalDocument,
 } from "@/types/api";
-import { useEditableResource } from "../hooks/use-editable-resource";
+import { useEditableResource } from "../../hooks/use-editable-resource";
 
 type Field = {
   key: keyof Settings;
@@ -220,7 +220,7 @@ const groups: Record<string, { title: string; fields: Field[] }[]> = {
 export default function SiteSettings({ group }: { group: string }) {
   const source = useResource("site");
   return source ? (
-    <Editor group={group} source={source} />
+    <Editor key={group} group={group} source={source} />
   ) : (
     <PagePanel>
       <Skeleton className="h-40 w-full" />
@@ -236,39 +236,24 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
   const titleKey = group === "privacy" ? "privacy_title" : "terms_title";
   const bodyKey = group === "privacy" ? "privacy_body" : "terms_body";
   const label = group === "privacy" ? "隐私政策" : "用户协议";
-  const [baseline, setBaseline] = useState(source.settings);
-  const [draft, setDraft] = useState<Partial<Settings>>({});
-  const [awaiting, setAwaiting] = useState(0);
   const [preview, setPreview] = useState(false),
     [fullscreen, setFullscreen] = useState(false),
     [historyOpen, setHistoryOpen] = useState(false);
   const [version, setVersion] = useState<LegalDocument>();
   const [reading, setReading] = useState(false);
-  const dirty = Object.keys(draft).length > 0 && !awaiting;
-  const current = {
-    ...source.settings,
-    ...(dirty || awaiting > source.revision ? draft : {}),
-  };
-  const conflict =
-    dirty &&
-    (Object.keys(draft) as (keyof Settings)[]).some(
-      (key) => source.settings[key] !== baseline[key],
-    );
   const editable = useEditableResource({
-    source: JSON.stringify({
-      revision: source.revision,
-      settings: source.settings,
-    }),
-    draft: JSON.stringify({ settings: current }),
-    resourceKey: `site-settings:${group}`,
+    resourceKey: `site:${group}`,
+    source: { value: source.settings, revision: source.revision },
+    refresh: () => admin.refresh(["site"]),
+    message: legal ? `${label}已发布` : "站点配置已保存",
+    save: async (current, baseline) => {
+      if (legal && new TextEncoder().encode(current[bodyKey]).length > 100000)
+        throw new Error("协议正文不能超过 100 KB");
+      const { revision } = await api.updateSite(baseline.revision, current);
+      return { revision, value: current };
+    },
   });
-  const resourceConflict = conflict || editable.conflict;
-  useEffect(() => {
-    if (awaiting && source.revision >= awaiting) {
-      setDraft({});
-      setAwaiting(0);
-    }
-  }, [source.revision, awaiting]);
+  const { dirty, draft: current, conflict: resourceConflict } = editable;
   useEffect(() => {
     if (!fullscreen) return;
     const escape = (event: KeyboardEvent) => {
@@ -278,11 +263,7 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
     return () => document.removeEventListener("keydown", escape);
   }, [fullscreen, historyOpen]);
   function changed(key: keyof Settings, value: string | boolean) {
-    if (awaiting) {
-      setAwaiting(0);
-      setBaseline(current);
-    } else if (!dirty) setBaseline(source.settings);
-    setDraft((valueDraft) => ({ ...valueDraft, [key]: value }));
+    editable.update((old) => ({ ...old, [key]: value }));
   }
   async function readVersion(number: number, restore = false) {
     setReading(true);
@@ -293,8 +274,11 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
       );
       setVersion(document);
       if (restore) {
-        setBaseline(source.settings);
-        setDraft({ [titleKey]: document.title, [bodyKey]: document.body });
+        editable.update((old) => ({
+          ...old,
+          [titleKey]: document.title,
+          [bodyKey]: document.body,
+        }));
         setHistoryOpen(false);
       }
     } catch (error) {
@@ -318,12 +302,8 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
         >
           <Button
             variant="outline"
-            disabled={task.pending || !can("site.manage")}
-            onClick={() => {
-              setDraft({});
-              setAwaiting(0);
-              setBaseline(source.settings);
-            }}
+            disabled={editable.saving || !can("site.manage")}
+            onClick={editable.reset}
           >
             取消
           </Button>
@@ -331,9 +311,9 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
             permission="site.manage"
             type="submit"
             form={id}
-            disabled={!dirty || task.pending || resourceConflict}
+            disabled={!dirty || editable.saving || resourceConflict}
           >
-            {task.pending ? "保存中…" : legal ? "发布协议" : "保存配置"}
+            {editable.saving ? "保存中…" : legal ? "发布协议" : "保存配置"}
           </Button>
         </EditorFooter>
       }
@@ -348,23 +328,7 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
         className={legal ? "legal-editor-form" : "settings-form"}
         onSubmit={(event) => {
           event.preventDefault();
-          if (resourceConflict) return;
-          if (
-            legal &&
-            new TextEncoder().encode(current[bodyKey]).length > 100000
-          ) {
-            void task.run(() =>
-              Promise.reject(new Error("协议正文不能超过 100 KB")),
-            );
-            return;
-          }
-          void task.run(
-            async () => {
-              await api.updateSite(source.revision, current);
-              setAwaiting(source.revision + 1);
-            },
-            legal ? `${label}已发布` : "",
-          );
+          if (can("site.manage")) void editable.submit();
         }}
       >
         {legal ? (
@@ -373,7 +337,7 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
               aria-label={`${label}标题`}
               value={current[titleKey]}
               maxLength={80}
-              disabled={task.pending || !can("site.manage")}
+              disabled={editable.saving || !can("site.manage")}
               required
               placeholder="文档标题，最多 80 个字符"
               onChange={(event) => changed(titleKey, event.target.value)}
@@ -420,7 +384,7 @@ function Editor({ source, group }: { source: SiteView; group: string }) {
                   aria-label={`${label}正文`}
                   id={`${id}-body`}
                   data-slot="textarea"
-                  disabled={task.pending || !can("site.manage")}
+                  disabled={editable.saving || !can("site.manage")}
                   value={current[bodyKey]}
                   required
                   placeholder="请输入正文；支持换行，前台按纯文本安全展示。发布会生成新的不可变版本。"

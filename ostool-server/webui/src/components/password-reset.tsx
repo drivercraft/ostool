@@ -1,11 +1,8 @@
 import { MessageToast } from "@/components/message-toast";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import {
-  api,
-  ApiRequestError,
-  type EmailChallenge,
-  type HumanProof,
-} from "@/api/client";
+import { api } from "@/api/resources";
+import { ApiRequestError } from "@/api/transport/http";
+import { type EmailChallenge, type HumanProof } from "@/api/contracts";
 import { useEdition } from "@/edition";
 import { parsePasswordResetLink } from "@/utils/password-reset";
 import { HumanVerification } from "./human-verification";

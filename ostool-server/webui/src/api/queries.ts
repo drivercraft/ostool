@@ -1,5 +1,6 @@
-import { ApiRequestError, readResource, type Capabilities } from "./client";
-import type { Resources } from "./events";
+import { ApiRequestError, readResource } from "@/api/transport/http";
+import { type Capabilities } from "@/api/contracts";
+import type { Resources } from "./contracts";
 import type {
   AuditFilters,
   LeaseFilters,
@@ -164,7 +165,9 @@ export function plan(view: View): Query[] {
     queries.push({
       key: "tftp",
       path: "admin/tftp",
-      load: (signal) => readResource("admin/tftp", signal),
+      load: async (signal) => ({
+        tftp: await readResource<Resources["tftp"]>("admin/tftp", signal),
+      }),
     });
   if (boardId && wants("board_editor")) {
     const path = "admin/boards/" + encodeURIComponent(boardId);

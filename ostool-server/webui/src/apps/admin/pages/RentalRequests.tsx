@@ -7,7 +7,7 @@ import { Check as ActionApprove, X as ActionReject } from "lucide-react";
 import { RowAction } from "@/components/row-action";
 import { useState } from "react";
 import { queryFilter, useListQuery } from "@/components/list-query";
-import { api } from "@/api/client";
+import { api } from "@/api/resources";
 import type { RentalRequest } from "@/types/api";
 import { PagePanel } from "@/components/page-panel";
 import { ListToolbar } from "@/components/list-toolbar";

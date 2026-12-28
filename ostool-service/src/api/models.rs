@@ -41,6 +41,7 @@ pub struct AdminBoardSummary {
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
     pub revision: i64,
+    pub incarnation: String,
     pub allow_instant_use: bool,
     pub id: String,
     pub board_type: String,
@@ -96,6 +97,7 @@ impl AdminBoardSummary {
             created_at,
             updated_at,
             revision: 0,
+            incarnation: String::new(),
             power_management: AdminPowerSummary::from(&board.power_management),
             allow_instant_use: board.allow_instant_use,
             id: board.id.clone(),
@@ -143,12 +145,16 @@ pub struct SetDisabledRequest {
     pub disabled: bool,
     #[serde(default)]
     pub expected_revision: Option<i64>,
+    #[serde(default)]
+    pub expected_incarnation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminBoardUpsertRequest {
     #[serde(default)]
     pub expected_revision: Option<i64>,
+    #[serde(default)]
+    pub expected_incarnation: Option<String>,
     #[serde(default)]
     pub allow_instant_use: bool,
     #[serde(default)]
@@ -289,6 +295,13 @@ impl From<BoardRuntimeState> for BoardRuntimeStatusResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminTftpConfigResponse {
     pub tftp: TftpConfig,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminTftpConfigUpdateRequest {
+    pub tftp: TftpConfig,
+    pub expected_revision: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,10 +357,12 @@ pub struct AdminServerConfigEditable {
 pub struct AdminServerConfigResponse {
     pub readonly: AdminServerConfigReadonly,
     pub editable: AdminServerConfigEditable,
+    pub revision: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateServerConfigRequest {
+    pub expected_revision: i64,
     #[serde(default)]
     pub audit_retention_days: Option<u32>,
     pub network: TftpNetworkConfig,

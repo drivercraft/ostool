@@ -1,6 +1,7 @@
 //! One release path for every session, including retries and forced cancellation.
 use crate::{
     config::{BoardConfig, PowerManagementConfig},
+    persistence::boards::{BoardVersion, BoardWriteError},
     policy::PowerPolicy,
     power::PowerAction,
     runtime::{ReleaseJob, Runtime, SessionHost},
@@ -188,29 +189,61 @@ impl Runtime {
         manager.remove_session_dir(id).await
     }
     pub async fn force_end_session(&self, id: &str) -> anyhow::Result<Option<Session>> {
+        Ok(self
+            .force_end_owned_session(id, None)
+            .await?
+            .map(|(snapshot, _)| snapshot))
+    }
+
+    /// An explicit session ID and the session Arc identify one lease, even if
+    /// another session is admitted on the same board while the request waits.
+    pub async fn force_end_owned_session(
+        &self,
+        id: &str,
+        target: Option<(&str, &BoardVersion)>,
+    ) -> anyhow::Result<Option<(Session, BoardVersion)>> {
         let inventory = self.board_inventory_gate.clone().lock_owned().await;
         let Some(session) = self.sessions.read().await.get(id).cloned() else {
             return Ok(None);
         };
         let snapshot = session.snapshot().await;
-        let mut board = self
-            .boards
-            .read()
-            .await
-            .get(&snapshot.board_id)
-            .cloned()
-            .context("board disappeared during forced session termination")?;
-        // Hardware cleanup was bypassed. Keep the device out of allocation until
-        // an administrator verifies it or explicitly deletes it.
+        let board_id = &snapshot.board_id;
+        let (mut board, expected) = self
+            .board_store
+            .record(board_id)
+            .await?
+            .ok_or_else(|| BoardWriteError::NotFound(board_id.clone()))?;
+        if let Some((requested, version)) = target {
+            if requested != board_id || *version != expected {
+                return Err(BoardWriteError::RevisionConflict(requested.to_owned()).into());
+            }
+            let Some(status) = self.board_runtime_status(board_id).await else {
+                return Ok(None);
+            };
+            if status.active_session_id.as_deref() != Some(id)
+                || ostool_core::resource::board_operation_denial(
+                    &status,
+                    ostool_core::resource::BoardOperation::ForceDelete,
+                )
+                .is_some()
+                || self.admin_power.is_busy(&board.power_management)
+            {
+                return Ok(None);
+            }
+        }
         board.disabled = true;
-        // Finish the inventory commit and quarantine even if the caller disconnects.
+        // Finish both the inventory publication and quarantine after disconnect.
         let runtime = self.clone();
         tokio::spawn(async move {
-            runtime.save_board_locked(&board, Some(&board.id)).await?;
-            // The durable disable and per-session lease now exclude new owners.
+            let (board, version) = runtime
+                .save_board_locked(&board, Some((&board.id, &expected)))
+                .await?;
             drop(inventory);
             runtime.admin_events.boards_changed(&[&board.id]);
-            runtime.force_release(session, snapshot).await
+            Ok(runtime
+                .force_release(session, snapshot)
+                .await?
+                .map(|session| (session, version)))
         })
         .await?
     }
@@ -342,17 +375,11 @@ async fn reconcile(
 ) -> anyhow::Result<()> {
     // A recovery path can be replaced while a retry is sleeping. Never apply
     // an older record to the newer marker that now occupies that path.
-    let bytes = tokio::fs::read(path).await?;
-    let current: Completion = serde_json::from_slice(&bytes)
-        .with_context(|| format!("invalid recovery marker `{}`", path.display()))?;
-    anyhow::ensure!(
-        current.session_id == record.session_id
-            && current.board_id == record.board_id
-            && current.generation == record.generation
-            && current.ended_at == record.ended_at,
-        "recovery marker changed while reconciliation was pending"
-    );
+    ensure_marker_matches(path, record).await?;
     tokio::time::timeout(timeout, history.reconcile(record)).await??;
+    // The marker may be replaced while the database write is waiting. Keep a
+    // newer generation on disk and let its own retry reconcile it.
+    ensure_marker_matches(path, record).await?;
     if let Err(error) = tokio::fs::remove_file(path).await
         && error.kind() != std::io::ErrorKind::NotFound
     {
@@ -361,20 +388,67 @@ async fn reconcile(
     Ok(())
 }
 
-async fn reconcile_batch(
+async fn ensure_marker_matches(path: &std::path::Path, record: &Completion) -> anyhow::Result<()> {
+    let bytes = tokio::fs::read(path).await?;
+    let current: Completion = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid recovery marker `{}`", path.display()))?;
+    anyhow::ensure!(
+        completion_matches(&current, record),
+        "recovery marker changed while reconciliation was pending"
+    );
+    Ok(())
+}
+
+fn completion_matches(current: &Completion, expected: &Completion) -> bool {
+    current.session_id == expected.session_id
+        && current.board_id == expected.board_id
+        && current.generation == expected.generation
+        && current.ended_at == expected.ended_at
+}
+
+type Reconciled = (String, PathBuf, Completion, anyhow::Result<()>);
+
+async fn publish_results(
+    mut results: impl futures_util::Stream<Item = Reconciled> + Unpin,
+    pending: &std::sync::Weak<watch::Sender<Backlog>>,
+    events: &AdminEvents,
+) {
+    while let Some((id, path, record, result)) = results.next().await {
+        if let Err(error) = result {
+            log::warn!("session {id} persistence pending: {error:#}");
+            continue;
+        }
+        let Some(sender) = pending.upgrade() else {
+            return;
+        };
+        let removed = sender.send_if_modified(|entries| {
+            if entries.get(&id).is_some_and(|(current_path, current)| {
+                current_path.as_deref() == Some(path.as_path())
+                    && completion_matches(current, &record)
+            }) {
+                entries.remove(&id);
+                return true;
+            }
+            false
+        });
+        if removed {
+            events.invalidate(&["session_history", "runtimes", "rentals"]);
+        }
+    }
+}
+
+fn reconcile_batch(
     history: &LeaseStore,
     entries: Vec<(String, PathBuf, Completion)>,
     timeout: Duration,
     concurrency: usize,
-) -> Vec<(String, PathBuf, Completion, anyhow::Result<()>)> {
+) -> impl futures_util::Stream<Item = Reconciled> + '_ {
     stream::iter(entries)
-        .map(|(id, path, record)| async move {
+        .map(move |(id, path, record)| async move {
             let result = reconcile(history, &path, &record, timeout).await;
             (id, path, record, result)
         })
         .buffer_unordered(concurrency.max(1))
-        .collect()
-        .await
 }
 
 impl Completions {
@@ -386,36 +460,19 @@ impl Completions {
         let mut backlog = Backlog::new();
         let saved = tokio::task::spawn_blocking(move || Completion::pending(&root)).await??;
         let reconcile_concurrency = history.reconcile_concurrency();
-        let mut batch = Vec::with_capacity(reconcile_concurrency);
-        for (path, record) in saved {
-            batch.push((record.session_id.clone(), path, record));
-            if batch.len() < reconcile_concurrency {
-                continue;
-            }
-            for (id, path, record, result) in reconcile_batch(
-                &history,
-                std::mem::take(&mut batch),
-                CHECKPOINT_TIMEOUT,
-                reconcile_concurrency,
-            )
-            .await
-            {
-                if let Err(error) = result {
-                    log::warn!("session {} recovery pending: {error:#}", record.session_id);
-                    backlog.insert(id, (Some(path), record));
-                }
+        let entries = saved
+            .into_iter()
+            .map(|(path, record)| (record.session_id.clone(), path, record))
+            .collect();
+        let mut results =
+            reconcile_batch(&history, entries, CHECKPOINT_TIMEOUT, reconcile_concurrency);
+        while let Some((id, path, record, result)) = results.next().await {
+            if let Err(error) = result {
+                log::warn!("session {} recovery pending: {error:#}", record.session_id);
+                backlog.insert(id, (Some(path), record));
             }
         }
-        if !batch.is_empty() {
-            for (id, path, record, result) in
-                reconcile_batch(&history, batch, CHECKPOINT_TIMEOUT, reconcile_concurrency).await
-            {
-                if let Err(error) = result {
-                    log::warn!("session {} recovery pending: {error:#}", record.session_id);
-                    backlog.insert(id, (Some(path), record));
-                }
-            }
-        }
+        drop(results);
         // Never reclassify a confirmed cleanup as an interrupted lease.
         let pending = backlog.keys().cloned().collect::<Vec<_>>();
         history.recover_interrupted_leases(&pending).await?;
@@ -436,28 +493,13 @@ impl Completions {
                     .into_iter()
                     .filter_map(|(id, (path, record))| path.map(|path| (id, path, record)))
                     .collect();
-                for (id, _path, record, result) in reconcile_batch(
+                let results = reconcile_batch(
                     &history,
                     entries,
                     Duration::from_secs(5),
                     history.reconcile_concurrency(),
-                )
-                .await
-                {
-                    match result {
-                        Ok(()) => {
-                            let Some(sender) = weak.upgrade() else { return };
-                            sender.send_modify(|entries| {
-                                entries.remove(&id);
-                            });
-                            events.invalidate(&["session_history", "runtimes", "rentals"]);
-                        }
-                        Err(error) => log::warn!(
-                            "session {} persistence pending: {error:#}",
-                            record.session_id
-                        ),
-                    }
-                }
+                );
+                publish_results(results, &weak, &events).await;
             }
         });
         Ok(Self(sender))
@@ -568,5 +610,70 @@ impl Runtime {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fast_completion_releases_waiters_before_slow_and_ignores_replaced_entry() {
+        let now = chrono::Utc::now();
+        let record = |id: &str| Completion {
+            session_id: id.into(),
+            board_id: id.into(),
+            generation: 1,
+            reason: "released".into(),
+            ended_at: now,
+            heartbeat: now,
+            expires_at: now,
+            failure: None,
+        };
+        let records = ["slow", "fast", "replaced"].map(record);
+        let mut backlog = Backlog::new();
+        for r in &records {
+            backlog.insert(
+                r.session_id.clone(),
+                (Some(PathBuf::from(&r.session_id)), r.clone()),
+            );
+        }
+        backlog.get_mut("replaced").unwrap().1.generation += 1;
+        let (sender, _) = watch::channel(backlog);
+        let completions = Completions(Arc::new(sender));
+        let pending = Arc::downgrade(&completions.0);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let slow = gate.clone();
+        let task = tokio::spawn(async move {
+            let results = stream::iter(records)
+                .map(|r| {
+                    let gate = slow.clone();
+                    async move {
+                        if r.session_id == "slow" {
+                            gate.notified().await;
+                        }
+                        (
+                            r.session_id.clone(),
+                            PathBuf::from(&r.session_id),
+                            r,
+                            Ok(()),
+                        )
+                    }
+                })
+                .buffer_unordered(3);
+            publish_results(results, &pending, &AdminEvents::default()).await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            completions.wait_for_any(&BTreeSet::from(["fast".into()])),
+        )
+        .await
+        .unwrap();
+        assert!(!completions.pending("fast"));
+        assert!(completions.pending("slow"));
+        gate.notify_one();
+        task.await.unwrap();
+        assert!(!completions.pending("slow"));
+        assert!(completions.pending("replaced"));
     }
 }

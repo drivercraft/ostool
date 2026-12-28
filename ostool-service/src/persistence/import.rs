@@ -107,10 +107,11 @@ impl Transaction {
         }
         for (id, payload) in &insert_boards {
             self.query(Statement::common(
-                "INSERT INTO board_records(id,payload) VALUES ($1,$2)",
+                "INSERT INTO board_records(id,payload,incarnation) VALUES ($1,$2,$3)",
             ))
             .bind(*id)
             .bind(payload)
+            .bind(uuid::Uuid::new_v4().to_string())
             .execute()
             .await?;
         }

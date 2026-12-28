@@ -22,7 +22,9 @@ export function indexSerialPorts(
   }
   function matches({ kind, value }: SerialPortKey) {
     if (!value || kind === "qemu") return [];
-    return aliases.get(`${kind === "serial_number" ? "sn" : "usb"}:${value}`) ?? [];
+    return (
+      aliases.get(`${kind === "serial_number" ? "sn" : "usb"}:${value}`) ?? []
+    );
   }
 
   // Keep exact keys for offline devices and paths for cross-role USB aliases.

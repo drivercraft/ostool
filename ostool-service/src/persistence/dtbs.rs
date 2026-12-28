@@ -144,6 +144,7 @@ impl DtbStore {
         }
         self.rename_with_content(&current_name, &new_name, None)
             .await?
+            .map(|(file, _)| file)
             .with_context(|| format!("DTB {current_name} not found"))
     }
 
@@ -153,7 +154,7 @@ impl DtbStore {
         current_name: &str,
         new_name: &str,
         content: Option<&[u8]>,
-    ) -> anyhow::Result<Option<DtbFile>> {
+    ) -> anyhow::Result<Option<(DtbFile, Vec<String>)>> {
         let current_name = normalize_dtb_name(current_name)?;
         let new_name = normalize_dtb_name(new_name)?;
         let now = Utc::now();
@@ -172,17 +173,19 @@ impl DtbStore {
             .bind(now)
             .typed_optional()
             .await?;
-        if row.is_some() && current_name != new_name {
+        let changed = if row.is_some() && current_name != new_name {
             tx.query(Statement::dialect(
                 "UPDATE board_records
                  SET payload=jsonb_set(payload,'{boot,dtb_name}',to_jsonb($2::text)),revision=revision+1,updated_at=$3
-                 WHERE dtb_name=$1",
+                 WHERE dtb_name=$1 RETURNING id",
                 "UPDATE board_records
-                 SET payload=json_set(payload,'$.boot.dtb_name',$2),revision=revision+1,updated_at=$3 WHERE dtb_name=$1",
-            )).bind(current_name).bind(new_name).bind(now).execute().await?;
-        }
+                 SET payload=json_set(payload,'$.boot.dtb_name',$2),revision=revision+1,updated_at=$3 WHERE dtb_name=$1 RETURNING id",
+            )).bind(current_name).bind(new_name).bind(now).scalar_all::<String>().await?
+        } else {
+            Vec::new()
+        };
         tx.commit().await?;
-        Ok(row)
+        Ok(row.map(|file| (file, changed)))
     }
 
     pub async fn delete(&self, name: &str) -> anyhow::Result<()> {

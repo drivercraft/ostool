@@ -70,6 +70,14 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "conflict", message)
     }
 
+    pub fn revision_conflict(code: &'static str) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            code,
+            "配置已被其他操作修改，请刷新后重试",
+        )
+    }
+
     pub fn mac_already_bound(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "mac_already_bound", message)
     }
@@ -140,6 +148,18 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(value: anyhow::Error) -> Self {
+        use crate::persistence::boards::BoardWriteError;
+        if let Some(error) = value.downcast_ref::<BoardWriteError>() {
+            return match error {
+                BoardWriteError::NotFound(_) => Self::not_found(error.to_string()),
+                BoardWriteError::RevisionConflict(_) => {
+                    Self::revision_conflict("board_revision_conflict")
+                }
+            };
+        }
+        if value.is::<crate::persistence::SettingsRevisionError>() {
+            return Self::revision_conflict("server_settings_revision_conflict");
+        }
         log::error!("request failed: {value:#}");
         Self::internal("服务暂时不可用，请稍后重试")
     }
