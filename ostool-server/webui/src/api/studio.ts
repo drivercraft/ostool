@@ -1,3 +1,5 @@
+import { createParser } from "eventsource-parser";
+
 export const isStudio = !!document.querySelector('meta[name="ostool-studio"]');
 
 // The tab credential comes from a one-use, same-origin form exchange.
@@ -28,45 +30,32 @@ export async function studioEvents(
     if (response.status === 401 || response.status === 403) return "expired";
     if (!response.ok || !response.body) return "reconnecting";
     const reader = response.body
-      .pipeThrough(new TextDecoderStream())
+      .pipeThrough(new TextDecoderStream(), { signal })
       .getReader();
+    let expired = false;
+    const parser = createParser({
+      onEvent({ event, data, id }) {
+        if (expired || signal.aborted) return;
+        if (event === "auth-expired") {
+          expired = true;
+          return;
+        }
+        cursor = id ?? cursor;
+        receive(data, cursor);
+      },
+    });
     try {
-      let buffer = "";
-      while (!signal.aborted) {
+      while (!signal.aborted && !expired) {
         const chunk = await reader.read();
         if (chunk.done) break;
-        buffer += chunk.value;
-        const events = buffer.split(/\r?\n\r?\n/);
-        buffer = events.pop() ?? "";
-        for (const event of events) {
-          const lines = event.split(/\r?\n/);
-          if (
-            lines.some(
-              (line) =>
-                line.startsWith("event:") &&
-                line.slice(6).trim() === "auth-expired",
-            )
-          )
-            return "expired";
-          const data = lines
-            .filter((line) => line.startsWith("data:"))
-            .map((line) => line.slice(5))
-            .join("\n");
-          if (!data) continue;
-          if (signal.aborted) break;
-          cursor =
-            lines
-              .find((line) => line.startsWith("id:"))
-              ?.slice(3)
-              .trim() ?? cursor;
-          receive(data, cursor);
-        }
+        parser.feed(chunk.value);
       }
+      if (expired) return "expired";
     } finally {
-      await reader.cancel();
+      await reader.cancel().catch(() => {});
     }
   } catch {
-    // The store owns retry timing and ignores aborted subscriptions.
+    // EventStream owns retry timing and ignores aborted subscriptions.
   }
   return "reconnecting";
 }
