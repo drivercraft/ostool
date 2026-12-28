@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(caps["rentals"], true);
         assert_eq!(caps["http_boot_requires_connection"], true);
         config.loader_network.enabled = true;
-        assert_eq!(config.capabilities().http_boot_requires_connection, false);
+        assert!(!config.capabilities().http_boot_requires_connection);
     }
 
     #[test]

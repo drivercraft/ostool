@@ -5296,7 +5296,8 @@ async fn development_registration_previews_follow_resend_expiry_disabling_and_re
         .unwrap()
         .0;
     assert!(
-        history
+        serde_json::to_value(history)
+            .unwrap()
             .as_array()
             .unwrap()
             .iter()
@@ -5818,7 +5819,7 @@ async fn account_settings_snapshot_keeps_revision_and_values_together(
         .unwrap();
     config.security.login_max_failures = 3;
     drop(config);
-    let snapshot = reader.await.unwrap();
+    let snapshot = serde_json::to_value(reader.await.unwrap()).unwrap();
     assert_eq!(snapshot["revision"], 2);
     assert_eq!(snapshot["settings"]["login_max_failures"], 3);
     Ok(())
