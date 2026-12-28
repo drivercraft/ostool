@@ -551,13 +551,30 @@ async fn errors_and_power_results_are_redacted_and_have_correlatable_request_ids
     let cookie = test_security::cookie_header(&login.headers);
     let directory = f.state.config.read().await.data_dir.clone();
     tokio::fs::create_dir_all(&directory).await?;
+    // This simulated control must not contend with unrelated Local or QEMU sessions.
+    let preset = ostool_server::CustomPowerManagement {
+        resource_id: Some(directory.display().to_string()),
+        power_on_cmd: "true # PRIVATE_CONTROL_TOKEN".into(),
+        power_off_cmd: "true".into(),
+    };
     tokio::fs::write(
         directory.join("power-presets.json"),
-        json!([{"power_on_cmd":"true # PRIVATE_CONTROL_TOKEN","power_off_cmd":"true"}]).to_string(),
+        serde_json::to_vec(std::slice::from_ref(&preset))?,
     )
     .await?;
-    let action=f.request("POST","/api/v1/admin/power-actions",Some(&cookie),json!({"request_id":"private-power-job","action":"on","power_management":{"kind":"custom","power_on_cmd":"true # PRIVATE_CONTROL_TOKEN","power_off_cmd":"true"}})).await;
-    assert_eq!(action.status, StatusCode::ACCEPTED);
+    let action = f
+        .request(
+            "POST",
+            "/api/v1/admin/power-actions",
+            Some(&cookie),
+            json!({
+                "request_id": "private-power-job",
+                "action": "on",
+                "power_management": ostool_server::PowerManagementConfig::Custom(preset),
+            }),
+        )
+        .await;
+    assert_eq!(action.status, StatusCode::ACCEPTED, "{}", action.body);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let reply = f
