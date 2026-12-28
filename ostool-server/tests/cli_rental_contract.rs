@@ -21,7 +21,10 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use serialport::SerialPort;
 use std::{io::Write, path::Path, time::Duration};
-use tokio::process::Command;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 
 // Production BoardEndpoint::new requires HTTPS. Only this isolated loopback fixture
 // directly constructs an endpoint, to test the actual client against the in-process server.
@@ -460,6 +463,7 @@ async fn website_rentals_authorize_real_ostool_clients(sqlite: bool) -> Result<(
                     "false"
                 },
             )
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
@@ -689,8 +693,17 @@ async fn website_rentals_authorize_real_ostool_clients(sqlite: bool) -> Result<(
             )
             .await;
         }
-        let output =
-            tokio::time::timeout(Duration::from_secs(15), probe.wait_with_output()).await??;
+        // Start the close timer only after the request that ends or shortens access.
+        probe
+            .stdin
+            .take()
+            .context("missing CLI probe stdin")?
+            .write_u8(1)
+            .await
+            .with_context(|| format!("failed to signal CLI probe during {scenario}"))?;
+        let output = tokio::time::timeout(Duration::from_secs(15), probe.wait_with_output())
+            .await
+            .with_context(|| format!("CLI probe did not exit within 15s after {scenario}"))??;
         anyhow::ensure!(
             output.status.success(),
             "CLI probe failed during {scenario}: {} {}",
@@ -933,13 +946,17 @@ async fn cli_transport_probe() -> Result<()> {
         .context("serial job")?;
     assert_eq!(client.job_log(&job.id).await?, payload);
     tokio::fs::write(&checkpoint, sid).await?;
+    tokio::io::stdin()
+        .read_u8()
+        .await
+        .context("waiting for the parent to trigger access termination")?;
     let mut byte = [0u8; 1];
     let closed = tokio::time::timeout(
         Duration::from_secs(12),
         futures_util::io::AsyncReadExt::read(&mut reader, &mut byte),
     )
     .await
-    .context("serial WebSocket stayed open after access ended")?;
+    .context("serial WebSocket did not close within 12s of the access change")?;
     assert!(
         closed.is_err() || closed.unwrap() == 0,
         "serial must stop when access ends"
