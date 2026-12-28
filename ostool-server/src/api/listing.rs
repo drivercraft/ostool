@@ -7,9 +7,11 @@ use serde_json::{Value, json};
 
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[schemars(rename = "ListFilters")]
 #[serde(default, deny_unknown_fields)]
 pub struct Filters {
+    #[schemars(extend("enum" = ["users","rentals","rental_requests"]))]
     pub view: String,
     pub q: String,
     pub status: String,
@@ -66,13 +68,11 @@ pub async fn scoped_page(
     if owner.is_some() && filters.view == "users" {
         return Err(ApiError::forbidden("不能查询其他用户"));
     }
-    let (items, total, page, size) = state.database.list_page(filters, owner).await?;
-    Ok(
-        json!({"active":true,"query":filters,"items":items,"total":total,"page":page,"page_size":size}),
-    )
+    Ok(json!(state.database.list_page(filters, owner).await?))
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Default, Deserialize, Serialize)]
+#[schemars(rename = "RentalEditorFilters")]
 #[serde(default, deny_unknown_fields)]
 pub struct EditorFilters {
     pub id: Option<Uuid>,

@@ -6,7 +6,7 @@ import {
   type HumanAction,
   type HumanChallenge,
   type HumanProof,
-} from "@/api/contracts";
+} from "@/types/api.generated";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Field, FieldLabel } from "./ui/field";

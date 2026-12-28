@@ -9,7 +9,7 @@ import {
 } from "react";
 import { pageEvents, useSiteResource } from "@/api/events";
 import { api } from "@/api/resources";
-import { type AuthConfig } from "@/api/contracts";
+import { type AuthConfig } from "@/types/api.generated";
 import { readAuthBootstrap } from "@/auth-session";
 import { Skeleton } from "@/components/ui/skeleton";
 

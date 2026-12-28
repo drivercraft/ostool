@@ -33,7 +33,7 @@ import type {
   SiteSettings as Settings,
   SiteView,
   LegalDocument,
-} from "@/types/api";
+} from "@/types/api.generated";
 import { useAdminEdit } from "../../hooks/use-admin-edit";
 import { useEditableResource } from "../../hooks/use-editable-resource";
 

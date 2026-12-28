@@ -1,6 +1,6 @@
 import { useCallback, useState, type FormEvent } from "react";
 import { api } from "@/api/resources";
-import { type HumanProof, type LoginResult } from "@/api/contracts";
+import { type HumanProof, type LoginResult } from "@/types/api.generated";
 
 type LoginFlowOptions = {
   login: (
@@ -44,7 +44,7 @@ export function useLoginFlow({
         const result = challenge
           ? await api.verifyMfa(challenge, otp)
           : await login(email, password, proof ?? {});
-        if (result.mfa_required) {
+        if ("mfa_required" in result) {
           setChallenge(result.challenge_id);
           setPassword("");
           setOtp("");

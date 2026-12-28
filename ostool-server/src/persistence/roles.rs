@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
+#[schemars(rename = "UserRole")]
 pub struct Role {
     pub revision: i64,
     pub id: String,
@@ -29,7 +30,7 @@ pub struct Role {
     pub updated_at: DateTime<Utc>,
     pub user_count: i64,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 pub struct UserInput {
     pub username: String,
     pub email: String,
@@ -38,7 +39,7 @@ pub struct UserInput {
     pub disabled: bool,
     pub password: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 pub struct RoleInput {
     #[serde(default)]
     pub revision: Option<i64>,

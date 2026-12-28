@@ -16,7 +16,7 @@ import {
   UserRound,
 } from "lucide-react";
 import { api } from "@/api/resources";
-import { type AuthUser } from "@/api/contracts";
+import { type AuthUser } from "@/types/api.generated";
 import { useConnection, useErrors, useResource } from "@/api/events";
 import { useEdition } from "@/edition";
 import { useSiteSettings } from "@/components/site-settings";

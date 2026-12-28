@@ -1,10 +1,11 @@
+import { parseWireJson, checkRevision } from "./wire";
 import { studioHeaders, isStudio } from "../studio";
 import {
   authSurface,
   clearBrowserSession,
   readAuthBootstrap,
 } from "@/auth-session";
-import type { DtbFileResponse, ErrorResponse } from "@/types/api";
+import type { DtbFileResponse, ErrorResponse } from "@/types/api.generated";
 import type { InvalidationTopic } from "../topics";
 
 export type { InvalidationTopic } from "../topics";
@@ -23,7 +24,7 @@ async function readJsonBody<T>(response: Response): Promise<T | undefined> {
   if (!text.trim()) {
     return undefined;
   }
-  return JSON.parse(text) as T;
+  return parseWireJson(text) as T;
 }
 
 let runtimeAuthentication = !isStudio && (readAuthBootstrap()?.enabled ?? true);
@@ -188,7 +189,7 @@ export async function requestResponse(
 
   if (options.bodyJson !== undefined) {
     headers.set("content-type", "application/json");
-    body = JSON.stringify(options.bodyJson);
+    body = JSON.stringify(options.bodyJson, checkRevision);
   }
 
   headers.set("x-ostool-surface", authSurface());

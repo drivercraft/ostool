@@ -14,7 +14,7 @@ import { ListToolbar } from "@/components/list-toolbar";
 import { useEffect, useId, useState } from "react";
 import { api } from "@/api/resources";
 import { useList, useResource } from "@/api/events";
-import type { ManagedUser, UserInput } from "@/types/api";
+import type { ManagedUser, UserInput } from "@/types/api.generated";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,

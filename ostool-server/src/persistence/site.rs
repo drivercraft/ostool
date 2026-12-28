@@ -5,10 +5,10 @@ use crate::{
     security::{crypto, store::ClientContext},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SiteSettings {
     pub name: String,
@@ -56,7 +56,7 @@ impl Default for SiteSettings {
     }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
 pub struct SiteView {
     pub revision: i64,
     pub terms_version: i64,
@@ -65,15 +65,15 @@ pub struct SiteView {
     pub privacy_published_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub settings: SiteSettings,
-    pub auth: Value,
+    pub auth: crate::api::site::SiteAuth,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteUpdate {
     pub revision: i64,
     pub settings: SiteSettings,
 }
-#[derive(Debug, Deserialize, Default)]
+#[derive(schemars::JsonSchema, Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct LegalConsent {
     pub accepted: bool,
@@ -213,6 +213,40 @@ pub async fn load_account_settings(
     stored.secrets.apply(config)?;
     stored.settings.apply(config)
 }
+#[derive(Serialize, sqlx::FromRow, schemars::JsonSchema)]
+pub struct LegalVersion {
+    kind: String,
+    version: i64,
+    title: String,
+    content_hash: String,
+    published_at: chrono::DateTime<chrono::Utc>,
+}
+#[derive(Serialize, sqlx::FromRow, schemars::JsonSchema)]
+pub struct LegalDocument {
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    version: LegalVersion,
+    body: String,
+}
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct MailDelivery {
+    id: Uuid,
+    purpose: String,
+    recipient_email: String,
+    transport: String,
+    status: String,
+    error_code: Option<String>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    development_code: Option<DevelopmentCode>,
+}
+#[derive(Serialize, schemars::JsonSchema)]
+struct DevelopmentCode {
+    value: String,
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
 impl Database {
     pub(crate) async fn initialize_site(&self) -> anyhow::Result<()> {
         let settings = SiteSettings::default();
@@ -236,7 +270,10 @@ impl Database {
         tx.commit().await?;
         Ok(())
     }
-    pub(crate) async fn site_view(&self, auth: Value) -> Result<SiteView, ApiError> {
+    pub(crate) async fn site_view(
+        &self,
+        auth: crate::api::site::SiteAuth,
+    ) -> Result<SiteView, ApiError> {
         let row = self.query(sql::site::SITE).fetch_one().await?;
         Ok(SiteView {
             revision: row.try_get("revision")?,
@@ -297,43 +334,51 @@ impl Database {
         tx.commit().await?;
         Ok(input.revision + 1)
     }
-    pub(crate) async fn legal_text(&self, kind: String, version: i64) -> Result<Value, ApiError> {
-        let row = self
-            .query(sql::site::LEGAL_TEXT)
+    pub(crate) async fn legal_text(
+        &self,
+        kind: String,
+        version: i64,
+    ) -> Result<LegalDocument, ApiError> {
+        self.query(sql::site::LEGAL_TEXT)
             .bind(kind)
             .bind(version)
-            .fetch_optional()
+            .typed_optional()
             .await?
-            .ok_or_else(|| ApiError::not_found("文档版本不存在"))?;
-        Ok(
-            json!({"kind":row.try_get::<String,_>("kind")?,"version":row.try_get::<i64,_>("version")?,
-        "title":row.try_get::<String,_>("title")?,"body":row.try_get::<String,_>("body")?,
-        "content_hash":row.try_get::<String,_>("content_hash")?,"published_at":row.try_get::<chrono::DateTime<chrono::Utc>,_>("published_at")?}),
-        )
+            .ok_or_else(|| ApiError::not_found("文档版本不存在"))
     }
-    pub(crate) async fn legal_history(&self) -> Result<Value, ApiError> {
-        let rows = self.query(sql::site::LEGAL_HISTORY).fetch_all().await?;
-        Ok(Value::Array(rows.into_iter().map(|r|Ok(json!({"kind":r.try_get::<String,_>("kind")?,"version":r.try_get::<i64,_>("version")?,"title":r.try_get::<String,_>("title")?,"content_hash":r.try_get::<String,_>("content_hash")?,"published_at":r.try_get::<chrono::DateTime<chrono::Utc>,_>("published_at")?}))).collect::<Result<Vec<_>,sqlx::Error>>()?))
+    pub(crate) async fn legal_history(&self) -> Result<Vec<LegalVersion>, ApiError> {
+        Ok(self.query(sql::site::LEGAL_HISTORY).typed_all().await?)
     }
     pub(crate) async fn mail_deliveries(
         &self,
         preview: std::collections::BTreeMap<Uuid, String>,
-    ) -> Result<Value, ApiError> {
+    ) -> Result<Vec<MailDelivery>, ApiError> {
         let rows = self.query(sql::site::DELIVERIES).fetch_all().await?;
         let mut result = Vec::with_capacity(rows.len());
         for row in rows {
-            let mut value = json!({"id":row.try_get::<Uuid,_>("id")?,"purpose":row.try_get::<String,_>("purpose")?,
-            "recipient_email":row.try_get::<String,_>("recipient_email")?,"transport":row.try_get::<String,_>("transport")?,
-            "status":row.try_get::<String,_>("status")?,"error_code":row.try_get::<Option<String>,_>("error_code")?,
-            "created_at":row.try_get::<chrono::DateTime<chrono::Utc>,_>("created_at")?,"completed_at":row.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("completed_at")?});
-            if let Some(id) = row.try_get::<Option<Uuid>, _>("active_challenge")?
-                && let Some(code) = preview.get(&id)
-            {
-                value["development_code"] = json!({"value":code,"expires_at":row.try_get::<chrono::DateTime<chrono::Utc>,_>("expires_at")?});
-            }
-            result.push(value);
+            let code = row
+                .try_get::<Option<Uuid>, _>("active_challenge")?
+                .and_then(|id| preview.get(&id));
+            result.push(MailDelivery {
+                id: row.try_get("id")?,
+                purpose: row.try_get("purpose")?,
+                recipient_email: row.try_get("recipient_email")?,
+                transport: row.try_get("transport")?,
+                status: row.try_get("status")?,
+                error_code: row.try_get("error_code")?,
+                created_at: row.try_get("created_at")?,
+                completed_at: row.try_get("completed_at")?,
+                development_code: if let Some(value) = code {
+                    Some(DevelopmentCode {
+                        value: value.clone(),
+                        expires_at: row.try_get("expires_at")?,
+                    })
+                } else {
+                    None
+                },
+            });
         }
-        Ok(Value::Array(result))
+        Ok(result)
     }
     pub(crate) async fn register_account(
         &self,

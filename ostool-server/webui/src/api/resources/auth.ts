@@ -1,21 +1,15 @@
+import type * as Wire from "@/types/api.generated";
 import { parseHumanChallenge } from "@/human-verification";
 import { authSurface, clearBrowserSession } from "@/auth-session";
 import { request, setPublicEdition } from "../transport/http";
-import type {
-  AuthConfig,
-  HumanAction,
-  HumanProof,
-  LoginResult,
-  SecurityStatus,
-  MfaEnrollment,
-  EmailChallenge,
-} from "../contracts";
 
-let authConfigRequest: Promise<AuthConfig> | undefined;
+let authConfigRequest: Promise<Wire.AuthConfig> | undefined;
 export const auth = {
   authConfig() {
     // StrictMode mounts effects twice; share the in-flight bootstrap request.
-    return (authConfigRequest ??= request<AuthConfig>("/api/v1/auth/config")
+    return (authConfigRequest ??= request<Wire.AuthConfig>(
+      "/api/v1/auth/config",
+    )
       .then((config) => {
         setPublicEdition(config.enabled);
         return config;
@@ -35,17 +29,17 @@ export const auth = {
       clearBrowserSession();
     }
   },
-  adminLogin(email: string, password: string, verification: HumanProof) {
-    return request<LoginResult>("/api/v1/admin/auth/login", {
+  adminLogin(email: string, password: string, verification: Wire.HumanProof) {
+    return request<Wire.LoginResult>("/api/v1/admin/auth/login", {
       method: "POST",
-      bodyJson: { email, password, verification },
+      bodyJson: { email, password, verification } satisfies Wire.LoginRequest,
       invalidates: [],
     });
   },
-  login(email: string, password: string, verification: HumanProof) {
-    return request<LoginResult>("/api/v1/auth/login", {
+  login(email: string, password: string, verification: Wire.HumanProof) {
+    return request<Wire.LoginResult>("/api/v1/auth/login", {
       method: "POST",
-      bodyJson: { email, password, verification },
+      bodyJson: { email, password, verification } satisfies Wire.LoginRequest,
       invalidates: [],
     });
   },
@@ -54,11 +48,11 @@ export const auth = {
     email: string,
     password: string,
     displayName: string,
-    verification: HumanProof,
+    verification: Wire.HumanProof,
     emailChallenge?: { id: string; code: string },
-    legal?: import("@/types/api").LegalConsent,
+    legal?: Wire.LegalConsent,
   ) {
-    return request<LoginResult>("/api/v1/auth/register", {
+    return request<Wire.LoginResult>("/api/v1/auth/register", {
       method: "POST",
       bodyJson: {
         username,
@@ -69,11 +63,11 @@ export const auth = {
         verification,
         email_challenge_id: emailChallenge?.id,
         email_code: emailChallenge?.code,
-      },
+      } satisfies Wire.RegisterRequest,
       invalidates: [],
     });
   },
-  async captcha(action: Exclude<HumanAction, "configuration_test">) {
+  async captcha(action: Exclude<Wire.HumanAction, "configuration_test">) {
     return parseHumanChallenge(
       await request<unknown>(`/api/v1/auth/captcha?action=${action}`),
       action,
@@ -85,8 +79,8 @@ export const auth = {
       "configuration_test",
     );
   },
-  verifyConfigurationCaptcha(verification: HumanProof) {
-    return request<{ verified: boolean }>(
+  verifyConfigurationCaptcha(verification: Wire.HumanProof) {
+    return request<Wire.VerificationResult>(
       "/api/v1/admin/account-settings/captcha/verify",
       {
         method: "POST",
@@ -96,37 +90,34 @@ export const auth = {
     );
   },
   verifyMfa(challenge_id: string, code: string) {
-    return request<LoginResult>("/api/v1/auth/mfa/verify", {
+    return request<Wire.LoginResult>("/api/v1/auth/mfa/verify", {
       method: "POST",
-      bodyJson: { challenge_id, code },
+      bodyJson: { challenge_id, code } satisfies Wire.MfaLogin,
       invalidates: ["security", "profile"],
     });
   },
   stepUp(password: string, code: string) {
     return request<void>("/api/v1/auth/step-up", {
       method: "POST",
-      bodyJson: { password, code },
+      bodyJson: { password, code } satisfies Wire.StepUp,
       invalidates: [],
     });
   },
   securityStatus() {
-    return request<SecurityStatus>("/api/v1/auth/security");
+    return request<Wire.SecurityStatus>("/api/v1/auth/security");
   },
   enrollMfa() {
-    return request<MfaEnrollment>("/api/v1/auth/security/enrollment", {
+    return request<Wire.MfaEnrollment>("/api/v1/auth/security/enrollment", {
       method: "POST",
       invalidates: ["security", "profile"],
     });
   },
   confirmMfa(challenge_id: string, code: string) {
-    return request<{ recovery_codes: string[] }>(
-      "/api/v1/auth/security/confirm",
-      {
-        method: "POST",
-        bodyJson: { challenge_id, code },
-        invalidates: ["security", "profile"],
-      },
-    );
+    return request<Wire.RecoveryCodes>("/api/v1/auth/security/confirm", {
+      method: "POST",
+      bodyJson: { challenge_id, code } satisfies Wire.Confirmation,
+      invalidates: ["security", "profile"],
+    });
   },
   disableMfa() {
     return request<void>("/api/v1/auth/security/mfa", {
@@ -135,13 +126,13 @@ export const auth = {
     });
   },
   regenerateRecoveryCodes() {
-    return request<{ recovery_codes: string[] }>(
-      "/api/v1/auth/security/recovery-codes",
-      { method: "POST", invalidates: ["security", "profile"] },
-    );
+    return request<Wire.RecoveryCodes>("/api/v1/auth/security/recovery-codes", {
+      method: "POST",
+      invalidates: ["security", "profile"],
+    });
   },
   revokeSession(id: string) {
-    return request<{ current: boolean }>(
+    return request<Wire.RevokedSession>(
       `/api/v1/auth/security/sessions/${id}`,
       { method: "DELETE", invalidates: ["security", "security_sessions"] },
     );
@@ -155,20 +146,24 @@ export const auth = {
   emailCode(
     email: string,
     action: "register" | "password_reset",
-    verification: HumanProof,
+    verification: Wire.HumanProof,
   ) {
-    return request<EmailChallenge>("/api/v1/auth/email-code", {
+    return request<Wire.EmailChallenge>("/api/v1/auth/email-code", {
       method: "POST",
-      bodyJson: { email, action, verification },
+      bodyJson: { email, action, verification } satisfies Wire.EmailRequest,
       invalidates: ["profile", "security"],
     });
   },
   verifyRegistrationEmail(email: string, challenge_id: string, code: string) {
-    return request<{ verified: boolean }>(
+    return request<Wire.VerificationResult>(
       "/api/v1/auth/registration-email/verify",
       {
         method: "POST",
-        bodyJson: { email, challenge_id, code },
+        bodyJson: {
+          email,
+          challenge_id,
+          code,
+        } satisfies Wire.VerifyRegistrationEmail,
         invalidates: ["profile", "security"],
       },
     );
@@ -176,12 +171,16 @@ export const auth = {
   resetPassword(challenge_id: string, code: string, new_password: string) {
     return request<void>("/api/v1/auth/password-reset", {
       method: "POST",
-      bodyJson: { challenge_id, code, new_password },
+      bodyJson: {
+        challenge_id,
+        code,
+        new_password,
+      } satisfies Wire.ResetRequest,
       invalidates: ["profile", "security"],
     });
   },
   verifyEmailSend() {
-    return request<EmailChallenge>("/api/v1/auth/security/email", {
+    return request<Wire.EmailChallenge>("/api/v1/auth/security/email", {
       method: "POST",
       invalidates: ["security", "profile"],
     });
@@ -189,7 +188,7 @@ export const auth = {
   verifyEmailConfirm(challenge_id: string, code: string) {
     return request<void>("/api/v1/auth/security/email/confirm", {
       method: "POST",
-      bodyJson: { challenge_id, code },
+      bodyJson: { challenge_id, code } satisfies Wire.VerifyEmail,
       invalidates: ["security", "profile"],
     });
   },

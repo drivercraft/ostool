@@ -1,6 +1,6 @@
 import { readAuthBootstrap } from "@/auth-session";
 import { observeWrites } from "./transport/http";
-import { type Capabilities } from "@/api/contracts";
+import { type Capabilities } from "@/types/api.generated";
 import { liveTopics, plan, QueryCache, type Scope, type View } from "./queries";
 import { EventStream } from "./transport/sse";
 import { type Connection, type Envelope, type Resources } from "./contracts";

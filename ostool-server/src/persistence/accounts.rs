@@ -56,7 +56,8 @@ pub struct PersonalAccessToken {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
-#[derive(serde::Serialize, sqlx::FromRow)]
+#[derive(schemars::JsonSchema, serde::Serialize, sqlx::FromRow)]
+#[schemars(rename = "PersonalTokenSummary")]
 pub(crate) struct TokenSummary {
     id: Uuid,
     name: String,
@@ -73,6 +74,13 @@ pub(crate) fn db_error(error: sqlx::Error) -> ApiError {
     }
     log::error!("account database operation failed: {error}");
     ApiError::service_unavailable("账号数据库暂时不可用")
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct AccountSummary {
+    active: i64,
+    scheduled: i64,
+    pending: i64,
 }
 
 impl Database {
@@ -130,7 +138,7 @@ impl Database {
     pub(crate) async fn account_totals(
         &self,
         user: Uuid,
-    ) -> Result<serde_json::Value, sqlx::Error> {
+    ) -> Result<sqlx::types::Json<AccountSummary>, sqlx::Error> {
         self.query(sql::accounts::ACCOUNT_TOTALS)
             .bind(user)
             .scalar_one()

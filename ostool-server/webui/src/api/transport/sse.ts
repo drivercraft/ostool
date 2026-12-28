@@ -1,3 +1,4 @@
+import { decodeEnvelope } from "./wire";
 import { isStudio, studioEvents } from "../studio";
 import { authSurface, loginUrl } from "@/auth-session";
 import { refreshAuth, isPublicEdition, ApiRequestError } from "./http";
@@ -61,7 +62,7 @@ export class EventStream {
         if (stream.signal.aborted) return;
         // Request a fresh snapshot if parsing or applying an event fails.
         cursor = "";
-        this.handlers.receive(JSON.parse(data));
+        this.handlers.receive(decodeEnvelope(data));
         cursor = id;
       }).then((connection) => {
         if (stream.signal.aborted) return;
@@ -82,7 +83,7 @@ export class EventStream {
       const receive = (event: MessageEvent) => {
         if (this.source !== source) return;
         try {
-          this.handlers.receive(JSON.parse(event.data));
+          this.handlers.receive(decodeEnvelope(event.data));
         } catch {
           this.handlers.reconnect();
         }

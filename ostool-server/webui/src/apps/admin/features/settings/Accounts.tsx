@@ -38,7 +38,7 @@ import { useAdminEdit } from "../../hooks/use-admin-edit";
 import { useEditableResource } from "../../hooks/use-editable-resource";
 // 可编辑业务策略与部署密钥分开；页面始终通过 SSE 接收保存结果。
 type PolicyField = {
-  key: keyof import("@/types/api").AccountSettings;
+  key: keyof import("@/types/api.generated").AccountSettings;
   label: string;
   hint: string;
   type?: "check" | "number" | "select" | "list";
@@ -183,7 +183,7 @@ const policySections: Record<
 function DevelopmentRegistrationCode({
   code,
 }: {
-  code: import("@/types/api").MailDelivery["development_code"];
+  code: import("@/types/api.generated").MailDelivery["development_code"];
 }) {
   const remaining = useCountdown(code ? Date.parse(code.expires_at) : 0);
   return code && remaining > 0 ? (
@@ -204,7 +204,9 @@ export function Accounts({ group }: { group: "security" | "email" }) {
     </PagePanel>
   );
 }
-function accountDraft(settings: import("@/types/api").AccountSettings) {
+function accountDraft(
+  settings: import("@/types/api.generated").AccountSettings,
+) {
   return {
     settings,
     text: {} as Partial<
@@ -217,14 +219,14 @@ function AccountForm({
   source,
   group,
 }: {
-  source: import("@/types/api").AccountSettingsView;
+  source: import("@/types/api.generated").AccountSettingsView;
   group: "security" | "email";
 }) {
   const { can } = usePermissions();
   const id = useId(),
     deliveries = useList("mail_deliveries");
   const [secretDraft, setSecretDraft] = useState<
-    import("@/types/api").SecretUpdates
+    import("@/types/api.generated").SecretUpdates
   >({});
   const [historyOpen, setHistoryOpen] = useState(false);
   function clearInputs() {

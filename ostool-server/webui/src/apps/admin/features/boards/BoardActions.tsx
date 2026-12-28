@@ -1,3 +1,4 @@
+import type { Runtime } from "@/types/api.generated";
 import { DeleteBoardAction } from "../../components/delete-board-action";
 import { Copy, Terminal, Calendar, FileText } from "lucide-react";
 import { ListActions } from "@/components/list-actions";
@@ -9,9 +10,9 @@ import { ForceReleaseAction } from "@/components/force-release-action";
 import { useNavigate } from "react-router-dom";
 import { api } from "@/api/resources";
 import { ApiRequestError } from "@/api/transport/http";
-import { admin, type Runtime } from "@/api/events";
+import { admin } from "@/api/events";
 import { getBoardActions } from "./board-status";
-import type { AdminBoardSummary } from "@/types/api";
+import type { AdminBoardSummary } from "@/types/api.generated";
 
 export function BoardActions({
   b,

@@ -12,7 +12,7 @@ import type {
   TftpConfig,
   TftpStatus,
   SystemTftpdHpaConfig,
-} from "@/types/api";
+} from "@/types/api.generated";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import {

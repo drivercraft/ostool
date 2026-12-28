@@ -16,7 +16,7 @@ import {
   ShieldCheck,
   UserRound,
 } from "lucide-react";
-import { type AuthUser } from "@/api/contracts";
+import { type AuthUser } from "@/types/api.generated";
 import { useAccountConnection, useAccountErrors } from "@/api/events";
 import { useSiteSession } from "@/apps/web/session";
 import { Skeleton } from "@/components/ui/skeleton";

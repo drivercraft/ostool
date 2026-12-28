@@ -38,7 +38,7 @@ import {
 } from "lucide-react";
 import { EditionProvider, useEdition } from "@/edition";
 import { api } from "@/api/resources";
-import { type AuthUser } from "@/api/contracts";
+import { type AuthUser } from "@/types/api.generated";
 import { ThemeProvider } from "next-themes";
 import { AdminTopbar } from "@/apps/admin/components/admin-topbar";
 import { admin, useErrors, useResource } from "@/api/events";

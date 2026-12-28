@@ -1,3 +1,4 @@
+import type { Runtime } from "@/types/api.generated";
 import { formatDateTime } from "@/utils/time";
 import { queryFilter, useListQuery } from "@/components/list-query";
 import { usePermissions } from "@/components/permissions";
@@ -8,7 +9,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Radar, Monitor, PlusIcon } from "lucide-react";
 import { api } from "@/api/resources";
-import { type Runtime, useList, useResource } from "@/api/events";
+import { useList, useResource } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";

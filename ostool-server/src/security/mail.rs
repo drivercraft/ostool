@@ -63,39 +63,47 @@ impl DevRegistrationCodes {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Purpose {
     Register,
     PasswordReset,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmailRequest {
     email: String,
     action: Purpose,
     verification: HumanProof,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResetRequest {
     challenge_id: Uuid,
     code: String,
     new_password: String,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VerifyEmail {
     challenge_id: Uuid,
     code: String,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VerifyRegistrationEmail {
     email: String,
     challenge_id: Uuid,
     code: String,
 }
+#[cfg(test)]
+pub(crate) fn request_schemas(schemas: &mut schemars::SchemaGenerator) {
+    schemas.subschema_for::<EmailRequest>();
+    schemas.subschema_for::<ResetRequest>();
+    schemas.subschema_for::<VerifyEmail>();
+    schemas.subschema_for::<VerifyRegistrationEmail>();
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -131,6 +139,11 @@ fn transport(config: &SecurityConfig) -> Result<AsyncSmtpTransport<Tokio1Executo
     }
     Ok(builder.build())
 }
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct MailTestResult {
+    message: &'static str,
+}
+
 pub async fn test_connection(
     State(state): State<AppState>,
     Extension(CurrentUser(user)): Extension<CurrentUser>,
@@ -194,7 +207,9 @@ pub async fn test_connection(
     if !ok {
         return Err(ApiError::bad_request("邮件服务器未接受连接测试"));
     }
-    Ok(Json(json!({"message":"邮件连接及认证测试通过"})))
+    Ok(Json(json!(MailTestResult {
+        message: "邮件连接及认证测试通过"
+    })))
 }
 async fn send(
     config: &SecurityConfig,
@@ -244,13 +259,20 @@ async fn send(
         })?;
     Ok(())
 }
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct EmailChallenge {
+    challenge_id: Uuid,
+    expires_in: u32,
+    resend_after: u32,
+    message: &'static str,
+}
 async fn issue(
     state: &AppState,
     client: &ClientContext,
     email: &str,
     purpose: &str,
     user: Option<crate::persistence::accounts::User>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<EmailChallenge>, ApiError> {
     let config = state.config.read().await.security.clone();
     let registration = purpose == "email:register";
     if registration && !state.config.read().await.auth.allow_registration {
@@ -410,15 +432,22 @@ async fn issue(
         });
     }
     state.admin_events.invalidate(&["mail_deliveries"]);
-    Ok(Json(
-        json!({"challenge_id":id,"expires_in":ttl_secs,"resend_after":resend_secs,"message":if purpose == "email:reset" { "如该邮箱对应可用账号，密码重置邮件将很快送达" } else { "如该邮箱可以接收验证码，邮件将很快送达" }}),
-    ))
+    Ok(Json(EmailChallenge {
+        challenge_id: id,
+        expires_in: ttl_secs,
+        resend_after: resend_secs,
+        message: if purpose == "email:reset" {
+            "如该邮箱对应可用账号，密码重置邮件将很快送达"
+        } else {
+            "如该邮箱可以接收验证码，邮件将很快送达"
+        },
+    }))
 }
 async fn request(
     State(state): State<AppState>,
     Extension(client): Extension<ClientContext>,
     Json(input): Json<EmailRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<EmailChallenge>, ApiError> {
     store::limit(
         &state.rate_limiter,
         Scope::MailRequestIp,
@@ -493,7 +522,7 @@ async fn verify_registration_email(
     )
     .await?
     .ok_or_else(registration_error)?;
-    Ok(Json(json!({"verified": true})))
+    Ok(Json(json!(super::VerificationResult { verified: true })))
 }
 /// Each proof retains its lifecycle metadata; only code hashes are persisted.
 async fn check(
@@ -589,7 +618,7 @@ async fn send_verification(
     State(state): State<AppState>,
     Extension(CurrentUser(user)): Extension<CurrentUser>,
     Extension(client): Extension<ClientContext>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<EmailChallenge>, ApiError> {
     issue(
         &state,
         &client,
@@ -626,5 +655,5 @@ async fn confirm_email(
         )
         .await?
         .ok_or_else(|| ApiError::bad_request("验证码错误或已过期"))?;
-    Ok(Json(json!({"verified":true})))
+    Ok(Json(json!(super::VerificationResult { verified: true })))
 }

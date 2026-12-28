@@ -12,6 +12,11 @@ use axum::{
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+pub(crate) fn request_schemas(schemas: &mut schemars::SchemaGenerator) {
+    schemas.subschema_for::<Save>();
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -33,19 +38,27 @@ async fn view(
     Ok(Json(state.database.device_document(&id).await?))
 }
 
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct DeviceDocumentView {
+    id: String,
+    revision: i64,
+    document: DeviceDocument,
+}
+
 async fn public_view(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<DeviceDocumentView>, ApiError> {
     let view = state.database.device_document(&id).await?;
-    Ok(Json(serde_json::json!({
-        "id": id,
-        "revision": view.revision,
-        "document": view.document.unwrap_or_default(),
-    })))
+    Ok(Json(DeviceDocumentView {
+        id,
+        revision: view.revision,
+        document: view.document.unwrap_or_default(),
+    }))
 }
 
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
+#[schemars(rename = "DeviceDocumentInput")]
 #[serde(deny_unknown_fields)]
 struct Save {
     expected_incarnation: Option<String>,

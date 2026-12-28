@@ -3,14 +3,14 @@ import {
   readResource,
   classifyEditError,
 } from "@/api/transport/http";
-import { type Capabilities } from "@/api/contracts";
+import { type Capabilities } from "@/types/api.generated";
 import type { Resources } from "./contracts";
 import type {
-  AuditFilters,
-  LeaseFilters,
-  ListFilters,
-  RentalEditorFilters,
-} from "@/types/api";
+  AuditFiltersForInput,
+  LeaseFiltersForInput,
+  ListFiltersForInput,
+  RentalEditorFiltersForInput,
+} from "@/types/api.generated";
 
 export type Scope = "site" | "account" | "admin" | "auth/security";
 type Topic = keyof Resources;
@@ -71,10 +71,12 @@ export interface View {
   topics: string[] | null;
   documentId: string | null;
   boardId: string | null;
-  listing: ListFilters | null;
-  editor: RentalEditorFilters | null;
-  lease: LeaseFilters | null;
-  audit: AuditFilters | null;
+  listing:
+    | (ListFiltersForInput & { view: NonNullable<ListFiltersForInput["view"]> })
+    | null;
+  editor: RentalEditorFiltersForInput | null;
+  lease: LeaseFiltersForInput | null;
+  audit: AuditFiltersForInput | null;
   security: boolean;
   catalog: boolean;
   summaries: boolean;
@@ -138,10 +140,9 @@ export function plan(view: View): Query[] {
         key: "availability",
         path,
         load: async (signal) => {
-          const value = await readResource<{
-            items: Resources["availability"];
-            query: RentalEditorFilters;
-          }>(path, signal);
+          const value = await readResource<
+            import("@/types/api.generated").Availability
+          >(path, signal);
           return { availability: value.items, availability_query: value.query };
         },
       });
@@ -186,7 +187,7 @@ export function plan(view: View): Query[] {
           if (!view.capabilities.device_connections)
             return { board_editor: { id: boardId, board } };
           const device_connection = await readResource<
-            import("@/types/api").DeviceConnection
+            import("@/types/api.generated").DeviceConnection
           >(path + "/device-connection", signal);
           if (
             board.incarnation &&

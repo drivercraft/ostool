@@ -1,9 +1,17 @@
 import { createContext, useContext, useEffect, type ReactNode } from "react";
 import { pageEvents, useSiteResource } from "@/api/events";
 import { useEdition } from "@/edition";
-import type { SiteView } from "@/types/api";
+import type { SiteView } from "@/types/api.generated";
 const fallback: SiteView = {
   revision: 1,
+  terms_published_at: "",
+  privacy_published_at: "",
+  auth: {
+    allow_registration: false,
+    email_security_available: false,
+    password_reset_available: false,
+    registration_email_verification: false,
+  },
   terms_version: 1,
   privacy_version: 1,
   updated_at: "",

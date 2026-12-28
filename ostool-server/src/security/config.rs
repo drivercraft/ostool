@@ -427,7 +427,7 @@ impl SecurityConfig {
 }
 
 /// 后台业务策略；连接与主加密密钥留在启动配置，业务凭据单独加密保存。
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AccountSettings {
     #[serde(default)]

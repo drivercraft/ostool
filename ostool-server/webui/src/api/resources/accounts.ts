@@ -1,13 +1,8 @@
-import type { UserInput, RoleInput } from "@/types/api";
+import type * as Wire from "@/types/api.generated";
 import { request } from "../transport/http";
-import type { AuthUser, PersonalAccessToken } from "../contracts";
 
 export const accounts = {
-  updateProfile(payload: {
-    email: string;
-    display_name: string;
-    current_password?: string;
-  }) {
+  updateProfile(payload: Wire.ProfileInput) {
     return request<void>("/api/v1/account/profile", {
       method: "PUT",
       bodyJson: payload,
@@ -17,18 +12,18 @@ export const accounts = {
   changePassword(current_password: string, new_password: string) {
     return request<void>("/api/v1/account/password", {
       method: "POST",
-      bodyJson: { current_password, new_password },
+      bodyJson: { current_password, new_password } satisfies Wire.PasswordInput,
       invalidates: ["profile", "security"],
     });
   },
-  createUser(payload: UserInput) {
+  createUser(payload: Wire.UserInput) {
     return request<void>("/api/v1/admin/users", {
       method: "POST",
       bodyJson: payload,
       invalidates: ["listing", "roles", "rental_editor", "security"],
     });
   },
-  updateUser(id: string, payload: UserInput) {
+  updateUser(id: string, payload: Wire.UserInput) {
     return request<void>(`/api/v1/admin/users/${id}`, {
       method: "PUT",
       bodyJson: payload,
@@ -38,7 +33,7 @@ export const accounts = {
   setUserDisabled(id: string, disabled: boolean) {
     return request<void>(`/api/v1/admin/users/${encodeURIComponent(id)}`, {
       method: "PATCH",
-      bodyJson: { disabled },
+      bodyJson: { disabled } satisfies Wire.SetDisabledRequest,
       invalidates: ["listing", "roles", "rental_editor", "security"],
     });
   },
@@ -48,14 +43,14 @@ export const accounts = {
       invalidates: ["listing", "roles", "rental_editor", "security"],
     });
   },
-  createRole(payload: RoleInput) {
+  createRole(payload: Wire.RoleInput) {
     return request<void>("/api/v1/admin/roles", {
       method: "POST",
       bodyJson: payload,
       invalidates: ["roles", "listing", "rental_editor"],
     });
   },
-  updateRole(id: string, payload: RoleInput) {
+  updateRole(id: string, payload: Wire.RoleInput) {
     return request<void>(`/api/v1/admin/roles/${id}`, {
       method: "PUT",
       bodyJson: payload,
@@ -71,19 +66,25 @@ export const accounts = {
   authorizeDevice(user_code: string) {
     return request<void>("/api/v1/auth/device/authorize", {
       method: "POST",
-      bodyJson: { user_code },
+      bodyJson: { user_code } satisfies Wire.AuthorizeDeviceRequest,
       invalidates: ["security"],
     });
   },
   me() {
-    return request<AuthUser>("/api/v1/auth/me");
+    return request<Wire.AuthUser>("/api/v1/auth/me");
   },
   createPersonalAccessToken(name: string, expiresInDays?: number) {
-    return request<PersonalAccessToken>("/api/v1/auth/personal-access-tokens", {
-      method: "POST",
-      bodyJson: { name, expires_in_days: expiresInDays || null },
-      invalidates: ["profile", "security"],
-    });
+    return request<Wire.PersonalAccessToken>(
+      "/api/v1/auth/personal-access-tokens",
+      {
+        method: "POST",
+        bodyJson: {
+          name,
+          expires_in_days: expiresInDays || null,
+        } satisfies Wire.CreatePersonalAccessTokenRequest,
+        invalidates: ["profile", "security"],
+      },
+    );
   },
   revokePersonalAccessToken(id: string) {
     return request<void>(

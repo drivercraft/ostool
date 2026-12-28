@@ -63,16 +63,25 @@ const HISTORY_LIMIT: usize = 256;
 // share the same JSON bytes, while each subscriber filters its own map.
 pub type Payload = BTreeMap<String, Arc<RawValue>>;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize)]
+#[schemars(rename = "Envelope")]
 pub struct Update {
     pub epoch: String,
     pub revision: u64,
+    #[schemars(extend("enum" = ["snapshot", "update"]))]
     pub kind: &'static str,
+    #[schemars(with = "BTreeMap<String, serde_json::Value>")]
     pub data: Payload,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub invalidated: BTreeSet<&'static str>,
     #[serde(skip)]
     board_ids: BTreeSet<String>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct LoaderOtaResources {
+    jobs: Vec<crate::ota::Job>,
+    images: Vec<crate::ota::Image>,
 }
 
 impl Update {
@@ -380,10 +389,16 @@ async fn project<T: EventSource>(state: &T, topic: &str) -> Result<serde_json::V
         "tftp_status" => serde_json::to_value(get_tftp_status(extractor).await?.0.status),
         "power_actions" => serde_json::to_value(state.admin_power.snapshots()),
         "jobs" => serde_json::to_value(state.jobs.snapshots()),
-        "ota" => Ok(serde_json::json!({
-            "jobs": state.ota.jobs().await.into_iter().map(crate::ota::Job::management_view).collect::<Vec<_>>(),
-            "images": state.ota.images().await?,
-        })),
+        "ota" => serde_json::to_value(LoaderOtaResources {
+            jobs: state
+                .ota
+                .jobs()
+                .await
+                .into_iter()
+                .map(crate::ota::Job::management_view)
+                .collect(),
+            images: state.ota.images().await?,
+        }),
         "serial_manager" => serde_json::to_value(*state.serial_manager.subscribe().borrow()),
         "runtimes" => serde_json::to_value(
             state

@@ -46,7 +46,7 @@ pub struct RevokeForm {
     pub client_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisterRequest {
     pub username: String,
@@ -61,7 +61,7 @@ pub struct RegisterRequest {
     pub email_code: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoginRequest {
     pub email: String,
@@ -70,18 +70,19 @@ pub struct LoginRequest {
     pub verification: crate::security::captcha::HumanProof,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 pub struct AuthorizeDeviceRequest {
     pub user_code: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 pub struct CreatePersonalAccessTokenRequest {
     pub name: String,
     pub expires_in_days: Option<u32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
+#[schemars(rename = "PersonalAccessToken")]
 pub struct PersonalAccessTokenResponse {
     pub id: Uuid,
     pub token: String,
@@ -756,17 +757,40 @@ async fn browser_logout(
     Ok(crate::security::web::clear_cookies(&state, surface).await)
 }
 
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct AuthUser {
+    role_id: String,
+    permissions: std::collections::BTreeSet<String>,
+    can_access_admin: bool,
+    allocation_policy: crate::security::permissions::AllocationPolicy,
+    id: Uuid,
+    username: String,
+    email: String,
+    display_name: Option<String>,
+    is_admin: bool,
+    mfa_enrollment_required: bool,
+}
+
 async fn me(
     State(state): State<AppState>,
     Extension(CurrentUser(user)): Extension<CurrentUser>,
     Extension(crate::security::web::CurrentCredential(credential)): Extension<
         crate::security::web::CurrentCredential,
     >,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<AuthUser>, ApiError> {
     let access = crate::security::permissions::access(&state.database, &user).await?;
-    Ok(Json(
-        serde_json::json!({"role_id":access.role_id,"permissions":access.permissions,"can_access_admin":access.allows("console.access"),"allocation_policy":access.allocation_policy,"id":user.id,"username":user.username,"email":user.email,"display_name":user.display_name,"is_admin":user.is_admin,"mfa_enrollment_required":credential.scope=="mfa:enroll"}),
-    ))
+    Ok(Json(AuthUser {
+        can_access_admin: access.allows("console.access"),
+        role_id: access.role_id,
+        permissions: access.permissions,
+        allocation_policy: access.allocation_policy,
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        display_name: user.display_name,
+        is_admin: user.is_admin,
+        mfa_enrollment_required: credential.scope == "mfa:enroll",
+    }))
 }
 
 async fn create_personal_access_token(
@@ -866,24 +890,40 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
         .into_response()
 }
 
-pub(crate) fn public_config(config: &crate::ServerConfig) -> serde_json::Value {
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct AuthConfig {
+    edition: crate::config::Edition,
+    enabled: bool,
+    capabilities: ostool_service::policy::Capabilities,
+    allow_registration: bool,
+    database_available: bool,
+    captcha_required: bool,
+    registration_email_verification: bool,
+    email_security_available: bool,
+    password_reset_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<super::site::SiteView>,
+}
+
+pub(crate) fn public_config(config: &crate::ServerConfig) -> AuthConfig {
     let public = config.edition.is_public();
     let email = public && config.security.smtp_available();
-    serde_json::json!({
-        "edition":config.edition,
-        "enabled":public,
-        "capabilities":config.capabilities(),
-        "allow_registration":public && config.auth.allow_registration,
-        "database_available":true,
-        "captcha_required":public,
-        "registration_email_verification":public && config.security.registration_email_verification,
-        "email_security_available":email,
-        "password_reset_available":email && config.security.password_reset_enabled,
-    })
+    AuthConfig {
+        edition: config.edition,
+        enabled: public,
+        capabilities: config.capabilities(),
+        allow_registration: public && config.auth.allow_registration,
+        database_available: true,
+        captcha_required: public,
+        registration_email_verification: public && config.security.registration_email_verification,
+        email_security_available: email,
+        password_reset_available: email && config.security.password_reset_enabled,
+        site: None,
+    }
 }
-async fn auth_config(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn auth_config(State(state): State<AppState>) -> Result<Json<AuthConfig>, ApiError> {
     let site = super::site::view(&state).await?;
     let mut result = public_config(&*state.config.read().await);
-    result["site"] = serde_json::to_value(site).map_err(anyhow::Error::from)?;
+    result.site = Some(site);
     Ok(Json(result))
 }

@@ -1,4 +1,4 @@
-import type { SerialPortKey } from "@/types/api";
+import type { SerialPortKey } from "@/types/api.generated";
 
 // Preserve the interface and non-default port on multi-channel USB adapters.
 export function compactSerialKey({ kind, value }: SerialPortKey) {

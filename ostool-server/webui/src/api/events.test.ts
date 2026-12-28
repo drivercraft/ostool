@@ -3,7 +3,10 @@ import { afterEach, describe, it, expect, vi } from "vitest";
 import { AdminStore } from "./events";
 import * as client from "./transport/http";
 import { api } from "./resources";
-import type { AdminBoardSummary, BoardConfig } from "@/types/api";
+import type {
+  AdminBoardSummary,
+  BoardConfigResponse,
+} from "@/types/api.generated";
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -141,6 +144,16 @@ describe("management event projection", () => {
       email: "admin@test.local",
       display_name: null,
       is_admin: true,
+      permissions: [],
+      role_id: "admin",
+      can_access_admin: true,
+      mfa_enrollment_required: false,
+      allocation_policy: {
+        board_types: [],
+        max_concurrent_sessions: 1,
+        max_duration_minutes: 60,
+        min_available_minutes: 1,
+      },
     });
     const store = new AdminStore();
     store.connect();
@@ -284,7 +297,10 @@ it("discards selected editor details when changing boards or leaving the editor"
     data: {
       board_editor: {
         id: "one",
-        board: { id: "one", reset_command: "private command" } as BoardConfig,
+        board: {
+          id: "one",
+          reset_command: "private command",
+        } as BoardConfigResponse,
       },
     },
   });
@@ -297,7 +313,9 @@ it("discards selected editor details when changing boards or leaving the editor"
     epoch: "private",
     revision: 2,
     kind: "update",
-    data: { board_editor: { id: "two", board: { id: "two" } as BoardConfig } },
+    data: {
+      board_editor: { id: "two", board: { id: "two" } as BoardConfigResponse },
+    },
   });
   expect(store.get("board_editor")?.id).toBe("two");
   store.setTopics(["boards"]);

@@ -2,7 +2,7 @@ import type {
   AdminBoardSummary,
   SerialPortKey,
   SerialPortSummary,
-} from "@/types/api";
+} from "@/types/api.generated";
 
 export function indexSerialPorts(
   boards: AdminBoardSummary[],

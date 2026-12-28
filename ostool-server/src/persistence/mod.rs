@@ -10,11 +10,14 @@ use crate::config::DatabaseConfig;
 pub mod accounts;
 mod admission;
 mod audit;
+pub(crate) use audit::DashboardCounts;
 pub(crate) mod auto_approval;
 mod devices;
 pub(crate) mod mail;
 mod mfa;
 mod pages;
+#[cfg(test)]
+pub(crate) use pages::response_schemas;
 pub(crate) mod rentals;
 mod risk;
 pub(crate) mod roles;

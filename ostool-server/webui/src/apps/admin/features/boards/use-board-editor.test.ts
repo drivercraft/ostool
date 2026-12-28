@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { vi, it, expect } from "vitest";
 import { admin } from "@/api/events";
 import { api } from "@/api/resources";
-import type { BoardConfig } from "@/types/api";
+import type { BoardConfigResponse } from "@/types/api.generated";
 import { boardToFormState } from "./board-form";
 import { useBoardEditor } from "./use-board-editor";
 
@@ -13,8 +13,9 @@ vi.mock("react-router-dom", () => ({
   useSearchParams: () => [new URLSearchParams(), vi.fn()],
 }));
 
-const board: BoardConfig = {
+const board: BoardConfigResponse = {
   id: "original",
+  allow_instant_use: false,
   board_type: "demo",
   revision: 7,
   incarnation: "first",
@@ -39,15 +40,17 @@ it.each(["create", "rename"] as const)(
     navigate.mockClear();
     const root = createRoot(document.createElement("div"));
     let fields!: ReturnType<typeof useBoardEditor>;
-    function Harness({ target }: { target?: BoardConfig }) {
+    function Harness({ target }: { target?: BoardConfigResponse }) {
       fields = useBoardEditor(target);
       return null;
     }
-    const render = (target?: BoardConfig) =>
+    const render = (target?: BoardConfigResponse) =>
       act(() => root.render(createElement(Harness, { target })));
     const pending = () => {
-      let resolve!: (board: BoardConfig) => void;
-      const promise = new Promise<BoardConfig>((done) => (resolve = done));
+      let resolve!: (board: BoardConfigResponse) => void;
+      const promise = new Promise<BoardConfigResponse>(
+        (done) => (resolve = done),
+      );
       return { promise, resolve };
     };
     const first = pending(),

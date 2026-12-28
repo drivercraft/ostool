@@ -64,7 +64,7 @@ use ostool_core::resource::{BoardOperation, BoardRuntimeState, board_operation_d
 
 pub const DTB_UPLOAD_MAX_MIB: u32 = 10;
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct BoardConfigResponse {
     #[serde(flatten)]
     pub board: BoardConfig,

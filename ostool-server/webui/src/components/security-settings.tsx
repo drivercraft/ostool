@@ -2,7 +2,7 @@ import { formatDateTime } from "@/utils/time";
 import { MessageToast } from "@/components/message-toast";
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "@/api/resources";
-import { type MfaEnrollment, type EmailChallenge } from "@/api/contracts";
+import { type MfaEnrollment, type EmailChallenge } from "@/types/api.generated";
 import {
   pageEvents,
   useSecurityResource,

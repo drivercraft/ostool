@@ -7,7 +7,11 @@ import {
 } from "react-router-dom";
 import { admin, useList } from "@/api/events";
 import { api } from "@/api/resources";
-import type { RoleInput, UserRole, PermissionCapability } from "@/types/api";
+import type {
+  RoleInput,
+  UserRole,
+  PermissionCapability,
+} from "@/types/api.generated";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { ListToolbar } from "@/components/list-toolbar";
 import {
@@ -61,7 +65,9 @@ function Editor({
   const { can, user } = usePermissions(),
     navigate = useNavigate(),
     id = useId();
-  const initial: RoleInput = {
+  const initial: RoleInput & {
+    allocation_policy: UserRole["allocation_policy"];
+  } = {
     revision: role?.revision,
     code: role?.code ?? "",
     enabled: (role ?? template)?.enabled ?? true,
@@ -119,9 +125,9 @@ function Editor({
       ? catalog.map((p) => p.code)
       : draft.permissions,
   );
-  const patch = (value: Partial<RoleInput>) =>
+  const patch = (value: Partial<typeof initial>) =>
     setDraft((old) => ({ ...old, ...value }));
-  const policy = (key: keyof RoleInput["allocation_policy"], value: unknown) =>
+  const policy = (key: keyof UserRole["allocation_policy"], value: unknown) =>
     patch({ allocation_policy: { ...draft.allocation_policy, [key]: value } });
   function choose(codes: string[], checked: boolean) {
     const next = new Set(draft.permissions);

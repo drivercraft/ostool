@@ -3,7 +3,7 @@ import { Badge } from "@/components/ui/badge";
 import { Activity, Cpu, Server, ShieldCheck } from "lucide-react";
 import { Link } from "react-router-dom";
 import { DataTable, Row, Cell } from "@/components/forms";
-import type { DashboardInfo } from "@/types/api";
+import type { DashboardInfo } from "@/types/api.generated";
 import { date, DashboardHero, Metric } from "./metrics";
 
 export function Jobs({ data }: { data: DashboardInfo }) {

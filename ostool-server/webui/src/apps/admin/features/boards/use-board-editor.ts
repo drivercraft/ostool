@@ -11,14 +11,14 @@ import {
   validateForm,
   type BoardEditorFormState,
 } from "./board-form";
-import type { BoardConfig } from "@/types/api";
+import type { BoardConfigResponse } from "@/types/api.generated";
 import { getBoardActions } from "./board-status";
 import { useAdminEdit } from "../../hooks/use-admin-edit";
 import { useEditableResource } from "../../hooks/use-editable-resource";
 import { useBoardSerial } from "./use-board-serial";
 
 export function useBoardEditor(
-  board?: BoardConfig,
+  board?: BoardConfigResponse,
   source?: Resources["board_editor"],
   sourceError?: string,
 ) {

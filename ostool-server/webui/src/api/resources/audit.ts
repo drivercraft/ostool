@@ -1,12 +1,13 @@
+import type * as Wire from "@/types/api.generated";
 import { request, requestResponse } from "../transport/http";
 
 export const audit = {
   auditDetail(id: string) {
-    return request<import("@/types/api").AuditEvent>(
+    return request<Wire.AuditEvent>(
       `/api/v1/admin/audits/${encodeURIComponent(id)}`,
     );
   },
-  async exportAudit(filters: import("@/types/api").AuditFilters) {
+  async exportAudit(filters: Wire.AuditFiltersForInput) {
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(filters)) {
       if (value !== undefined && value !== "") params.set(key, String(value));
@@ -16,9 +17,9 @@ export const audit = {
     ).blob();
   },
   cleanupAudit(keep_days: number) {
-    return request<{ deleted: number }>("/api/v1/admin/audits/cleanup", {
+    return request<Wire.CleanupResult>("/api/v1/admin/audits/cleanup", {
       method: "POST",
-      bodyJson: { keep_days },
+      bodyJson: { keep_days } satisfies Wire.AuditCleanup,
       invalidates: ["audit"],
     });
   },

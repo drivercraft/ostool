@@ -9,7 +9,7 @@ import {
   Users,
 } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { DashboardInfo } from "@/types/api";
+import type { DashboardInfo } from "@/types/api.generated";
 import { DashboardHero, Metric, Facts } from "./metrics";
 
 export function Operations({

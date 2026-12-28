@@ -8,7 +8,7 @@ import {
   buildPowerManagementConfig,
   type BoardEditorFormState,
 } from "./board-form";
-import type { BoardConfig } from "@/types/api";
+import type { BoardConfigResponse } from "@/types/api.generated";
 describe("board configuration contracts", () => {
   it("loads a board only when editing or copying it", () => {
     expect(boardEditorId("/boards", "?copy=old")).toBeNull();
@@ -26,7 +26,7 @@ describe("board configuration contracts", () => {
         kind: "zhongsheng_relay",
         key: { kind: "serial_number", value: "relay" },
       },
-    } as BoardConfig);
+    } as BoardConfigResponse);
     expect(form.relay_control_mode).toBe("switch");
     expect(form.power_on_press_ms).toBe(200);
     expect(form.power_off_press_ms).toBe(200);
@@ -50,7 +50,7 @@ describe("board configuration contracts", () => {
       ...buildRequestPayload(defaultFormState()),
       id: "button",
       power_management: power,
-    } as BoardConfig);
+    } as BoardConfigResponse);
     expect(buildRequestPayload(form).power_management).toEqual(power);
     form.relay_control_mode = "switch";
     expect(buildPowerManagementConfig(form)).toEqual({
@@ -127,6 +127,7 @@ describe("board configuration contracts", () => {
       revision: 1,
       incarnation: "incarnation",
       id: "current",
+      allow_instant_use: false,
       board_type: "firmware-board",
       tags: [],
       notes: null,
@@ -178,18 +179,20 @@ describe("board configuration contracts", () => {
     expect(validateForm(f)).toContain("MAC");
   });
   it("round trips all existing U-Boot and power fields", () => {
-    const b: BoardConfig = {
+    const b: BoardConfigResponse = {
       revision: 1,
       incarnation: "incarnation",
       reset_command: "restore-board --baseline",
       id: "a",
       board_type: "arm",
       tags: ["x", "y"],
+      allow_instant_use: false,
       disabled: true,
       notes: "note",
       serial: { key: { kind: "usb_path", value: "stable" }, baud_rate: 921600 },
       power_management: {
         kind: "zhongsheng_relay",
+        control: { mode: "switch" },
         key: { kind: "serial_number", value: "relay" },
       },
       network_identity: { mac_address: "02:00:00:00:00:01" },

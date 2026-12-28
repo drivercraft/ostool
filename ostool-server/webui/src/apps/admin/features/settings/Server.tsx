@@ -3,7 +3,7 @@ import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { useId } from "react";
 import { api } from "@/api/resources";
 import { admin, useResource, useList } from "@/api/events";
-import type { AdminServerConfigResponse } from "@/types/api";
+import type { AdminServerConfigResponse } from "@/types/api.generated";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import {

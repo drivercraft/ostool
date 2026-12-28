@@ -6,6 +6,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[cfg_attr(feature = "hardware", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "hardware", schemars(rename = "JobPhase"))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -18,6 +20,8 @@ pub enum Phase {
     TimedOut,
 }
 
+#[cfg_attr(feature = "hardware", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "hardware", schemars(rename = "JobSnapshot"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub created_at: Option<chrono::DateTime<chrono::Utc>>,

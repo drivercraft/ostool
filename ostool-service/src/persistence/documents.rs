@@ -8,7 +8,7 @@ use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceDocument {
     pub title: String,
@@ -18,20 +18,22 @@ pub struct DeviceDocument {
     pub highlights: Vec<String>,
     pub specifications: Vec<Specification>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Specification {
     pub name: String,
     pub value: String,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize)]
+#[schemars(rename = "AdminDeviceDocumentView")]
 pub struct DocumentView {
     pub board_id: String,
     pub incarnation: String,
     pub revision: i64,
     pub document: Option<DeviceDocument>,
 }
-#[derive(Serialize)]
+#[derive(schemars::JsonSchema, Serialize)]
+#[schemars(rename = "DeviceDocumentSummary")]
 pub struct DocumentSummary {
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub title: String,

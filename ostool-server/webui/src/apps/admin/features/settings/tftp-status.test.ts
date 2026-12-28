@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import type { TftpStatus, TftpConfig } from "@/types/api";
+import type { TftpStatus, TftpConfig } from "@/types/api.generated";
 import { savedMessage, tftpNotice } from "./tftp-status";
 it("distinguishes a pending disable from actual listener status and clears on revert", () => {
   const active: TftpConfig = {

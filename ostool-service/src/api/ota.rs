@@ -130,8 +130,9 @@ async fn delete_image<T: crate::runtime::SessionHost>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-struct QueueRequest {
+#[derive(schemars::JsonSchema, Deserialize)]
+#[schemars(rename = "QueueLoaderRequest")]
+pub struct QueueRequest {
     image_sha256: String,
 }
 

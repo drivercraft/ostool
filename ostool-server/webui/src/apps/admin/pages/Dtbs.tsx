@@ -31,7 +31,7 @@ import {
   FormGrid,
   useAction,
 } from "@/components/forms";
-import type { DtbFileResponse } from "@/types/api";
+import type { DtbFileResponse } from "@/types/api.generated";
 export function validateFile(file: File | null) {
   if (file?.size === 0) throw new Error("DTB 文件不能为空");
   if (file && file.size > 10 * 1024 * 1024)

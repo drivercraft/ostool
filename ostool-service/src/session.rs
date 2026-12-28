@@ -18,7 +18,7 @@ pub const SESSION_TTL: Duration = crate::policy::SessionPolicy::LAB.heartbeat_tt
 const SESSION_STATE_ACTIVE: u8 = 0;
 const SESSION_STATE_RELEASING: u8 = 1;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionLifecycleState {
     Active,
@@ -51,7 +51,7 @@ enum SessionCommand {
     Stop(SessionStopReason),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
     pub board_id: String,

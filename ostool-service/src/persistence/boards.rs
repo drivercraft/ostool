@@ -20,7 +20,7 @@ pub(crate) struct BoardRecord {
     pub dtb_disabled: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, sqlx::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, serde::Serialize, sqlx::FromRow)]
 pub struct BoardVersion {
     pub revision: i64,
     pub incarnation: String,

@@ -1,11 +1,7 @@
-export interface RentalWindow {
-  id?: string;
-  board_id: string;
-  starts_at: string;
-  ends_at: string;
-  status: string;
-  label?: string;
-}
+import type { OccupiedInterval, RentalBooking } from "@/types/api.generated";
+
+export type RentalWindow = OccupiedInterval &
+  Partial<Pick<RentalBooking, "id" | "label">>;
 export interface TimeWindow {
   start: number;
   end: number;

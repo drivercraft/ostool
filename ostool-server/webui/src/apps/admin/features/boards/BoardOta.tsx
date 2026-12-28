@@ -12,7 +12,7 @@ import {
   ConfirmAction,
   useAction,
 } from "@/components/forms";
-import type { LoaderImage, LoaderUpdateJob } from "@/types/api";
+import type { LoaderImage, LoaderUpdateJob } from "@/types/api.generated";
 import { sanitizeImageVersion } from "@/utils/ota";
 
 const terminalPhases = ["succeeded", "rolled_back", "failed", "cancelled"];

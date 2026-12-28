@@ -4,33 +4,54 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct DashboardCounts {
+    dtbs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recent_audits: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recent_failures: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    users: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled_users: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_rentals: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduled_rentals: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancelled_rentals: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_requests: Option<i64>,
+}
+
 impl Database {
     pub(crate) async fn dashboard_counts(
         &self,
         public: bool,
-    ) -> Result<Vec<(&'static str, i64)>, sqlx::Error> {
+    ) -> Result<DashboardCounts, sqlx::Error> {
         let row = self
             .query(sql::audit::DASHBOARD)
             .bind(public)
             .fetch_one()
             .await?;
-        let mut counts = Vec::new();
-        for key in ["dtbs", "recent_audits", "recent_failures"] {
-            counts.push((key, row.try_get(key)?));
-        }
-        if public {
-            for key in [
-                "users",
-                "enabled_users",
-                "active_rentals",
-                "scheduled_rentals",
-                "cancelled_rentals",
-                "pending_requests",
-            ] {
-                counts.push((key, row.try_get(key)?));
-            }
-        }
-        Ok(counts)
+        Ok(DashboardCounts {
+            dtbs: Some(row.try_get("dtbs")?),
+            recent_audits: Some(row.try_get("recent_audits")?),
+            recent_failures: Some(row.try_get("recent_failures")?),
+            users: public.then(|| row.try_get("users")).transpose()?,
+            enabled_users: public.then(|| row.try_get("enabled_users")).transpose()?,
+            active_rentals: public.then(|| row.try_get("active_rentals")).transpose()?,
+            scheduled_rentals: public
+                .then(|| row.try_get("scheduled_rentals"))
+                .transpose()?,
+            cancelled_rentals: public
+                .then(|| row.try_get("cancelled_rentals"))
+                .transpose()?,
+            pending_requests: public
+                .then(|| row.try_get("pending_requests"))
+                .transpose()?,
+        })
     }
 
     pub(crate) async fn audit_facets(

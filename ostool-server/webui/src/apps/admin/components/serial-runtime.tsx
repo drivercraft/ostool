@@ -1,5 +1,5 @@
 import { Badge } from "@/components/ui/badge";
-import type { SerialRuntimeStatus } from "@/types/api";
+import type { SerialRuntimeStatus } from "@/types/api.generated";
 const phases: Record<SerialRuntimeStatus["phase"], string> = {
   waiting_device: "等待设备",
   verifying: "验证串口身份",

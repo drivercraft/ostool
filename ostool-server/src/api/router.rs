@@ -105,7 +105,7 @@ pub fn build_router(state: AppState) -> Router {
 #[async_trait::async_trait]
 impl ostool_service::api::router::BoardHost for AppState {
     async fn capabilities(&self) -> serde_json::Value {
-        self.config.read().await.capabilities()
+        serde_json::json!(self.config.read().await.capabilities())
     }
     type Actor = super::auth::CurrentUser;
     async fn visible_jobs(

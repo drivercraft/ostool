@@ -1,7 +1,7 @@
 import { formatDateTime } from "@/utils/time";
 import { ArrowRight } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { DashboardInfo } from "@/types/api";
+import type { DashboardInfo } from "@/types/api.generated";
 
 export const bytes = (value: number | null | undefined) => {
   if (value == null) return "不可用";

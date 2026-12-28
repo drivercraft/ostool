@@ -542,7 +542,7 @@ existing response formats. Keep the document path matcher in `src/static_assets.
 aligned with the React routers when adding pages.
 
 Shared controls are in `src/components/`, API clients/SSE in `src/api/`, contracts
-in `src/types/api.ts`, and styles under `src/styles/` with `global.css` as the
+in `src/types/api.generated.ts`, and styles under `src/styles/` with `global.css` as the
 entry. Unit tests live beside the source. Playwright smoke tests live in
 `webui/e2e/`. Each app keeps its own pages private. The website and console use
 independent browser sessions and theme settings, sharing accounts and role checks. `/login` opens `/account/*`, while

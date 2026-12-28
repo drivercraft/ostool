@@ -1,6 +1,6 @@
 import { Link } from "react-router-dom";
 import { ArrowRight } from "lucide-react";
-import { type AuthUser } from "@/api/contracts";
+import { type AuthUser } from "@/types/api.generated";
 import { useAccountResource } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";

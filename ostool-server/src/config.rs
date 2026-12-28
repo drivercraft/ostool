@@ -42,10 +42,11 @@ impl ServerConfig {
         self.edition.is_public() && !self.loader_network.enabled
     }
 
-    pub(crate) fn capabilities(&self) -> serde_json::Value {
-        let mut caps = ostool_service::policy::Deployment::Lab.capabilities();
-        caps["rentals"] = self.edition.is_public().into();
-        caps["http_boot_requires_connection"] = self.http_boot_requires_connection().into();
+    pub(crate) fn capabilities(&self) -> ostool_service::policy::Capabilities {
+        let mut caps =
+            ostool_service::policy::Capabilities::from(ostool_service::policy::Deployment::Lab);
+        caps.rentals = self.edition.is_public();
+        caps.http_boot_requires_connection = self.http_boot_requires_connection();
         if !self.edition.is_public() {
             let grants: Vec<_> = crate::security::permissions::CATALOG
                 .iter()
@@ -67,7 +68,7 @@ impl ServerConfig {
                     )
                 })
                 .collect();
-            caps["trusted_permissions"] = serde_json::json!(grants);
+            caps.trusted_permissions = grants;
         }
         caps
     }
@@ -413,22 +414,19 @@ mod tests {
     fn editor_capabilities_follow_host_policy() {
         let mut config = super::ServerConfig::default();
         config.loader_network.enabled = false;
-        let caps = config.capabilities();
+        let caps = serde_json::json!(config.capabilities());
         assert_eq!(caps["rentals"], false);
         assert_eq!(caps["http_boot_requires_connection"], false);
         let grants = caps["trusted_permissions"].as_array().unwrap();
         assert!(grants.iter().any(|p| p == "devices.manage"));
         assert!(!grants.iter().any(|p| p == "users.manage"));
         config.edition = super::Edition::Public;
-        let caps = config.capabilities();
+        let caps = serde_json::json!(config.capabilities());
         assert_eq!(caps["trusted_permissions"], serde_json::json!([]));
         assert_eq!(caps["rentals"], true);
         assert_eq!(caps["http_boot_requires_connection"], true);
         config.loader_network.enabled = true;
-        assert_eq!(
-            config.capabilities()["http_boot_requires_connection"],
-            false
-        );
+        assert_eq!(config.capabilities().http_boot_requires_connection, false);
     }
 
     #[test]

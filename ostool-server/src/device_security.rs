@@ -11,7 +11,8 @@ use axum::{
 use ostool_core::resource::{BoardOperation, board_operation_denial};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, PartialEq, sqlx::FromRow)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, PartialEq, sqlx::FromRow)]
+#[schemars(rename = "DeviceConnection")]
 pub struct ConnectionView {
     pub board_id: String,
     pub incarnation: String,
@@ -20,7 +21,7 @@ pub struct ConnectionView {
     pub configured: bool,
     pub revision: i64,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionInput {
     pub expected_incarnation: Option<String>,

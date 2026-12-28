@@ -231,7 +231,7 @@ impl LeaseStore {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct LeaseRecord {
     pub session_id: String,
     pub board_id: String,
@@ -260,7 +260,7 @@ fn serialize_release_error<S: serde::Serializer>(
     value.as_ref().map(|_| RELEASE_ERROR).serialize(serializer)
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LeaseFilters {
     pub q: Option<String>,
@@ -341,7 +341,7 @@ impl LeaseFilters {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct LeasePage {
     pub active: bool,
     pub query: LeaseFilters,

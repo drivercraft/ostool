@@ -1,9 +1,10 @@
-import type { AuthConfig } from "@/api/contracts";
+import { parseWireJson } from "./api/transport/wire";
+import type { AuthConfig } from "@/types/api.generated";
 export function readAuthBootstrap(): AuthConfig | undefined {
   const element = document.getElementById("ostool-bootstrap");
   if (!element?.textContent) return;
   try {
-    const value = JSON.parse(element.textContent) as AuthConfig;
+    const value = parseWireJson(element.textContent) as AuthConfig;
     if (
       ["local", "public"].includes(value.edition) &&
       typeof value.enabled === "boolean"

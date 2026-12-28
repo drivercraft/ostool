@@ -8,7 +8,8 @@ use axum::http::Method;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize)]
+#[schemars(rename = "PermissionCapability")]
 pub struct Capability {
     pub code: &'static str,
     pub name: &'static str,
@@ -243,7 +244,7 @@ pub const CATALOG: &[Capability] = &[
         ["rental.request"]
     ),
 ];
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AllocationPolicy {
     pub max_duration_minutes: u32,

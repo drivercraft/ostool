@@ -2,23 +2,23 @@ import { queryKey, useViewFilters } from "@/api/use-view-filters";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { admin, account } from "@/api/events";
 import type {
-  ListFilters,
+  ListFiltersForInput,
   ListPage,
   ManagedUser,
   Rental,
-  RentalRequest,
-} from "@/types/api";
+  RentalRequestRow,
+} from "@/types/api.generated";
 import { ListPagination } from "./list-pagination";
 
 type Rows = {
   users: ManagedUser;
   rentals: Rental;
-  rental_requests: RentalRequest;
+  rental_requests: RentalRequestRow;
 };
 /** Server pagination; input stays immediate, search subscriptions are debounced. */
 export function useServerList<K extends keyof Rows>(
   view: K,
-  search: Omit<ListFilters, "view" | "page" | "page_size">,
+  search: Omit<ListFiltersForInput, "view" | "page" | "page_size">,
   scope: "admin" | "account" = "admin",
 ) {
   const store = scope === "account" ? account : admin;
@@ -31,7 +31,7 @@ export function useServerList<K extends keyof Rows>(
   const page = selection.key === searchKey ? selection.page : 1;
   if (selection.key !== searchKey)
     setSelection({ ...selection, key: searchKey, page: 1 });
-  const filters: ListFilters = {
+  const filters = {
     ...search,
     view,
     page,
@@ -40,7 +40,9 @@ export function useServerList<K extends keyof Rows>(
   const identity = useViewFilters(store, "listing", filters);
   const raw = useSyncExternalStore(store.subscribe, () => store.get("listing"));
   const data =
-    raw?.query?.view === view ? (raw as ListPage<Rows[K]>) : undefined;
+    raw?.query?.view === view
+      ? (raw as Omit<ListPage, "items"> & { items: Rows[K][] })
+      : undefined;
   const error = useSyncExternalStore(store.subscribe, store.getErrors).listing;
   const ready = !!data && queryKey(data.query) === identity;
   useEffect(() => {

@@ -1,4 +1,4 @@
-import type { AllocationPolicy } from "@/types/api";
+import type { AllocationPolicy } from "@/types/api.generated";
 
 export function durationWarning(
   start: number,

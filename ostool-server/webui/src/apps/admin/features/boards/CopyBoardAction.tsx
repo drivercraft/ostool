@@ -12,14 +12,14 @@ import { useState } from "react";
 import { useList } from "@/api/events";
 import { Button } from "@/components/ui/button";
 import { SelectField } from "@/components/forms";
-import type { BoardConfig } from "@/types/api";
+import type { BoardConfigResponse } from "@/types/api.generated";
 
 export function CopyBoardAction({
   board,
   saving,
   onCopy,
 }: {
-  board?: BoardConfig;
+  board?: BoardConfigResponse;
   saving: boolean;
   onCopy: (id: string) => void;
 }) {

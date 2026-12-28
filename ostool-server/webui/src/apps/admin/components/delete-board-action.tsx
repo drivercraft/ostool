@@ -1,7 +1,8 @@
+import type { Runtime } from "@/types/api.generated";
 import type { LucideIcon } from "lucide-react";
 import { api } from "@/api/resources";
 import { canDeleteBoard } from "@/apps/admin/features/boards/board-status";
-import { admin, type Runtime } from "@/api/events";
+import { admin } from "@/api/events";
 import { ConfirmAction } from "@/components/forms";
 import { usePermissions } from "@/components/permissions";
 

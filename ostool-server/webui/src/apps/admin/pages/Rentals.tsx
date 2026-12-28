@@ -23,7 +23,7 @@ import {
   ConfirmAction,
 } from "@/components/forms";
 
-export const rentalStatusLabels = {
+export const rentalStatusLabels: Record<string, string> = {
   scheduled: "未开始",
   active: "使用期内",
   expired: "已结束",

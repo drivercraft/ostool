@@ -1,7 +1,7 @@
 import { FieldTitle } from "@/components/forms";
 import { useId, useState } from "react";
 import { ChevronDownIcon } from "lucide-react";
-import type { LoaderDeviceSummary } from "@/types/api";
+import type { LoaderDeviceSummary } from "@/types/api.generated";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";

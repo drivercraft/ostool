@@ -3,15 +3,15 @@ import { useMemo } from "react";
 import { useList, useResource } from "@/api/events";
 import { type BoardEditorFormState } from "./board-form";
 import type {
-  BoardConfig,
+  BoardConfigResponse,
   SerialPortSummary,
   SerialPortKeyKind,
   SerialPortKey,
-} from "@/types/api";
+} from "@/types/api.generated";
 import type { Dispatch, SetStateAction } from "react";
 
 export function useBoardSerial(
-  board: BoardConfig | undefined,
+  board: BoardConfigResponse | undefined,
   form: BoardEditorFormState,
   setForm: Dispatch<SetStateAction<BoardEditorFormState>>,
 ) {

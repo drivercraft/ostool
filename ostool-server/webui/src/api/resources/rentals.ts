@@ -1,8 +1,9 @@
+import type * as Wire from "@/types/api.generated";
 import { request } from "../transport/http";
 
 export const rentals = {
-  applyRental(payload: import("@/types/api").RentalApplication) {
-    return request<import("@/types/api").RentalApplicationResult>(
+  applyRental(payload: Wire.RentalApplication) {
+    return request<Wire.RentalApplicationResult>(
       "/api/v1/account/rental-requests",
       {
         method: "POST",
@@ -35,19 +36,19 @@ export const rentals = {
       `/api/v1/admin/rental-requests/${encodeURIComponent(id)}/review`,
       {
         method: "POST",
-        bodyJson: { decision, note },
+        bodyJson: { decision, note } satisfies Wire.ReviewInput,
         invalidates: ["listing", "rental_editor"],
       },
     );
   },
-  createRental(payload: import("@/types/api").RentalInput) {
+  createRental(payload: Wire.RentalInput) {
     return request<void>("/api/v1/admin/rentals", {
       method: "POST",
       bodyJson: payload,
       invalidates: ["listing", "rental_editor"],
     });
   },
-  updateRental(id: string, payload: import("@/types/api").RentalInput) {
+  updateRental(id: string, payload: Wire.RentalInput) {
     return request<void>(`/api/v1/admin/rentals/${id}`, {
       method: "PUT",
       bodyJson: payload,

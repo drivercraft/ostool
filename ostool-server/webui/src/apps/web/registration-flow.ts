@@ -1,4 +1,4 @@
-import type { EmailChallenge } from "@/api/contracts";
+import type { EmailChallenge } from "@/types/api.generated";
 
 export type RegistrationStep = 1 | 2 | 3;
 export type RegistrationChallenge = EmailChallenge & {

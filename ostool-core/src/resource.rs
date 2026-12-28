@@ -48,7 +48,7 @@ pub fn relay_selector(power: &PowerManagementConfig) -> Option<ostool_serial::Po
     })
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BoardLeaseState {
     Idle,

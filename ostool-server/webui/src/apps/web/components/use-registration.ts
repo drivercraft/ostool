@@ -3,7 +3,7 @@ import { useNavigate, useLocation } from "react-router-dom";
 import { api } from "@/api/resources";
 import { ApiRequestError } from "@/api/transport/http";
 import { notifyAuthChanged } from "@/auth-session";
-import { type HumanProof } from "@/api/contracts";
+import { type HumanProof } from "@/types/api.generated";
 import { safeWebsiteRedirect } from "@/auth-session";
 import { useEdition } from "@/edition";
 import { useSiteSettings } from "@/components/site-settings";

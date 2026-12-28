@@ -31,7 +31,7 @@ import {
   ReadonlyInfo,
   useAction,
 } from "@/components/forms";
-import type { AuditEvent, AuditFilters } from "@/types/api";
+import type { AuditEvent, AuditFiltersForInput } from "@/types/api.generated";
 const resources: Record<string, string> = {
   boards: "开发板",
   sessions: "会话",
@@ -92,7 +92,7 @@ const validIp = (value: string) => {
   );
 };
 export default function Audits() {
-  const [filters, setFilters] = useState<AuditFilters>({
+  const [filters, setFilters] = useState<AuditFiltersForInput>({
       page: 1,
       page_size: 20,
     }),
@@ -118,7 +118,7 @@ export default function Audits() {
     total = data?.total ?? 0,
     page = data?.page ?? 1,
     size = data?.page_size ?? filters.page_size ?? 20;
-  function change(value: Partial<AuditFilters>) {
+  function change(value: Partial<AuditFiltersForInput>) {
     setFilters((old) => ({ ...old, ...value, page: value.page ?? 1 }));
   }
   async function open(id: string) {

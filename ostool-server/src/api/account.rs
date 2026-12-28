@@ -17,29 +17,36 @@ use axum::{
     routing::{get, post, put},
 };
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReviewInput {
     decision: String,
     #[serde(default)]
     note: String,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileInput {
     email: String,
     display_name: Option<String>,
     current_password: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PasswordInput {
     current_password: String,
     new_password: String,
+}
+
+#[cfg(test)]
+pub(crate) fn request_schemas(schemas: &mut schemars::SchemaGenerator) {
+    schemas.subschema_for::<ReviewInput>();
+    schemas.subschema_for::<ProfileInput>();
+    schemas.subschema_for::<PasswordInput>();
 }
 
 pub fn routes() -> Router<AppState> {
@@ -124,6 +131,20 @@ async fn member_availability(
 ) -> Result<Json<Value>, ApiError> {
     availability(&state, &filters).await.map(Json)
 }
+#[derive(Serialize, schemars::JsonSchema)]
+struct OccupiedInterval<'a> {
+    board_id: &'a str,
+    starts_at: DateTime<Utc>,
+    ends_at: DateTime<Utc>,
+    status: &'static str,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct Availability<'a> {
+    query: &'a super::listing::EditorFilters,
+    items: Vec<OccupiedInterval<'a>>,
+}
+
 pub(crate) async fn availability(
     state: &AppState,
     filters: &super::listing::EditorFilters,
@@ -163,16 +184,43 @@ pub(crate) async fn availability(
     }
     let items: Vec<_> = busy
         .into_iter()
-        .map(|(start, end)| {
-            json!({
-                "board_id": filters.board,
-                "starts_at": start,
-                "ends_at": end,
-                "status": "reserved",
-            })
+        .map(|(starts_at, ends_at)| OccupiedInterval {
+            board_id: &filters.board,
+            starts_at,
+            ends_at,
+            status: "reserved",
         })
         .collect();
-    Ok(json!({"query":filters,"items":items}))
+    Ok(json!(Availability {
+        query: filters,
+        items
+    }))
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct AccountProfile {
+    permissions: std::collections::BTreeSet<String>,
+    can_access_admin: bool,
+    allocation_policy: crate::security::permissions::AllocationPolicy,
+    id: Uuid,
+    username: String,
+    email: String,
+    display_name: Option<String>,
+    is_admin: bool,
+}
+#[derive(Serialize, schemars::JsonSchema)]
+struct CatalogBoard {
+    id: String,
+    board_type: String,
+    tags: Vec<String>,
+    auto_approval_available: bool,
+}
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct AccountOverview {
+    profile: AccountProfile,
+    catalog: Vec<CatalogBoard>,
+    account_summary: crate::persistence::accounts::AccountSummary,
+    personal_tokens: Vec<crate::persistence::accounts::TokenSummary>,
 }
 
 pub(crate) async fn projection(state: &AppState, user: Uuid) -> Result<Value, ApiError> {
@@ -189,31 +237,27 @@ pub(crate) async fn projection(state: &AppState, user: Uuid) -> Result<Value, Ap
         .await
         .values()
         .filter(|b| !b.disabled)
-        .map(|board| {
-            json!({
-                "id": board.id,
-                "board_type": board.board_type,
-                "tags": board.tags,
-                "auto_approval_available": auto_approval::eligible(&access, board),
-            })
+        .map(|board| CatalogBoard {
+            id: board.id.clone(),
+            board_type: board.board_type.clone(),
+            tags: board.tags.clone(),
+            auto_approval_available: auto_approval::eligible(&access, board),
         })
         .collect();
-    let tokens = db.token_summaries(user).await.map_err(db_error)?;
-    let summary = db.account_totals(user).await.map_err(db_error)?;
-    Ok(json!({
-        "profile": {
-            "permissions": access.permissions,
-            "can_access_admin": access.allows("console.access"),
-            "allocation_policy": access.allocation_policy,
-            "id": profile.id,
-            "username": profile.username,
-            "email": profile.email,
-            "display_name": profile.display_name,
-            "is_admin": profile.is_admin,
+    Ok(json!(AccountOverview {
+        profile: AccountProfile {
+            can_access_admin: access.allows("console.access"),
+            permissions: access.permissions,
+            allocation_policy: access.allocation_policy,
+            id: profile.id,
+            username: profile.username,
+            email: profile.email,
+            display_name: profile.display_name,
+            is_admin: profile.is_admin,
         },
-        "catalog": catalog,
-        "account_summary": summary,
-        "personal_tokens": tokens,
+        catalog,
+        personal_tokens: db.token_summaries(user).await.map_err(db_error)?,
+        account_summary: db.account_totals(user).await.map_err(db_error)?.0,
     }))
 }
 

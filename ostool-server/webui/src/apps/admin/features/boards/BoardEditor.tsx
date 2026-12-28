@@ -4,7 +4,7 @@ import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { useId } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { admin, useResource, useErrors, type Resources } from "@/api/events";
-import type { BoardConfig } from "@/types/api";
+import type { BoardConfigResponse } from "@/types/api.generated";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Section, TextField, ReloadNotice, Notice } from "@/components/forms";
@@ -56,7 +56,7 @@ function Editor({
   data,
   backgroundError,
 }: {
-  board?: BoardConfig;
+  board?: BoardConfigResponse;
   data?: Resources["board_editor"];
   backgroundError?: string;
 }) {

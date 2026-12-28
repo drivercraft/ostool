@@ -2,7 +2,7 @@ import { formatDateTime as date } from "@/utils/time";
 import { BoardName } from "@/apps/web/components/board-name";
 import { MessageToast } from "@/components/message-toast";
 import { useState } from "react";
-import { requestStatusLabels } from "@/types/api";
+import { requestStatusLabels } from "@/utils/rental-status";
 import { Undo2 } from "lucide-react";
 import { api } from "@/api/resources";
 import { Badge } from "@/components/ui/badge";

@@ -13,7 +13,8 @@ use sqlx::{FromRow, QueryBuilder};
 use std::net::IpAddr;
 use uuid::Uuid;
 
-#[derive(Serialize, FromRow)]
+#[derive(schemars::JsonSchema, Serialize, FromRow)]
+#[schemars(rename = "ManagedUser")]
 struct UserRow {
     id: Uuid,
     username: String,
@@ -29,7 +30,8 @@ struct UserRow {
     password_changed_at: DateTime<Utc>,
     mfa_enabled: bool,
 }
-#[derive(Serialize, FromRow)]
+#[derive(schemars::JsonSchema, Serialize, FromRow)]
+#[schemars(rename = "Rental")]
 struct RentalRow {
     id: Uuid,
     source: String,
@@ -46,7 +48,8 @@ struct RentalRow {
     user_display_name: Option<String>,
     status: String,
 }
-#[derive(Serialize, FromRow)]
+#[derive(schemars::JsonSchema, Serialize, FromRow)]
+#[schemars(rename = "RentalRequestRow")]
 struct RequestRow {
     #[sqlx(flatten)]
     #[serde(flatten)]
@@ -54,23 +57,90 @@ struct RequestRow {
     reviewed_by: Option<Uuid>,
 }
 
+#[derive(schemars::JsonSchema, Serialize)]
+pub(crate) struct ListPage<'a> {
+    active: bool,
+    query: &'a Filters,
+    items: ListItems,
+    total: i64,
+    page: i64,
+    page_size: i64,
+}
+
+#[derive(schemars::JsonSchema, Serialize)]
+#[serde(untagged)]
+enum ListItems {
+    Users(Vec<UserRow>),
+    Rentals(Vec<RentalRow>),
+    Requests(Vec<RequestRow>),
+}
+
+#[derive(schemars::JsonSchema, serde::Deserialize, Serialize)]
+struct RentalEditorUser {
+    id: Uuid,
+    username: String,
+    email: String,
+    display_name: Option<String>,
+    disabled: bool,
+}
+
+#[derive(schemars::JsonSchema, serde::Deserialize, Serialize)]
+struct RentalDetail {
+    id: Uuid,
+    board_id: String,
+    user_id: Uuid,
+    source: String,
+    starts_at: String,
+    ends_at: String,
+    notes: String,
+    cancelled_at: Option<String>,
+    created_at: String,
+    released_at: Option<String>,
+    status: String,
+}
+
+#[derive(schemars::JsonSchema, serde::Deserialize, Serialize)]
+struct RentalBooking {
+    id: Uuid,
+    board_id: String,
+    starts_at: String,
+    ends_at: String,
+    label: String,
+    status: String,
+}
+
+#[derive(schemars::JsonSchema, Serialize)]
+struct RentalEditorData<'a> {
+    query: &'a EditorFilters,
+    users: Vec<RentalEditorUser>,
+    more_users: bool,
+    rental: Option<RentalDetail>,
+    bookings: Vec<RentalBooking>,
+}
+
+#[cfg(test)]
+pub(crate) fn response_schemas(schemas: &mut schemars::SchemaGenerator) {
+    schemas.subschema_for::<ListPage>();
+    schemas.subschema_for::<RentalEditorData>();
+}
+
 impl Database {
     pub(crate) async fn rental_editor(&self, filters: &EditorFilters) -> Result<Value, ApiError> {
         let mut tx = self.read_snapshot().await?;
-        let user_rows: Vec<Value> = tx
+        let user_rows: Vec<sqlx::types::Json<RentalEditorUser>> = tx
             .query(sql::rentals::USER_PICKER)
             .bind(&filters.q)
             .bind(filters.user)
             .scalar_all()
             .await?;
-        let rental: Option<Value> = tx
+        let rental: Option<sqlx::types::Json<RentalDetail>> = tx
             .query(sql::rentals::RENTAL_DETAIL)
             .bind(filters.id)
             .scalar_optional()
             .await?;
         let from = filters.from.unwrap_or_else(Utc::now);
         let to = filters.to.unwrap_or(from + chrono::Duration::days(32));
-        let bookings: Vec<Value> = tx
+        let bookings: Vec<sqlx::types::Json<RentalBooking>> = tx
             .query(sql::rentals::BOOKINGS)
             .bind(&filters.board)
             .bind(from)
@@ -83,16 +153,20 @@ impl Database {
                 "该日历范围的租赁过多，请缩小时间范围",
             ));
         }
-        Ok(
-            json!({"query":filters,"users":user_rows.iter().take(50).collect::<Vec<_>>(),"more_users":user_rows.len()>50,"rental":rental,"bookings":bookings}),
-        )
+        Ok(json!(RentalEditorData {
+            query: filters,
+            more_users: user_rows.len() > 50,
+            users: user_rows.into_iter().take(50).map(|row| row.0).collect(),
+            rental: rental.map(|row| row.0),
+            bookings: bookings.into_iter().map(|row| row.0).collect(),
+        }))
     }
 
-    pub(crate) async fn list_page(
+    pub(crate) async fn list_page<'a>(
         &self,
-        filters: &Filters,
+        filters: &'a Filters,
         owner: Option<Uuid>,
-    ) -> Result<(Value, i64, i64, i64), sqlx::Error> {
+    ) -> Result<ListPage<'a>, sqlx::Error> {
         let mut tx = self.read_snapshot().await?;
         tx.statement_timeout().await?;
         let now = Utc::now();
@@ -208,23 +282,23 @@ impl Database {
                 .push(" OFFSET ")
                 .push_bind((page - 1) * size);
                 let rows = match filters.view.as_str() {
-                    "users" => json!(
+                    "users" => ListItems::Users(
                         stmt.build_query_as::<UserRow>()
                             .fetch_all(&mut **$conn)
                             .await?
                     ),
-                    "rentals" => json!(
+                    "rentals" => ListItems::Rentals(
                         stmt.build_query_as::<RentalRow>()
                             .fetch_all(&mut **$conn)
                             .await?
                     ),
-                    _ => json!(
+                    _ => ListItems::Requests(
                         stmt.build_query_as::<RequestRow>()
                             .fetch_all(&mut **$conn)
                             .await?
                     ),
                 };
-                (rows, total, page, size)
+                ListPage {active:true, query:filters, items:rows, total, page, page_size:size}
             }};
         }
         let result = match &mut tx {

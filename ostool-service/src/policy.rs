@@ -7,39 +7,82 @@ pub enum PowerPolicy {
     PowerOff,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[cfg_attr(
+    any(feature = "server", feature = "client"),
+    derive(schemars::JsonSchema)
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Deployment {
     Local,
     Lab,
 }
 
 #[cfg(any(feature = "server", feature = "client"))]
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct Capabilities {
+    pub mode: Deployment,
+    pub trusted_permissions: Vec<&'static str>,
+    pub http_boot_requires_connection: bool,
+    pub rentals: bool,
+    pub jobs: bool,
+    pub session_history: bool,
+    pub runtime_settings: bool,
+    pub tftp_management: bool,
+    pub host_qemu: bool,
+    pub site: bool,
+    pub device_connections: bool,
+    pub device_documents: bool,
+    pub force_delete: bool,
+    pub force_end: bool,
+    pub board_recovery: bool,
+    pub power_off_on_release: bool,
+}
+
+#[cfg(any(feature = "server", feature = "client"))]
+impl From<Deployment> for Capabilities {
+    fn from(mode: Deployment) -> Self {
+        let local = matches!(mode, Deployment::Local);
+        Self {
+            mode,
+            trusted_permissions: if local {
+                vec![
+                    "console.access",
+                    "devices.read",
+                    "devices.manage",
+                    "devices.power",
+                    "dtbs.read",
+                    "dtbs.manage",
+                    "sessions.read",
+                    "sessions.manage",
+                    "runtime.read",
+                    "runtime.manage",
+                ]
+            } else {
+                Vec::new()
+            },
+            http_boot_requires_connection: false,
+            rentals: false,
+            jobs: true,
+            session_history: true,
+            runtime_settings: true,
+            tftp_management: !local,
+            host_qemu: local,
+            site: !local,
+            device_connections: !local,
+            device_documents: !local,
+            force_delete: !local,
+            force_end: !local,
+            board_recovery: !local,
+            power_off_on_release: !local,
+        }
+    }
+}
+
+#[cfg(any(feature = "server", feature = "client"))]
 impl Deployment {
-    /// Feature availability is independent of the caller's grants.
     pub fn capabilities(self) -> serde_json::Value {
-        let local = matches!(self, Self::Local);
-        serde_json::json!({
-            "mode":if local {"local"} else {"lab"},
-            "trusted_permissions": if local { &[
-                "console.access", "devices.read", "devices.manage", "devices.power",
-                "dtbs.read", "dtbs.manage", "sessions.read", "sessions.manage",
-                "runtime.read", "runtime.manage",
-            ][..] } else { &[] },
-            "http_boot_requires_connection":false,
-            "rentals":false,
-            "jobs":true,
-            "session_history":true,
-            "runtime_settings":true,
-            "tftp_management":!local,
-            "host_qemu":local,
-            "site": !local,
-            "device_connections": !local,
-            "device_documents": !local,
-            "force_delete": !local,
-            "force_end": !local,
-            "board_recovery": !local,
-            "power_off_on_release": !local,
-        })
+        serde_json::json!(Capabilities::from(self))
     }
 }
 

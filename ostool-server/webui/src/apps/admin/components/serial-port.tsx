@@ -7,7 +7,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import type { SerialConfig } from "@/types/api";
+import type { SerialConfig } from "@/types/api.generated";
 import { compactSerialKey } from "../serial-label";
 
 function PortValue({ label, value }: { label: string; value: string }) {

@@ -9,7 +9,10 @@ import { useEffect, useId, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "@/api/resources";
 import { admin, useList, useResource, useErrors } from "@/api/events";
-import type { DeviceDocument, AdminDeviceDocumentView } from "@/types/api";
+import type {
+  DeviceDocument,
+  AdminDeviceDocumentView,
+} from "@/types/api.generated";
 import { ListToolbar } from "@/components/list-toolbar";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { Button } from "@/components/ui/button";

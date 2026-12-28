@@ -45,6 +45,8 @@ pub use persistence::{BoardStore, DtbFile, DtbStore};
 pub use state::{AppState, BoardLeaseState, build_app_state};
 
 #[cfg(test)]
+mod web_contracts;
+#[cfg(test)]
 extern crate self as ostool_server;
 #[cfg(test)]
 #[path = "../tests/support/database.rs"]

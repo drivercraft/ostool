@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AuthUser } from "@/api/contracts";
+import type { AuthUser } from "@/types/api.generated";
 import { hasPermission } from "./permissions";
 
 const administrator: AuthUser = {
@@ -8,6 +8,16 @@ const administrator: AuthUser = {
   email: "admin@example.test",
   display_name: null,
   is_admin: true,
+  permissions: [],
+  role_id: "admin",
+  can_access_admin: true,
+  mfa_enrollment_required: false,
+  allocation_policy: {
+    board_types: [],
+    max_concurrent_sessions: 1,
+    max_duration_minutes: 60,
+    min_available_minutes: 1,
+  },
 };
 
 describe("edition capabilities", () => {

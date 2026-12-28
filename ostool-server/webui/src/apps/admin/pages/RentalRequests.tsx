@@ -8,7 +8,7 @@ import { RowAction } from "@/components/row-action";
 import { useState } from "react";
 import { queryFilter, useListQuery } from "@/components/list-query";
 import { api } from "@/api/resources";
-import type { RentalRequest } from "@/types/api";
+import type { RentalRequest } from "@/types/api.generated";
 import { PagePanel } from "@/components/page-panel";
 import { ListToolbar } from "@/components/list-toolbar";
 import { useServerList } from "@/components/server-list";
@@ -31,7 +31,7 @@ import {
   Cell,
   useAction,
 } from "@/components/forms";
-import { requestStatusLabels } from "@/types/api";
+import { requestStatusLabels } from "@/utils/rental-status";
 export default function RentalRequests() {
   const [query, setQuery] = useListQuery();
   const status = queryFilter(query, "status", Object.keys(requestStatusLabels));

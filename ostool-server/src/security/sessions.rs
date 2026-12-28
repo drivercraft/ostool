@@ -8,6 +8,12 @@ use axum::{
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct RevokedSession {
+    revoked: bool,
+    current: bool,
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/auth/security/sessions", get(list))
@@ -17,7 +23,7 @@ pub fn routes() -> Router<AppState> {
 async fn list(
     State(state): State<AppState>,
     Extension(CurrentCredential(credential)): Extension<CurrentCredential>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<sessions::SecuritySessions>, ApiError> {
     Ok(Json(
         sessions::active_sessions(&state.database, credential.user.id, credential.session_id)
             .await?,
@@ -38,5 +44,8 @@ async fn revoke(
 ) -> Result<Json<Value>, ApiError> {
     web::require_step_up(&credential)?;
     let current = sessions::revoke(&state.database, &credential, id).await?;
-    Ok(Json(json!({"revoked":true,"current":current})))
+    Ok(Json(json!(RevokedSession {
+        revoked: true,
+        current
+    })))
 }

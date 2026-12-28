@@ -195,28 +195,70 @@ async fn delete_role(
     state.admin_events.invalidate(&["roles"]);
     Ok(StatusCode::NO_CONTENT)
 }
-pub async fn deployment(State(state): State<AppState>) -> Json<serde_json::Value> {
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct DeploymentInfo {
+    edition: crate::config::Edition,
+    database_connected: bool,
+    security: std::collections::BTreeMap<&'static str, serde_json::Value>,
+    auth_enabled: bool,
+    allow_registration: bool,
+    public_base_url: Option<String>,
+    access_token_ttl_secs: u64,
+    storage: std::collections::BTreeMap<&'static str, String>,
+}
+
+pub async fn deployment(State(state): State<AppState>) -> Json<DeploymentInfo> {
     let config = state.config.read().await;
-    let security = {
-        serde_json::json!({
-            "图形验证方式":config.security.captcha_provider,
-            "注册要求邮箱验证":config.security.registration_email_verification,
-            "登录失败阈值":config.security.login_max_failures,
-            "登录锁定秒数":config.security.login_lock_secs,
-            "管理员强制双重验证":config.security.require_admin_mfa,
-            "SMTP 密码已配置":config.security.credentials().password.is_some(),
-            "双重验证加密密钥已配置":config.security.mfa_encryption_key.is_some()
-        })
-    };
+    let security = std::collections::BTreeMap::from([
+        (
+            "图形验证方式",
+            serde_json::json!(config.security.captcha_provider),
+        ),
+        (
+            "注册要求邮箱验证",
+            config.security.registration_email_verification.into(),
+        ),
+        ("登录失败阈值", config.security.login_max_failures.into()),
+        ("登录锁定秒数", config.security.login_lock_secs.into()),
+        (
+            "管理员强制双重验证",
+            config.security.require_admin_mfa.into(),
+        ),
+        (
+            "SMTP 密码已配置",
+            config.security.credentials().password.is_some().into(),
+        ),
+        (
+            "双重验证加密密钥已配置",
+            config.security.mfa_encryption_key.is_some().into(),
+        ),
+    ]);
     let persistent = state.database.backend_name();
-    let storage = serde_json::json!({
-        "boards":persistent,"dtbs":persistent,"ota":persistent,
-        "users":persistent,"roles":persistent,"rentals":persistent,
-        "configuration":format!("{persistent}（仅启动依赖来自 .env）"),
-        "active_sessions":"进程状态（重启释放，不恢复硬件连接）",
-        "artifacts":format!("{persistent} 分块存储（磁盘仅为可重建缓存）")
-    });
-    Json(
-        serde_json::json!({"edition":config.edition,"database_connected":true,"security":security,"auth_enabled":config.edition.is_public(),"allow_registration":config.edition.is_public() && config.auth.allow_registration,"public_base_url":config.auth.public_base_url,"access_token_ttl_secs":config.auth.access_token_ttl_secs,"storage":storage}),
-    )
+    let mut storage: std::collections::BTreeMap<_, _> =
+        ["boards", "dtbs", "ota", "users", "roles", "rentals"]
+            .into_iter()
+            .map(|key| (key, persistent.to_owned()))
+            .collect();
+    storage.insert(
+        "configuration",
+        format!("{persistent}（仅启动依赖来自 .env）"),
+    );
+    storage.insert(
+        "active_sessions",
+        "进程状态（重启释放，不恢复硬件连接）".into(),
+    );
+    storage.insert(
+        "artifacts",
+        format!("{persistent} 分块存储（磁盘仅为可重建缓存）"),
+    );
+    Json(DeploymentInfo {
+        edition: config.edition,
+        database_connected: true,
+        security,
+        auth_enabled: config.edition.is_public(),
+        allow_registration: config.edition.is_public() && config.auth.allow_registration,
+        public_base_url: config.auth.public_base_url.clone(),
+        access_token_ttl_secs: config.auth.access_token_ttl_secs,
+        storage,
+    })
 }

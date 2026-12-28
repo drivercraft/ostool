@@ -17,7 +17,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -85,15 +84,31 @@ pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     }
     found
 }
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum LoginResult {
+    Authenticated {
+        authenticated: bool,
+        enrollment_required: bool,
+    },
+    Challenge {
+        mfa_required: bool,
+        challenge_id: uuid::Uuid,
+        expires_in: u32,
+    },
+}
+
 pub(crate) async fn cookie_grant(
     state: &AppState,
     grant: AccessGrant,
     surface: Surface,
 ) -> Result<Response, ApiError> {
     let config = state.config.read().await;
-    let mut response = json_response(
-        json!({"authenticated":true,"enrollment_required":grant.scope=="mfa:enroll"}),
-    );
+    let mut response = axum::Json(LoginResult::Authenticated {
+        authenticated: true,
+        enrollment_required: grant.scope == "mfa:enroll",
+    })
+    .into_response();
     let secure = secure(&config);
     set_cookie(
         &mut response,
@@ -115,9 +130,6 @@ pub(crate) async fn cookie_grant(
     );
     response.extensions_mut().insert(CurrentUser(grant.user));
     Ok(response)
-}
-pub fn json_response(value: serde_json::Value) -> Response {
-    axum::Json(value).into_response()
 }
 pub fn set_cookie(response: &mut Response, name: &str, value: &str, seconds: i64, secure: bool) {
     let cookie = format!(

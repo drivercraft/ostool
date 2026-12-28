@@ -14,7 +14,7 @@ import {
   Notice,
   ConfirmAction,
 } from "@/components/forms";
-import type { DeviceConnection as Connection } from "@/types/api";
+import type { DeviceConnection as Connection } from "@/types/api.generated";
 
 function connectionSnapshot(source: Connection) {
   return {

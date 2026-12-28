@@ -1,4 +1,4 @@
-import type { DtbFileResponse } from "@/types/api";
+import type * as Wire from "@/types/api.generated";
 import { request, writeDtb, type RequestOptions } from "../transport/http";
 import type { AdminStore } from "../store";
 
@@ -38,11 +38,11 @@ export const dtbs = {
     });
   },
   setDtbDisabled(name: string, disabled: boolean) {
-    return request<DtbFileResponse>(
+    return request<Wire.DtbFileResponse>(
       `/api/v1/admin/dtbs/${encodeURIComponent(name)}`,
       {
         method: "PATCH",
-        bodyJson: { disabled },
+        bodyJson: { disabled } satisfies Wire.SetDisabledRequest,
         invalidates: ["dtbs", "boards", "board_editor", "live"],
       },
     );
@@ -57,7 +57,7 @@ export const dtbs = {
 
 // Apply confirmed mutations immediately, without advancing the SSE cursor.
 // Reconciliation keeps the same row reference until a newer event changes it.
-export async function mutateDtb<T extends DtbFileResponse | null>(
+export async function mutateDtb<T extends Wire.DtbFileResponse | null>(
   store: AdminStore,
   name: string,
   write: () => Promise<T>,
@@ -69,7 +69,7 @@ export async function mutateDtb<T extends DtbFileResponse | null>(
   const affected = new Set([name, result?.name ?? name]);
   if (!active()) return result;
   for (const key of affected) {
-    const matches = (row: DtbFileResponse) => row.name === key;
+    const matches = (row: Wire.DtbFileResponse) => row.name === key;
     if (before?.find(matches) !== current.find(matches)) return result;
   }
   const next = current.filter((row) => !affected.has(row.name));

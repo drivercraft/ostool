@@ -14,7 +14,7 @@ import { MessageToast } from "@/components/message-toast";
 import { useCallback, useEffect, useId, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { api } from "@/api/resources";
-import { type AuthUser } from "@/api/contracts";
+import { type AuthUser } from "@/types/api.generated";
 import {
   account,
   useAccountConnection,
@@ -36,7 +36,7 @@ import {
 } from "@/components/forms";
 import { PagePanel, EditorFooter } from "@/components/page-panel";
 import { queryKey, useViewFilters } from "@/api/use-view-filters";
-import type { PublicDevice } from "@/types/api";
+import type { PublicDevice } from "@/types/api.generated";
 import { RentalCalendar } from "@/components/rental-calendar";
 import {
   editRentalTime,

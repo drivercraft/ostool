@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HumanAction {
     Login,
@@ -42,13 +42,14 @@ impl HumanAction {
 pub struct QueryAction {
     action: HumanAction,
 }
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HumanProof {
     pub captcha_id: Option<Uuid>,
     pub captcha_code: Option<String>,
 }
-#[derive(Serialize)]
+#[derive(schemars::JsonSchema, Serialize)]
+#[schemars(rename = "HumanChallenge")]
 pub struct Challenge {
     pub id: Uuid,
     pub action: HumanAction,
@@ -127,7 +128,7 @@ async fn verify_configuration(
     )
     .await?;
     verify(&state, &client, HumanAction::ConfigurationTest, &proof).await?;
-    Ok(Json(json!({"verified":true})))
+    Ok(Json(json!(super::VerificationResult { verified: true })))
 }
 async fn issue(
     state: &AppState,

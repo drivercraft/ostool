@@ -13,7 +13,7 @@ it("clears the password and finishes sign-in only after the MFA challenge succee
   });
   const verify = vi
     .spyOn(api, "verifyMfa")
-    .mockResolvedValue({ authenticated: true });
+    .mockResolvedValue({ authenticated: true, enrollment_required: false });
   const onAuthenticated = vi.fn(),
     onError = vi.fn();
   const root = createRoot(document.createElement("div"));

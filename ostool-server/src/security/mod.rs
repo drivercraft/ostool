@@ -10,3 +10,8 @@ pub mod rate_limit;
 pub mod sessions;
 pub mod store;
 pub mod web;
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct VerificationResult {
+    verified: bool,
+}

@@ -19,7 +19,7 @@ import type {
   AccountSettingsView,
   MailProvider,
   SecretUpdates,
-} from "@/types/api";
+} from "@/types/api.generated";
 
 const providers = [
   {
@@ -215,7 +215,8 @@ export function MailSettings({
                   </>
                 )}
                 {(["username", "password"] as const).map((key) => {
-                  const configured = secrets.mail_credentials[provider.id][key];
+                  const configured =
+                    secrets.mail_credentials[provider.id]?.[key] ?? false;
                   const clearKey = `clear_${key}` as const;
                   const label = provider[key];
                   const clearId = `${id}-${provider.id}-${key}-clear`;

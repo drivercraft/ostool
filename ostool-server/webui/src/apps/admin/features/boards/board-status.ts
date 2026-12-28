@@ -1,5 +1,5 @@
-import type { Runtime } from "@/api/events";
-import type { AdminBoardSummary } from "@/types/api";
+import type { Runtime } from "@/types/api.generated";
+import type { AdminBoardSummary } from "@/types/api.generated";
 
 export const boardLabels = {
   unknown: "状态未知",

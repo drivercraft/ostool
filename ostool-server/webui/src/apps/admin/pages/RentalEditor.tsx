@@ -28,9 +28,9 @@ import {
 import type {
   AdminBoardSummary,
   RentalEditorData,
-  Rental,
+  RentalDetail,
   RentalInput,
-} from "@/types/api";
+} from "@/types/api.generated";
 
 export default function RentalEditor() {
   const { rentalId } = useParams();
@@ -81,7 +81,7 @@ function RentalForm({
   boards,
   context,
 }: {
-  initial?: Rental;
+  initial?: RentalDetail;
   boards: AdminBoardSummary[];
   context: RentalEditorData;
 }) {

@@ -2,7 +2,9 @@
 use super::{auth::CurrentUser, error::ApiError};
 use crate::persistence::site::Registration;
 pub use crate::persistence::site::{AccountSecrets, AccountSettingsRecord, load_account_settings};
-pub use crate::persistence::site::{LegalConsent, SiteSettings, SiteUpdate, SiteView};
+pub use crate::persistence::site::{
+    LegalConsent, LegalDocument, LegalVersion, MailDelivery, SiteSettings, SiteUpdate, SiteView,
+};
 use crate::{AppState, security::store::ClientContext};
 use axum::{
     Json, Router,
@@ -118,6 +120,11 @@ fn validate(s: &SiteSettings) -> Result<(), ApiError> {
     }
     Ok(())
 }
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct SavedSite {
+    saved: bool,
+    revision: i64,
+}
 async fn update(
     State(state): State<AppState>,
     actor: Option<Extension<CurrentUser>>,
@@ -127,18 +134,23 @@ async fn update(
     let actor = actor.map(|Extension(CurrentUser(user))| user.id);
     let revision = state.database.update_site(input, actor).await?;
     state.admin_events.invalidate(&["site", "legal_history"]);
-    Ok(Json(json!({"saved":true,"revision":revision})))
+    Ok(Json(json!(SavedSite {
+        saved: true,
+        revision
+    })))
 }
 async fn document(
     State(state): State<AppState>,
     Path((kind, version)): Path<(String, i64)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<LegalDocument>, ApiError> {
     state.database.legal_text(kind, version).await.map(Json)
 }
-pub async fn history(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+pub async fn history(State(state): State<AppState>) -> Result<Json<Vec<LegalVersion>>, ApiError> {
     state.database.legal_history().await.map(Json)
 }
-pub async fn mail_deliveries(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+pub async fn mail_deliveries(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<MailDelivery>>, ApiError> {
     let preview = if state.config.read().await.security.dev_registration_codes {
         state.dev_registration_codes.snapshot().await
     } else {
@@ -195,7 +207,7 @@ pub async fn register(
         .await
 }
 
-#[derive(Default, Deserialize)]
+#[derive(schemars::JsonSchema, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MailCredentialUpdates {
     pub username: Option<String>,
@@ -203,7 +215,7 @@ pub struct MailCredentialUpdates {
     pub clear_username: bool,
     pub clear_password: bool,
 }
-#[derive(Default, Deserialize)]
+#[derive(schemars::JsonSchema, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecretUpdates {
     pub mail_credentials:
@@ -254,7 +266,7 @@ impl SecretUpdates {
         )
     }
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountSettingsInput {
     pub revision: i64,
@@ -263,34 +275,87 @@ pub struct AccountSettingsInput {
     pub secret_updates: SecretUpdates,
 }
 
-pub fn public_auth(config: &crate::ServerConfig) -> Value {
-    let email = config.edition.is_public() && config.security.smtp_available();
-    json!({"allow_registration":config.edition.is_public() && config.auth.allow_registration,
-        "registration_email_verification":config.edition.is_public() && config.security.registration_email_verification,
-        "email_security_available":email,
-        "password_reset_available":email && config.security.password_reset_enabled})
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, schemars::JsonSchema)]
+pub struct SiteAuth {
+    allow_registration: bool,
+    registration_email_verification: bool,
+    email_security_available: bool,
+    password_reset_available: bool,
 }
-pub async fn account_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+
+fn public_auth(config: &crate::ServerConfig) -> SiteAuth {
+    let public = config.edition.is_public();
+    let email = public && config.security.smtp_available();
+    SiteAuth {
+        allow_registration: public && config.auth.allow_registration,
+        registration_email_verification: public && config.security.registration_email_verification,
+        email_security_available: email,
+        password_reset_available: email && config.security.password_reset_enabled,
+    }
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct AccountSettingsView {
+    revision: i64,
+    settings: crate::security::config::AccountSettings,
+    secrets: SecretStatus,
+}
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct SecretStatus {
+    mail_credentials:
+        std::collections::BTreeMap<crate::security::config::MailProvider, MailCredentialStatus>,
+    turnstile_secret: bool,
+    mfa_key: bool,
+}
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct MailCredentialStatus {
+    username: bool,
+    password: bool,
+}
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct SavedAccountSettings {
+    saved: bool,
+    revision: i64,
+    settings: crate::security::config::AccountSettings,
+}
+
+pub async fn account_settings(
+    State(state): State<AppState>,
+) -> Result<Json<AccountSettingsView>, ApiError> {
     let config = state.config.read().await;
     let record: AccountSettingsRecord = state
         .database
         .record("account-settings")
         .await?
         .ok_or_else(|| ApiError::not_found("账号策略尚未初始化"))?;
-    let credentials: std::collections::BTreeMap<_, _> = crate::security::config::MailProvider::ALL.into_iter().map(|provider| {
-        let value = config.security.mail_credentials.get(&provider);
-        (provider, json!({"username": value.is_some_and(|value| value.username.is_some()), "password": value.is_some_and(|value| value.password.is_some())}))
-    }).collect();
-    Ok(Json(
-        json!({"revision":record.revision,"settings":crate::security::config::AccountSettings::from_config(&config),
-        "secrets":{"mail_credentials":credentials,"turnstile_secret":config.security.turnstile_secret.is_some(),"mfa_key":config.security.mfa_encryption_key.is_some()}}),
-    ))
+    let mail_credentials = crate::security::config::MailProvider::ALL
+        .into_iter()
+        .map(|provider| {
+            let value = config.security.mail_credentials.get(&provider);
+            (
+                provider,
+                MailCredentialStatus {
+                    username: value.is_some_and(|value| value.username.is_some()),
+                    password: value.is_some_and(|value| value.password.is_some()),
+                },
+            )
+        })
+        .collect();
+    Ok(Json(AccountSettingsView {
+        revision: record.revision,
+        settings: crate::security::config::AccountSettings::from_config(&config),
+        secrets: SecretStatus {
+            mail_credentials,
+            turnstile_secret: config.security.turnstile_secret.is_some(),
+            mfa_key: config.security.mfa_encryption_key.is_some(),
+        },
+    }))
 }
 async fn update_account_settings(
     State(state): State<AppState>,
     Extension(client): Extension<ClientContext>,
     Json(input): Json<AccountSettingsInput>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<SavedAccountSettings>, ApiError> {
     let mut config = state.config.write().await;
     let (next, revision) = state
         .database
@@ -330,7 +395,9 @@ async fn update_account_settings(
     state
         .admin_events
         .invalidate(&["account_settings", "site", "deployment", "mail_deliveries"]);
-    Ok(Json(
-        json!({"saved":true,"revision":revision,"settings":settings}),
-    ))
+    Ok(Json(SavedAccountSettings {
+        saved: true,
+        revision,
+        settings,
+    }))
 }

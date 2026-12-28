@@ -74,6 +74,7 @@ jobs:
     - name: Web UI unit tests
       run: |
         pnpm --dir ostool-server/webui install --frozen-lockfile
+        CARGO_BUILD_TARGET=${{ matrix.targets }} pnpm --dir ostool-server/webui contracts:check
         pnpm --dir ostool-server/webui test
         pnpm --dir ostool-server/webui build
     - name: Install Chromium for Web UI integration tests

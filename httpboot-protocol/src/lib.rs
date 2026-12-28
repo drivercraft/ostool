@@ -134,6 +134,7 @@ impl<'de> serde::Deserialize<'de> for MacAddress {
 
 #[cfg(feature = "alloc")]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LoaderHardwareInfo {
     pub manufacturer: Option<String>,

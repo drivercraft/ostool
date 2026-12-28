@@ -1,5 +1,5 @@
 import { createContext, useContext, type ReactNode } from "react";
-import type { AuthUser } from "@/api/contracts";
+import type { AuthUser } from "@/types/api.generated";
 export function hasPermission(
   user: AuthUser | undefined,
   trusted: readonly string[] | undefined,

@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// Anonymous device directory. Never serialize BoardConfig into this response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct PublicDevice {
     pub id: String,
     pub board_type: String,
@@ -36,7 +36,7 @@ impl From<&BoardConfig> for PublicDevice {
 
 /// Inventory projection. Operational commands and boot-network configuration
 /// belong only in the explicitly selected administrator editor.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct AdminBoardSummary {
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
@@ -53,7 +53,7 @@ pub struct AdminBoardSummary {
     pub boot: AdminBootSummary,
     pub power_management: AdminPowerSummary,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AdminPowerSummary {
     Manual,
@@ -83,7 +83,7 @@ impl From<&PowerManagementConfig> for AdminPowerSummary {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct AdminBootSummary {
     pub kind: String,
 }
@@ -116,7 +116,7 @@ impl AdminBoardSummary {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorResponse {
     pub code: String,
     pub message: String,
@@ -125,7 +125,7 @@ pub struct ErrorResponse {
 
 pub use crate::contract::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct SessionDetailResponse {
     pub session: Session,
     pub board: PublicDevice,
@@ -139,7 +139,7 @@ pub type SerialStatusResponse =
 
 pub use ostool_core::discovery::SerialPortSummary;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetDisabledRequest {
     pub disabled: bool,
@@ -149,7 +149,7 @@ pub struct SetDisabledRequest {
     pub expected_incarnation: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct AdminBoardUpsertRequest {
     #[serde(default)]
     pub expected_revision: Option<i64>,
@@ -173,9 +173,11 @@ pub struct AdminBoardUpsertRequest {
     pub network_identity: Option<BoardNetworkIdentity>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct LoaderDeviceSummary {
+    #[schemars(with = "String")]
     pub mac_address: MacAddress,
+    #[schemars(with = "String")]
     pub current_mac_address: MacAddress,
     pub ip_address: String,
     pub arch: String,
@@ -188,16 +190,18 @@ pub struct LoaderDeviceSummary {
     pub boot_epoch: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateVirtualDeviceRequest {
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
     pub mac_address: Option<MacAddress>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualDeviceSummary {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub id: String,
+    #[schemars(with = "String")]
     pub mac_address: MacAddress,
     pub tap: String,
     pub powered: bool,
@@ -205,13 +209,13 @@ pub struct VirtualDeviceSummary {
     pub generation: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualDevicesResponse {
     pub enabled: bool,
     pub devices: Vec<VirtualDeviceSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct DtbFileResponse {
     pub name: String,
     pub size: u64,
@@ -233,7 +237,7 @@ impl DtbFileResponse {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkInterfaceSummary {
     pub name: String,
     pub label: String,
@@ -263,7 +267,8 @@ pub struct BoardPowerStatusResponse {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
+#[schemars(rename = "Runtime")]
 pub struct BoardRuntimeStatusResponse {
     pub lease_state: BoardLeaseState,
     pub active_session_id: Option<String>,
@@ -292,7 +297,7 @@ impl From<BoardRuntimeState> for BoardRuntimeStatusResponse {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct AdminTftpConfigResponse {
     pub tftp: TftpConfig,
     pub active_tftp: TftpConfig,
@@ -300,13 +305,13 @@ pub struct AdminTftpConfigResponse {
     pub revision: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct AdminTftpConfigUpdateRequest {
     pub tftp: TftpConfig,
     pub expected_revision: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct AdminTftpStatusResponse {
     pub status: TftpStatus,
 }
@@ -315,7 +320,7 @@ pub struct AdminTftpStatusResponse {
 pub struct AdminSessionsResponse {
     pub sessions: Vec<AdminSession>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct AdminSession {
     #[serde(flatten)]
     pub session: Session,
@@ -339,7 +344,7 @@ pub struct AdminOverviewResponse {
     pub server: AdminServerConfigReadonly,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct AdminServerConfigReadonly {
     pub listen_addr: String,
     pub data_dir: String,
@@ -347,7 +352,7 @@ pub struct AdminServerConfigReadonly {
     pub dtb_upload_max_mib: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct AdminServerConfigEditable {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_retention_days: Option<u32>,
@@ -355,14 +360,14 @@ pub struct AdminServerConfigEditable {
     pub upload_limits: UploadLimitsConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct AdminServerConfigResponse {
     pub readonly: AdminServerConfigReadonly,
     pub editable: AdminServerConfigEditable,
     pub revision: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateServerConfigRequest {
     pub expected_revision: i64,
     #[serde(default)]

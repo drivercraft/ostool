@@ -23,25 +23,32 @@ use serde_json::{Value, json};
 
 use uuid::Uuid;
 
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MfaLogin {
     challenge_id: Uuid,
     code: String,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Confirmation {
     challenge_id: Uuid,
     code: String,
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StepUp {
     password: String,
     #[serde(default)]
     code: String,
 }
+#[cfg(test)]
+pub(crate) fn request_schemas(schemas: &mut schemars::SchemaGenerator) {
+    schemas.subschema_for::<MfaLogin>();
+    schemas.subschema_for::<Confirmation>();
+    schemas.subschema_for::<StepUp>();
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/auth/mfa/verify", post(complete_login))
@@ -90,7 +97,11 @@ pub async fn begin_login(
         .await?;
         return Ok((
             axum::http::StatusCode::ACCEPTED,
-            Json(json!({"mfa_required":true,"challenge_id":id,"expires_in":300})),
+            Json(super::web::LoginResult::Challenge {
+                mfa_required: true,
+                challenge_id: id,
+                expires_in: 300,
+            }),
         )
             .into_response());
     }
@@ -237,25 +248,47 @@ async fn step_up(
         .await?;
     Ok(Json(json!({"verified":true,"expires_in":180})).into_response())
 }
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct SecurityStatus {
+    enabled: bool,
+    available: bool,
+    recovery_codes_remaining: i32,
+    email_verified: bool,
+    email_verification_available: bool,
+    require_admin_mfa: bool,
+}
+
 async fn status(
     State(state): State<AppState>,
     Extension(CurrentUser(user)): Extension<CurrentUser>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(status_projection(&state, user.id).await?))
+) -> Result<Json<SecurityStatus>, ApiError> {
+    let (count, verified) = state.database.mfa_status(user.id).await?;
+    let config = &state.config.read().await.security;
+    Ok(Json(SecurityStatus {
+        enabled: count.is_some(),
+        available: config.mfa_encryption_key.is_some(),
+        recovery_codes_remaining: count.unwrap_or(0),
+        email_verified: verified,
+        email_verification_available: config.smtp_available(),
+        require_admin_mfa: config.require_admin_mfa,
+    }))
 }
-pub async fn status_projection(state: &AppState, user: Uuid) -> Result<Value, ApiError> {
-    let (count, verified) = state.database.mfa_status(user).await?;
-    let config = state.config.read().await.security.clone();
-    Ok(
-        json!({"enabled":count.is_some(),"available":config.mfa_encryption_key.is_some(),"recovery_codes_remaining":count.unwrap_or(0),"email_verified":verified,"email_verification_available":config.smtp_available(),"require_admin_mfa":config.require_admin_mfa}),
-    )
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct MfaEnrollment {
+    challenge_id: Uuid,
+    secret: String,
+    otpauth_uri: url::Url,
+    qr_image: String,
+    expires_in: u32,
 }
+
 async fn enroll(
     State(state): State<AppState>,
     Extension(CurrentUser(user)): Extension<CurrentUser>,
     Extension(CurrentCredential(credential)): Extension<CurrentCredential>,
     Extension(client): Extension<ClientContext>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<MfaEnrollment>, ApiError> {
     web::require_step_up(&credential)?;
     if state.database.has_mfa(user.id).await? {
         return Err(ApiError::conflict("双重验证已经启用"));
@@ -296,9 +329,13 @@ async fn enroll(
         .render::<qrcode::render::svg::Color>()
         .min_dimensions(180, 180)
         .build();
-    Ok(Json(
-        json!({"challenge_id":id,"secret":encoded,"otpauth_uri":uri,"qr_image":format!("data:image/svg+xml;base64,{}",STANDARD.encode(svg)),"expires_in":600}),
-    ))
+    Ok(Json(MfaEnrollment {
+        challenge_id: id,
+        secret: encoded,
+        otpauth_uri: uri,
+        qr_image: format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg)),
+        expires_in: 600,
+    }))
 }
 fn normalize_recovery(value: &str) -> String {
     value
@@ -307,6 +344,13 @@ fn normalize_recovery(value: &str) -> String {
         .collect::<String>()
         .to_ascii_uppercase()
 }
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct RecoveryCodes {
+    recovery_codes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reauthenticate: Option<bool>,
+}
+
 fn recovery_codes(user: Uuid) -> (Vec<String>, Vec<String>) {
     let codes: Vec<String> = (0..8)
         .map(|_| {
@@ -360,7 +404,10 @@ async fn confirm(
             hashes,
         )
         .await?;
-    Ok(Json(json!({"recovery_codes":codes,"reauthenticate":false})))
+    Ok(Json(json!(RecoveryCodes {
+        recovery_codes: codes,
+        reauthenticate: Some(false)
+    })))
 }
 async fn disable(
     State(state): State<AppState>,
@@ -390,5 +437,8 @@ async fn recovery(
     web::require_step_up(&credential)?;
     let (codes, hashes) = recovery_codes(user.id);
     state.database.replace_recovery_codes(&user, hashes).await?;
-    Ok(Json(json!({"recovery_codes":codes})))
+    Ok(Json(json!(RecoveryCodes {
+        recovery_codes: codes,
+        reauthenticate: None
+    })))
 }

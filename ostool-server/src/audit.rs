@@ -69,7 +69,7 @@ pub struct Context {
 #[derive(Clone)]
 struct AuditFacets {
     at: Instant,
-    actions: Value,
+    actions: Vec<AuditAction>,
     resources: Vec<String>,
 }
 #[derive(Clone, Default)]
@@ -79,12 +79,21 @@ pub struct AuditHealth {
     healthy: Arc<AtomicBool>,
     facets: Arc<tokio::sync::Mutex<Option<AuditFacets>>>,
 }
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct AuditStatus {
+    healthy: bool,
+    write_failures: u64,
+}
+
 impl AuditHealth {
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
     }
-    pub fn snapshot(&self) -> Value {
-        json!({"healthy":self.healthy.load(Ordering::Relaxed),"write_failures":self.failures.load(Ordering::Relaxed)})
+    pub fn snapshot(&self) -> AuditStatus {
+        AuditStatus {
+            healthy: self.healthy.load(Ordering::Relaxed),
+            write_failures: self.failures.load(Ordering::Relaxed),
+        }
     }
     fn changed(&self, state: &AppState) {
         self.healthy.store(true, Ordering::Relaxed);
@@ -97,7 +106,8 @@ impl AuditHealth {
     }
 }
 
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, sqlx::FromRow)]
+#[schemars(rename = "AuditEvent")]
 pub struct Event {
     pub id: Uuid,
     pub request_id: Uuid,
@@ -120,7 +130,8 @@ pub struct Event {
     pub duration_ms: Option<i64>,
     pub details: Value,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
+#[schemars(rename = "AuditFilters")]
 pub struct Filters {
     pub q: Option<String>,
     pub action: Option<String>,
@@ -173,6 +184,25 @@ fn db_error(error: sqlx::Error) -> ApiError {
     log::error!("audit database operation failed: {error}");
     ApiError::service_unavailable("审计数据库暂时不可用")
 }
+#[derive(Clone, Serialize, schemars::JsonSchema)]
+struct AuditAction {
+    value: String,
+    label: String,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct AuditPage<'a> {
+    active: bool,
+    query: &'a Filters,
+    items: Vec<Event>,
+    total: i64,
+    page: i64,
+    page_size: i64,
+    actions: Vec<AuditAction>,
+    resources: Vec<String>,
+    retention_days: Option<u32>,
+}
+
 pub async fn page(state: &AppState, filters: &Filters) -> Result<Value, ApiError> {
     filters.validate()?;
     let pool = &state.database;
@@ -186,19 +216,27 @@ pub async fn page(state: &AppState, filters: &Filters) -> Result<Value, ApiError
         let (actions, resources) = pool.audit_facets().await.map_err(db_error)?;
         let actions = actions
             .into_iter()
-            .map(|(value, label)| json!({ "value": value, "label": label }))
+            .map(|(value, label)| AuditAction { value, label })
             .collect();
         *facets = Some(AuditFacets {
             at: Instant::now(),
-            actions: Value::Array(actions),
+            actions,
             resources,
         });
     }
     let cached = facets.as_ref().expect("initialized audit facets").clone();
     drop(facets);
-    Ok(
-        json!({"active":true,"query":filters,"items":items,"total":total,"page":page,"page_size":page_size,"actions":cached.actions,"resources":cached.resources,"retention_days":state.config.read().await.audit.retention_days}),
-    )
+    Ok(json!(AuditPage {
+        active: true,
+        query: filters,
+        items,
+        total,
+        page,
+        page_size,
+        actions: cached.actions,
+        resources: cached.resources,
+        retention_days: state.config.read().await.audit.retention_days
+    }))
 }
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -295,9 +333,14 @@ async fn export(
     )
         .into_response())
 }
-#[derive(Deserialize)]
-struct Cleanup {
+#[derive(schemars::JsonSchema, Deserialize)]
+#[schemars(rename = "AuditCleanup")]
+pub(crate) struct Cleanup {
     keep_days: u32,
+}
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct CleanupResult {
+    deleted: u64,
 }
 async fn manual_cleanup(
     State(state): State<AppState>,
@@ -306,7 +349,7 @@ async fn manual_cleanup(
     let count = cleanup(&state, input.keep_days).await?;
     Ok((
         axum::extract::Extension(CompletedDetails(json!({"deleted":count}))),
-        Json(json!({"deleted":count})),
+        Json(json!(CleanupResult { deleted: count })),
     ))
 }
 pub async fn cleanup(state: &AppState, days: u32) -> Result<u64, ApiError> {

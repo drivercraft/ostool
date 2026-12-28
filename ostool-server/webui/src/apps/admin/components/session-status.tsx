@@ -1,5 +1,5 @@
-import type { AdminSession } from "@/types/api";
-import type { Runtime } from "@/api/events";
+import type { AdminSession } from "@/types/api.generated";
+import type { Runtime } from "@/types/api.generated";
 import { Badge } from "@/components/ui/badge";
 import { FieldHelp } from "@/components/forms";
 import { SerialRuntimeDetails } from "./serial-runtime";

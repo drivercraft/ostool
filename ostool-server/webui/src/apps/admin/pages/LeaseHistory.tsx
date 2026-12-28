@@ -8,7 +8,7 @@ import { Eye, CircuitBoard, Trash2 } from "lucide-react";
 import { api } from "@/api/resources";
 import { useEdition } from "@/edition";
 import { admin, useErrors, useResource } from "@/api/events";
-import type { LeaseFilters, LeaseRecord } from "@/types/api";
+import type { LeaseFiltersForInput, LeaseRecord } from "@/types/api.generated";
 import { PagePanel } from "@/components/page-panel";
 import { ListToolbar } from "@/components/list-toolbar";
 import { RowAction } from "@/components/row-action";
@@ -58,7 +58,7 @@ function duration(record: LeaseRecord) {
 export default function LeaseHistory() {
   const publicEdition = useEdition().enabled;
   const unknownOwner = publicEdition ? "未完成身份绑定" : "本地操作者";
-  const [filters, setFilters] = useState<LeaseFilters>({
+  const [filters, setFilters] = useState<LeaseFiltersForInput>({
     page: 1,
     page_size: 20,
   });
@@ -77,7 +77,7 @@ export default function LeaseHistory() {
   const total = data?.total ?? 0,
     page = data?.page ?? 1,
     size = data?.page_size ?? filters.page_size ?? 20;
-  function change(value: Partial<LeaseFilters>) {
+  function change(value: Partial<LeaseFiltersForInput>) {
     setFilters((old) => ({ ...old, ...value, page: value.page ?? 1 }));
   }
   const footer = (

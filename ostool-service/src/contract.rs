@@ -33,6 +33,7 @@ pub struct SessionCreatedResponse {
     pub ws_url: Option<String>,
 }
 
+#[cfg_attr(feature = "server", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedSessionFileResponse {
     pub filename: String,

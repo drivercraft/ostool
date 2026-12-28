@@ -1,10 +1,5 @@
-import type {
-  AdminBoardUpsertRequest,
-  BoardConfig,
-  LoaderImage,
-  LoaderUpdateJob,
-  VirtualDeviceSummary,
-} from "@/types/api";
+import type * as Wire from "@/types/api.generated";
+import { revision } from "../transport/wire";
 import { request } from "../transport/http";
 import type { AdminStore } from "../store";
 
@@ -13,13 +8,17 @@ export const boards = {
     id: string,
     revision: number,
     incarnation: string,
-    document: import("@/types/api").DeviceDocument,
+    document: Wire.DeviceDocument,
   ) =>
-    request<import("@/types/api").AdminDeviceDocumentView>(
+    request<Wire.AdminDeviceDocumentView>(
       `/api/v1/admin/device-documents/${encodeURIComponent(id)}`,
       {
         method: "PUT",
-        bodyJson: { expected_incarnation: incarnation, revision, document },
+        bodyJson: {
+          expected_incarnation: incarnation,
+          revision,
+          document,
+        } satisfies Wire.DeviceDocumentInput,
         invalidates: ["device_documents", "device_document"],
       },
     ),
@@ -29,24 +28,15 @@ export const boards = {
     incarnation: string,
   ) {
     return request<void>(
-      `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection?expected_revision=${expectedRevision}&expected_incarnation=${encodeURIComponent(incarnation)}`,
+      `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection?expected_revision=${revision(expectedRevision)}&expected_incarnation=${encodeURIComponent(incarnation)}`,
       {
         method: "DELETE",
         invalidates: ["boards", "board_editor", "live"],
       },
     );
   },
-  saveDeviceConnection(
-    id: string,
-    input: {
-      expected_incarnation: string;
-      endpoint: string;
-      token?: string;
-      ca_pem?: string | null;
-      expected_revision?: number;
-    },
-  ) {
-    return request<import("@/types/api").DeviceConnection>(
+  saveDeviceConnection(id: string, input: Wire.ConnectionInput) {
+    return request<Wire.DeviceConnection>(
       `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection`,
       {
         method: "PUT",
@@ -60,7 +50,7 @@ export const boards = {
     version?: string,
     uploadProgress?: (loaded: number, total: number) => void,
   ) {
-    return request<LoaderImage>("/api/v1/admin/loader-images", {
+    return request<Wire.LoaderImage>("/api/v1/admin/loader-images", {
       method: "POST",
       headers: version ? { "X-Image-Version": version } : undefined,
       body: file,
@@ -75,46 +65,47 @@ export const boards = {
     );
   },
   queueLoaderUpdate(boardId: string, imageSha256: string) {
-    return request<LoaderUpdateJob>(
+    return request<Wire.LoaderUpdateJob>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}/loader-updates`,
       {
         method: "POST",
-        bodyJson: { image_sha256: imageSha256 },
+        bodyJson: {
+          image_sha256: imageSha256,
+        } satisfies Wire.QueueLoaderRequest,
         invalidates: ["ota", "live"],
       },
     );
   },
   cancelLoaderUpdate(boardId: string, updateId: string) {
-    return request<LoaderUpdateJob>(
+    return request<Wire.LoaderUpdateJob>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}/loader-updates/${encodeURIComponent(updateId)}`,
       { method: "DELETE", invalidates: ["ota", "live"] },
     );
   },
-  powerAction(payload: {
-    request_id: string;
-    action: "on" | "off";
-    power_management: import("@/types/api").PowerManagementConfig;
-  }) {
-    return request<import("../contracts").PowerResult>(
-      "/api/v1/admin/power-actions",
-      { method: "POST", bodyJson: payload, invalidates: ["live"] },
-    );
+  powerAction(payload: Wire.PowerRequest) {
+    return request<Wire.PowerResult>("/api/v1/admin/power-actions", {
+      method: "POST",
+      bodyJson: payload,
+      invalidates: ["live"],
+    });
   },
   getPowerAction(id: string) {
-    return request<import("../contracts").PowerResult>(
+    return request<Wire.PowerResult>(
       `/api/v1/admin/power-actions/${encodeURIComponent(id)}`,
     );
   },
   recoverPowerAction(id: string) {
-    return request<import("../contracts").PowerResult>(
+    return request<Wire.PowerResult>(
       `/api/v1/admin/power-actions/${encodeURIComponent(id)}/recover`,
       { method: "POST", invalidates: ["power_actions", "live"] },
     );
   },
   createVirtualDevice(macAddress?: string) {
-    return request<VirtualDeviceSummary>("/api/v1/admin/virtual-devices", {
+    return request<Wire.VirtualDeviceSummary>("/api/v1/admin/virtual-devices", {
       method: "POST",
-      bodyJson: { mac_address: macAddress || null },
+      bodyJson: {
+        mac_address: macAddress || null,
+      } satisfies Wire.CreateVirtualDeviceRequest,
       invalidates: ["virtual", "live"],
     });
   },
@@ -127,15 +118,15 @@ export const boards = {
       },
     );
   },
-  createBoard(payload: AdminBoardUpsertRequest) {
-    return request<BoardConfig>("/api/v1/admin/boards", {
+  createBoard(payload: Wire.AdminBoardUpsertRequest) {
+    return request<Wire.BoardConfigResponse>("/api/v1/admin/boards", {
       method: "POST",
       bodyJson: payload,
       invalidates: ["boards", "board_editor", "device_documents", "live"],
     });
   },
-  updateBoard(boardId: string, payload: AdminBoardUpsertRequest) {
-    return request<BoardConfig>(
+  updateBoard(boardId: string, payload: Wire.AdminBoardUpsertRequest) {
+    return request<Wire.BoardConfigResponse>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}`,
       {
         method: "PUT",
@@ -150,7 +141,7 @@ export const boards = {
     expectedRevision: number,
     expectedIncarnation: string,
   ) {
-    return request<BoardConfig>(
+    return request<Wire.BoardConfigResponse>(
       `/api/v1/admin/boards/${encodeURIComponent(boardId)}`,
       {
         method: "PATCH",
@@ -158,7 +149,7 @@ export const boards = {
           disabled,
           expected_revision: expectedRevision,
           expected_incarnation: expectedIncarnation,
-        },
+        } satisfies Wire.SetDisabledRequest,
         invalidates: ["boards", "board_editor", "live"],
       },
     );
@@ -171,7 +162,7 @@ export const boards = {
   ) {
     const query = new URLSearchParams({
       force: String(force),
-      expected_revision: String(expectedRevision),
+      expected_revision: String(revision(expectedRevision)),
       expected_incarnation: expectedIncarnation,
     });
     return request<void>(
@@ -186,8 +177,8 @@ export const boards = {
 
 export function boardSaved(
   store: AdminStore,
-  previous: BoardConfig,
-  saved: BoardConfig,
+  previous: Wire.BoardConfigResponse,
+  saved: Wire.BoardConfigResponse,
 ) {
   if (saved.id !== previous.id) return;
   // Only replace the version we edited. A newer response may already have arrived.

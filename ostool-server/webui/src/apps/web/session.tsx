@@ -6,7 +6,7 @@ import {
   type ReactNode,
 } from "react";
 import { api } from "@/api/resources";
-import { type AuthUser } from "@/api/contracts";
+import { type AuthUser } from "@/types/api.generated";
 import { account, useAccountResource } from "@/api/events";
 import { useEdition } from "@/edition";
 import { sessionSignalKey } from "@/auth-session";
@@ -88,7 +88,10 @@ export function SiteSessionProvider({ children }: { children: ReactNode }) {
     <SessionContext.Provider
       value={{
         ...session,
-        user: session.user ? (profile ?? session.user) : undefined,
+        user:
+          session.user && profile?.id === session.user.id
+            ? { ...session.user, ...profile }
+            : session.user,
       }}
     >
       {children}

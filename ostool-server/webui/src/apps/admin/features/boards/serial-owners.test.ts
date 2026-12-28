@@ -3,7 +3,7 @@ import type {
   AdminBoardSummary,
   SerialPortKey,
   SerialPortSummary,
-} from "@/types/api";
+} from "@/types/api.generated";
 import { indexSerialPorts } from "./serial-owners";
 
 const ports = [0, 1].map((n) => ({
@@ -18,6 +18,10 @@ function board(id: string, key = usb): AdminBoardSummary {
   return {
     id,
     revision: 1,
+    allow_instant_use: false,
+    created_at: null,
+    updated_at: null,
+    dtb_disabled: null,
     incarnation: "incarnation",
     board_type: "demo",
     tags: [],
@@ -33,6 +37,7 @@ it("finds communication and relay aliases in board order without duplicates", ()
   const relay = board("relay", { kind: "usb_path", value: "path1" });
   relay.power_management = {
     kind: "zhongsheng_relay",
+    control: { mode: "switch" },
     key: { kind: "usb_path", value: "other" },
     resolved_device_path: "tty0",
   };
@@ -55,6 +60,7 @@ it("ignores disabled, edited and HTTPboot communication ports but keeps relays",
   http.boot.kind = "httpboot";
   http.power_management = {
     kind: "zhongsheng_relay",
+    control: { mode: "switch" },
     key: { kind: "usb_id", value: "id1" },
     resolved_device_path: null,
   };

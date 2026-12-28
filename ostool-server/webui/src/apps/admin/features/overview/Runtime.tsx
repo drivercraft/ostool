@@ -9,7 +9,7 @@ import {
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { type Connection } from "@/api/events";
-import type { DashboardInfo } from "@/types/api";
+import type { DashboardInfo } from "@/types/api.generated";
 import {
   bytes,
   date,

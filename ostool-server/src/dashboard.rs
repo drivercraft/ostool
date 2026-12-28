@@ -12,7 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize)]
+#[schemars(rename = "DashboardTask")]
 struct Task {
     id: String,
     name: String,
@@ -24,11 +25,69 @@ struct Task {
     last_duration_ms: Option<u64>,
     last_ok: Option<bool>,
 }
+#[derive(Default, Clone, Serialize, schemars::JsonSchema)]
+struct DashboardSample {
+    ready: bool,
+    #[serde(flatten)]
+    metrics: Option<HostMetrics>,
+}
+#[derive(Clone, Serialize, schemars::JsonSchema)]
+struct HostMetrics {
+    sampled_at: DateTime<Utc>,
+    hostname: Option<String>,
+    cpu_percent: Option<f64>,
+    load_average: Option<Vec<f64>>,
+    memory_total: Option<u64>,
+    memory_available: Option<u64>,
+    process_rss: Option<u64>,
+    disk_total: Option<u64>,
+    disk_available: Option<u64>,
+    interface: String,
+    rx_bytes: Option<u64>,
+    tx_bytes: Option<u64>,
+    rx_bytes_per_second: Option<f64>,
+    tx_bytes_per_second: Option<f64>,
+    database_backend: &'static str,
+    database_ok: bool,
+    database_latency_ms: u128,
+    pool_size: u32,
+    pool_idle: usize,
+}
+#[derive(Clone, Serialize, schemars::JsonSchema)]
+struct HistoryPoint {
+    at: DateTime<Utc>,
+    cpu_percent: Option<f64>,
+    memory_percent: Option<f64>,
+    rx: Option<f64>,
+    tx: Option<f64>,
+}
+#[derive(Serialize, schemars::JsonSchema)]
+struct HttpMetrics {
+    requests: u64,
+    errors: u64,
+    inflight: u64,
+    mean_latency_ms: f64,
+    sse_connections: u64,
+}
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct DashboardRuntime {
+    started_at: DateTime<Utc>,
+    uptime_secs: u64,
+    version: &'static str,
+    platform: &'static str,
+    arch: &'static str,
+    pid: u32,
+    logical_cpus: Option<usize>,
+    sample: DashboardSample,
+    history: VecDeque<HistoryPoint>,
+    tasks: Vec<Task>,
+    http: HttpMetrics,
+}
 struct Inner {
     started_at: DateTime<Utc>,
     started: Instant,
-    sample: Mutex<Value>,
-    history: Mutex<VecDeque<Value>>,
+    sample: Mutex<DashboardSample>,
+    history: Mutex<VecDeque<HistoryPoint>>,
     tasks: Mutex<BTreeMap<String, Task>>,
     requests: AtomicU64,
     errors: AtomicU64,
@@ -43,7 +102,7 @@ impl Default for Monitor {
         Self(Arc::new(Inner {
             started_at: Utc::now(),
             started: Instant::now(),
-            sample: Mutex::new(json!({"ready":false})),
+            sample: Mutex::new(DashboardSample::default()),
             history: Mutex::new(VecDeque::new()),
             tasks: Mutex::new(BTreeMap::new()),
             requests: AtomicU64::new(0),
@@ -134,9 +193,31 @@ impl Monitor {
             task.runs += 1;
         }
     }
-    pub fn snapshot(&self) -> Value {
+    pub fn snapshot(&self) -> DashboardRuntime {
         let requests = self.0.requests.load(Ordering::Relaxed);
-        json!({"started_at":self.0.started_at,"uptime_secs":self.0.started.elapsed().as_secs(),"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"pid":std::process::id(),"logical_cpus":std::thread::available_parallelism().map(|v|v.get()).ok(),"sample":*self.0.sample.lock().unwrap(),"history":*self.0.history.lock().unwrap(),"tasks":self.0.tasks.lock().unwrap().values().cloned().collect::<Vec<_>>(),"http":{"requests":requests,"errors":self.0.errors.load(Ordering::Relaxed),"inflight":self.0.inflight.load(Ordering::Relaxed),"mean_latency_ms":if requests==0{0.0}else{self.0.latency_us.load(Ordering::Relaxed) as f64 /requests as f64/1000.0},"sse_connections":self.0.streams.load(Ordering::Relaxed)}})
+        DashboardRuntime {
+            started_at: self.0.started_at,
+            uptime_secs: self.0.started.elapsed().as_secs(),
+            version: env!("CARGO_PKG_VERSION"),
+            platform: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            pid: std::process::id(),
+            logical_cpus: std::thread::available_parallelism().map(|v| v.get()).ok(),
+            sample: self.0.sample.lock().unwrap().clone(),
+            history: self.0.history.lock().unwrap().clone(),
+            tasks: self.0.tasks.lock().unwrap().values().cloned().collect(),
+            http: HttpMetrics {
+                requests,
+                errors: self.0.errors.load(Ordering::Relaxed),
+                inflight: self.0.inflight.load(Ordering::Relaxed),
+                mean_latency_ms: if requests == 0 {
+                    0.0
+                } else {
+                    self.0.latency_us.load(Ordering::Relaxed) as f64 / requests as f64 / 1000.0
+                },
+                sse_connections: self.0.streams.load(Ordering::Relaxed),
+            },
+        }
     }
     pub fn start(&self, state: AppState) {
         self.register("runtime", "服务器运行采样", 5);
@@ -186,32 +267,46 @@ impl Monitor {
                 };
                 let db_latency = ping.elapsed().as_millis();
                 let (pool_size, pool_idle) = state.database.stats();
-                let sample = json!({
-                    "ready": true,
-                    "sampled_at": Utc::now(),
-                    "hostname": raw.hostname,
-                    "cpu_percent": cpu,
-                    "load_average": raw.load,
-                    "memory_total": raw.memory_total,
-                    "memory_available": raw.memory_available,
-                    "process_rss": raw.rss,
-                    "disk_total": raw.disk_total,
-                    "disk_available": raw.disk_available,
-                    "interface": raw.interface,
-                    "rx_bytes": raw.rx,
-                    "tx_bytes": raw.tx,
-                    "rx_bytes_per_second": rx,
-                    "tx_bytes_per_second": tx,
-                    "database_backend": state.database.backend_name(),
-                    "database_ok": database_ok,
-                    "database_latency_ms": db_latency,
-                    "pool_size": pool_size,
-                    "pool_idle": pool_idle,
-                });
+                let sample = DashboardSample {
+                    ready: true,
+                    metrics: Some(HostMetrics {
+                        sampled_at: Utc::now(),
+                        hostname: raw.hostname.clone(),
+                        cpu_percent: cpu,
+                        load_average: raw.load.clone(),
+                        memory_total: raw.memory_total,
+                        memory_available: raw.memory_available,
+                        process_rss: raw.rss,
+                        disk_total: raw.disk_total,
+                        disk_available: raw.disk_available,
+                        interface: raw.interface.clone(),
+                        rx_bytes: raw.rx,
+                        tx_bytes: raw.tx,
+                        rx_bytes_per_second: rx,
+                        tx_bytes_per_second: tx,
+                        database_backend: state.database.backend_name(),
+                        database_ok,
+                        database_latency_ms: db_latency,
+                        pool_size,
+                        pool_idle,
+                    }),
+                };
                 *monitor.0.sample.lock().unwrap() = sample;
                 {
                     let mut history = monitor.0.history.lock().unwrap();
-                    history.push_back(json!({"at":Utc::now(),"cpu_percent":cpu,"memory_percent":raw.memory_total.zip(raw.memory_available).filter(|(total,_)|*total>0).map(|(total,available)|100.0*(total.saturating_sub(available))as f64/total as f64),"rx":rx,"tx":tx}));
+                    history.push_back(HistoryPoint {
+                        at: Utc::now(),
+                        cpu_percent: cpu,
+                        memory_percent: raw
+                            .memory_total
+                            .zip(raw.memory_available)
+                            .filter(|(total, _)| *total > 0)
+                            .map(|(total, available)| {
+                                100.0 * (total.saturating_sub(available)) as f64 / total as f64
+                            }),
+                        rx,
+                        tx,
+                    });
                     while history.len() > 60 {
                         history.pop_front();
                     }
@@ -326,6 +421,30 @@ fn sample_host(path: &std::path::Path, interface: &str) -> Raw {
     }
 }
 
+#[derive(Serialize, schemars::JsonSchema)]
+struct DashboardOperations {
+    boards: usize,
+    board_count_available: Option<usize>,
+    board_states: BTreeMap<&'static str, usize>,
+    sessions: usize,
+    devices: usize,
+    online_devices: usize,
+    conflicting_devices: usize,
+    public: bool,
+    database_available: bool,
+    #[serde(flatten)]
+    counts: crate::persistence::DashboardCounts,
+}
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct DashboardInfo {
+    runtime: DashboardRuntime,
+    operations: DashboardOperations,
+    audit: crate::audit::AuditStatus,
+    power_actions: Vec<ostool_service::admin_power::PowerResult>,
+    ota_jobs: Vec<crate::ota::Job>,
+    audit_retention_days: Option<u32>,
+}
+
 pub async fn projection(state: &AppState) -> Value {
     let boards: Vec<_> = state.boards.read().await.values().cloned().collect();
     let runtimes = state
@@ -369,32 +488,39 @@ pub async fn projection(state: &AppState) -> Value {
     let public = state.config.read().await.edition.is_public();
     let devices = state.loader_registry.snapshots().await;
     let sessions = state.sessions.read().await.len();
-    let mut operations = json!({
-        "boards": total,
-        "board_count_available": available,
-        "board_states": counts,
-        "sessions": sessions,
-        "devices": devices.len(),
-        "online_devices": devices.iter().filter(|d| d.online).count(),
-        "conflicting_devices": devices.iter().filter(|d| d.conflict).count(),
-        "dtbs": null,
-        "public": public,
-    });
-    // Aggregate each table once. The public-only scans are gated by the edition.
-    if let Ok(Ok(counts)) = tokio::time::timeout(
+    let db = tokio::time::timeout(
         Duration::from_secs(2),
         state.database.dashboard_counts(public),
     )
     .await
-    {
-        operations["database_available"] = json!(true);
-        for (key, count) in counts {
-            operations[key] = json!(count);
-        }
-    } else {
-        operations["database_available"] = json!(false);
-    }
-    json!({"runtime":state.monitor.snapshot(),"operations":operations,"audit":state.audit.snapshot(),"power_actions":state.admin_power.snapshots(),"ota_jobs":state.ota.jobs().await.into_iter().map(crate::ota::Job::management_view).collect::<Vec<_>>(),"audit_retention_days":state.config.read().await.audit.retention_days})
+    .ok()
+    .and_then(Result::ok);
+    let operations = DashboardOperations {
+        boards: total,
+        board_count_available: available,
+        board_states: counts,
+        sessions,
+        devices: devices.len(),
+        online_devices: devices.iter().filter(|d| d.online).count(),
+        conflicting_devices: devices.iter().filter(|d| d.conflict).count(),
+        public,
+        database_available: db.is_some(),
+        counts: db.unwrap_or_default(),
+    };
+    json!(DashboardInfo {
+        runtime: state.monitor.snapshot(),
+        operations,
+        audit: state.audit.snapshot(),
+        power_actions: state.admin_power.snapshots(),
+        ota_jobs: state
+            .ota
+            .jobs()
+            .await
+            .into_iter()
+            .map(crate::ota::Job::management_view)
+            .collect(),
+        audit_retention_days: state.config.read().await.audit.retention_days,
+    })
 }
 pub async fn get(axum::extract::State(state): axum::extract::State<AppState>) -> axum::Json<Value> {
     axum::Json(projection(&state).await)
@@ -407,14 +533,14 @@ mod tests {
     fn request_cancellation_releases_inflight_without_inventing_a_response() {
         let monitor = Monitor::default();
         let request = monitor.request();
-        assert_eq!(monitor.snapshot()["http"]["inflight"], 1);
+        assert_eq!(monitor.snapshot().http.inflight, 1);
         drop(request);
-        assert_eq!(monitor.snapshot()["http"]["inflight"], 0);
-        assert_eq!(monitor.snapshot()["http"]["requests"], 0);
+        assert_eq!(monitor.snapshot().http.inflight, 0);
+        assert_eq!(monitor.snapshot().http.requests, 0);
         monitor.request().finish(403);
         let snapshot = monitor.snapshot();
-        assert_eq!(snapshot["http"]["requests"], 1);
-        assert_eq!(snapshot["http"]["errors"], 1);
+        assert_eq!(snapshot.http.requests, 1);
+        assert_eq!(snapshot.http.errors, 1);
     }
     #[test]
     fn parses_kernel_metrics_without_inventing_missing_values() {

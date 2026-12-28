@@ -1,11 +1,11 @@
 import type {
   AdminBoardUpsertRequest,
-  BoardConfig,
+  BoardConfigResponse,
   BootConfig,
   PowerManagementConfig,
   SerialPortKeyKind,
   UbootNetworkMode,
-} from "@/types/api";
+} from "@/types/api.generated";
 type PowerManagementKind = "manual" | "custom" | "zhongsheng_relay" | "qemu";
 type BootKind = "uboot" | "pxe" | "httpboot";
 
@@ -111,7 +111,9 @@ export function defaultFormState(): BoardEditorFormState {
   };
 }
 
-export function boardToFormState(board: BoardConfig): BoardEditorFormState {
+export function boardToFormState(
+  board: BoardConfigResponse,
+): BoardEditorFormState {
   const next = defaultFormState();
   next.id = board.id;
   next.board_type = board.board_type;

@@ -1,4 +1,7 @@
-import type { AdminTftpConfigResponse, TftpStatus } from "@/types/api";
+import type {
+  AdminTftpConfigResponse,
+  TftpStatus,
+} from "@/types/api.generated";
 
 export function savedMessage({ restart_required }: AdminTftpConfigResponse) {
   return restart_required

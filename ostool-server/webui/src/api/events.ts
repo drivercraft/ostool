@@ -2,13 +2,7 @@ import { authSurface } from "@/auth-session";
 import type { Resources } from "./contracts";
 import { AdminStore } from "./store";
 export { AdminStore } from "./store";
-export type {
-  Connection,
-  Envelope,
-  PowerResult,
-  Resources,
-  Runtime,
-} from "./contracts";
+export type { Connection, Envelope, Resources } from "./contracts";
 import { useEffect, useSyncExternalStore } from "react";
 
 type ArrayResourceKey = {

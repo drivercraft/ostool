@@ -13,14 +13,16 @@ pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_DELIVERY_ATTEMPTS: u8 = 3;
 const DELIVERY_RETRY_SECONDS: i64 = 5;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[schemars(rename = "LoaderImage")]
 pub struct Image {
     pub sha256: String,
     pub size: u64,
     pub version: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[schemars(rename = "LoaderUpdatePhase")]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Queued,
@@ -42,10 +44,12 @@ impl Phase {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[schemars(rename = "LoaderUpdateJob")]
 pub struct Job {
     pub created_at: Option<chrono::DateTime<chrono::Utc>>,
     pub board_id: String,
+    #[schemars(with = "String")]
     pub mac_address: httpboot_protocol::MacAddress,
     pub update_id: String,
     pub image: Image,

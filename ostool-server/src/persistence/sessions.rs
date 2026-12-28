@@ -1,6 +1,6 @@
 use super::{Database, accounts::Credential, sql};
 use crate::api::error::ApiError;
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 async fn family(
     db: &mut ostool_service::persistence::query::Transaction,
@@ -15,11 +15,26 @@ async fn family(
         .await?
         .ok_or_else(|| ApiError::unauthorized("登录已失效"))
 }
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct SecuritySession {
+    id: Uuid,
+    client: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+    last_seen_at: chrono::DateTime<chrono::Utc>,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    ip: Option<String>,
+    user_agent: Option<String>,
+    current: bool,
+}
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct SecuritySessions {
+    sessions: Vec<SecuritySession>,
+}
 pub(crate) async fn active_sessions(
     database: &Database,
     user: Uuid,
     current_session: Option<Uuid>,
-) -> Result<Value, ApiError> {
+) -> Result<SecuritySessions, ApiError> {
     let mut tx = database.begin().await?;
     let current = family(&mut tx, user, current_session).await?;
     let rows = tx
@@ -28,8 +43,22 @@ pub(crate) async fn active_sessions(
         .fetch_all()
         .await?;
     tx.commit().await?;
-    let entries=rows.iter().map(|row|Ok(json!({"id":row.try_get::<Uuid,_>("id")?,"client":row.try_get::<String,_>("client_id")?,"created_at":row.try_get::<chrono::DateTime<chrono::Utc>,_>("created_at")?,"last_seen_at":row.try_get::<chrono::DateTime<chrono::Utc>,_>("last_seen_at")?,"expires_at":row.try_get::<chrono::DateTime<chrono::Utc>,_>("absolute_expires_at")?,"ip":row.try_get::<Option<String>,_>("ip")?,"user_agent":row.try_get::<Option<String>,_>("user_agent")?,"current":row.try_get::<Uuid,_>("family_id")?==current}))).collect::<Result<Vec<Value>,sqlx::Error>>()?;
-    Ok(json!({"sessions":entries}))
+    let sessions = rows
+        .iter()
+        .map(|row| {
+            Ok(SecuritySession {
+                id: row.try_get("id")?,
+                client: row.try_get("client_id")?,
+                created_at: row.try_get("created_at")?,
+                last_seen_at: row.try_get("last_seen_at")?,
+                expires_at: row.try_get("absolute_expires_at")?,
+                ip: row.try_get("ip")?,
+                user_agent: row.try_get("user_agent")?,
+                current: row.try_get::<Uuid, _>("family_id")? == current,
+            })
+        })
+        .collect::<Result<_, sqlx::Error>>()?;
+    Ok(SecuritySessions { sessions })
 }
 // Match the owner-first lock order used by grant issuance and rotation.
 // Recheck the caller after acquiring the lock, within the same transaction.

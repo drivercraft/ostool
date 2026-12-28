@@ -1,12 +1,13 @@
+import type { PowerResult } from "@/types/api.generated";
 import { MessageToast } from "@/components/message-toast";
 import { useEffect, useState } from "react";
 import { api } from "@/api/resources";
-import { useList, useResource, type PowerResult } from "@/api/events";
+import { useList, useResource } from "@/api/events";
 import {
   buildPowerManagementConfig,
   type BoardEditorFormState,
 } from "./board-form";
-import type { BoardConfig } from "@/types/api";
+import type { BoardConfigResponse } from "@/types/api.generated";
 import { Button } from "@/components/ui/button";
 import {
   Section,
@@ -227,7 +228,7 @@ export function PowerSettings({
   );
 }
 function useBoardPower(
-  board: BoardConfig | undefined,
+  board: BoardConfigResponse | undefined,
   form: BoardEditorFormState,
   boardActions: BoardFields["boardActions"],
 ) {

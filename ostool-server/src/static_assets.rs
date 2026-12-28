@@ -134,7 +134,7 @@ pub(crate) fn first_asset_path() -> Option<String> {
 
 async fn index_response(path: &str, state: &crate::AppState, nonce: &str) -> Response {
     let config = crate::api::auth::public_config(&*state.config.read().await);
-    asset_response(path.into(), Some(nonce), Some(config))
+    asset_response(path.into(), Some(nonce), Some(serde_json::json!(config)))
 }
 
 fn asset_response(

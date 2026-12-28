@@ -15,7 +15,7 @@ use uuid::Uuid;
 const BOARD_LOCK: i64 = 2999;
 const USER_LOCK: i64 = 3000;
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 pub struct RentalInput {
     pub board_id: String,
     pub user_id: Uuid,
@@ -30,7 +30,7 @@ fn db_error(error: sqlx::Error) -> ApiError {
     ApiError::service_unavailable("租赁数据库暂时不可用")
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Serialize, sqlx::FromRow)]
 pub struct RentalRequest {
     pub id: Uuid,
     pub user_id: Uuid,
@@ -46,7 +46,8 @@ pub struct RentalRequest {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
+#[schemars(rename = "RentalApplication")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RequestInput {
     pub(crate) board_id: String,
@@ -70,7 +71,8 @@ impl RequestInput {
     }
 }
 
-#[derive(Serialize)]
+#[derive(schemars::JsonSchema, Serialize)]
+#[schemars(rename = "RentalApplicationResult")]
 pub(crate) struct ApplicationResult {
     pub(crate) id: Uuid,
     pub(crate) status: &'static str,

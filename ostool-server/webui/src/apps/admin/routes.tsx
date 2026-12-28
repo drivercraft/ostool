@@ -2,7 +2,7 @@ import { lazy, useEffect } from "react";
 import { matchPath, Route, useLocation } from "react-router-dom";
 import { usePermissions } from "@/components/permissions";
 import { admin, type Resources } from "@/api/events";
-import type { Capabilities } from "@/api/contracts";
+import type { Capabilities } from "@/types/api.generated";
 import { boardEditorId } from "./features/boards/board-form";
 
 const DocumentEditor = lazy(() => import("./features/boards/DeviceDocuments"));

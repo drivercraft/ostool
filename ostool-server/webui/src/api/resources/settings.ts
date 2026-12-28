@@ -1,77 +1,83 @@
-import type {
-  AdminServerConfigResponse,
-  AdminTftpConfigResponse,
-  AdminTftpConfigUpdateRequest,
-  AdminTftpStatusResponse,
-  UpdateServerConfigRequest,
-} from "@/types/api";
+import type * as Wire from "@/types/api.generated";
 import { request } from "../transport/http";
 
 export const settings = {
   legalVersion(kind: "terms" | "privacy", version: number) {
-    return request<import("@/types/api").LegalDocument>(
-      `/api/v1/site/legal/${kind}/${version}`,
-    );
+    return request<Wire.LegalDocument>(`/api/v1/site/legal/${kind}/${version}`);
   },
   updateAccountSettings(
     revision: number,
-    settings: import("@/types/api").AccountSettings,
-    secret_updates?: import("@/types/api").SecretUpdates,
+    settings: Wire.AccountSettings,
+    secret_updates?: Wire.SecretUpdates,
   ) {
-    return request<{
-      revision: number;
-      settings: import("@/types/api").AccountSettings;
-    }>("/api/v1/admin/account-settings", {
-      method: "PUT",
-      bodyJson: { revision, settings, secret_updates },
-      invalidates: [
-        "account_settings",
-        "site",
-        "deployment",
-        "mail_deliveries",
-        "security",
-      ],
-    });
+    return request<Wire.SavedAccountSettings>(
+      "/api/v1/admin/account-settings",
+      {
+        method: "PUT",
+        bodyJson: {
+          revision,
+          settings,
+          secret_updates,
+        } satisfies Wire.AccountSettingsInput,
+        invalidates: [
+          "account_settings",
+          "site",
+          "deployment",
+          "mail_deliveries",
+          "security",
+        ],
+      },
+    );
   },
-  updateSite(revision: number, settings: import("@/types/api").SiteSettings) {
-    return request<{ revision: number }>("/api/v1/admin/site-settings", {
+  updateSite(revision: number, settings: Wire.SiteSettings) {
+    return request<Wire.SavedSite>("/api/v1/admin/site-settings", {
       method: "PUT",
-      bodyJson: { revision, settings },
+      bodyJson: { revision, settings } satisfies Wire.SiteUpdate,
       invalidates: ["site", "legal_history", "deployment"],
     });
   },
   testMailConnection(
     revision: number,
-    settings: import("@/types/api").AccountSettings,
-    secret_updates: import("@/types/api").SecretUpdates,
+    settings: Wire.AccountSettings,
+    secret_updates: Wire.SecretUpdates,
   ) {
-    return request<{ message: string }>(
+    return request<Wire.MailTestResult>(
       "/api/v1/admin/account-settings/mail/test",
       {
         method: "POST",
-        bodyJson: { revision, settings, secret_updates },
+        bodyJson: {
+          revision,
+          settings,
+          secret_updates,
+        } satisfies Wire.AccountSettingsInput,
         invalidates: ["mail_deliveries"],
       },
     );
   },
-  updateTftpConfig(payload: AdminTftpConfigUpdateRequest) {
-    return request<AdminTftpConfigResponse>("/api/v1/admin/tftp", {
+  updateTftpConfig(payload: Wire.AdminTftpConfigUpdateRequest) {
+    return request<Wire.AdminTftpConfigResponse>("/api/v1/admin/tftp", {
       method: "PUT",
       bodyJson: payload,
       invalidates: ["tftp", "server"],
     });
   },
   reconcileTftp() {
-    return request<AdminTftpStatusResponse>("/api/v1/admin/tftp/reconcile", {
-      method: "POST",
-      invalidates: ["tftp_status", "live"],
-    });
+    return request<Wire.AdminTftpStatusResponse>(
+      "/api/v1/admin/tftp/reconcile",
+      {
+        method: "POST",
+        invalidates: ["tftp_status", "live"],
+      },
+    );
   },
-  updateServerConfig(payload: UpdateServerConfigRequest) {
-    return request<AdminServerConfigResponse>("/api/v1/admin/server-config", {
-      method: "PUT",
-      bodyJson: payload,
-      invalidates: ["server", "tftp", "network", "deployment", "live"],
-    });
+  updateServerConfig(payload: Wire.UpdateServerConfigRequest) {
+    return request<Wire.AdminServerConfigResponse>(
+      "/api/v1/admin/server-config",
+      {
+        method: "PUT",
+        bodyJson: payload,
+        invalidates: ["server", "tftp", "network", "deployment", "live"],
+      },
+    );
   },
 };

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api } from "@/api/resources";
-import { type HumanProof } from "@/api/contracts";
+import { type HumanProof } from "@/types/api.generated";
 import { HumanVerification } from "@/components/human-verification";
 import { Button } from "@/components/ui/button";
 import { Section, useAction } from "@/components/forms";

@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api } from "@/api/resources";
-import { type AuthUser } from "@/api/contracts";
+import { type AuthUser } from "@/types/api.generated";
 import { Button } from "@/components/ui/button";
 import {
   AccountPasswordField,

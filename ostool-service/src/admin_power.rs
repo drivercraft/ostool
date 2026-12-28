@@ -24,19 +24,20 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Deserialize, Serialize)]
 pub struct PowerRequest {
     pub request_id: String,
     pub action: Action,
     pub power_management: PowerManagementConfig,
 }
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, Deserialize, Serialize)]
+#[schemars(rename = "PowerAction")]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     On,
     Off,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize)]
 pub struct PowerResult {
     pub created_at: Option<chrono::DateTime<chrono::Utc>>,
     pub id: String,

@@ -321,12 +321,18 @@ Linux 使用 inotify 监听串口设备节点、netlink 监听网卡/IPv4、syst
 放在 package 根目录 `migrations/`。`webui/` 使用 React/Vite 多入口：`index.html`
 加载 `src/apps/web/main.tsx`，`admin/index.html` 加载 `src/apps/admin/main.tsx`。
 两个应用的路由、登录、会话和主题独立，公共组件、接口与类型分别位于
-`src/components/`、`src/api/` 和 `src/types/api.ts`；不能相互导入私有页面。
+`src/components/`、`src/api/` 和 `src/types/api.generated.ts`；不能相互导入私有页面。
 
 全局样式入口为 `src/styles/global.css`。构建同时生成两个 HTML 和共享的
 带哈希资源；Vite 开发代理默认连接 4175 后端。数据库、域名与密钥不应编入 `VITE_*`。
 
 ## 开发与验证
+
+HTTP 和 SSE 类型由 Rust 的 Serde DTO 生成。共享类型在 `ostool-service`，Lab 专属类型在
+`ostool-server`。新增 Web 使用的类型时，在 `ostool-server/src/web_contracts.rs` 按请求或响应登记，
+分开处理反序列化默认值和序列化省略条件。只登记对外投影，禁止导出内部凭据或数据库实体。
+运行 `pnpm --dir ostool-server/webui contracts:generate`，审查并提交 `src/types/api.generated.ts`。
+普通 Web 构建直接使用该文件。表单和组合视图留在前端，事件及版本边界仍需运行时验证。
 
 前端使用 React、TypeScript、Vite、Tailwind 和官方 shadcn 源码组件，pnpm 固定
 为 10.33.0。Prettier 维护 TSX/样式格式，Vitest 覆盖 API、事件流和业务算法。
@@ -337,6 +343,7 @@ CI 使用 Node.js 24 和 Chromium 运行 `webui/e2e/` 下的 Playwright 冒烟�
 
 ```bash
 pnpm --dir ostool-server/webui install --frozen-lockfile
+pnpm --dir ostool-server/webui contracts:check
 pnpm --dir ostool-server/webui test
 pnpm --dir ostool-server/webui build
 RUST_TEST_THREADS=4 cargo test -p ostool-server

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import type { Runtime } from "@/api/events";
+import type { Runtime } from "@/types/api.generated";
 import { boardStatus, canDeleteBoard, getBoardActions } from "./board-status";
 
 const board = { disabled: false, dtb_disabled: false };
@@ -7,6 +7,10 @@ const idle: Runtime = {
   lease_state: "idle",
   active_session_id: null,
   last_release_error: null,
+  persistence_error: null,
+  persistence_pending: false,
+  shared_resource_busy: false,
+  updated_at: "",
 };
 
 it("does not assume that boards arriving before the runtime snapshot are idle", () => {
