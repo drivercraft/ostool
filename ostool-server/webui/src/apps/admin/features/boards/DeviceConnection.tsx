@@ -45,6 +45,7 @@ export function DeviceConnection({
   const editable = useEditableResource({
     ...useAdminEdit("board_editor", "connection:" + id),
     source: connectionSnapshot(source),
+    allowRemoval: true,
     sourceReplaced,
     refresh: () => admin.refresh(["board_editor"]),
     secretDirty: credential.formState.isDirty,

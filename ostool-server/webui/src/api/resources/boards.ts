@@ -1,8 +1,9 @@
 import { mutate } from "../mutations";
 import type * as Wire from "@/types/api.generated";
 import { revision } from "../transport/wire";
-import { request } from "../transport/http";
-import type { AdminStore } from "../store";
+import { connectionSaved, type Snapshot } from "../queries";
+import { ApiRequestError, classifyEditError, request } from "../transport/http";
+import { pageEvents, type AdminStore } from "../events";
 
 export const boards = {
   saveDeviceDocument: (
@@ -44,8 +45,9 @@ export const boards = {
       {
         method: "PUT",
         bodyJson: input,
-        invalidates: ["boards", "board_editor", "live"],
+        invalidates: ["boards", "live"],
         fromEvents: true,
+        onSettled: connectionCommit(pageEvents(), id, input),
       },
     );
   },
@@ -193,4 +195,53 @@ export function boardSaved(
   const editor = store.get("board_editor");
   if (editor?.board !== previous) return;
   store.publish("board_editor", { ...editor, board: saved });
+}
+
+// Capture the observed query, not just the board name. Reopening the same ID
+// or signing in again must never route a late write to a different editor.
+function connectionCommit(
+  store: AdminStore,
+  id: string,
+  {
+    expected_incarnation: incarnation,
+    expected_revision: revision,
+  }: Wire.ConnectionInput,
+) {
+  const query = store.currentQuery("board_editor");
+  const matches = () => {
+    const editor = store.get("board_editor");
+    return (
+      !!incarnation &&
+      editor?.id === id &&
+      !editor.replaced &&
+      editor.board?.incarnation === incarnation
+    );
+  };
+  if (!query || !matches()) return;
+  const interrupted = query.state.fetchStatus !== "idle";
+  if (interrupted) void store.cancel("board_editor");
+  const before = query.state.dataUpdateCount;
+  return (saved: Wire.DeviceConnection | undefined, error: unknown) => {
+    if (store.currentQuery("board_editor") !== query || !matches()) return;
+    const unchanged = query.state.dataUpdateCount === before;
+    if (!saved) {
+      if (interrupted && unchanged && classifyEditError(error) === "retry")
+        store.refresh(["board_editor"]);
+      return;
+    }
+    if (saved.board_id !== id || saved.incarnation !== incarnation)
+      throw new ApiRequestError(
+        "原设备已被替换，请重新打开设备",
+        "board_incarnation_conflict",
+        409,
+      );
+    // The counter advances even if structural sharing reused an identical
+    // empty snapshot. Do not publish a PUT over a later read or push.
+    void store.cancel("board_editor");
+    if (unchanged)
+      store.client.setQueryData<Snapshot>(query.queryKey, (current) =>
+        connectionSaved(current, saved, revision ?? 0),
+      );
+    store.refresh(["board_editor"]);
+  };
 }

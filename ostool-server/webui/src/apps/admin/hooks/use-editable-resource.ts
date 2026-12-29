@@ -26,13 +26,12 @@ type Options<T extends FieldValues> = {
   isCurrent?: () => boolean;
   secretDirty?: boolean;
   sourceReplaced?: boolean;
+  allowRemoval?: boolean;
 };
 type Baseline = Version & {
   key: string;
   blocked?: Failure;
-  // A missing connection is an absence, not an ordered revision. Ignore only
-  // the stale input still displayed between a successful write and its reread.
-  awaiting?: number;
+  deleted?: boolean;
 };
 
 function version(key: string, { incarnation, revision }: Version): Baseline {
@@ -43,6 +42,7 @@ export function useEditableResource<T extends FieldValues>({
   resourceKey: key,
   source,
   sourceReplaced = false,
+  allowRemoval = false,
   secretDirty = false,
   save,
   refresh,
@@ -61,6 +61,7 @@ export function useEditableResource<T extends FieldValues>({
     undefined,
   );
   const dirty = isDirty || secretDirty;
+  const revision = baseline.deleted ? 0 : baseline.revision;
   const replaced =
     sourceReplaced ||
     baseline.blocked === "replaced" ||
@@ -68,7 +69,7 @@ export function useEditableResource<T extends FieldValues>({
   const incoming =
     !sameVersion(baseline, source) &&
     !older(source, baseline) &&
-    baseline.awaiting !== source.revision;
+    (allowRemoval || source.revision > 0 || replaced);
   const conflict = replaced || !!baseline.blocked || (incoming && dirty);
 
   useLayoutEffect(
@@ -96,17 +97,17 @@ export function useEditableResource<T extends FieldValues>({
         acceptWrite(receipt.submitted, receipt.result);
       return;
     }
-    if (baseline.awaiting !== undefined && sameVersion(baseline, source)) {
-      setBaseline({ ...baseline, awaiting: undefined });
+    if (baseline.deleted && source.revision === 0) {
+      setBaseline(version(key, source));
     } else if (incoming && !baseline.blocked) {
       if (dirty) setBaseline({ ...baseline, blocked: "revision" });
       else accept(source);
     }
   });
 
-  function accept(snapshot: Snapshot<T>, awaiting?: number) {
+  function accept(snapshot: Snapshot<T>, deleted = false) {
     form.reset(snapshot.value);
-    setBaseline({ ...version(key, snapshot), awaiting });
+    setBaseline({ ...version(key, snapshot), deleted });
   }
 
   function reload() {
@@ -130,7 +131,7 @@ export function useEditableResource<T extends FieldValues>({
     running.current = id;
     const active = () => running.current === id && isCurrent?.() !== false;
     const accepted: Snapshot<T> = {
-      revision: baseline.revision,
+      revision,
       incarnation: baseline.incarnation,
       value: defaultValues as T,
     };
@@ -165,28 +166,22 @@ export function useEditableResource<T extends FieldValues>({
   }
 
   function acceptWrite(submitted: T, result: SaveResult<T>) {
-    const deleted = "kind" in result;
-    const confirmed = deleted
-      ? source.revision > baseline.revision
-        ? source
-        : {
-            incarnation: baseline.incarnation,
-            revision: 0,
-            value: result.value,
-          }
-      : result;
+    // A 204 clears the form, but the last observed server version remains
+    // the comparison baseline until the joint read confirms removal.
+    const deleted = "kind" in result && source.revision === baseline.revision;
+    const confirmed =
+      "kind" in result
+        ? deleted
+          ? { ...baseline, value: result.value }
+          : source
+        : result;
     const changes = editsSinceSubmit(
       submitted,
       form.getValues(),
       confirmed.value,
     );
     const takeNewer = !changes.length && incoming && older(confirmed, source);
-    const next = takeNewer ? source : confirmed;
-    const awaiting =
-      sameVersion(source, baseline) && !sameVersion(next, source)
-        ? source.revision
-        : undefined;
-    accept(next, awaiting);
+    accept(takeNewer ? source : confirmed, deleted);
     for (const [path, value] of changes) {
       const name = path as FieldPath<T>;
       form.setValue(name, value as FieldPathValue<T, typeof name>, {
@@ -201,7 +196,7 @@ export function useEditableResource<T extends FieldValues>({
     form,
     draft: form.watch(),
     saved: incoming ? source.value : (defaultValues as T),
-    revision: baseline.revision,
+    revision,
     dirty,
     saving,
     conflict,

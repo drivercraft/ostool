@@ -12,10 +12,11 @@ import {
   readResource,
   classifyEditError,
 } from "@/api/transport/http";
-import { type Capabilities } from "@/types/api.generated";
 import type { Resources } from "./contracts";
 import type {
   AuditFiltersForInput,
+  Capabilities,
+  DeviceConnection,
   LeaseFiltersForInput,
   ListFiltersForInput,
   RentalEditorFiltersForInput,
@@ -304,9 +305,10 @@ function resources(view: View): Resource[] {
             );
           if (!view.capabilities.device_connections)
             return { board_editor: { id: boardId, board } };
-          const device_connection = await readResource<
-            import("@/types/api.generated").DeviceConnection
-          >(path + "/device-connection", signal);
+          const device_connection = await readResource<DeviceConnection>(
+            path + "/device-connection",
+            signal,
+          );
           if (
             board.incarnation &&
             device_connection.board_id === boardId &&
@@ -439,6 +441,24 @@ export function mergeFields(
   if (Object.keys(issues).length) next.issues = issues;
   else delete next.issues;
   return next;
+}
+
+export function connectionSaved(
+  current: Snapshot | undefined,
+  saved: DeviceConnection,
+  expectedRevision: number,
+) {
+  const editor = current?.board_editor;
+  if (
+    !editor?.board ||
+    editor.replaced ||
+    editor.board.id !== saved.board_id ||
+    editor.board.incarnation !== saved.incarnation ||
+    editor.device_connection?.revision !== expectedRevision ||
+    saved.revision <= expectedRevision
+  )
+    return undefined;
+  return { ...current, board_editor: { ...editor, device_connection: saved } };
 }
 
 function shareSnapshot(previous: unknown, incoming: unknown) {
