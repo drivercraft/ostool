@@ -131,6 +131,7 @@ export interface PxeProfile {
 }
 
 export interface UefiHttpProfile {
+  dtb_name?: string | null;
   kind: "httpboot";
   serial_parameters?: AxloaderSerialParameters | null;
 }

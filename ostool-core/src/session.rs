@@ -41,6 +41,7 @@ pub struct SessionBootCommand {
     pub kernel_size: u64,
     pub kernel_sha256: String,
     pub initramfs: Option<httpboot_protocol::BootFile>,
+    pub dtb: Option<httpboot_protocol::BootFile>,
     pub cmdline: Option<String>,
 }
 

@@ -17,6 +17,7 @@ pub const DEVICE_PROTOCOL_VERSION_HEADER: &str = "X-Axloader-Protocol-Version";
 pub const UNSUPPORTED_PROTOCOL_CODE: &str = "unsupported_protocol";
 pub const UNSUPPORTED_PROTOCOL_MESSAGE: &str = "axloader protocol 7 is required";
 pub const MAX_HOST_CMDLINE_BYTES: usize = 4095;
+pub const MAX_HTTP_BOOT_DTB_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_HTTP_BOOT_INITRAMFS_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn valid_host_cmdline(value: &str) -> bool {
@@ -169,6 +170,12 @@ pub struct DeviceBootJob {
     pub boot_id: String,
     pub kernel: DeviceBootImage,
     pub initramfs: Option<DeviceBootImage>,
+    /// Omit for v7 devices whose manifest rejects unknown fields.
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub dtb: Option<DeviceBootImage>,
     pub cmdline: Option<String>,
 }
 
@@ -189,7 +196,28 @@ pub struct DeviceBootStatus {
     pub phase: String,
     pub kernel_received: bool,
     pub initramfs_received: bool,
+    /// Missing on older devices, which cannot accept a separate target tree.
+    #[cfg_attr(feature = "json", serde(default = "dtb_not_requested"))]
+    pub dtb_received: bool,
     pub last_error: Option<DeviceOperationError>,
+}
+
+#[cfg(all(feature = "alloc", feature = "json"))]
+const fn dtb_not_requested() -> bool {
+    true
+}
+
+/// Loader capabilities are reported by the device, never chosen by a job.
+#[cfg(feature = "alloc")]
+#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BootCapabilities {
+    /// A separate device tree can be installed for the next kernel.
+    pub dtb: bool,
+    /// Limit on kernel bytes in transit, independent of firmware update limits.
+    pub max_kernel_bytes: u64,
+    /// Non-secure ARM exception level retained for direct kernel entry.
+    pub entry_el: Option<u8>,
 }
 
 #[cfg(feature = "alloc")]
@@ -211,6 +239,11 @@ pub struct LoaderDeviceStatus {
     #[cfg_attr(feature = "json", serde(deserialize_with = "deserialize_arch_name"))]
     pub arch: String,
     pub loader_version: String,
+    #[cfg_attr(
+        feature = "json",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub boot_capabilities: Option<BootCapabilities>,
     pub hardware: LoaderHardwareInfo,
     pub boot: Option<DeviceBootStatus>,
     pub ota: Option<LoaderOtaState>,
@@ -421,6 +454,7 @@ mod tests {
         let base = DeviceBootJob {
             boot_id: "boot-1".into(),
             kernel: kernel.clone(),
+            dtb: None,
             initramfs: None,
             cmdline: None,
         };
@@ -451,6 +485,14 @@ mod tests {
             let decoded: DeviceBootJob = serde_json::from_value(value).unwrap();
             assert_eq!(decoded.kernel, base.kernel);
         }
+
+        let mut with_tree = serde_json::to_value(&base).unwrap();
+        assert!(with_tree.get("dtb").is_none());
+        with_tree["dtb"] = serde_json::json!({"size": 128, "sha256": "ab".repeat(32)});
+        let job: DeviceBootJob = serde_json::from_value(with_tree.clone()).unwrap();
+        assert_eq!(serde_json::to_value(job).unwrap(), with_tree);
+        with_tree["dtb"]["load_address"] = serde_json::json!(4096);
+        assert!(serde_json::from_value::<DeviceBootJob>(with_tree).is_err());
 
         for field in ["arch", "image_format", "entry_symbol"] {
             let mut value = serde_json::to_value(&base).unwrap();
