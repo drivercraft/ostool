@@ -197,19 +197,33 @@ test("设备文档发布后跨标签更新保留草稿、焦点与滚动位置",
     if (request.url().endsWith("/api/v1/site/device-documents")) summaries++;
   });
   await page.setViewportSize({ width: 1280, height: 550 });
+  // The detail editor is lazy-loaded. Make its first GET precede the snapshot.
+  const firstDetail = page.waitForResponse(
+    "**/api/v1/admin/device-documents/board-a",
+  );
+  await page.route(
+    /\/api\/v1\/admin\/events\?.*device_documents/,
+    async (route) => {
+      await firstDetail;
+      await route.continue();
+    },
+    { times: 1 },
+  );
   await page.goto("/qcl/device-documents/board-a");
   const title = page.getByLabel("公开标题", { exact: true });
   await title.fill("开发板说明");
-  expect(requests).toEqual(["GET"]);
-  expect(summaries).toBe(1);
+  await expect.poll(() => requests).toEqual(["GET", "GET"]);
+  await expect.poll(() => summaries).toBe(2);
+  requests.length = 0;
+  summaries = 0;
   const publish = page.getByRole("button", { name: "保存并发布" });
   await publish.click();
-  await expect.poll(() => requests).toEqual(["GET", "PUT", "GET"]);
+  await expect.poll(() => requests).toEqual(["PUT", "GET"]);
   const peer = await context.newPage();
   await peer.goto(page.url());
   const other = peer.getByLabel("公开标题", { exact: true });
   await expect(other).toHaveValue("开发板说明");
-  expect(summaries).toBe(2);
+  expect(summaries).toBe(1);
   const details = page.getByLabel("详细介绍", { exact: true });
   await details.fill("本地未发布的介绍");
   await details.evaluate((input) => input.scrollIntoView({ block: "center" }));
@@ -226,8 +240,8 @@ test("设备文档发布后跨标签更新保留草稿、焦点与滚动位置",
   await peer.getByRole("button", { name: "保存并发布" }).click();
   const reload = page.getByRole("button", { name: "载入最新文档" });
   await expect(reload).toBeVisible();
-  expect(requests).toEqual(["GET", "PUT", "GET", "GET"]);
-  expect(summaries).toBe(3);
+  expect(requests).toEqual(["PUT", "GET", "GET"]);
+  expect(summaries).toBe(2);
   await expect(details).toHaveValue("本地未发布的介绍");
   await expect(details).toBeFocused();
   expect(await scrollTop()).toBeGreaterThan(0);

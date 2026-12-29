@@ -315,7 +315,7 @@ it("revalidates REST queries on a reconnect snapshot without reloading live data
   expect(paths).toEqual(["/api/v1/admin/dtbs"]);
 });
 
-it("refreshes REST data on a replay gap but skips duplicate reads on subscription changes", async () => {
+it("refreshes active REST data on a replay gap and skips inactive topics", async () => {
   const store = setup();
   vi.stubGlobal("EventSource", TestStream);
   const paths: string[] = [];
@@ -323,37 +323,41 @@ it("refreshes REST data on a replay gap but skips duplicate reads on subscriptio
     paths.push(path);
     return Response.json([]);
   });
-  const snapshot = (revision: number, topic: string) =>
+  const snapshot = (revision: number) =>
     store.apply({
       kind: "snapshot",
       epoch: "test",
       revision,
       data: {},
-      invalidated: [topic],
+      invalidated: ["dtbs", "roles"],
     });
   store.setTopics(["dtbs"]);
   store.connect();
-  snapshot(1, "dtbs");
+  snapshot(1);
   await vi.advanceTimersByTimeAsync(100);
-  expect(paths).toEqual(["/api/v1/site", "/api/v1/admin/dtbs"]);
+  expect(paths).toEqual([
+    "/api/v1/site",
+    "/api/v1/admin/dtbs",
+    "/api/v1/admin/dtbs",
+  ]);
   paths.length = 0;
-  snapshot(300, "dtbs");
+  snapshot(300);
   await vi.advanceTimersByTimeAsync(100);
   expect(paths).toEqual(["/api/v1/admin/dtbs"]);
   paths.length = 0;
   store.setTopics(["roles"]);
-  snapshot(301, "roles");
+  snapshot(301);
   await vi.advanceTimersByTimeAsync(100);
-  expect(paths).toEqual(["/api/v1/admin/roles"]);
+  expect(paths).toEqual(["/api/v1/admin/roles", "/api/v1/admin/roles"]);
 });
 
 it.each([
-  ["same cursor", "e", 1, 1],
-  ["missed update", "e", 2, 2],
-  ["server restart", "next", 1, 2],
+  ["same cursor", "e", 1, 2, 1],
+  ["missed update", "e", 2, 3, 2],
+  ["server restart", "next", 1, 3, 2],
 ] as const)(
-  "rechecks only retained queries across a subscription change (%s)",
-  async (_, epoch, revision, reads) => {
+  "rechecks retained and new queries only across a cursor gap (%s)",
+  async (_, epoch, revision, dtbReads, boardReads) => {
     const store = setup();
     vi.stubGlobal("EventSource", TestStream);
     const paths: string[] = [];
@@ -384,9 +388,9 @@ it.each([
       invalidated: ["dtbs", "boards"],
     });
     await vi.advanceTimersByTimeAsync(1);
-    expect(store.get("dtbs")?.[0].name).toBe(reads + ".dtb");
-    expect(paths.filter((p) => p.endsWith("/boards"))).toHaveLength(1);
-    expect(paths).toHaveLength(reads + 2);
+    expect(store.get("dtbs")?.[0].name).toBe(dtbReads + ".dtb");
+    expect(paths.filter((p) => p.endsWith("/boards"))).toHaveLength(boardReads);
+    expect(paths).toHaveLength(1 + dtbReads + boardReads);
   },
 );
 
@@ -398,6 +402,55 @@ function pendingRead(signal = new AbortController().signal) {
   });
   return { signal, response, finish };
 }
+
+it.each([
+  ["initial", "before snapshot"],
+  ["initial", "after refresh"],
+  ["added", "before snapshot"],
+  ["added", "after refresh"],
+] as const)(
+  "rechecks an invalidated %s subscription once when the old GET finishes %s",
+  async (entry, timing) => {
+    const store = setup();
+    vi.stubGlobal("EventSource", TestStream);
+    const reads: ReturnType<typeof pendingRead>[] = [];
+    vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+      if (!path.endsWith("/dtbs")) return Response.json([]);
+      const read = pendingRead(init.signal!);
+      reads.push(read);
+      if (reads.length > 1) read.finish([{ name: "B.dtb" }]);
+      return read.response;
+    });
+    store.setTopics(entry === "initial" ? ["dtbs"] : ["boards"]);
+    store.connect();
+    if (entry === "added") {
+      store.apply({ kind: "snapshot", epoch: "e", revision: 1, data: {} });
+      store.setTopics(["boards", "dtbs"]);
+    }
+    expect(reads).toHaveLength(1);
+    if (timing === "before snapshot") {
+      reads[0].finish([{ name: "A.dtb" }]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(store.get("dtbs")?.[0].name).toBe("A.dtb");
+    }
+    store.apply({
+      kind: "snapshot",
+      epoch: "e",
+      revision: 2,
+      data: {},
+      invalidated: ["dtbs"],
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    if (timing === "after refresh") {
+      expect(store.get("dtbs")?.[0].name).toBe("B.dtb");
+      reads[0].finish([{ name: "A.dtb" }]);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(store.get("dtbs")?.[0].name).toBe("B.dtb");
+    expect(reads).toHaveLength(2);
+    expect(reads[0].signal.aborted).toBe(timing === "after refresh");
+  },
+);
 
 it("reads after the last invalidation during both initial and cached GETs", async () => {
   const store = setup();
