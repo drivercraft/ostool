@@ -3358,7 +3358,7 @@ dependencies = [
 
 [[package]]
 name = "ostool-serial"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "httpboot-protocol",

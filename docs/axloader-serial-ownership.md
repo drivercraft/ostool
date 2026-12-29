@@ -110,7 +110,7 @@ TGOS 使用 `cargo fmt --package axloader --package axbuild`、`cargo xtask clip
 
 ### 4.2 发布顺序
 
-`httpboot-protocol 0.7` 继续使用 v7 设备协议和 `ostool-serial 0.2` 系列。锁文件由 Cargo 重新生成，不手工拼接。先审查并发布协议，再发布组件及 ostool，更新 TGOS 的 registry 锁文件后再协调升级；不维护 v2-v6 dual series 或旧入口过渡层。
+`ostool-serial 0.3` 使用 `httpboot-protocol 0.7`，线上设备协议仍为 v7。锁文件由 Cargo 重新生成，不手工拼接。先审查并发布协议，再发布组件及 ostool，更新 TGOS 的 registry 锁文件后再协调升级；不维护 v2-v6 dual series 或旧入口过渡层。
 
 维护窗口先排空 session 和 OTA，停止旧 server，人工备份并整理旧配置与 OTA 观测缓存，再安装 v7 axloader 和配套 CLI/server。新 server 不通过旧协议桥接升级旧 loader，旧写请求因缺版本头直接得到 `400 unsupported_protocol`。启动身份和定位不持久化，重启后再次进入 axloader 才能绑定。当前验证范围是 x86_64 UEFI、Linux 宿主和可信实验网络；部署、实体板卡刷写和新架构支持独立授权。
 
