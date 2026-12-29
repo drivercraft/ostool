@@ -30,7 +30,7 @@ url = {version = "2", features = ["serde"]}
 
 httpboot-protocol = { version = "0.7", path = "./httpboot-protocol" }
 
-ostool-serial = { version = "0.2", path = "./ostool-serial", default-features = false }
+ostool-serial = { version = "0.3", path = "./ostool-serial", default-features = false }
 
 # Error handling
 thiserror = "2"

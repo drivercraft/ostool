@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/drivercraft/ostool/compare/ostool-serial-v0.2.2...ostool-serial-v0.3.0) - 2026-12-29
+
+### Changed
+
+- Use `httpboot-protocol` 0.7 for the public serial parameters and MAC address types. Consumers using these types directly must also upgrade to 0.7.
+
 ## [0.2.2](https://github.com/drivercraft/ostool/compare/ostool-serial-v0.2.1...ostool-serial-v0.2.2) - 2026-12-15
 
 ### Other
