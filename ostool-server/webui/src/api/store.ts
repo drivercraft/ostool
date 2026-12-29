@@ -182,19 +182,6 @@ export class AdminStore {
     const generation = this.scopeGeneration;
     return () => generation === this.scopeGeneration;
   }
-  editingBoard(id: string) {
-    return this.boardEditorId === id;
-  }
-  confirmDelete(id: string) {
-    // A 204 is not a snapshot. Retain any newer version until the joint GET
-    // or a complete event replaces the editor, including this pending flag.
-    const editor = this.get("board_editor");
-    if (editor?.id === id) {
-      this.client.setQueryData(this.key("board_editor"), {
-        board_editor: { ...editor, confirmingDelete: true },
-      });
-    }
-  }
   cancel(topic: string) {
     const query = this.activeQuery(topic);
     if (query) this.invalidations.delete(query);

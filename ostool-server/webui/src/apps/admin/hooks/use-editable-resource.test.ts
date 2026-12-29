@@ -356,7 +356,7 @@ function connection(revision: number, incarnation = "A"): DeviceConnection {
   };
 }
 
-async function connectionStore() {
+async function connectionStore(initial = 0) {
   vi.useFakeTimers();
   vi.stubGlobal(
     "EventSource",
@@ -368,8 +368,9 @@ async function connectionStore() {
   vi.spyOn(events, "pageEvents").mockReturnValue(store);
   const reads: { signal: AbortSignal; finish: (rev: number) => void }[] = [];
   const writes: {
-    body: object;
-    finish: (result: DeviceConnection) => void;
+    method: string;
+    body?: object;
+    finish: (result?: DeviceConnection) => void;
     fail: () => void;
   }[] = [];
   let boardReads = 0;
@@ -378,11 +379,17 @@ async function connectionStore() {
       boardReads++;
       return Response.json({ id: "demo", incarnation: "A", revision: 8 });
     }
-    if (init.method === "PUT")
+    if (init.method === "PUT" || init.method === "DELETE")
       return new Promise<Response>((resolve) => {
         writes.push({
-          body: JSON.parse(String(init.body)),
-          finish: (result) => resolve(Response.json(result)),
+          method: init.method!,
+          body: init.body && JSON.parse(String(init.body)),
+          finish: (result) =>
+            resolve(
+              result
+                ? Response.json(result)
+                : new Response(null, { status: 204 }),
+            ),
           fail: () => resolve(new Response(null, { status: 503 })),
         });
       });
@@ -403,7 +410,7 @@ async function connectionStore() {
   store.connect();
   store.apply({ kind: "snapshot", epoch: "e", revision: 1, data: {} });
   await vi.advanceTimersByTimeAsync(1);
-  reads[0].finish(0);
+  reads[0].finish(initial);
   await vi.advanceTimersByTimeAsync(1);
   return { store, reads, writes, boardReads: () => boardReads };
 }
@@ -617,4 +624,117 @@ it("replaces an interrupted GET if the credential PUT fails without retrying the
   reads[2].finish(12);
   await vi.advanceTimersByTimeAsync(1);
   expect(store.get("board_editor")?.device_connection?.revision).toBe(12);
+});
+
+it.each([
+  "interrupted",
+  "idle",
+  "reading",
+  "push",
+  "logout",
+  "reopened",
+  "replaced",
+])(
+  "recovers a GET after DELETE fails only in the interrupted editor (%s)",
+  async (scenario) => {
+    const { store, reads, writes, boardReads } = await connectionStore(10);
+    if (scenario !== "idle") {
+      store.apply({
+        kind: "update",
+        epoch: "e",
+        revision: 2,
+        data: {},
+        invalidated: ["board_editor"],
+      });
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    const removal = api.removeDeviceConnection("demo", 10, "A");
+    await vi.advanceTimersByTimeAsync(1);
+    if (scenario !== "idle") expect(reads[1].signal.aborted).toBe(true);
+    if (scenario === "logout") store.setScope("site");
+    if (scenario === "reading") {
+      store.refresh(["board_editor"]);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    if (scenario === "reopened") {
+      store.setTopics([]);
+      store.setTopics([], "demo");
+      await vi.advanceTimersByTimeAsync(1);
+      reads[2].finish(12);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    if (scenario === "push" || scenario === "replaced") {
+      const editor = store.get("board_editor")!;
+      const incarnation = scenario === "push" ? "A" : "B";
+      store.apply({
+        kind: "update",
+        epoch: "e",
+        revision: 3,
+        data: {
+          board_editor: {
+            ...editor,
+            board: { ...editor.board!, incarnation },
+            device_connection: connection(12, incarnation),
+          },
+        },
+      });
+    }
+    const before = reads.length;
+    writes[0].fail();
+    await expect(removal).rejects.toMatchObject({ status: 503 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(writes.map((w) => w.method)).toEqual(["DELETE"]);
+    expect(reads).toHaveLength(before + Number(scenario === "interrupted"));
+    expect(boardReads()).toBe(reads.length);
+    if (scenario === "interrupted" || scenario === "reading")
+      reads[2].finish(12);
+    if (scenario !== "idle") reads[1].finish(10);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get("board_editor")?.device_connection?.revision).toBe(
+      scenario === "logout" ? undefined : scenario === "idle" ? 10 : 12,
+    );
+  },
+);
+
+it("does not mark a reopened editor as pending when an old DELETE succeeds", async () => {
+  const { store, reads, writes } = await connectionStore(10);
+  const removal = api.removeDeviceConnection("demo", 10, "A");
+  await vi.advanceTimersByTimeAsync(1);
+  store.setTopics([]);
+  store.setTopics([], "demo");
+  await vi.advanceTimersByTimeAsync(1);
+  reads[1].finish(12);
+  await vi.advanceTimersByTimeAsync(1);
+  writes[0].finish();
+  await removal;
+  await vi.advanceTimersByTimeAsync(1);
+  expect(store.get("board_editor")?.confirmingDelete).toBeUndefined();
+  expect(store.get("board_editor")?.device_connection).toEqual(connection(12));
+  expect(reads).toHaveLength(2);
+});
+
+it("abandons a DELETE when the editor changes while awaiting cancellation", async () => {
+  const { store, writes } = await connectionStore(10);
+  store.refresh(["board_editor"]);
+  await vi.advanceTimersByTimeAsync(1);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const cancel = store.client.cancelQueries.bind(store.client);
+  vi.spyOn(store.client, "cancelQueries").mockImplementationOnce(
+    async (...args) => {
+      await cancel(...args);
+      await gate;
+    },
+  );
+  const removal = api.removeDeviceConnection("demo", 10, "A");
+  await vi.advanceTimersByTimeAsync(1);
+  expect(writes).toHaveLength(0);
+  const result = removal.catch((error: unknown) => error);
+  store.setTopics([]);
+  release();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(writes).toHaveLength(0);
+  expect(await result).toMatchObject({ name: "AbortError" });
 });

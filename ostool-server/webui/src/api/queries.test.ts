@@ -698,6 +698,7 @@ it("retains the last document on a temporary failure and drops it on denial", as
 it("supersedes reads started before DELETE and coalesces the editor refresh", async () => {
   const store = setup();
   let reads = 0,
+    lists = 0,
     deletes = 0;
   let finish!: (response: Response) => void;
   let signal!: AbortSignal;
@@ -712,6 +713,10 @@ it("supersedes reads started before DELETE and coalesces the editor refresh", as
     if (init.method === "DELETE") {
       deletes++;
       return new Response(null, { status: 204 });
+    }
+    if (path.endsWith("/boards")) {
+      lists++;
+      return Response.json([]);
     }
     if (path.endsWith("/device-connection")) {
       switch (++reads) {
@@ -730,7 +735,7 @@ it("supersedes reads started before DELETE and coalesces the editor refresh", as
     }
     return Response.json({ id: "demo", incarnation: "A" });
   });
-  store.setTopics([], "demo");
+  store.setTopics(["boards"], "demo");
   store.connect();
   await vi.advanceTimersByTimeAsync(1);
   store.refresh(["board_editor"]);
@@ -750,6 +755,7 @@ it("supersedes reads started before DELETE and coalesces the editor refresh", as
   expect(store.get("board_editor")?.device_connection?.revision).toBe(0);
   expect(reads).toBe(4);
   expect(deletes).toBe(1);
+  expect(lists).toBe(2);
 });
 
 it.each([false, true])(

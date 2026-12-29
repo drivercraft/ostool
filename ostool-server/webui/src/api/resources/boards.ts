@@ -30,25 +30,26 @@ export const boards = {
     expectedRevision: number,
     incarnation: string,
   ) {
-    return mutate<void>(
-      `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection?expected_revision=${revision(expectedRevision)}&expected_incarnation=${encodeURIComponent(incarnation)}`,
-      {
-        method: "DELETE",
-        deleteConnectionFor: id,
-        invalidates: ["boards", "board_editor"],
-      },
+    const path = `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection?expected_revision=${revision(expectedRevision)}&expected_incarnation=${encodeURIComponent(incarnation)}`;
+    return writeConnection(id, incarnation, expectedRevision, () =>
+      mutate<void>(path, { method: "DELETE", invalidates: ["boards"] }),
     );
   },
   saveDeviceConnection(id: string, input: Wire.ConnectionInput) {
-    return mutate<Wire.DeviceConnection>(
-      `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection`,
-      {
-        method: "PUT",
-        bodyJson: input,
-        invalidates: ["boards", "live"],
-        fromEvents: true,
-        onSettled: connectionCommit(pageEvents(), id, input),
-      },
+    return writeConnection(
+      id,
+      input.expected_incarnation,
+      input.expected_revision ?? 0,
+      () =>
+        mutate<Wire.DeviceConnection>(
+          `/api/v1/admin/boards/${encodeURIComponent(id)}/device-connection`,
+          {
+            method: "PUT",
+            bodyJson: input,
+            invalidates: ["boards", "live"],
+            fromEvents: true,
+          },
+        ),
     );
   },
   uploadLoaderImage(
@@ -197,51 +198,71 @@ export function boardSaved(
   store.publish("board_editor", { ...editor, board: saved });
 }
 
-// Capture the observed query, not just the board name. Reopening the same ID
-// or signing in again must never route a late write to a different editor.
-function connectionCommit(
-  store: AdminStore,
+// Only the original editor can confirm a write. Reopening the same board
+// creates a different query even when the ID and incarnation are unchanged.
+async function writeConnection<T extends Wire.DeviceConnection | void>(
   id: string,
-  {
-    expected_incarnation: incarnation,
-    expected_revision: revision,
-  }: Wire.ConnectionInput,
-) {
+  incarnation: string | null | undefined,
+  revision: number,
+  write: () => Promise<T>,
+): Promise<T> {
+  const store = pageEvents();
   const query = store.currentQuery("board_editor");
-  const matches = () => {
+  const current = () => {
     const editor = store.get("board_editor");
     return (
+      store.currentQuery("board_editor") === query &&
       !!incarnation &&
       editor?.id === id &&
       !editor.replaced &&
       editor.board?.incarnation === incarnation
     );
   };
-  if (!query || !matches()) return;
+  if (!query || !current()) return write();
   const interrupted = query.state.fetchStatus !== "idle";
-  if (interrupted) void store.cancel("board_editor");
+  if (interrupted) {
+    await store.cancel("board_editor");
+    if (!current()) throw new DOMException("编辑器已变化", "AbortError");
+  }
   const before = query.state.dataUpdateCount;
-  return (saved: Wire.DeviceConnection | undefined, error: unknown) => {
-    if (store.currentQuery("board_editor") !== query || !matches()) return;
-    const unchanged = query.state.dataUpdateCount === before;
-    if (!saved) {
-      if (interrupted && unchanged && classifyEditError(error) === "retry")
-        store.refresh(["board_editor"]);
-      return;
+  let saved: T;
+  try {
+    saved = await write();
+  } catch (error) {
+    if (
+      interrupted &&
+      current() &&
+      query.state.fetchStatus === "idle" &&
+      query.state.dataUpdateCount === before &&
+      classifyEditError(error) === "retry"
+    )
+      store.refresh(["board_editor"]);
+    throw error;
+  }
+  if (!current()) return saved;
+  if (saved && (saved.board_id !== id || saved.incarnation !== incarnation))
+    throw new ApiRequestError(
+      "原设备已被替换，请重新打开设备",
+      "board_incarnation_conflict",
+      409,
+    );
+
+  void store.cancel("board_editor");
+  store.client.setQueryData<Snapshot>(query.queryKey, (snapshot) => {
+    // A 204 only marks confirmation pending. Keep any concurrent recreation.
+    if (saved === undefined) {
+      const editor = snapshot?.board_editor;
+      return (
+        editor && {
+          ...snapshot,
+          board_editor: { ...editor, confirmingDelete: true },
+        }
+      );
     }
-    if (saved.board_id !== id || saved.incarnation !== incarnation)
-      throw new ApiRequestError(
-        "原设备已被替换，请重新打开设备",
-        "board_incarnation_conflict",
-        409,
-      );
-    // The counter advances even if structural sharing reused an identical
-    // empty snapshot. Do not publish a PUT over a later read or push.
-    void store.cancel("board_editor");
-    if (unchanged)
-      store.client.setQueryData<Snapshot>(query.queryKey, (current) =>
-        connectionSaved(current, saved, revision ?? 0),
-      );
-    store.refresh(["board_editor"]);
-  };
+    // Even a structurally identical empty snapshot advances the update count.
+    if (query.state.dataUpdateCount === before)
+      return connectionSaved(snapshot, saved, revision);
+  });
+  store.refresh(["board_editor"]);
+  return saved;
 }
