@@ -3288,7 +3288,7 @@ dependencies = [
 
 [[package]]
 name = "ostool"
-version = "0.33.3"
+version = "0.34.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "ostool-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3376,7 +3376,7 @@ dependencies = [
 
 [[package]]
 name = "ostool-server"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3435,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "ostool-service"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
