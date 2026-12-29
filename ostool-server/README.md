@@ -152,19 +152,38 @@ and single-range downloads for every boot mode and remains available when TFTP
 is disabled. Upload responses include a board-reachable `http_url`; both the
 file and URL expire when the session is released or times out.
 
-For UEFI HTTP Boot boards, configure `boot.kind = "httpboot"` and
-`network_identity.mac_address`. `httpboot` is the only current wire kind;
-`uefi_http`, `boot_arch`, and the removed loader announcement
+For UEFI HTTP Boot boards, configure `boot.kind = "httpboot"`,
+`network_identity.mac_address`, and optional `boot.dtb_name` (referenced by
+admin DTB rename/delete checks alongside U-Boot boards). `httpboot` is the only
+current wire kind; `uefi_http`, `boot_arch`, and the removed loader announcement
 `public_base_url` are rejected or require manual deployment cleanup. The server
 does not migrate board files.
 
 Both HTTP Boot upload endpoints require
 `X-Axloader-Protocol-Version: 7` before reading the body or touching session
-files. The kernel is transferred as opaque bytes with length and SHA-256;
+files. `PUT /http-boot/kernel` also accepts optional `X-HttpBoot-Initramfs-Path`
+(up to 256 MiB), `X-HttpBoot-Dtb-Path` (up to 2 MiB, overriding preset
+`boot.dtb_name` which is otherwise staged into the session at
+`boot/dtb/{dtb_name}`), `X-HttpBoot-Remote-Name` (default `kernel.elf`; CLI
+sends `Image` for opt-in ARM64 `Image` runs), and `X-HttpBoot-Cmdline`. The
+server records file sizes and SHA-256 digests and re-verifies them from session
+storage before pushing to the device. Session files expire and are cleaned up
+with the session; the 2 MiB HTTP Boot DTB limit is separate from the 10 MiB
+admin DTB store limit.
+
+The kernel is transferred as opaque bytes with length and SHA-256;
 ostool-server does not parse ELF, inspect ISA, or select an EFI entry symbol.
 axloader validates the real image against its local target when `start`
-prepares the handoff. The board editor displays the device-reported `arch`
-string as diagnostics only, including names unknown to ostool.
+prepares the handoff. For manifests containing `dtb`, the server requires
+`boot_capabilities.dtb == true` from `/api/v1/status`; older v7 loaders missing
+that capability fail preflight with `boot_preflight_failed` before any boot job
+is created. When `dtb` is not requested, the field is omitted from
+`DeviceBootJob` for compatibility with older v7 loaders; `DeviceBootStatus`
+defaults an omitted `dtb_received` field to `true`. When `dtb` is sent, the
+server uses device `PUT /api/v1/boot/jobs/{id}/dtb` with
+`X-Axloader-Protocol-Version: 7`, `X-Boot-Epoch`, `X-Image-Sha256`, and
+`Content-Length`. The board editor displays the device-reported `arch` string as
+diagnostics only, including names unknown to ostool.
 
 The permanent MAC, UART `serial_id`/binding, and current `boot_epoch` remain the
 device identity and association keys. Device rejects with 400/413/422 are read

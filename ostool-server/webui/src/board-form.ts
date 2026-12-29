@@ -147,6 +147,7 @@ export function boardToFormState(board: BoardConfig): BoardEditorFormState {
     next.pxe_notes = board.boot.notes ?? "";
   } else {
     next.boot_kind = "httpboot";
+    next.dtb_name = board.boot.dtb_name ?? "";
   }
 
   return next;
@@ -185,6 +186,7 @@ function buildBootConfig(form: BoardEditorFormState): BootConfig {
   if (form.boot_kind === "httpboot") {
     return {
       kind: "httpboot",
+      ...(trimToNull(form.dtb_name) ? { dtb_name: form.dtb_name.trim() } : {}),
       serial_parameters: form.axloader_serial_parameters_enabled
         ? {
             baud_rate: form.axloader_baud_rate,

@@ -586,13 +586,8 @@ function Editor({ board }: { board?: BoardConfig }) {
               onValue={(v) => set("pxe_notes", v)}
             />
           )}
-          {form.boot_kind === "uboot" && (
+          {form.boot_kind !== "pxe" && (
             <>
-              <CheckField
-                label="启用 TFTP"
-                checked={form.use_tftp}
-                onChange={(v) => set("use_tftp", v)}
-              />
               <SelectField
                 label="预设 DTB"
                 value={form.dtb_name}
@@ -603,6 +598,15 @@ function Editor({ board }: { board?: BoardConfig }) {
                 ]}
               />
               <DtbUpload onUploaded={(name) => set("dtb_name", name)} />
+            </>
+          )}
+          {form.boot_kind === "uboot" && (
+            <>
+              <CheckField
+                label="启用 TFTP"
+                checked={form.use_tftp}
+                onChange={(v) => set("use_tftp", v)}
+              />
               <details
                 className="advanced-options full-width"
                 open={

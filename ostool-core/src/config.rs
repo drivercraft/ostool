@@ -29,6 +29,9 @@ impl BoardConfig {
         if let BootConfig::Uboot(profile) = &self.boot {
             profile.validate()?;
         }
+        if let Some(dtb_name) = self.boot.dtb_name() {
+            crate::dtb_store::normalize_dtb_name(dtb_name)?;
+        }
         if matches!(self.boot, BootConfig::UefiHttp(_)) && self.network_identity.is_none() {
             anyhow::bail!("network_identity.mac_address is required for httpboot boards");
         }
@@ -138,6 +141,22 @@ impl BootConfig {
             Self::UefiHttp(_) => "httpboot",
         }
     }
+
+    pub fn dtb_name(&self) -> Option<&str> {
+        match self {
+            Self::Uboot(profile) => profile.dtb_name.as_deref(),
+            Self::Pxe(_) => None,
+            Self::UefiHttp(profile) => profile.dtb_name.as_deref(),
+        }
+    }
+
+    pub fn dtb_name_mut(&mut self) -> Option<&mut Option<String>> {
+        match self {
+            Self::Uboot(profile) => Some(&mut profile.dtb_name),
+            Self::Pxe(_) => None,
+            Self::UefiHttp(profile) => Some(&mut profile.dtb_name),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -207,6 +226,9 @@ pub struct PxeProfile {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UefiHttpProfile {
+    /// Optional preset DTB filename stored in the server DTB store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtb_name: Option<String>,
     /// Optional host-side UART settings for axloader serial discovery.
     ///
     /// When omitted, the server uses the parameters reported by axloader (or

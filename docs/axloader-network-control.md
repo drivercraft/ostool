@@ -30,10 +30,10 @@ HTTP Boot profile 不持久化 `boot_arch`，也不自动迁移旧字段；旧�
 
 ### 1.2 启动交接
 
-`BootServer` 在内存维护一个 `DeviceBootJob`。内核和可选 initramfs 由调用方
-PUT 上传，各自按清单长度及 SHA-256 检验，每个文件不超过 256 MiB。cmdline
-和 initramfs 相互独立且都可省略。CLI/server 上传实际文件字节，不检查 ELF machine、
-位宽或本地入口，也不发送架构、镜像格式或入口 Header。共享 artifact 准备仍保留真实容器
+`BootServer` 在内存维护一个 `DeviceBootJob`。调用方上传内核，可独立选择
+DTB、initramfs 和命令行。每份二进制资源都有自己的长度和 SHA-256，DTB 上限为
+2 MiB，内核还受设备报告的 `boot_capabilities.max_kernel_bytes` 限制。
+CLI/server 上传实际文件字节，不检查 ELF machine、位宽或本地入口，也不发送架构、镜像格式或入口 Header。共享 artifact 准备仍保留真实容器
 坏格式诊断；解析得到 `Architecture::Unknown` 或无架构信息不能作为 HTTP Boot 拒绝理由。
 上传校验直接使用本次请求体，在写入内核文件前完成；同一会话的内核写入、命令发布与设备交接串行执行。
 交接在等待互斥锁前订阅电源代次及会话停止信号；等待和执行期间优先处理取消，避免旧交接越过开关机操作。
@@ -58,7 +58,7 @@ sequenceDiagram
     S->>L: GET /api/v1/status
     S->>L: continue（bound 身份匹配或显式 direct）
     S->>L: POST /api/v1/boot/jobs（v7、X-Boot-Epoch）
-    S->>L: PUT kernel；可选 PUT initramfs
+    S->>L: PUT kernel，可选 PUT dtb 和 PUT initramfs
     S->>L: POST /api/v1/boot/jobs/{id}/start（X-Serial-Binding）
     L-->>S: 202 ready_to_handoff
     L->>L: 释放网络对象并交接内核
@@ -82,8 +82,11 @@ Header 缺失、非法或不等于 7 时，设备必须在 body 解析、串口�
 返回 HTTP `400`，顶层固定为
 `{"code":"unsupported_protocol","message":"axloader protocol 7 is required"}`。
 
-`DeviceBootJob` 只有 `boot_id`、`kernel`、可选 `initramfs` 和可选 `cmdline`；内核及
-initramfs 各自只有 `size` 与 `sha256`。请求启用未知字段拒绝，携带旧 `arch`、
+`DeviceBootJob` 要求 `boot_id` 和 `kernel`，可选 `dtb`、`initramfs` 和 `cmdline`。
+各二进制资源只包含 `size` 与 `sha256`。旧设备可能没有 `boot_capabilities`，
+服务端仍可发送省略 `dtb` 键的普通任务。只有设备明确声明支持 DTB，服务端才为
+带树的任务创建事务。设备通过 `entry_el` 报告直接跳转时保留的异常级，调用方无法指定。
+请求启用未知字段拒绝，携带旧 `arch`、
 `image_format` 或 `entry_symbol` 的伪 v7 请求返回 `400 invalid_boot_manifest`。
 `BootServer::create()` 只校验非空合法启动 ID、预期长度/摘要、容量和命令行，不接收
 `TargetSpec`，因为此时没有镜像字节。相同 ID 和 manifest 的重试返回当前状态且不重置
@@ -99,14 +102,15 @@ initramfs 各自只有 `size` 与 `sha256`。请求启用未知字段拒绝，�
 | `POST /api/v1/boot/jobs` | 提交 `DeviceBootJob`；创建返回 `201`，幂等重试返回 `200` |
 | `GET /api/v1/boot/jobs/{id}` | 查询事务阶段及已接收文件 |
 | `PUT /api/v1/boot/jobs/{id}/kernel` | 原始内核，必须带定长和 `X-Image-Sha256` |
+| `PUT /api/v1/boot/jobs/{id}/dtb` | 可选的完整设备树，宿主已按顺序合并 overlay，采用相同校验规则 |
 | `PUT /api/v1/boot/jobs/{id}/initramfs` | 原始可选归档，采用相同校验规则 |
 | `POST /api/v1/boot/jobs/{id}/start` | 当前 epoch/绑定令牌通过、文件齐备且装载成功返回 `202` 并交接 |
 | `DELETE /api/v1/boot/jobs/{id}` | 未交接时释放事务和文件 |
 
 请求头限制 4 KiB；仅接受 `Content-Length`，连接空闲 30 秒后取消，短读和
 错误摘要按终态保存到 failed job，上传中断按既有非终态规则处理。`ready` 只表示所需文件
-已收齐，不表示 ELF 可执行；`failed` 保留 manifest、boot_id、首个 `code/message` 并释放
-kernel/initramfs 大缓冲，两个 received 字段均为 false。GET 和同 manifest 重试必须可查询
+已收齐，不保证内核可执行；`failed` 保留 manifest、boot_id、首个 `code/message` 并释放
+内核、设备树和归档缓冲，三个 received 字段均为 false。GET 和同 manifest 重试必须可查询
 failed 状态，PUT/start 先重放首个错误，不能借补传清除失败。长时间接收过程中等待路径继续驱动 UDP 广播；单个设备
 一次只处理一个 TCP 连接。需要同时上传或查询的客户端应等当前请求完成。
 
@@ -246,8 +250,8 @@ hub 保留最近 64 KiB 输出并跨 QEMU 重启，新实例广播新的启动�
 缺版本头直接返回 `400 unsupported_protocol`，旧 URL 自然不存在，不提供升级代理。
 UART 身份帧 `AXLOADER-SERIAL/1 ` 是独立帧格式，继续保持 `/1`。
 
-TGOS 与 ostool 共用不兼容的 `httpboot-protocol 0.6.0`、`ostool 0.32.0` 和
-`ostool-serial 0.2.0` 系列；锁文件由 Cargo 重新生成，不手工拼接。部署切换应先暂停
+`httpboot-protocol 0.7` 扩展 Rust 类型，线上协议仍为 v7。省略 DTB 时可以与
+使用 0.6 系列的 v7 设备互通。若从 v2–v6 切换到 v7，应先暂停
 新 Session/OTA，完成或取消活动旧任务并确认设备退出 pending/trial，停止旧 server，
 人工备份并整理旧配置和 OTA 观测缓存，再安装 v7 axloader、配套 CLI/server，最后重新
 发现和验证。新 server 不承担通过旧协议升级旧 loader 的桥接功能。升级前排空 session，

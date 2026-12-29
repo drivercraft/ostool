@@ -554,6 +554,7 @@ mod tests {
             kernel_size: 4096,
             kernel_sha256: "00".repeat(32),
             initramfs: None,
+            dtb: None,
             cmdline: None,
         };
         state.publish_boot_command(command("boot-1")).await;
@@ -578,6 +579,7 @@ mod tests {
             kernel_size: 4096,
             kernel_sha256: "00".repeat(32),
             initramfs: None,
+            dtb: None,
             cmdline: None,
         };
         state.publish_boot_command(command).await;

@@ -241,7 +241,9 @@ pub async fn reconcile(
     let operation = async {
         let preflight = async {
             let request = BootRequest::new(&command);
-            request.validate_kernel(&state, &session).await?;
+            request
+                .validate_resources(&state, &session, &observed)
+                .await?;
             Ok::<_, anyhow::Error>(request)
         }
         .await;
@@ -522,29 +524,38 @@ struct BootRequest<'a> {
 }
 
 impl<'a> BootRequest<'a> {
-    async fn validate_kernel(
+    async fn validate_resources(
         &self,
         state: &AppState,
         session: &crate::session::SessionState,
+        observed: &LoaderDeviceStatus,
     ) -> anyhow::Result<()> {
+        check_boot_capabilities(observed, &self.manifest)?;
         let session_id = session.snapshot().await.id;
         let prefix = format!("/boot/sessions/{session_id}/");
-        let path = self
-            .command
-            .kernel_path
-            .strip_prefix(&prefix)
-            .context("kernel path does not belong to session")?;
-        let manager = state.tftp_manager.read().await.clone();
-        let file = manager
-            .get_session_file(&session_id, path)
-            .await?
-            .context("session kernel file missing")?;
-        let bytes = tokio::fs::read(file.disk_path).await?;
-        ensure!(
-            bytes.len() as u64 == self.manifest.kernel.size
-                && hex_sha256(&bytes) == self.manifest.kernel.sha256,
-            "published boot file changed on disk"
-        );
+        validate_boot_file(
+            state,
+            &session_id,
+            &prefix,
+            &self.command.kernel_path,
+            &self.manifest.kernel,
+            "kernel",
+        )
+        .await?;
+        if let (Some(file), Some(expected)) = (&self.command.initramfs, &self.manifest.initramfs) {
+            validate_boot_file(
+                state,
+                &session_id,
+                &prefix,
+                &file.path,
+                expected,
+                "initramfs",
+            )
+            .await?;
+        }
+        if let (Some(file), Some(expected)) = (&self.command.dtb, &self.manifest.dtb) {
+            validate_boot_file(state, &session_id, &prefix, &file.path, expected, "dtb").await?;
+        }
         Ok(())
     }
 
@@ -561,10 +572,61 @@ impl<'a> BootRequest<'a> {
                     size: file.size,
                     sha256: file.sha256.clone(),
                 }),
+                dtb: command.dtb.as_ref().map(|file| DeviceBootImage {
+                    size: file.size,
+                    sha256: file.sha256.clone(),
+                }),
                 cmdline: command.cmdline.clone(),
             },
         }
     }
+}
+
+fn check_boot_capabilities(
+    observed: &LoaderDeviceStatus,
+    manifest: &DeviceBootJob,
+) -> anyhow::Result<()> {
+    if manifest.dtb.is_some()
+        && !observed
+            .boot_capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.dtb)
+    {
+        anyhow::bail!("device does not support DTB boot payloads");
+    }
+    if let Some(caps) = &observed.boot_capabilities {
+        ensure!(
+            manifest.kernel.size <= caps.max_kernel_bytes,
+            "kernel exceeds device limit ({} > {} bytes)",
+            manifest.kernel.size,
+            caps.max_kernel_bytes
+        );
+    }
+    Ok(())
+}
+
+async fn validate_boot_file(
+    state: &AppState,
+    session_id: &str,
+    prefix: &str,
+    path: &str,
+    expected: &DeviceBootImage,
+    label: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let relative_path = path
+        .strip_prefix(prefix)
+        .with_context(|| format!("{label} path does not belong to session"))?;
+    let manager = state.tftp_manager.read().await.clone();
+    let file = manager
+        .get_session_file(session_id, relative_path)
+        .await?
+        .with_context(|| format!("session {label} file missing"))?;
+    let bytes = tokio::fs::read(file.disk_path).await?;
+    ensure!(
+        bytes.len() as u64 == expected.size && hex_sha256(&bytes) == expected.sha256,
+        "published boot file changed on disk"
+    );
+    Ok(bytes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -603,6 +665,16 @@ async fn push_boot(push: &BootPushContext<'_, '_>) -> anyhow::Result<BootPushOut
     let BootRequest { command, manifest } = push.request;
     let boot_epoch = observed.boot_epoch.as_str();
     let observed_boot_id = observed.boot.as_ref().map(|boot| boot.boot_id.as_str());
+
+    if let Err(error) = check_boot_capabilities(observed, manifest) {
+        let failure = DeviceOperationError {
+            code: "boot_preflight_failed".into(),
+            message: format!("{error:#}"),
+        };
+        let diagnostic = format!("{}: {}", failure.code, failure.message);
+        terminate_boot_failure(state, session, boot_epoch, &command.boot_id, failure).await?;
+        return Err(anyhow::anyhow!(diagnostic));
+    }
 
     let base = format!("{endpoint}/api/v1/boot/jobs");
     let create = || AxloaderClient::create(client, &base, boot_epoch, manifest).send();
@@ -732,6 +804,17 @@ async fn push_boot(push: &BootPushContext<'_, '_>) -> anyhow::Result<BootPushOut
                 .strip_prefix(&prefix)
                 .context("initramfs path does not belong to session")?,
             "initramfs",
+            expected,
+        )
+        .await?;
+    }
+    if let (Some(file), Some(expected)) = (&command.dtb, &manifest.dtb) {
+        push_file(
+            &push,
+            file.path
+                .strip_prefix(&prefix)
+                .context("dtb path does not belong to session")?,
+            "dtb",
             expected,
         )
         .await?;
@@ -1070,14 +1153,15 @@ mod tests {
         Json, Router,
         body::{Body, Bytes},
         extract::{Path, State},
-        http::{HeaderMap, StatusCode},
+        http::{HeaderMap, StatusCode, Uri},
         response::{IntoResponse, Response},
         routing::{delete, get, post, put},
     };
     use futures_util::StreamExt;
     use httpboot_protocol::{
-        BootFile, DEVICE_PROTOCOL_VERSION, DeviceBootJob, DeviceBootStatus, DeviceOperationError,
-        LoaderAnnouncement, LoaderDeviceStatus, LoaderHardwareInfo, LoaderStatusPhase,
+        BootCapabilities, BootFile, DEVICE_PROTOCOL_VERSION, DeviceBootJob, DeviceBootStatus,
+        DeviceOperationError, LoaderAnnouncement, LoaderDeviceStatus, LoaderHardwareInfo,
+        LoaderStatusPhase,
     };
     use tokio::net::TcpListener;
     use tokio::sync::{Mutex, oneshot};
@@ -1092,7 +1176,7 @@ mod tests {
         session::SessionBootCommand, tftp::service::build_tftp_manager,
     };
 
-    fn command(initramfs: bool, cmdline: bool) -> SessionBootCommand {
+    fn command(initramfs: bool, dtb: bool, cmdline: bool) -> SessionBootCommand {
         SessionBootCommand {
             boot_id: "boot-1".into(),
             kernel_path: "/boot/sessions/session-1/kernel.elf".into(),
@@ -1102,6 +1186,11 @@ mod tests {
                 path: "/boot/sessions/session-1/initramfs.cpio".into(),
                 size: 9,
                 sha256: "22".repeat(32),
+            }),
+            dtb: dtb.then(|| BootFile {
+                path: "/boot/sessions/session-1/boot/dtb/board.dtb".into(),
+                size: 8,
+                sha256: "33".repeat(32),
             }),
             cmdline: cmdline.then(|| "console=ttyS0".into()),
         }
@@ -1126,6 +1215,7 @@ mod tests {
         manifest: Option<DeviceBootJob>,
         kernel: Vec<u8>,
         initramfs: Option<Vec<u8>>,
+        dtb: Option<Vec<u8>>,
         create_attempts: usize,
         delete_attempts: usize,
         upload_attempts: usize,
@@ -1178,6 +1268,7 @@ mod tests {
                 phase: "failed".into(),
                 kernel_received: false,
                 initramfs_received: false,
+                dtb_received: true,
                 last_error: Some(failure),
             };
             device.status.boot = Some(status.clone());
@@ -1195,6 +1286,9 @@ mod tests {
             Some(_) => device_error(StatusCode::CONFLICT, "boot_job_busy", "busy"),
             None => {
                 assert_eq!(manifest.kernel.sha256, hex_sha256(&device.kernel));
+                if let (Some(expected), Some(actual)) = (&manifest.dtb, &device.dtb) {
+                    assert_eq!(expected.sha256, hex_sha256(actual));
+                }
                 let status = DeviceBootStatus {
                     boot_id: device
                         .create_boot_id_override
@@ -1203,6 +1297,7 @@ mod tests {
                     phase: "receiving".into(),
                     kernel_received: false,
                     initramfs_received: manifest.initramfs.is_none(),
+                    dtb_received: manifest.dtb.is_none(),
                     last_error: None,
                 };
                 device.status.boot = Some(status.clone());
@@ -1214,6 +1309,7 @@ mod tests {
 
     async fn fake_put_payload(
         State(device): State<FakeBootState>,
+        uri: Uri,
         headers: HeaderMap,
         body: Bytes,
     ) -> Response {
@@ -1223,26 +1319,36 @@ mod tests {
         if let Some((status, failure)) = device.upload_rejection.clone() {
             return device_error(status, &failure.code, &failure.message);
         }
-        let kernel = body.len() == device.kernel.len() && body.as_ref() == device.kernel.as_slice();
-        let initramfs = device
-            .initramfs
-            .as_ref()
-            .is_some_and(|bytes| bytes.as_slice() == body.as_ref());
+        let kind = uri.path().rsplit('/').next().unwrap_or_default();
+        let matches_expected = match kind {
+            "kernel" => body.as_ref() == device.kernel.as_slice(),
+            "initramfs" => device
+                .initramfs
+                .as_ref()
+                .is_some_and(|bytes| bytes.as_slice() == body.as_ref()),
+            "dtb" => device
+                .dtb
+                .as_ref()
+                .is_some_and(|bytes| bytes.as_slice() == body.as_ref()),
+            _ => false,
+        };
         let Some(boot) = device.status.boot.as_mut() else {
             return device_error(StatusCode::NOT_FOUND, "unknown_boot_job", "missing");
         };
-        if kernel {
-            boot.kernel_received = true;
-        } else if initramfs {
-            boot.initramfs_received = true;
-        } else {
+        if !matches_expected {
             return device_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "image_digest_mismatch",
                 "payload mismatch",
             );
         }
-        if boot.kernel_received && boot.initramfs_received {
+        match kind {
+            "kernel" => boot.kernel_received = true,
+            "initramfs" => boot.initramfs_received = true,
+            "dtb" => boot.dtb_received = true,
+            _ => unreachable!(),
+        }
+        if boot.kernel_received && boot.initramfs_received && boot.dtb_received {
             boot.phase = "ready".into();
         }
         let status = boot.clone();
@@ -1345,6 +1451,7 @@ mod tests {
                 power_off_cmd: "true".into(),
             }),
             boot: BootConfig::UefiHttp(UefiHttpProfile {
+                dtb_name: None,
                 serial_parameters: None,
             }),
             network_identity: Some(BoardNetworkIdentity { mac_address: mac }),
@@ -1378,6 +1485,7 @@ mod tests {
                 kernel_size: kernel.len() as u64,
                 kernel_sha256: hex_sha256(&kernel),
                 initramfs: None,
+                dtb: None,
                 cmdline: None,
             })
             .await;
@@ -1393,10 +1501,12 @@ mod tests {
                 boot: None,
                 ota: None,
                 serial: None,
+                boot_capabilities: None,
             },
             manifest: None,
             kernel,
             initramfs: None,
+            dtb: None,
             create_attempts: 0,
             delete_attempts: 0,
             upload_attempts: 0,
@@ -1413,6 +1523,7 @@ mod tests {
             .route("/api/v1/boot/jobs/{id}", delete(fake_delete))
             .route("/api/v1/boot/jobs/{id}/kernel", put(fake_put_payload))
             .route("/api/v1/boot/jobs/{id}/initramfs", put(fake_put_payload))
+            .route("/api/v1/boot/jobs/{id}/dtb", put(fake_put_payload))
             .route("/api/v1/boot/jobs/{id}/start", post(fake_start))
             .with_state(fake.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1425,6 +1536,15 @@ mod tests {
         state: &crate::AppState,
         session: &Arc<crate::session::SessionState>,
         port: u16,
+    ) -> anyhow::Result<BootPushOutcome> {
+        run_fake_push_with_capabilities(state, session, port, None).await
+    }
+
+    async fn run_fake_push_with_capabilities(
+        state: &crate::AppState,
+        session: &Arc<crate::session::SessionState>,
+        port: u16,
+        boot_capabilities: Option<BootCapabilities>,
     ) -> anyhow::Result<BootPushOutcome> {
         let command = session.boot_command().await.unwrap();
         if session.handoff_was_submitted(&command.boot_id).await {
@@ -1456,6 +1576,7 @@ mod tests {
             boot: None,
             ota: None,
             serial: None,
+            boot_capabilities,
         };
         let client = reqwest::Client::new();
         let endpoint = format!("http://127.0.0.1:{port}");
@@ -1587,6 +1708,7 @@ mod tests {
                     power_off_cmd: "true".into(),
                 }),
                 boot: BootConfig::UefiHttp(UefiHttpProfile {
+                    dtb_name: None,
                     serial_parameters: None,
                 }),
                 network_identity: Some(BoardNetworkIdentity { mac_address: mac }),
@@ -1619,6 +1741,7 @@ mod tests {
                     last_outcome: None,
                 }),
                 serial: None,
+                boot_capabilities: None,
             },
             image,
             update_id: None,
@@ -1797,6 +1920,7 @@ mod tests {
                 phase: "ready".into(),
                 kernel_received: true,
                 initramfs_received: true,
+                dtb_received: true,
                 last_error: None,
             });
         }
@@ -1860,6 +1984,7 @@ mod tests {
                 phase: "ready".into(),
                 kernel_received: true,
                 initramfs_received: true,
+                dtb_received: true,
                 last_error: None,
             });
         }
@@ -1982,6 +2107,7 @@ mod tests {
             phase: "failed".into(),
             kernel_received: false,
             initramfs_received: false,
+            dtb_received: true,
             last_error: Some(DeviceOperationError {
                 code: "efi_entry_missing".into(),
                 message: "device could not find local entry".into(),
@@ -2144,20 +2270,141 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn dtb_boot_uploads_raw_dtb_only_when_device_reports_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let mac = "02:00:00:00:00:61".parse().unwrap();
+        let (state, session, fake, port) =
+            boot_test_context(dir.path(), mac, StartMode::Accepted).await;
+        let session_id = session.snapshot().await.id;
+        let dtb = b"raw-dtb-bytes".to_vec();
+        state
+            .tftp_manager
+            .read()
+            .await
+            .put_session_file(&session_id, "boot/dtb/board.dtb", &dtb)
+            .await
+            .unwrap();
+        let mut command = session.boot_command().await.unwrap();
+        command.dtb = Some(BootFile {
+            path: format!("/boot/sessions/{session_id}/boot/dtb/board.dtb"),
+            size: dtb.len() as u64,
+            sha256: hex_sha256(&dtb),
+        });
+        session.publish_boot_command(command).await;
+        {
+            let mut fake = fake.lock().await;
+            fake.dtb = Some(dtb.clone());
+            fake.status.boot_capabilities = Some(BootCapabilities {
+                dtb: true,
+                max_kernel_bytes: 4096,
+                entry_el: None,
+            });
+        }
+        assert_eq!(
+            run_fake_push_with_capabilities(
+                &state,
+                &session,
+                port,
+                Some(BootCapabilities {
+                    dtb: true,
+                    max_kernel_bytes: 4096,
+                    entry_el: None,
+                }),
+            )
+            .await
+            .unwrap(),
+            BootPushOutcome::HandedOff
+        );
+        let fake = fake.lock().await;
+        assert_eq!(fake.create_attempts, 1);
+        assert_eq!(fake.upload_attempts, 2);
+        assert_eq!(fake.start_attempts, 1);
+        assert!(fake.status.boot.as_ref().unwrap().dtb_received);
+        assert_eq!(
+            fake.manifest.as_ref().unwrap().dtb.as_ref().unwrap().size,
+            dtb.len() as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn dtb_boot_rejects_old_or_incapable_devices_before_create() {
+        for (capabilities, reason) in [
+            (None, "does not support DTB"),
+            (
+                Some(BootCapabilities {
+                    dtb: false,
+                    max_kernel_bytes: 4096,
+                    entry_el: None,
+                }),
+                "does not support DTB",
+            ),
+            (
+                Some(BootCapabilities {
+                    dtb: true,
+                    max_kernel_bytes: 1,
+                    entry_el: Some(2),
+                }),
+                "kernel exceeds device limit",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mac = "02:00:00:00:00:62".parse().unwrap();
+            let (state, session, fake, port) =
+                boot_test_context(dir.path(), mac, StartMode::Accepted).await;
+            let session_id = session.snapshot().await.id;
+            let dtb = b"raw-dtb-bytes".to_vec();
+            state
+                .tftp_manager
+                .read()
+                .await
+                .put_session_file(&session_id, "boot/dtb/board.dtb", &dtb)
+                .await
+                .unwrap();
+            let mut command = session.boot_command().await.unwrap();
+            command.dtb = Some(BootFile {
+                path: format!("/boot/sessions/{session_id}/boot/dtb/board.dtb"),
+                size: dtb.len() as u64,
+                sha256: hex_sha256(&dtb),
+            });
+            session.publish_boot_command(command).await;
+
+            let error = run_fake_push_with_capabilities(&state, &session, port, capabilities)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            let fake = fake.lock().await;
+            assert_eq!(fake.create_attempts, 0);
+            assert_eq!(fake.upload_attempts, 0);
+            assert_eq!(fake.start_attempts, 0);
+            drop(fake);
+            assert!(matches!(
+                session.loader_status().await.unwrap().status,
+                Some(LoaderStatusPhase::Failed { code, .. }) if code == "boot_preflight_failed"
+            ));
+            assert!(session.is_stop_requested());
+        }
+    }
+
     #[test]
     fn boot_manifest_independently_preserves_all_payload_combinations() {
-        for (has_initramfs, has_cmdline) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
-            let command = command(has_initramfs, has_cmdline);
-            let request = BootRequest::new(&command);
-            assert_eq!(request.manifest.initramfs.is_some(), has_initramfs);
-            assert_eq!(request.manifest.cmdline.is_some(), has_cmdline);
-            let value = serde_json::to_value(&request.manifest).unwrap();
-            assert_eq!(value.as_object().unwrap().len(), 4);
-            assert!(value.get("arch").is_none());
-            assert!(value.get("image_format").is_none());
-            assert!(value.get("entry_symbol").is_none());
+        for has_initramfs in [false, true] {
+            for has_dtb in [false, true] {
+                for has_cmdline in [false, true] {
+                    let command = command(has_initramfs, has_dtb, has_cmdline);
+                    let request = BootRequest::new(&command);
+                    assert_eq!(request.manifest.initramfs.is_some(), has_initramfs);
+                    assert_eq!(request.manifest.dtb.is_some(), has_dtb);
+                    assert_eq!(request.manifest.cmdline.is_some(), has_cmdline);
+                    let value = serde_json::to_value(&request.manifest).unwrap();
+                    let expected_fields = if has_dtb { 5 } else { 4 };
+                    assert_eq!(value.as_object().unwrap().len(), expected_fields);
+                    assert_eq!(value.get("dtb").is_some(), has_dtb);
+                    assert!(value.get("arch").is_none());
+                    assert!(value.get("image_format").is_none());
+                    assert!(value.get("entry_symbol").is_none());
+                }
+            }
         }
     }
 

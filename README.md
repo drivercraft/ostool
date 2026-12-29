@@ -332,8 +332,9 @@ baud_rate = "115200"
 # 设备树文件（可选）
 dtb_file = "tools/device_tree.dtb"
 
-# 可选：FIT ramdisk 和 U-Boot bootargs
+# 可选：FIT ramdisk、设备树 overlay 和 U-Boot bootargs
 initramfs = "images/host.cpio.gz"
+dtb_overlays = ["overlays/board-extra.dtbo"]
 cmdline = "console=ttyS0 rdinit=/init"
 
 # 内核加载地址（可选）
@@ -354,7 +355,20 @@ interface = "eth0"
 board_ip = "192.168.1.100"
 ```
 
-`BootPayloadConfig` 的 `cmdline` 与 `initramfs` 相互独立且都可省略；它们是 QEMU、board 与 U-Boot 的顶层运行配置，不属于构建配置。`initramfs` 是宿主归档，与 Linux guest 的 initrd 分开配置。QEMU 直启时，ostool 将这两项分别作为 `-append` 和 `-initrd` 传给 QEMU。具体支持情况取决于 QEMU 机型和内核镜像，直启不受 HTTP Boot 的命令行长度和字符集限制。启用 UEFI 时，ostool 将它们写入 ESP 的 `EFI/BOOT/cmdline.txt` 和 `EFI/BOOT/initramfs.cpio`。U-Boot 的 `generate_fit_image()` 将归档作为 FIT ramdisk，并在启动前设置 `bootargs`；生成 FIT 前会清除输入 DTB 中遗留的 `linux,initrd-start/end` 及与其完全对应的内存预留；若 FIT 包含 ramdisk，U-Boot 会写入本次启动的实际范围。串口命令路径暂不接受含单引号的 `cmdline`。board HTTP Boot 将归档和内核上传到同一 session，服务端记录归档大小与 SHA-256。设备控制协议只支持 v7：设备先由 `/api/v1/status` 上报 `protocol_version: 7`，所有 boot、serial、OTA mutation 以及 CLI 向 server 的 files/kernel 上传都携带 `X-Axloader-Protocol-Version: 7`；缺失或错误版本在任何写入、串口接管或 body 解析前返回固定 `unsupported_protocol`。服务端只负责传输、长度/摘要、会话、代次和绑定；ELF 的 machine、格式、装载范围及本地 EFI 入口由 axloader 根据目标机自身规则检查。cmdline 通过 EFI LoadOptions、initramfs 通过 TGOS `BootPayload` 交接。归档上限为 256 MiB，cmdline 上限为 4095 字节且仅允许可打印 ASCII 和空格。实体板卡的固件和内核须实现对应交接协议。
+`BootPayloadConfig` 的 `cmdline` 与 `initramfs` 相互独立且都可省略；它们是 QEMU、board 与 U-Boot 的顶层运行配置，不属于构建配置。`initramfs` 是宿主归档，与 Linux guest 的 initrd 分开配置。QEMU 直启时，ostool 将这两项分别作为 `-append` 和 `-initrd` 传给 QEMU。具体支持情况取决于 QEMU 机型和内核镜像，直启不受 HTTP Boot 的命令行长度和字符集限制。启用 UEFI 时，ostool 将它们写入 ESP 的 `EFI/BOOT/cmdline.txt` 和 `EFI/BOOT/initramfs.cpio`。U-Boot 的 `generate_fit_image()` 将归档作为 FIT ramdisk，并在启动前设置 `bootargs`；生成 FIT 前会清除输入 DTB 中遗留的 `linux,initrd-start/end` 及与其完全对应的内存预留；若 FIT 包含 ramdisk，U-Boot 会写入本次启动的实际范围。串口命令路径暂不接受含单引号的 `cmdline`。
+
+U-Boot 与 board HTTP Boot 共用 `dtb_overlays`（有序 `.dtbo` 路径列表，默认空）。指定后，ostool 在宿主侧校验基础 FDT 魔数与总长度，再调用 `fdtoverlay`（来自 `device-tree-compiler`）按数组顺序合并；空白项会报错。本地 U-Boot 必须同时配置 `dtb_file`；远端 U-Boot 与 HTTP Boot 未配置 `dtb_file` 时会从服务端下载该板卡预置的 `boot.dtb_name` 作为基础树，都没有时报错。远端 U-Boot 还会把合并后的 DTB 上传回会话路径。
+
+board HTTP Boot 将内核、可选归档和可选 DTB 上传到同一 session，服务端记录各自长度与 SHA-256 并在推送前再次校验磁盘文件。设备控制协议只支持 v7：设备先由 `/api/v1/status` 上报 `protocol_version: 7`（以及可选的 `boot_capabilities`），所有 boot、serial、OTA mutation 以及 CLI 向 server 的 files/kernel 上传都携带 `X-Axloader-Protocol-Version: 7`；缺失或错误版本在任何写入、串口接管或 body 解析前返回固定 `unsupported_protocol`。服务端只负责传输、长度/摘要、会话、代次、绑定和能力检查；ELF 的 machine、格式、装载范围及本地 EFI 入口由 axloader 根据目标机自身规则检查。cmdline 通过 EFI LoadOptions、initramfs 通过 TGOS `BootPayload` 交接。归档上限为 256 MiB，HTTP Boot DTB 上限为 2 MiB，cmdline 上限为 4095 字节且仅允许可打印 ASCII 和空格。实体板卡的固件和内核须实现对应交接协议。
+
+HTTP Boot 默认上传已准备的运行时 ELF（远端名 `kernel.elf`）。`.board.toml` 中提供两个 ARM64 Linux `Image` 原始镜像选项：
+
+- `http_boot_image = true`（默认 `false`）：要求/准备原始 BIN 产物，校验 64 字节 ARM64 `Image` 头部后按远端名 `Image` 上传；
+- `http_boot_image_file = "path/to/Image"`（默认省略）：直接读取预编译 ARM64 `Image`，优先于 `http_boot_image` 与 ELF，无需准备运行时 BIN，校验头部后按远端名 `Image` 上传。
+
+两个选项都要求镜像头中的 `image_size` 不小于文件长度。设备在启动前再检查字节序、装载地址与可用内存。
+
+HTTP Boot DTB 优先级如下：`.board.toml` 的 `dtb_file`（叠加可选 `dtb_overlays`）最高；其次是未设 `dtb_file` 但设了 `dtb_overlays` 时拉取服务端 `boot.dtb_name` 并叠加；最后是未指定覆盖时由服务端使用板卡预置的 `boot.dtb_name`（若有）；都没有时不发送 `dtb`。请求携带 `dtb` 时，服务端要求设备在 `/api/v1/status` 中上报 `boot_capabilities.dtb == true`，否则在创建设备启动事务前以 `boot_preflight_failed` 终止会话。不请求 `dtb` 时，JSON 清单省略 `dtb` 字段，保持与不认识该字段的旧 v7 装载器兼容。
 
 HTTP Boot 不持久保存 `boot_arch`，也不会自动迁移旧配置；`httpboot` 是唯一现行 wire/config kind。CLI 直接上传实际文件字节，不发送架构、镜像格式或入口 Header，也不会因 `Architecture::Unknown`、未列举的 `e_machine` 或 ELF32 在主机侧提前拒绝。axloader 上报的 `arch` 是开放的非空显示字符串并原样展示；设备身份与关联仍由 MAC、`boot_epoch`、串口 serial ID 和 binding 核对。真实镜像不兼容时由设备以开放 `{code,message}` 错误明确拒绝，主机保留并展示首个终态错误。
 
