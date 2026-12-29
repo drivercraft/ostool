@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0](https://github.com/drivercraft/ostool/compare/ostool-v0.33.3...ostool-v0.34.0) - 2026-12-29
+
+### Added
+
+- *(ostool)* deliver Arm64 Images and optional device trees over HTTP boot ([#244](https://github.com/drivercraft/ostool/pull/244))
+
 ## [0.33.3](https://github.com/drivercraft/ostool/compare/ostool-v0.33.2...ostool-v0.33.3) - 2026-12-24
 
 ### Added
