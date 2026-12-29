@@ -2,7 +2,35 @@ use anyhow::{Context, bail};
 use httpboot_protocol::MacAddress;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
+use std::{
+    ffi::OsStr,
+    net::Ipv4Addr,
+    path::{Component, Path},
+};
+
+pub fn normalize_dtb_name(name: &str) -> anyhow::Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        bail!("DTB name must not be empty");
+    }
+    if Path::new(trimmed).extension() != Some(OsStr::new("dtb")) {
+        bail!("DTB name must end with `.dtb`");
+    }
+
+    let path = Path::new(trimmed);
+    let mut normal_count = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => normal_count += 1,
+            _ => bail!("DTB name must be a plain filename"),
+        }
+    }
+    if normal_count != 1 {
+        bail!("DTB name must be a plain filename");
+    }
+
+    Ok(trimmed.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct BoardConfig {
@@ -41,6 +69,9 @@ impl BoardConfig {
         );
         if let BootConfig::Uboot(profile) = &self.boot {
             profile.validate()?;
+        }
+        if let Some(name) = self.boot.dtb_name() {
+            normalize_dtb_name(name)?;
         }
         if matches!(self.boot, BootConfig::UefiHttp(_)) && self.network_identity.is_none() {
             anyhow::bail!("network_identity.mac_address is required for httpboot boards");

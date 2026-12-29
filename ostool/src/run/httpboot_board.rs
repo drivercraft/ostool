@@ -1,5 +1,6 @@
 use std::{
     fs,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -20,6 +21,7 @@ use crate::{
         },
         config::BoardRunConfig,
     },
+    boot::dtb::{apply_dtb_overlays, ensure_http_boot_dtb_size, overlay_paths, validate_dtb_bytes},
     run::{
         execution::{RunnerExecutionSummary, RunnerExitStatus, timeout_duration},
         output_matcher::{
@@ -34,6 +36,10 @@ use crate::{
 };
 
 const LOADER_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const ARM64_IMAGE_HEADER_LEN: usize = 64;
+const ARM64_IMAGE_SIZE_OFFSET: usize = 0x10;
+const ARM64_IMAGE_MAGIC_OFFSET: usize = 0x38;
+const ARM64_IMAGE_MAGIC: [u8; 4] = *b"ARM\x64";
 
 pub(crate) async fn run_httpboot_remote(
     input: UbootRunInput,
@@ -64,41 +70,21 @@ impl HttpBootBoardRunner {
             "unsupported board boot mode `{}`; expected `httpboot`",
             self.session.boot_mode
         );
-        let elf_path = self
-            .input
-            .artifacts()
-            .elf()
-            .ok_or_else(|| anyhow!("HTTP Boot requires a prepared runtime ELF"))?;
-        let kernel_bytes =
-            fs::read(elf_path).with_context(|| format!("failed to read {}", elf_path.display()))?;
+        let (kernel_path, remote_name, kernel_bytes) = self.load_kernel_payload()?;
         let kernel_sha256 = hex_sha256(&kernel_bytes);
-        let initramfs = match self.board_config.boot.initramfs_path() {
-            Some(path) => {
-                let bytes = fs::read(&path)
-                    .with_context(|| format!("failed to read host initramfs {}", path.display()))?;
-                anyhow::ensure!(
-                    !bytes.is_empty(),
-                    "host initramfs is empty: {}",
-                    path.display()
-                );
-                anyhow::ensure!(
-                    bytes.len() <= httpboot_protocol::MAX_HTTP_BOOT_INITRAMFS_BYTES,
-                    "host initramfs exceeds HTTP Boot loader limit: {}",
-                    path.display()
-                );
-                Some(bytes)
-            }
-            None => None,
-        };
+        let initramfs = self.load_initramfs()?;
+        let dtb = self.load_dtb().await?;
+        let dtb_summary = dtb.as_deref().map(|bytes| (bytes.len(), hex_sha256(bytes)));
         let upload = self
             .client
             .upload_http_boot_kernel(
                 &self.session.session_id,
                 HttpBootKernelUpload {
-                    remote_name: "kernel.elf".into(),
+                    remote_name: remote_name.into(),
                     bytes: kernel_bytes,
                     initramfs,
                     cmdline: self.board_config.boot.cmdline.clone(),
+                    dtb,
                 },
             )
             .await
@@ -107,10 +93,14 @@ impl HttpBootBoardRunner {
         println!("=== Axvisor HTTP Boot board run ===");
         println!("board_id: {}", self.session.board_id);
         println!("session_id: {}", self.session.session_id);
-        println!("kernel: {}", elf_path.display());
+        println!("kernel: {}", kernel_path.display());
         println!("kernel_url: {}", upload.kernel_url);
         println!("kernel_size: {:#x}", upload.kernel_size);
         println!("kernel_sha256: {kernel_sha256}");
+        if let Some((dtb_size, dtb_sha256)) = dtb_summary {
+            println!("dtb_size: {dtb_size:#x}");
+            println!("dtb_sha256: {dtb_sha256}");
+        }
 
         let serial_status = self
             .client
@@ -169,6 +159,137 @@ impl HttpBootBoardRunner {
             (Ok(()), shutdown_result) => shutdown_result,
         }
     }
+
+    fn load_kernel_payload(&self) -> anyhow::Result<(PathBuf, &'static str, Vec<u8>)> {
+        if let Some(image_path) = self
+            .board_config
+            .http_boot_image_file
+            .as_ref()
+            .map(PathBuf::from)
+        {
+            let bytes = fs::read(&image_path)
+                .with_context(|| format!("failed to read ARM64 Image {}", image_path.display()))?;
+            validate_arm64_image(&bytes, &image_path)?;
+            return Ok((image_path, "Image", bytes));
+        }
+        if self.board_config.http_boot_image {
+            let bin_path = self
+                .input
+                .artifacts()
+                .bin()
+                .ok_or_else(|| {
+                    anyhow!("HTTP Boot ARM64 Image mode requires a prepared raw BIN artifact")
+                })?
+                .to_path_buf();
+            let bytes = fs::read(&bin_path)
+                .with_context(|| format!("failed to read {}", bin_path.display()))?;
+            validate_arm64_image(&bytes, &bin_path)?;
+            return Ok((bin_path, "Image", bytes));
+        }
+        let elf_path = self
+            .input
+            .artifacts()
+            .elf()
+            .ok_or_else(|| anyhow!("HTTP Boot requires a prepared runtime ELF"))?
+            .to_path_buf();
+        let bytes = fs::read(&elf_path)
+            .with_context(|| format!("failed to read {}", elf_path.display()))?;
+        Ok((elf_path, "kernel.elf", bytes))
+    }
+
+    fn load_initramfs(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        let Some(path) = self.board_config.boot.initramfs_path() else {
+            return Ok(None);
+        };
+        let bytes = fs::read(&path)
+            .with_context(|| format!("failed to read host initramfs {}", path.display()))?;
+        anyhow::ensure!(
+            !bytes.is_empty(),
+            "host initramfs is empty: {}",
+            path.display()
+        );
+        anyhow::ensure!(
+            bytes.len() <= httpboot_protocol::MAX_HTTP_BOOT_INITRAMFS_BYTES,
+            "host initramfs exceeds HTTP Boot loader limit: {}",
+            path.display()
+        );
+        Ok(Some(bytes))
+    }
+
+    async fn load_dtb(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        let overlays = overlay_paths(&self.board_config.dtb_overlays);
+        if let Some(dtb_path) = self.board_config.dtb_file.as_ref().map(PathBuf::from) {
+            let label = format!("DTB override {}", dtb_path.display());
+            let mut bytes =
+                fs::read(&dtb_path).with_context(|| format!("failed to read {label}"))?;
+            validate_dtb_bytes(&bytes, &label)?;
+            if !overlays.is_empty() {
+                bytes = apply_dtb_overlays(&bytes, &overlays)?;
+            }
+            ensure_http_boot_dtb_size(&bytes, &label)?;
+            return Ok(Some(bytes));
+        }
+        if overlays.is_empty() {
+            return Ok(None);
+        }
+
+        let session_dtb = self
+            .client
+            .get_session_dtb(&self.session.session_id)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to get session DTB metadata for session `{}`",
+                    self.session.session_id
+                )
+            })?;
+        let dtb_name = session_dtb.dtb_name.as_deref().ok_or_else(|| {
+            anyhow!("DTB overlays require either `dtb_file` or a board default DTB")
+        })?;
+        let base_bytes = self
+            .client
+            .download_session_dtb(&self.session.session_id)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to download preset DTB `{dtb_name}` for session `{}`",
+                    self.session.session_id
+                )
+            })?;
+        let merged = apply_dtb_overlays(&base_bytes, &overlays)?;
+        ensure_http_boot_dtb_size(&merged, &format!("overlaid DTB `{dtb_name}`"))?;
+        Ok(Some(merged))
+    }
+}
+
+fn validate_arm64_image(bytes: &[u8], path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !bytes.is_empty(),
+        "HTTP Boot ARM64 Image is empty: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        bytes.len() >= ARM64_IMAGE_HEADER_LEN,
+        "HTTP Boot ARM64 Image is shorter than the 64-byte header: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        bytes[ARM64_IMAGE_MAGIC_OFFSET..ARM64_IMAGE_MAGIC_OFFSET + 4] == ARM64_IMAGE_MAGIC,
+        "HTTP Boot ARM64 Image is missing the ARM64 Image magic header: {}",
+        path.display()
+    );
+    let image_size = u64::from_le_bytes(
+        bytes[ARM64_IMAGE_SIZE_OFFSET..ARM64_IMAGE_SIZE_OFFSET + 8]
+            .try_into()
+            .expect("slice is 8 bytes"),
+    );
+    let file_len = u64::try_from(bytes.len()).context("ARM64 Image size exceeds u64")?;
+    anyhow::ensure!(
+        image_size >= file_len,
+        "ARM64 Image declares image_size {image_size:#x} below file length {file_len:#x}: {}",
+        path.display()
+    );
+    Ok(())
 }
 
 async fn monitor_loader_status(
@@ -948,6 +1069,307 @@ mod tests {
             &[Some(
                 "failed to write HTTP Boot board serial input: injected write failure".to_string()
             )]
+        );
+    }
+
+    fn minimal_arm64_image(file_len: usize, image_size: u64) -> Vec<u8> {
+        let mut bytes = vec![0_u8; file_len];
+        if file_len >= 0x18 {
+            bytes[0x10..0x18].copy_from_slice(&image_size.to_le_bytes());
+        }
+        if file_len >= 0x3c {
+            bytes[0x38..0x3c].copy_from_slice(b"ARM\x64");
+        }
+        bytes
+    }
+
+    fn compile_dts_fixture(
+        dir: &std::path::Path,
+        name: &str,
+        source: &str,
+    ) -> Option<std::path::PathBuf> {
+        let dts_path = dir.join(format!("{name}.dts"));
+        let dtb_path = dir.join(format!("{name}.dtb"));
+        std::fs::write(&dts_path, source).unwrap();
+        let output = std::process::Command::new("dtc")
+            .args(["-@", "-I", "dts", "-O", "dtb", "-o"])
+            .arg(&dtb_path)
+            .arg(&dts_path)
+            .output()
+            .ok()?;
+        assert!(
+            output.status.success(),
+            "dtc failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(dtb_path)
+    }
+
+    #[test]
+    fn validate_arm64_image_checks_header_and_size() {
+        let path = std::path::Path::new("Image");
+        super::validate_arm64_image(&minimal_arm64_image(128, 128), path).unwrap();
+        super::validate_arm64_image(&minimal_arm64_image(128, 256), path).unwrap();
+        assert!(super::validate_arm64_image(&minimal_arm64_image(128, 0), path).is_err());
+
+        assert!(super::validate_arm64_image(&[], path).is_err());
+        assert!(super::validate_arm64_image(&minimal_arm64_image(63, 64), path).is_err());
+
+        let mut bad_magic = minimal_arm64_image(128, 128);
+        bad_magic[0x38..0x3c].copy_from_slice(b"NOPE");
+        assert!(super::validate_arm64_image(&bad_magic, path).is_err());
+
+        assert!(super::validate_arm64_image(&minimal_arm64_image(128, 32), path).is_err());
+        assert!(super::validate_arm64_image(&minimal_arm64_image(128, 64), path).is_err());
+    }
+
+    #[tokio::test]
+    async fn httpboot_uploads_prebuilt_arm64_image_without_extra_headers() {
+        let temp = tempfile::tempdir().unwrap();
+        let image_path = temp.path().join("Image");
+        let image_bytes = minimal_arm64_image(128, 256);
+        std::fs::write(&image_path, &image_bytes).unwrap();
+        let input = test_input(
+            temp.path(),
+            &minimal_elf(object::elf::EM_AARCH64, object::elf::ELFCLASS64),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request_bytes(&mut socket).await;
+            write_http_response(&mut socket, "409 Conflict", "upload intercepted").await;
+            request
+        });
+
+        let mut runner = test_runner(input, port, "httpboot");
+        runner.board_config.http_boot_image_file = Some(image_path.display().to_string());
+        let error = runner.run().await.unwrap_err();
+        let request = server.await.unwrap();
+        let header_end = request
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .unwrap();
+        let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+
+        assert!(
+            headers.contains("x-httpboot-remote-name: image\r\n"),
+            "{headers}"
+        );
+        assert!(!headers.contains("x-httpboot-arch:"), "{headers}");
+        assert!(!headers.contains("x-httpboot-image-format:"), "{headers}");
+        assert!(!headers.contains("x-httpboot-entry-symbol:"), "{headers}");
+        assert_eq!(&request[header_end + 4..], image_bytes);
+        assert_eq!(error.to_string(), "failed to upload HTTP Boot kernel");
+    }
+
+    #[test]
+    fn httpboot_image_opt_in_uses_raw_bin_and_preserves_elf_by_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let elf_bytes = minimal_elf(object::elf::EM_AARCH64, object::elf::ELFCLASS64);
+        let image_bytes = minimal_arm64_image(128, 256);
+        let bin_path = temp.path().join("kernel.bin");
+        std::fs::write(&bin_path, &image_bytes).unwrap();
+
+        let elf_input = test_input(temp.path(), &elf_bytes);
+        let default_runner = test_runner(elf_input.clone(), 1, "httpboot");
+        let (_, default_name, default_payload) = default_runner.load_kernel_payload().unwrap();
+        assert_eq!(default_name, "kernel.elf");
+        assert_eq!(default_payload, elf_bytes);
+
+        let mut missing_bin_runner = test_runner(elf_input, 1, "httpboot");
+        missing_bin_runner.board_config.http_boot_image = true;
+        let err = missing_bin_runner.load_kernel_payload().unwrap_err();
+        assert!(err.to_string().contains("prepared raw BIN"), "{err}");
+
+        let elf_path = temp.path().join("kernel.elf");
+        let context = crate::process::ProcessContext::new(
+            temp.path().to_path_buf(),
+            temp.path().to_path_buf(),
+            crate::project::variables::VariableScope::new(
+                temp.path().to_path_buf(),
+                temp.path().to_path_buf(),
+                temp.path().to_path_buf(),
+            ),
+            Some(elf_path.clone()),
+        );
+        let prepared = crate::artifact::runtime::prepare_runtime_artifacts(
+            &context,
+            crate::artifact::runtime::RuntimeArtifactOptions {
+                elf_path,
+                to_bin: false,
+                bin_dir: None,
+                debug: false,
+                cargo_artifact_dir: None,
+                strip_elf: false,
+            },
+        )
+        .unwrap();
+        let mut artifacts = crate::artifact::state::OutputArtifacts::default();
+        artifacts.apply_prepared_runtime_artifacts(&prepared);
+        artifacts.set_bin(bin_path.clone());
+        let mut bin_runner = test_runner(
+            UbootRunInput::new(context, artifacts, prepared.arch()),
+            1,
+            "httpboot",
+        );
+        bin_runner.board_config.http_boot_image = true;
+        let (path, name, payload) = bin_runner.load_kernel_payload().unwrap();
+        assert_eq!(path, bin_path);
+        assert_eq!(name, "Image");
+        assert_eq!(payload, image_bytes);
+    }
+
+    #[tokio::test]
+    async fn httpboot_loads_dtb_override_and_enforces_size_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = test_input(
+            temp.path(),
+            &minimal_elf(object::elf::EM_AARCH64, object::elf::ELFCLASS64),
+        );
+        let dtb_path = temp.path().join("board.dtb");
+        let valid_dtb = fdt_edit::Fdt::new().encode();
+        std::fs::write(&dtb_path, valid_dtb.as_ref()).unwrap();
+
+        let mut runner = test_runner(input.clone(), 1, "httpboot");
+        assert!(runner.load_dtb().await.unwrap().is_none());
+
+        runner.board_config.dtb_file = Some(dtb_path.display().to_string());
+        assert_eq!(
+            runner.load_dtb().await.unwrap().as_deref(),
+            Some(valid_dtb.as_ref())
+        );
+
+        let mut oversized = valid_dtb.as_ref().to_vec();
+        oversized.resize(httpboot_protocol::MAX_HTTP_BOOT_DTB_BYTES + 1, 0);
+        let total_size = (oversized.len() as u32).to_be_bytes();
+        oversized[4..8].copy_from_slice(&total_size);
+        let oversized_path = temp.path().join("oversized.dtb");
+        std::fs::write(&oversized_path, &oversized).unwrap();
+        runner.board_config.dtb_file = Some(oversized_path.display().to_string());
+        let err = runner.load_dtb().await.unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds HTTP Boot loader limit"),
+            "{err}"
+        );
+
+        if let Some(base_path) = compile_dts_fixture(
+            temp.path(),
+            "base",
+            "/dts-v1/;\n/ {\n    chosen {\n        value = \"base\";\n    };\n};\n",
+        ) && std::process::Command::new("fdtoverlay")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            let ov1 = compile_dts_fixture(
+                temp.path(),
+                "ov1",
+                "/dts-v1/;\n/plugin/;\n&{/chosen} {\n    value = \"first\";\n};\n",
+            )
+            .unwrap();
+            let ov2 = compile_dts_fixture(
+                temp.path(),
+                "ov2",
+                "/dts-v1/;\n/plugin/;\n&{/chosen} {\n    value = \"second\";\n};\n",
+            )
+            .unwrap();
+            let mut overlaid = test_runner(input, 1, "httpboot");
+            overlaid.board_config.dtb_file = Some(base_path.display().to_string());
+            overlaid.board_config.dtb_overlays =
+                vec![ov1.display().to_string(), ov2.display().to_string()];
+            let merged = overlaid.load_dtb().await.unwrap().unwrap();
+            let fdt = fdt_edit::Fdt::from_bytes(&merged).unwrap();
+            let chosen = fdt.get_by_path("/chosen").unwrap().as_node();
+            assert_eq!(chosen.get_property("value").unwrap().data, b"second\0");
+        }
+    }
+
+    #[tokio::test]
+    async fn httpboot_applies_overlays_to_session_default_dtb() {
+        let temp = tempfile::tempdir().unwrap();
+        let Some(base_path) = compile_dts_fixture(
+            temp.path(),
+            "base",
+            "/dts-v1/;\n/ {\n    chosen {\n        value = \"default\";\n    };\n};\n",
+        ) else {
+            return;
+        };
+        if std::process::Command::new("fdtoverlay")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let ov = compile_dts_fixture(
+            temp.path(),
+            "ov",
+            "/dts-v1/;\n/plugin/;\n&{/chosen} {\n    value = \"overlaid\";\n};\n",
+        )
+        .unwrap();
+        let base_bytes = std::fs::read(&base_path).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut meta, _) = listener.accept().await.unwrap();
+            let request = read_http_request_bytes(&mut meta).await;
+            assert!(request.starts_with(b"GET /api/v1/sessions/demo/dtb "));
+            write_http_response(
+                &mut meta,
+                "200 OK",
+                r#"{"dtb_name":"board.dtb","relative_path":"ostool/sessions/demo/boot/dtb/board.dtb","session_file_path":"boot/dtb/board.dtb","tftp_url":null}"#,
+            )
+            .await;
+
+            let (mut download, _) = listener.accept().await.unwrap();
+            let request = read_http_request_bytes(&mut download).await;
+            assert!(request.starts_with(b"GET /api/v1/sessions/demo/dtb/download "));
+            let header = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                base_bytes.len()
+            );
+            use tokio::io::AsyncWriteExt;
+            download.write_all(header.as_bytes()).await.unwrap();
+            download.write_all(&base_bytes).await.unwrap();
+        });
+
+        let input = test_input(
+            temp.path(),
+            &minimal_elf(object::elf::EM_AARCH64, object::elf::ELFCLASS64),
+        );
+        let mut runner = test_runner(input.clone(), port, "httpboot");
+        runner.board_config.dtb_overlays = vec![ov.display().to_string()];
+        let merged = runner.load_dtb().await.unwrap().unwrap();
+        server.await.unwrap();
+
+        let fdt = fdt_edit::Fdt::from_bytes(&merged).unwrap();
+        let chosen = fdt.get_by_path("/chosen").unwrap().as_node();
+        assert_eq!(chosen.get_property("value").unwrap().data, b"overlaid\0");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let missing_server = tokio::spawn(async move {
+            let (mut meta, _) = listener.accept().await.unwrap();
+            let request = read_http_request_bytes(&mut meta).await;
+            assert!(request.starts_with(b"GET /api/v1/sessions/demo/dtb "));
+            write_http_response(
+                &mut meta,
+                "200 OK",
+                r#"{"dtb_name":null,"relative_path":null,"session_file_path":null,"tftp_url":null}"#,
+            )
+            .await;
+        });
+
+        let mut missing_runner = test_runner(input, port, "httpboot");
+        missing_runner.board_config.dtb_overlays = vec![ov.display().to_string()];
+        let err = missing_runner.load_dtb().await.unwrap_err();
+        missing_server.await.unwrap();
+        assert!(
+            err.to_string()
+                .contains("DTB overlays require either `dtb_file` or a board default DTB"),
+            "{err}"
         );
     }
 }

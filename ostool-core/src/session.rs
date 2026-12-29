@@ -81,7 +81,7 @@ impl SessionStopReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionBootCommand {
-    /// Snapshot the board preset at publication so retries send identical bytes.
+    /// Snapshot the selected DTB at publication so retries send identical bytes.
     pub dtb: Option<std::sync::Arc<[u8]>>,
     pub boot_id: String,
     pub kernel_path: String,

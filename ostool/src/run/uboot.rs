@@ -28,7 +28,7 @@ use crate::{
     board::{
         client::{
             BoardServerClient, BootConfig as RemoteBootConfig, BootProfileResponse,
-            SerialStatusResponse, SessionCreatedResponse, SessionDtbResponse, TftpSessionResponse,
+            SerialStatusResponse, SessionCreatedResponse, TftpSessionResponse,
             UbootNetworkMode as RemoteUbootNetworkMode,
         },
         config::BoardRunConfig,
@@ -61,6 +61,9 @@ pub struct UbootConfig {
     #[serde(flatten)]
     pub boot: crate::BootPayloadConfig,
     pub dtb_file: Option<String>,
+    /// Ordered device tree overlay files (`.dtbo`) applied on the host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dtb_overlays: Vec<String>,
     /// Kernel load address
     /// if not specified, use U-Boot env variable 'loadaddr'
     pub kernel_load_addr: Option<String>,
@@ -93,6 +96,8 @@ struct UbootConfigWire {
     #[serde(flatten)]
     boot: crate::BootPayloadConfig,
     dtb_file: Option<String>,
+    #[serde(default)]
+    dtb_overlays: Vec<String>,
     kernel_load_addr: Option<String>,
     fit_load_addr: Option<String>,
     bootm_addr: Option<String>,
@@ -121,6 +126,7 @@ impl<'de> Deserialize<'de> for UbootConfig {
         Ok(Self {
             boot: wire.boot,
             dtb_file: wire.dtb_file,
+            dtb_overlays: wire.dtb_overlays,
             kernel_load_addr: wire.kernel_load_addr,
             fit_load_addr: wire.fit_load_addr,
             bootm_addr: wire.bootm_addr,
@@ -177,6 +183,7 @@ impl UbootConfig {
         Self {
             boot: config.boot.clone(),
             dtb_file: config.dtb_file.clone(),
+            dtb_overlays: config.dtb_overlays.clone(),
             kernel_load_addr: config.kernel_load_addr.clone(),
             fit_load_addr: config.fit_load_addr.clone(),
             bootm_addr: config.bootm_addr.clone(),
@@ -195,6 +202,11 @@ impl UbootConfig {
             .as_deref()
             .map(|value| variables::expand_variables(value, scope))
             .transpose()?;
+        self.dtb_overlays = self
+            .dtb_overlays
+            .iter()
+            .map(|value| variables::expand_variables(value, scope))
+            .collect::<anyhow::Result<Vec<_>>>()?;
         self.kernel_load_addr = self
             .kernel_load_addr
             .as_deref()
@@ -260,6 +272,7 @@ impl UbootConfig {
 
     fn normalize(&mut self, config_name: &str) -> anyhow::Result<()> {
         self.boot.validate()?;
+        crate::boot::dtb::normalize_dtb_overlays(&mut self.dtb_overlays, config_name)?;
         normalize_shell_check_steps(&mut self.shell_check_steps, config_name).map(drop)
     }
 }
@@ -825,11 +838,33 @@ impl RunnerBackend for LocalBackend {
 
     async fn prepare_dtb(
         &mut self,
-        _input: &UbootRunInput,
+        input: &UbootRunInput,
         config: &UbootConfig,
     ) -> anyhow::Result<PreparedDtb> {
+        let overlays = crate::boot::dtb::overlay_paths(&config.dtb_overlays);
+        let Some(local_dtb) = config.dtb_file.as_ref().map(PathBuf::from) else {
+            anyhow::ensure!(
+                overlays.is_empty(),
+                "DTB overlays require `dtb_file` for local U-Boot runs"
+            );
+            return Ok(PreparedDtb::default());
+        };
+        if overlays.is_empty() {
+            return Ok(PreparedDtb {
+                fit_source: Some(local_dtb),
+            });
+        }
+        let base_bytes = fs::read(&local_dtb)
+            .await
+            .with_path("failed to read DTB file", &local_dtb)?;
+        let merged = crate::boot::dtb::apply_dtb_overlays(&base_bytes, &overlays)?;
+        let file_name = local_dtb
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow!("invalid DTB filename: {}", local_dtb.display()))?;
+        let target_path = write_prepared_dtb(input, "ostool-overlaid-", file_name, &merged).await?;
         Ok(PreparedDtb {
-            fit_source: config.dtb_file.as_ref().map(PathBuf::from),
+            fit_source: Some(target_path),
         })
     }
 
@@ -970,7 +1005,6 @@ struct RemoteBackend {
     boot_profile: Option<BootProfileResponse>,
     serial_status: Option<SerialStatusResponse>,
     tftp_status: Option<TftpSessionResponse>,
-    session_dtb: Option<SessionDtbResponse>,
     console_tasks: Option<SerialStreamTasks>,
 }
 
@@ -982,7 +1016,6 @@ impl RemoteBackend {
             boot_profile: None,
             serial_status: None,
             tftp_status: None,
-            session_dtb: None,
             console_tasks: None,
         }
     }
@@ -1090,24 +1123,33 @@ impl RunnerBackend for RemoteBackend {
                     self.session.session_id
                 )
             })?;
-        self.session_dtb = Some(session_dtb.clone());
+        // The server reserves boot/dtb/{name} for the read-only board preset.
+        const OVERRIDE_PATH: &str = "boot/override.dtb";
+        let overlays = crate::boot::dtb::overlay_paths(&config.dtb_overlays);
 
         if let Some(local_dtb) = config.dtb_file.as_ref().map(PathBuf::from) {
-            let upload_path = if let Some(session_file_path) = session_dtb.session_file_path.clone()
-            {
-                session_file_path
-            } else {
-                let file_name = local_dtb
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| anyhow!("invalid DTB filename: {}", local_dtb.display()))?;
-                format!("boot/dtb/{file_name}")
-            };
+            let file_name = local_dtb
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| anyhow!("invalid DTB filename: {}", local_dtb.display()))?;
             let payload = fs::read(&local_dtb)
                 .await
                 .with_path("failed to read DTB file", &local_dtb)?;
+            let (payload, fit_source) = if overlays.is_empty() {
+                (payload, local_dtb)
+            } else {
+                let merged = crate::boot::dtb::apply_dtb_overlays(&payload, &overlays)?;
+                let target_path = write_prepared_dtb(
+                    input,
+                    &format!("ostool-{}-overlaid-", self.session.session_id),
+                    file_name,
+                    &merged,
+                )
+                .await?;
+                (merged, target_path)
+            };
             self.client
-                .upload_session_file(&self.session.session_id, &upload_path, payload)
+                .upload_session_file(&self.session.session_id, OVERRIDE_PATH, payload)
                 .await
                 .with_context(|| {
                     format!(
@@ -1116,11 +1158,15 @@ impl RunnerBackend for RemoteBackend {
                     )
                 })?;
             return Ok(PreparedDtb {
-                fit_source: Some(local_dtb),
+                fit_source: Some(fit_source),
             });
         }
 
         let Some(dtb_name) = session_dtb.dtb_name.as_deref() else {
+            anyhow::ensure!(
+                overlays.is_empty(),
+                "DTB overlays require either `dtb_file` or a board default DTB"
+            );
             return Ok(PreparedDtb::default());
         };
         let bytes = self
@@ -1133,18 +1179,25 @@ impl RunnerBackend for RemoteBackend {
                     self.session.session_id
                 )
             })?;
-        let output_dir = input
-            .artifacts
-            .runtime_artifact_dir()
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        fs::create_dir_all(&output_dir)
-            .await
-            .with_context(|| format!("failed to create {}", output_dir.display()))?;
-        let target_path = output_dir.join(format!("ostool-{}-{dtb_name}", self.session.session_id));
-        fs::write(&target_path, bytes)
-            .await
-            .with_path("failed to write preset DTB", &target_path)?;
+        let (final_bytes, prefix) = if overlays.is_empty() {
+            (bytes, format!("ostool-{}-", self.session.session_id))
+        } else {
+            let merged = crate::boot::dtb::apply_dtb_overlays(&bytes, &overlays)?;
+            self.client
+                .upload_session_file(&self.session.session_id, OVERRIDE_PATH, merged.clone())
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to upload overlaid DTB for session `{}`",
+                        self.session.session_id
+                    )
+                })?;
+            (
+                merged,
+                format!("ostool-{}-overlaid-", self.session.session_id),
+            )
+        };
+        let target_path = write_prepared_dtb(input, &prefix, dtb_name, &final_bytes).await?;
 
         Ok(PreparedDtb {
             fit_source: Some(target_path),
@@ -1227,6 +1280,27 @@ impl RunnerBackend for RemoteBackend {
     async fn after_run(&mut self, _context: &ProcessContext) -> anyhow::Result<()> {
         Ok(())
     }
+}
+
+async fn write_prepared_dtb(
+    input: &UbootRunInput,
+    prefix: &str,
+    file_name: &str,
+    bytes: &[u8],
+) -> anyhow::Result<PathBuf> {
+    let output_dir = input
+        .artifacts
+        .runtime_artifact_dir()
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&output_dir)
+        .await
+        .with_context(|| format!("failed to create {}", output_dir.display()))?;
+    let target_path = crate::boot::dtb::overlaid_dtb_output_path(&output_dir, file_name, prefix);
+    fs::write(&target_path, bytes)
+        .await
+        .with_path("failed to write DTB", &target_path)?;
+    Ok(target_path)
 }
 
 async fn finalize_backend_run<B: RunnerBackend>(
@@ -2300,7 +2374,6 @@ mod tests {
                 writable: false,
                 files: vec![],
             }),
-            session_dtb: None,
             console_tasks: None,
         };
         let runtime = ResolvedRuntime {
@@ -2602,6 +2675,9 @@ board_power_off_cmd = "power-off-board"
             board_type: "rk3568".into(),
             session_files: Vec::new(),
             dtb_file: Some("/tmp/board.dtb".into()),
+            dtb_overlays: vec!["/tmp/overlay.dtbo".into()],
+            http_boot_image: false,
+            http_boot_image_file: None,
             kernel_load_addr: Some("0x80200000".into()),
             fit_load_addr: Some("0x82200000".into()),
             bootm_addr: Some("0x82200000".into()),
@@ -2615,6 +2691,7 @@ board_power_off_cmd = "power-off-board"
         });
 
         assert_eq!(config.dtb_file.as_deref(), Some("/tmp/board.dtb"));
+        assert_eq!(config.dtb_overlays, vec!["/tmp/overlay.dtbo"]);
         assert_eq!(config.kernel_load_addr.as_deref(), Some("0x80200000"));
         assert_eq!(config.fit_load_addr.as_deref(), Some("0x82200000"));
         assert_eq!(config.bootm_addr.as_deref(), Some("0x82200000"));
@@ -2731,5 +2808,272 @@ baud_rate = "115200"
         let config = ensure_config_in_dir(&invocation, tmp.path()).await.unwrap();
         let expected = kernel_dir.join("board.dtb").display().to_string();
         assert_eq!(config.dtb_file.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn uboot_config_expands_and_normalizes_dtb_overlays() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
+        let invocation = make_invocation(tmp.path());
+
+        let mut config = UbootConfig {
+            dtb_overlays: vec![
+                " ${package}/first.dtbo ".into(),
+                "${workspace}/second.dtbo".into(),
+            ],
+            ..Default::default()
+        };
+        config
+            .replace_strings(&invocation.variable_scope().unwrap())
+            .unwrap();
+        config.normalize("test uboot config").unwrap();
+
+        let base = tmp.path().display().to_string();
+        assert_eq!(
+            config.dtb_overlays,
+            vec![format!("{base}/first.dtbo"), format!("{base}/second.dtbo")]
+        );
+
+        let mut invalid = UbootConfig {
+            dtb_overlays: vec!["  ".into()],
+            ..Default::default()
+        };
+        assert!(invalid.normalize("test uboot config").is_err());
+    }
+
+    fn test_input(root: &std::path::Path) -> super::UbootRunInput {
+        let context = crate::process::ProcessContext::new(
+            root.to_path_buf(),
+            root.to_path_buf(),
+            crate::project::variables::VariableScope::new(
+                root.to_path_buf(),
+                root.to_path_buf(),
+                root.to_path_buf(),
+            ),
+            None,
+        );
+        let mut artifacts = crate::artifact::state::OutputArtifacts::default();
+        artifacts.set_runtime_artifact_dir(root.to_path_buf());
+        super::UbootRunInput::new(context, artifacts, None)
+    }
+
+    fn compile_dts_fixture(
+        dir: &std::path::Path,
+        name: &str,
+        source: &str,
+    ) -> Option<std::path::PathBuf> {
+        let dts_path = dir.join(format!("{name}.dts"));
+        let dtb_path = dir.join(format!("{name}.dtb"));
+        std::fs::write(&dts_path, source).unwrap();
+        let output = std::process::Command::new("dtc")
+            .args(["-@", "-I", "dts", "-O", "dtb", "-o"])
+            .arg(&dtb_path)
+            .arg(&dts_path)
+            .output()
+            .ok()?;
+        assert!(
+            output.status.success(),
+            "dtc failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(dtb_path)
+    }
+
+    #[tokio::test]
+    async fn local_prepare_dtb_applies_ordered_overlays_and_requires_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = test_input(tmp.path());
+        let mut backend = LocalBackend::new(LocalUbootConfig::default(), None, None);
+
+        let missing_base = UbootConfig {
+            dtb_overlays: vec!["/tmp/a.dtbo".into()],
+            ..Default::default()
+        };
+        assert!(backend.prepare_dtb(&input, &missing_base).await.is_err());
+
+        let Some(base_path) = compile_dts_fixture(
+            tmp.path(),
+            "base",
+            "/dts-v1/;\n/ {\n    chosen {\n        value = \"base\";\n    };\n};\n",
+        ) else {
+            return;
+        };
+        if std::process::Command::new("fdtoverlay")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let ov1 = compile_dts_fixture(
+            tmp.path(),
+            "ov1",
+            "/dts-v1/;\n/plugin/;\n&{/chosen} {\n    value = \"first\";\n};\n",
+        )
+        .unwrap();
+        let ov2 = compile_dts_fixture(
+            tmp.path(),
+            "ov2",
+            "/dts-v1/;\n/plugin/;\n&{/chosen} {\n    value = \"second\";\n};\n",
+        )
+        .unwrap();
+
+        let config = UbootConfig {
+            dtb_file: Some(base_path.display().to_string()),
+            dtb_overlays: vec![ov1.display().to_string(), ov2.display().to_string()],
+            ..Default::default()
+        };
+        let prepared = backend.prepare_dtb(&input, &config).await.unwrap();
+        let merged_path = prepared.fit_source.unwrap();
+        assert_ne!(merged_path, base_path);
+        let merged = std::fs::read(&merged_path).unwrap();
+        let fdt = fdt_edit::Fdt::from_bytes(&merged).unwrap();
+        let chosen = fdt.get_by_path("/chosen").unwrap().as_node();
+        assert_eq!(chosen.get_property("value").unwrap().data, b"second\0");
+    }
+
+    #[tokio::test]
+    async fn remote_prepare_dtb_applies_overlays_to_session_default_dtb() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(base_path) = compile_dts_fixture(
+            tmp.path(),
+            "base",
+            "/dts-v1/;\n/ {\n    chosen {\n        value = \"default\";\n    };\n};\n",
+        ) else {
+            return;
+        };
+        if std::process::Command::new("fdtoverlay")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let ov1 = compile_dts_fixture(
+            tmp.path(),
+            "ov1",
+            "/dts-v1/;\n/plugin/;\n&{/chosen} {\n    value = \"first\";\n};\n",
+        )
+        .unwrap();
+        let ov2 = compile_dts_fixture(
+            tmp.path(),
+            "ov2",
+            "/dts-v1/;\n/plugin/;\n&{/chosen} {\n    value = \"second\";\n};\n",
+        )
+        .unwrap();
+        let base_bytes = std::fs::read(&base_path).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut meta, _) = listener.accept().await.unwrap();
+            let req = crate::board::client::tests::read_http_request_bytes(&mut meta).await;
+            assert!(req.starts_with(b"GET /api/v1/sessions/demo/dtb "));
+            crate::board::client::tests::write_http_response(
+                &mut meta,
+                "200 OK",
+                r#"{"dtb_name":"board.dtb","relative_path":"ostool/sessions/demo/boot/dtb/board.dtb","session_file_path":"boot/dtb/board.dtb","tftp_url":null}"#,
+            )
+            .await;
+
+            let (mut download, _) = listener.accept().await.unwrap();
+            let req = crate::board::client::tests::read_http_request_bytes(&mut download).await;
+            assert!(req.starts_with(b"GET /api/v1/sessions/demo/dtb/download "));
+            let header = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                base_bytes.len()
+            );
+            use tokio::io::AsyncWriteExt;
+            download.write_all(header.as_bytes()).await.unwrap();
+            download.write_all(&base_bytes).await.unwrap();
+
+            let (mut upload, _) = listener.accept().await.unwrap();
+            let req = crate::board::client::tests::read_http_request_bytes(&mut upload).await;
+            let header_end = req.windows(4).position(|part| part == b"\r\n\r\n").unwrap();
+            let headers = String::from_utf8_lossy(&req[..header_end]).to_ascii_lowercase();
+            assert!(headers.starts_with("put /api/v1/sessions/demo/files "));
+            assert!(headers.contains("x-file-path: boot/override.dtb\r\n"));
+            let uploaded = req[header_end + 4..].to_vec();
+            let response = format!(
+                r#"{{"filename":"override.dtb","relative_path":"boot/override.dtb","tftp_url":null,"http_url":null,"size":{},"uploaded_at":"2030-01-01T00:00:00Z"}}"#,
+                uploaded.len()
+            );
+            crate::board::client::tests::write_http_response(&mut upload, "201 Created", &response)
+                .await;
+            uploaded
+        });
+
+        let input = test_input(tmp.path());
+        let mut backend = RemoteBackend::new(
+            BoardServerClient::new("127.0.0.1", port).unwrap(),
+            SessionCreatedResponse {
+                session_id: "demo".into(),
+                board_id: "board-1".into(),
+                lease_expires_at: chrono::Utc::now(),
+                serial_available: true,
+                boot_mode: "uboot".into(),
+                ws_url: None,
+            },
+        );
+        let config = UbootConfig {
+            dtb_overlays: vec![ov1.display().to_string(), ov2.display().to_string()],
+            ..Default::default()
+        };
+        let prepared = backend.prepare_dtb(&input, &config).await.unwrap();
+        let uploaded = server.await.unwrap();
+
+        let disk_bytes = std::fs::read(prepared.fit_source.unwrap()).unwrap();
+        assert_eq!(uploaded, disk_bytes);
+        let fdt = fdt_edit::Fdt::from_bytes(&uploaded).unwrap();
+        let chosen = fdt.get_by_path("/chosen").unwrap().as_node();
+        assert_eq!(chosen.get_property("value").unwrap().data, b"second\0");
+    }
+
+    #[tokio::test]
+    async fn remote_prepare_dtb_rejects_overlays_without_override_or_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut meta, _) = listener.accept().await.unwrap();
+            let req = crate::board::client::tests::read_http_request_bytes(&mut meta).await;
+            assert!(req.starts_with(b"GET /api/v1/sessions/demo/dtb "));
+            crate::board::client::tests::write_http_response(
+                &mut meta,
+                "200 OK",
+                r#"{"dtb_name":null,"relative_path":null,"session_file_path":null,"tftp_url":null}"#,
+            )
+            .await;
+        });
+
+        let input = test_input(tmp.path());
+        let mut backend = RemoteBackend::new(
+            BoardServerClient::new("127.0.0.1", port).unwrap(),
+            SessionCreatedResponse {
+                session_id: "demo".into(),
+                board_id: "board-1".into(),
+                lease_expires_at: chrono::Utc::now(),
+                serial_available: true,
+                boot_mode: "uboot".into(),
+                ws_url: None,
+            },
+        );
+        let config = UbootConfig {
+            dtb_overlays: vec!["/tmp/a.dtbo".into()],
+            ..Default::default()
+        };
+        let err = backend.prepare_dtb(&input, &config).await.unwrap_err();
+        server.await.unwrap();
+        assert!(
+            err.to_string()
+                .contains("DTB overlays require either `dtb_file` or a board default DTB"),
+            "{err}"
+        );
     }
 }

@@ -25,7 +25,8 @@ use tokio::{
 };
 
 use crate::axloader_client::{
-    AxloaderClient, BootArtifact, decode_device_failure, get_device_status, read_bounded_body,
+    AxloaderClient, BootArtifact, check_boot_capabilities, decode_device_failure,
+    get_device_status, read_bounded_body,
 };
 
 const CLI_BIND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -243,6 +244,7 @@ async fn execute(
     let prepare = async {
         let selected = loop {
             anyhow::ensure!(mac == observed.mac_address, "axloader device changed");
+            check_boot_capabilities(observed, kernel.image.size, dtb.is_some())?;
 
             let serial = observed
                 .serial
@@ -619,6 +621,7 @@ mod tests {
             boot,
             ota: None,
             serial: None,
+            boot_capabilities: None,
         }
     }
 
@@ -629,6 +632,7 @@ mod tests {
             phase: "ready".into(),
             kernel_received: true,
             initramfs_received: false,
+            dtb_received: true,
             last_error: None,
         };
         assert_eq!(
@@ -662,6 +666,7 @@ mod tests {
             phase: "failed".into(),
             kernel_received: false,
             initramfs_received: false,
+            dtb_received: true,
             last_error: Some(failure.clone()),
         };
         assert_eq!(
@@ -730,7 +735,7 @@ mod tests {
             respond(
                 &mut status_socket,
                 "200 OK",
-                r#"{"protocol_version":7,"boot_epoch":"epoch-1","mac_address":"02:00:00:00:00:01","current_mac_address":"02:00:00:00:00:01","arch":"future-isa","loader_version":"axloader","hardware":{},"boot":{"boot_id":"boot-1","phase":"ready","kernel_received":true,"initramfs_received":false,"last_error":null},"ota":null}"#,
+                r#"{"protocol_version":7,"boot_epoch":"epoch-1","mac_address":"02:00:00:00:00:01","current_mac_address":"02:00:00:00:00:01","arch":"future-isa","loader_version":"axloader","hardware":{},"boot":{"boot_id":"boot-1","phase":"ready","kernel_received":true,"initramfs_received":false,"dtb_received":true,"last_error":null},"ota":null}"#,
             )
             .await;
 
@@ -816,7 +821,7 @@ mod tests {
                     respond(
                         &mut status_socket,
                         "200 OK",
-                        r#"{"protocol_version":7,"boot_epoch":"epoch-1","mac_address":"02:00:00:00:00:01","current_mac_address":"02:00:00:00:00:01","arch":"future-isa","loader_version":"axloader","hardware":{},"boot":{"boot_id":"boot-1","phase":"ready","kernel_received":true,"initramfs_received":false,"last_error":null},"ota":null}"#,
+                        r#"{"protocol_version":7,"boot_epoch":"epoch-1","mac_address":"02:00:00:00:00:01","current_mac_address":"02:00:00:00:00:01","arch":"future-isa","loader_version":"axloader","hardware":{},"boot":{"boot_id":"boot-1","phase":"ready","kernel_received":true,"initramfs_received":false,"dtb_received":true,"last_error":null},"ota":null}"#,
                     )
                     .await;
                 }
@@ -882,9 +887,9 @@ mod tests {
         let (done_tx, done_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             for body in [
-                r#"{"boot_id":"boot-1","phase":"failed","kernel_received":false,"initramfs_received":false,"last_error":{"code":"invalid_elf","message":"bad machine"}}"#,
-                r#"{"boot_id":"boot-1","phase":"receiving","kernel_received":false,"initramfs_received":false,"last_error":null}"#,
-                r#"{"boot_id":"other-boot","phase":"receiving","kernel_received":false,"initramfs_received":false,"last_error":null}"#,
+                r#"{"boot_id":"boot-1","phase":"failed","kernel_received":false,"initramfs_received":false,"dtb_received":true,"last_error":{"code":"invalid_elf","message":"bad machine"}}"#,
+                r#"{"boot_id":"boot-1","phase":"receiving","kernel_received":false,"initramfs_received":false,"dtb_received":true,"last_error":null}"#,
+                r#"{"boot_id":"other-boot","phase":"receiving","kernel_received":false,"initramfs_received":false,"dtb_received":true,"last_error":null}"#,
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let request = read_headers(&mut socket).await;
@@ -899,13 +904,13 @@ mod tests {
         });
 
         let job = DeviceBootJob {
-            dtb: None,
             boot_id: "boot-1".into(),
             kernel: DeviceBootImage {
                 size: 1,
                 sha256: "00".repeat(32),
             },
             initramfs: None,
+            dtb: None,
             cmdline: None,
         };
         let client = reqwest::Client::builder().no_proxy().build().unwrap();

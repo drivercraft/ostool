@@ -172,6 +172,7 @@ mod tests {
             loader_version: "test".into(),
             hardware: LoaderHardwareInfo::default(),
             boot: None,
+            boot_capabilities: None,
             ota: None,
             serial: None,
         }

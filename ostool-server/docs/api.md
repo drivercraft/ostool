@@ -446,7 +446,7 @@ Content-Type: application/json
 
 - `boot.kind` 可为上例的 `uboot`、`{"kind":"pxe","notes":null}`，或 `{"kind":"httpboot","serial_parameters":null}`。`httpboot` 是唯一现行 wire kind；`uefi_http`、`boot_arch` 及其他旧字段均按未知字段拒绝，不自动迁移、忽略或重写。`httpboot.serial_parameters` 是可选的宿主串口覆盖，包含 `baud_rate`、`data_bits`（7/8）、`parity`（`none`/`odd`/`even`/`mark`/`space`）、`stop_bits`（`one`/`one_point_five`/`two`）和 `flow_control`（`none`/`rts_cts`）；配置后优先于 axloader 本次上报，省略或为 `null` 时采用上报值，固件无法提供时采用 115200/8N1/无流控。物理宿主后端保存配置时只接受 `none`/`odd`/`even` 和 1/2 stop bits，`mark`/`space` 或 1.5 stop bits 会明确拒绝；覆盖必须与实际串口输出一致，否则身份帧无法绑定。
 - 部署升级前必须人工修正旧 `boot_arch`、`uefi_http` 和已删除的 `loader_network.public_base_url`。服务端按当前格式解析错误，不增加迁移分支，也不删除无关历史文件。
-- `httpboot` 板卡可在管理配置中设置 `boot.dtb_name`，指向设备树库中的文件。发布内核时服务端读取快照，在内核和归档之前向支持网络 DTB 的 RISC-V axloader 下发。留空时使用固件树。会话的 `boot-profile` 不返回此管理字段。
+- `httpboot` 板卡可在管理配置中设置 `boot.dtb_name`，指向设备树库中的文件。会话可通过 `X-HttpBoot-Dtb-Path` 指定本次启动的设备树。服务端先向支持 DTB 的 axloader 下发选定的树，再传输内核和归档。会话的 `boot-profile` 不返回此管理字段。
 - `httpboot` 板卡必须提供 `network_identity: {"mac_address":"02:00:00:00:00:01"}`。MAC 会规范化为小写六字节冒号格式并在全部板卡配置中保持唯一；重复绑定返回 `409` 和错误码 `mac_already_bound`。`board_type` 始终由管理员填写，不根据 SMBIOS 或架构推断。
 - U-Boot `network_mode` 可为 `dhcp` 或 `static_ip`。未启用 TFTP 或使用 DHCP 时服务端清除静态网络字段；使用 `static_ip` 时 `board_ip` 必填，所有已提供的网络字段必须是 IPv4 地址。`dtb_name` 必须符合单层 DTB 文件名格式，但创建或更新开发板时不会检查对应文件是否已经上传。
 
@@ -1211,12 +1211,13 @@ PUT /api/v1/sessions/{session_id}/http-boot/kernel
 X-Axloader-Protocol-Version: 7
 X-HttpBoot-Remote-Name: <remote_name>        # 可选，默认 kernel.elf
 X-HttpBoot-Initramfs-Path: <relative_path>   # 可选，当前 Session 已上传的宿主归档路径
+X-HttpBoot-Dtb-Path: <relative_path>         # 可选，当前 Session 已上传的 DTB 路径
 X-HttpBoot-Cmdline: <cmdline>                 # 可选，宿主内核命令行
 
 <raw kernel bytes>
 ```
 
-该接口与普通 HTTP Boot 文件上传具有相同的 v7 门禁、会话类型和服务开关限制。`X-HttpBoot-Remote-Name` 和 `X-HttpBoot-Initramfs-Path` 都必须是合法的会话内相对路径。若配置归档，先通过 `PUT /http-boot/files` 上传到**同一 Session**，再发布内核；服务端拒绝不存在、为空或超过 256 MiB 的归档，读取后记录其大小和 SHA-256。`X-HttpBoot-Cmdline` 最长 4095 字节，只允许可打印 ASCII 和空格，超限或含控制字符返回 `400`。请求体是待传输的实际文件字节；server 不解析 ELF、不检查 ISA/image format，也不选择 EFI 入口。设备启动时由 axloader 根据本机 target 校验真实镜像并拒绝不兼容文件。内核大小受服务器配置 `upload_limits.session_file_max_mib` 限制，超限返回 `413 Payload Too Large`。成功返回 `201 Created`：
+该接口与普通 HTTP Boot 文件上传具有相同的 v7 门禁、会话类型和服务开关限制。`X-HttpBoot-Remote-Name`、`X-HttpBoot-Initramfs-Path` 和 `X-HttpBoot-Dtb-Path` 都必须是合法的会话内相对路径。若配置归档或覆盖 DTB，先通过 `PUT /http-boot/files` 上传到**同一 Session**，再发布内核；服务端拒绝不存在、为空或超过限额的文件（initramfs 上限 256 MiB，HTTP Boot DTB 上限 2 MiB，与管理端 DTB 存储上限 10 MiB 分开计算），读取后记录大小与 SHA-256。未提供 `X-HttpBoot-Dtb-Path` 时，若板卡配置了预置 `boot.dtb_name`，服务端从 DTB 存储读取预设并按同样的 2 MiB 上限校验。发布时保存所选 DTB 的快照，重试时使用同一份内容。两者皆无则不发送 `dtb`。`X-HttpBoot-Cmdline` 最长 4095 字节，只允许可打印 ASCII 和空格，超限或含控制字符返回 `400`。请求体是待传输的实际文件字节；server 不解析 ELF、不检查 ISA/image format，也不选择 EFI 入口。设备启动时由 axloader 根据本机 target 校验真实镜像并拒绝不兼容文件。内核大小受服务器配置 `upload_limits.session_file_max_mib` 限制，超限返回 `413 Payload Too Large`。成功返回 `201 Created`：
 
 ```json
 {
@@ -1229,7 +1230,7 @@ X-HttpBoot-Cmdline: <cmdline>                 # 可选，宿主内核命令行
 
 上传先校验本次请求体，再写入内核文件并计算长度/SHA-256。同一 Session 的内核写入、启动命令发布与设备交接互斥，后续上传等待当前操作完成，避免读取并发覆盖的文件。等待结束后若 Session 已停止或进入释放流程，请求返回 `409`；会话已移除时返回 `404`。设备交接在等待互斥锁和执行期间均可因电源代次变化或会话停止而取消。
 
-响应模型允许 `kernel_sha256` 为 `null`，但当前 `ostool-server` 会计算并返回 64 位小写十六进制 SHA-256。`ostool board run` 固定发送 v7 Header 与 `remote_name=kernel.elf`；配置 `initramfs` 时先以同一 v7 Header 上传为 `initramfs.cpio` 并设置对应路径 Header。device job 只携带长度、摘要及可选 cmdline/initramfs，不再携带 arch、image format 或 entry symbol。设备尚未上线时可以先完成上传。服务器在串口交接前再次读取文件并核对长度与摘要；实际 ELF 解析、本机 machine/EFI 入口和装载范围由 axloader 在 `start` 时一次完成。设备明确拒绝后，错误 code/message 会发布到 session loader/WebSocket，保留首个失败状态，后续 broadcast 不会重复上传或启动。
+响应模型允许 `kernel_sha256` 为 `null`，但当前 `ostool-server` 会计算并返回 64 位小写十六进制 SHA-256。`ostool board run` 固定发送 v7 Header；默认上传 ELF 并使用 `remote_name=kernel.elf`，开启 `http_boot_image = true` 或指定 `http_boot_image_file` 时发送校验过头部的 ARM64 `Image` 并使用 `remote_name=Image`。配置 `initramfs` 时先以同一 v7 Header 上传为 `initramfs.cpio` 并设置 `X-HttpBoot-Initramfs-Path: initramfs.cpio`。DTB 按 `dtb_file`（含可选 `dtb_overlays`）> 无 `dtb_file` 但有 `dtb_overlays`（通过 `GET /dtb` 与 `GET /dtb/download` 拉取板卡预置树并叠加）> 服务端预置 `boot.dtb_name` 生效；前两种情况先上传为 `board.dtb` 并设置 `X-HttpBoot-Dtb-Path: board.dtb`。device job 仅携带长度、摘要及可选 cmdline/initramfs/dtb（无 `dtb` 时省略字段），不再携带 arch、image format 或 entry symbol。设备尚未上线时可以先完成上传。服务器在串口交接前再次读取内核和归档并核对长度与摘要，并确认 `boot_capabilities.dtb == true`（仅当清单包含 `dtb` 时）；实际 ELF 解析、本机 machine/EFI 入口和装载范围由 axloader 在 `start` 时一次完成。设备明确拒绝后，错误 code/message 会发布到 session loader/WebSocket，保留首个失败状态，后续 broadcast 不会重复上传或启动。
 
 ## 串口 WebSocket API
 

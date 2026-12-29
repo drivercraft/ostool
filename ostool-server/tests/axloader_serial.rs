@@ -115,6 +115,7 @@ async fn create_boot(
     let mut d = d.lock().await;
     d.create_attempts += 1;
     let status = DeviceBootStatus {
+        dtb_received: true,
         boot_id: manifest.boot_id,
         phase: "receiving".into(),
         kernel_received: false,
@@ -310,6 +311,7 @@ async fn serial_null_session_binds_reuses_uart_and_releases_real_reader() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let device = Arc::new(Mutex::new(Device {
         status: LoaderDeviceStatus {
+            boot_capabilities: None,
             protocol_version: DEVICE_PROTOCOL_VERSION,
             boot_epoch: format!("{:032x}", 1),
             mac_address: mac,

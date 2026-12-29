@@ -13,9 +13,9 @@ use axum::{
 };
 use futures_util::future::join_all;
 use httpboot_protocol::{
-    BootFile, DEVICE_PROTOCOL_VERSION_HEADER, LoaderStatusResponse, MAX_HTTP_BOOT_INITRAMFS_BYTES,
-    MacAddress, UNSUPPORTED_PROTOCOL_CODE, UNSUPPORTED_PROTOCOL_MESSAGE, valid_host_cmdline,
-    validate_device_protocol_version_header,
+    BootFile, DEVICE_PROTOCOL_VERSION_HEADER, LoaderStatusResponse, MAX_HTTP_BOOT_DTB_BYTES,
+    MAX_HTTP_BOOT_INITRAMFS_BYTES, MacAddress, UNSUPPORTED_PROTOCOL_CODE,
+    UNSUPPORTED_PROTOCOL_MESSAGE, valid_host_cmdline, validate_device_protocol_version_header,
 };
 use serde::Serialize;
 use url::Url;
@@ -2095,6 +2095,9 @@ pub async fn put_http_boot_kernel<T: UploadHost>(
     let initramfs_path = optional_header(headers, "X-HttpBoot-Initramfs-Path")?
         .map(|path| parse_relative_path(&path))
         .transpose()?;
+    let dtb_path = optional_header(headers, "X-HttpBoot-Dtb-Path")?
+        .map(|path| parse_relative_path(&path))
+        .transpose()?;
     let cmdline = optional_header(headers, "X-HttpBoot-Cmdline")?;
     if cmdline
         .as_deref()
@@ -2111,52 +2114,54 @@ pub async fn put_http_boot_kernel<T: UploadHost>(
     // The lease can stop while this request waits for another publication.
     active_session_state_or_404(&state, &session_id).await?;
 
-    let initramfs = upload
+    let (initramfs, dtb) = upload
         .within_deadline(async {
-            Ok::<_, ApiError>(if let Some(path) = initramfs_path.as_deref() {
-                let file = state
-                    .session_files
-                    .get(&session_id, path)
-                    .await?
-                    .ok_or_else(|| {
-                        ApiError::bad_request("host initramfs not uploaded to this session")
-                    })?;
-                let size = file.size;
-                if size == 0 {
-                    return Err(ApiError::bad_request("host initramfs is empty"));
-                }
-                if size > MAX_HTTP_BOOT_INITRAMFS_BYTES as u64 {
-                    return Err(ApiError::bad_request(
-                        "host initramfs exceeds HTTP Boot loader limit",
-                    ));
-                }
+            let initramfs = if let Some(path) = initramfs_path.as_deref() {
+                let file = http_boot_file(
+                    &state,
+                    &session_id,
+                    path,
+                    "host initramfs",
+                    MAX_HTTP_BOOT_INITRAMFS_BYTES,
+                )
+                .await?;
                 let url = state.boot_url(&session_id, path).await?;
                 Some(BootFile {
                     path: url.path().into(),
-                    size,
+                    size: file.size,
                     sha256: file.sha256,
                 })
             } else {
                 None
-            })
+            };
+            // Snapshot the selected tree so a retry never picks up a later upload.
+            let dtb = if let Some(path) = dtb_path.as_deref() {
+                let file = http_boot_file(
+                    &state,
+                    &session_id,
+                    path,
+                    "host DTB",
+                    MAX_HTTP_BOOT_DTB_BYTES,
+                )
+                .await?;
+                Some(state.session_files.read(&file).await?.into())
+            } else if let Some(name) = board.boot.dtb_name() {
+                let bytes = state.dtb_store.read(name).await.map_err(|_| {
+                    ApiError::conflict(format!("preset DTB `{name}` is unavailable"))
+                })?;
+                validate_http_boot_file_size(
+                    bytes.len() as u64,
+                    "preset DTB",
+                    MAX_HTTP_BOOT_DTB_BYTES,
+                )?;
+                Some(bytes.into())
+            } else {
+                None
+            };
+            Ok::<_, ApiError>((initramfs, dtb))
         })
         .await??;
 
-    // Snapshot the board preset before publishing, independently of session uploads.
-    let dtb = if let Some(name) = board.boot.dtb_name() {
-        let bytes = upload
-            .within_deadline(state.dtb_store.read(name))
-            .await?
-            .map_err(|_| ApiError::conflict(format!("preset DTB `{name}` is unavailable")))?;
-        if bytes.is_empty() || bytes.len() > httpboot_protocol::MAX_HTTP_BOOT_DTB_BYTES {
-            return Err(ApiError::bad_request(
-                "preset DTB is empty or exceeds the loader limit",
-            ));
-        }
-        Some(bytes.into())
-    } else {
-        None
-    };
     let (_, kernel_size, kernel_sha256) = upload.commit(&state, &session_id, &remote_name).await?;
     let response = publish_kernel(KernelPublishInput {
         kernel_url: kernel_url.to_string(),
@@ -2180,6 +2185,34 @@ pub async fn put_http_boot_kernel<T: UploadHost>(
         .await;
 
     Ok((StatusCode::CREATED, axum::Json(response)))
+}
+
+fn validate_http_boot_file_size(size: u64, label: &str, max_bytes: usize) -> Result<(), ApiError> {
+    if size == 0 {
+        return Err(ApiError::bad_request(format!("{label} is empty")));
+    }
+    if size > max_bytes as u64 {
+        return Err(ApiError::bad_request(format!(
+            "{label} exceeds HTTP Boot loader limit"
+        )));
+    }
+    Ok(())
+}
+
+async fn http_boot_file(
+    state: &impl UploadHost,
+    session_id: &str,
+    path: &str,
+    label: &str,
+    max_bytes: usize,
+) -> Result<crate::persistence::files::StoredFile, ApiError> {
+    let file = state
+        .session_files
+        .get(session_id, path)
+        .await?
+        .ok_or_else(|| ApiError::bad_request(format!("{label} not uploaded to this session")))?;
+    validate_http_boot_file_size(file.size, label, max_bytes)?;
+    Ok(file)
 }
 
 fn optional_header(headers: &HeaderMap, name: &'static str) -> Result<Option<String>, ApiError> {
@@ -3007,6 +3040,7 @@ impl crate::admin_events::EventSource for AppState {}
 #[cfg(test)]
 mod tests {
     use crate::runtime::SessionHost as _;
+    use httpboot_protocol::{DEVICE_PROTOCOL_VERSION, DEVICE_PROTOCOL_VERSION_HEADER};
     use std::sync::Arc;
 
     use axum::{
@@ -3199,6 +3233,263 @@ mod tests {
             notes: Some("rack-a".into()),
             disabled: false,
         }
+    }
+
+    fn sample_httpboot_board(board_id: &str) -> BoardConfig {
+        let mut board = sample_board(board_id);
+        board.board_type = "x86_64-uefi-http".into();
+        board.tags = vec!["uefi-http".into()];
+        board.boot = BootConfig::UefiHttp(crate::config::UefiHttpProfile {
+            dtb_name: None,
+            serial_parameters: None,
+        });
+        board.network_identity = Some(crate::config::BoardNetworkIdentity {
+            mac_address: "02:00:00:00:00:01".parse().unwrap(),
+        });
+        board
+    }
+
+    #[tokio::test]
+    async fn httpboot_board_dtb_participates_in_validation_rename_delete_and_session_stage() {
+        let app = test_router().await;
+        assert_eq!(
+            upload_dtb(&app, "http-board.dtb", "http-dtb-v1").await,
+            StatusCode::CREATED
+        );
+
+        let mut invalid = sample_httpboot_board("http-invalid-dtb");
+        *invalid.boot.dtb_name_mut().unwrap() = Some("../bad.dtb".into());
+        assert_eq!(
+            create_board(&app, serde_json::to_value(invalid).unwrap()).await,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut board = sample_httpboot_board("http-with-dtb");
+        *board.boot.dtb_name_mut().unwrap() = Some(" http-board.dtb ".into());
+        assert_eq!(
+            create_board(&app, serde_json::to_value(board).unwrap()).await,
+            StatusCode::CREATED
+        );
+
+        let delete_referenced = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/admin/dtbs/http-board.dtb")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delete_referenced.status(), StatusCode::CONFLICT);
+
+        let rename_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/admin/dtbs/http-board.dtb")
+                    .header("X-Dtb-Name", "http-board-renamed.dtb")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rename_response.status(), StatusCode::OK);
+
+        let board_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/boards/http-with-dtb")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let board_body = to_bytes(board_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let updated: BoardConfig = serde_json::from_slice(&board_body).unwrap();
+        assert_eq!(updated.boot.dtb_name(), Some("http-board-renamed.dtb"));
+
+        let session_id = create_session(&app, "x86_64-uefi-http").await;
+        let dtb_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/sessions/{session_id}/dtb"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dtb_response.status(), StatusCode::OK);
+        let dtb_body = to_bytes(dtb_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let dtb: crate::api::models::SessionDtbResponse =
+            serde_json::from_slice(&dtb_body).unwrap();
+        assert_eq!(dtb.dtb_name.as_deref(), Some("http-board-renamed.dtb"));
+        assert_eq!(
+            dtb.session_file_path.as_deref(),
+            Some("boot/dtb/http-board-renamed.dtb")
+        );
+        assert!(dtb.tftp_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn httpboot_kernel_resolves_preset_dtb_and_allows_per_session_override() {
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        assert_eq!(
+            upload_dtb(&app, "preset.dtb", "preset-dtb-bytes").await,
+            StatusCode::CREATED
+        );
+        let mut board = sample_httpboot_board("preset-dtb-board");
+        *board.boot.dtb_name_mut().unwrap() = Some("preset.dtb".into());
+        assert_eq!(
+            create_board(&app, serde_json::to_value(board).unwrap()).await,
+            StatusCode::CREATED
+        );
+        let session_id = create_session(&app, "x86_64-uefi-http").await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/sessions/{session_id}/http-boot/kernel"))
+                    .header(
+                        DEVICE_PROTOCOL_VERSION_HEADER,
+                        DEVICE_PROTOCOL_VERSION.to_string(),
+                    )
+                    .header("X-HttpBoot-Remote-Name", "raw-image.bin")
+                    .body(Body::from("opaque kernel"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let session = state.session_state(&session_id).await.unwrap();
+        let command = session.boot_command().await.unwrap();
+        assert_eq!(command.dtb.as_deref(), Some(b"preset-dtb-bytes".as_slice()));
+
+        let upload = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/sessions/{session_id}/http-boot/files"))
+                    .header(
+                        DEVICE_PROTOCOL_VERSION_HEADER,
+                        DEVICE_PROTOCOL_VERSION.to_string(),
+                    )
+                    .header("X-File-Path", "override.dtb")
+                    .body(Body::from("override-dtb-bytes"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload.status(), StatusCode::CREATED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/sessions/{session_id}/http-boot/kernel"))
+                    .header(
+                        DEVICE_PROTOCOL_VERSION_HEADER,
+                        DEVICE_PROTOCOL_VERSION.to_string(),
+                    )
+                    .header("X-HttpBoot-Remote-Name", "raw-image.bin")
+                    .header("X-HttpBoot-Dtb-Path", "override.dtb")
+                    .body(Body::from("opaque kernel"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let command = session.boot_command().await.unwrap();
+        assert_eq!(
+            command.dtb.as_deref(),
+            Some(b"override-dtb-bytes".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn httpboot_kernel_rejects_missing_empty_and_oversized_dtb() {
+        let (app, state) = test_router_and_state_with_config(|_| {}).await;
+        assert_eq!(
+            create_board(
+                &app,
+                serde_json::to_value(sample_httpboot_board("dtb-validation")).unwrap()
+            )
+            .await,
+            StatusCode::CREATED
+        );
+        let session_id = create_session(&app, "x86_64-uefi-http").await;
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/sessions/{session_id}/http-boot/kernel"))
+                    .header(
+                        DEVICE_PROTOCOL_VERSION_HEADER,
+                        DEVICE_PROTOCOL_VERSION.to_string(),
+                    )
+                    .header("X-HttpBoot-Dtb-Path", "missing.dtb")
+                    .body(Body::from("kernel"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+
+        for (name, bytes) in [
+            ("empty.dtb", Vec::new()),
+            (
+                "oversized.dtb",
+                vec![0_u8; httpboot_protocol::MAX_HTTP_BOOT_DTB_BYTES + 1],
+            ),
+        ] {
+            state
+                .tftp_manager
+                .put_session_file(&session_id, name, &bytes)
+                .await
+                .unwrap();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/api/v1/sessions/{session_id}/http-boot/kernel"))
+                        .header(
+                            DEVICE_PROTOCOL_VERSION_HEADER,
+                            DEVICE_PROTOCOL_VERSION.to_string(),
+                        )
+                        .header("X-HttpBoot-Dtb-Path", name)
+                        .body(Body::from("kernel"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+        }
+
+        let session = state.session_state(&session_id).await.unwrap();
+        assert!(session.boot_command().await.is_none());
+        assert!(
+            state
+                .tftp_manager
+                .get_session_file(&session_id, "kernel.elf")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

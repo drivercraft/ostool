@@ -632,6 +632,9 @@ async fn run_allocated_board(
                 .await
         }
         "httpboot" => {
+            if board_config.http_boot_image && board_config.http_boot_image_file.is_none() {
+                invocation.ensure_runtime_bin()?;
+            }
             let input = crate::run::uboot::uboot_run_input(invocation)?;
             crate::run::httpboot_board::run_httpboot_remote(
                 input,

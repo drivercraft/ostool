@@ -266,6 +266,7 @@ mod tests {
             boot: None,
             ota: None,
             serial: None,
+            boot_capabilities: None,
         }
     }
 

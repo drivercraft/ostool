@@ -918,6 +918,7 @@ async fn cli_transport_probe() -> Result<()> {
                     remote_name: "kernel.bin".into(),
                     bytes: vec![1],
                     initramfs: None,
+                    dtb: None,
                     cmdline: None
                 }
             )

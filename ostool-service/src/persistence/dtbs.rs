@@ -1,15 +1,12 @@
 //! Shared DTB metadata and binary-content repository.
 use super::{Database, query::Statement};
 use crate::config::BoardConfig;
-use anyhow::{Context, bail};
+pub use crate::config::normalize_dtb_name;
+use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeSet,
-    ffi::OsStr,
-    path::{Component, Path},
-};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct DtbFile {
@@ -207,30 +204,6 @@ impl DtbStore {
 
 pub fn board_preset_dtb_name(board: &BoardConfig) -> Option<&str> {
     board.boot.dtb_name()
-}
-
-pub fn normalize_dtb_name(name: &str) -> anyhow::Result<String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        bail!("DTB name must not be empty");
-    }
-    if Path::new(trimmed).extension() != Some(OsStr::new("dtb")) {
-        bail!("DTB name must end with `.dtb`");
-    }
-
-    let path = Path::new(trimmed);
-    let mut normal_count = 0usize;
-    for component in path.components() {
-        match component {
-            Component::Normal(_) => normal_count += 1,
-            _ => bail!("DTB name must be a plain filename"),
-        }
-    }
-    if normal_count != 1 {
-        bail!("DTB name must be a plain filename");
-    }
-
-    Ok(trimmed.to_string())
 }
 
 #[cfg(test)]

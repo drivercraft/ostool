@@ -62,6 +62,7 @@ fn router(index: usize) -> Router {
                 ..Default::default()
             },
             boot: None,
+            boot_capabilities: None,
             ota: None,
             serial: None,
         },

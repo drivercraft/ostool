@@ -989,6 +989,7 @@ bootm_addr = "0x82200000"
         let BootConfig::UefiHttp(profile) = decoded.boot else {
             panic!("expected httpboot");
         };
+        assert_eq!(profile.dtb_name, None);
         assert_eq!(profile.serial_parameters, None);
         assert_eq!(
             decoded.network_identity.unwrap().mac_address.to_string(),
@@ -1029,9 +1030,44 @@ bootm_addr = "0x82200000"
     fn httpboot_schema_only_exposes_current_settings() {
         let schema = serde_json::to_value(schemars::schema_for!(UefiHttpProfile)).unwrap();
         let properties = schema["properties"].as_object().unwrap();
+        assert!(properties.contains_key("dtb_name"));
         assert!(properties.contains_key("serial_parameters"));
         assert!(!properties.contains_key("boot_arch"));
         assert_eq!(schema["additionalProperties"], false);
+    }
+
+    #[test]
+    fn httpboot_profile_supports_optional_dtb_name_and_validates_it() {
+        let mut board = BoardConfig {
+            id: "uefi-http-dtb".into(),
+            allow_instant_use: false,
+            reset_command: None,
+            board_type: "aarch64-uefi-http".into(),
+            tags: vec![],
+            serial: None,
+            power_management: PowerManagementConfig::Custom(CustomPowerManagement {
+                resource_id: None,
+                power_on_cmd: "true".into(),
+                power_off_cmd: "true".into(),
+            }),
+            boot: BootConfig::UefiHttp(UefiHttpProfile {
+                dtb_name: Some("board.dtb".into()),
+                serial_parameters: None,
+            }),
+            network_identity: Some(BoardNetworkIdentity {
+                mac_address: "02:00:00:00:00:01".parse().unwrap(),
+            }),
+            notes: None,
+            disabled: false,
+        };
+        board.validate().unwrap();
+        let encoded = toml::to_string(&board).unwrap();
+        assert!(encoded.contains("dtb_name = \"board.dtb\""));
+        let decoded: BoardConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.boot.dtb_name(), Some("board.dtb"));
+
+        *board.boot.dtb_name_mut().unwrap() = Some("../escape.dtb".into());
+        assert!(board.validate().is_err());
     }
 
     #[test]

@@ -24,6 +24,15 @@ pub struct BoardRunConfig {
     #[serde(default)]
     pub session_files: Vec<PathBuf>,
     pub dtb_file: Option<String>,
+    /// Ordered device tree overlay files (`.dtbo`) applied on the host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dtb_overlays: Vec<String>,
+    /// Opt in to uploading a raw ARM64 Linux `Image` binary for direct axloader HTTP Boot.
+    #[serde(default)]
+    pub http_boot_image: bool,
+    /// Optional explicit path to a prebuilt ARM64 Linux `Image` binary for HTTP Boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_boot_image_file: Option<String>,
     pub kernel_load_addr: Option<String>,
     pub fit_load_addr: Option<String>,
     pub bootm_addr: Option<String>,
@@ -52,6 +61,12 @@ struct BoardRunConfigWire {
     #[serde(default)]
     session_files: Vec<PathBuf>,
     dtb_file: Option<String>,
+    #[serde(default)]
+    dtb_overlays: Vec<String>,
+    #[serde(default)]
+    http_boot_image: bool,
+    #[serde(default)]
+    http_boot_image_file: Option<String>,
     kernel_load_addr: Option<String>,
     fit_load_addr: Option<String>,
     bootm_addr: Option<String>,
@@ -97,6 +112,9 @@ impl<'de> Deserialize<'de> for BoardRunConfig {
             board_type: wire.board_type,
             session_files: wire.session_files,
             dtb_file: wire.dtb_file,
+            dtb_overlays: wire.dtb_overlays,
+            http_boot_image: wire.http_boot_image,
+            http_boot_image_file: wire.http_boot_image_file,
             kernel_load_addr: wire.kernel_load_addr,
             fit_load_addr: wire.fit_load_addr,
             bootm_addr: wire.bootm_addr,
@@ -208,6 +226,16 @@ impl BoardRunConfig {
             .as_deref()
             .map(|value| variables::expand_variables(value, scope))
             .transpose()?;
+        self.dtb_overlays = self
+            .dtb_overlays
+            .iter()
+            .map(|value| variables::expand_variables(value, scope))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        self.http_boot_image_file = self
+            .http_boot_image_file
+            .as_deref()
+            .map(|value| variables::expand_variables(value, scope))
+            .transpose()?;
         self.kernel_load_addr = self
             .kernel_load_addr
             .as_deref()
@@ -252,14 +280,9 @@ impl BoardRunConfig {
     fn normalize(&mut self, config_name: &str) -> anyhow::Result<()> {
         self.boot.validate()?;
         self.board_type = self.board_type.trim().to_string();
-        if let Some(dtb_file) = self.dtb_file.as_mut() {
-            let trimmed = dtb_file.trim();
-            if trimmed.is_empty() {
-                self.dtb_file = None;
-            } else if trimmed.len() != dtb_file.len() {
-                *dtb_file = trimmed.to_string();
-            }
-        }
+        normalize_optional_string(&mut self.dtb_file);
+        crate::boot::dtb::normalize_dtb_overlays(&mut self.dtb_overlays, config_name)?;
+        normalize_optional_string(&mut self.http_boot_image_file);
         normalize_optional_string(&mut self.kernel_load_addr);
         normalize_optional_string(&mut self.fit_load_addr);
         normalize_optional_string(&mut self.bootm_addr);
@@ -716,5 +739,37 @@ shell_check_steps = [
             step.fail_regex,
             Some(vec![format!("{package_path} failed")])
         );
+    }
+
+    #[test]
+    fn board_run_config_defaults_and_normalizes_http_boot_image_and_overlays() {
+        let legacy: BoardRunConfig = toml::from_str(r#"board_type = "rk3568""#).unwrap();
+        assert!(!legacy.http_boot_image);
+        assert_eq!(legacy.http_boot_image_file, None);
+        assert!(legacy.dtb_overlays.is_empty());
+
+        let mut config: BoardRunConfig = toml::from_str(
+            r#"
+board_type = "rk3568"
+dtb_overlays = [" first.dtbo ", "second.dtbo"]
+http_boot_image = true
+http_boot_image_file = " /tmp/Image "
+"#,
+        )
+        .unwrap();
+        config.normalize("test board config").unwrap();
+
+        assert!(config.http_boot_image);
+        assert_eq!(config.http_boot_image_file.as_deref(), Some("/tmp/Image"));
+        assert_eq!(config.dtb_overlays, vec!["first.dtbo", "second.dtbo"]);
+
+        let mut blank_overlay: BoardRunConfig = toml::from_str(
+            r#"
+board_type = "rk3568"
+dtb_overlays = [" "]
+"#,
+        )
+        .unwrap();
+        assert!(blank_overlay.normalize("test board config").is_err());
     }
 }

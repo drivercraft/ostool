@@ -114,6 +114,11 @@ impl OutputArtifacts {
         self.runtime.artifact_dir = Some(path);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_bin(&mut self, path: PathBuf) {
+        self.runtime.bin = Some(path);
+    }
+
     /// Replaces artifact state from a prepared runtime artifact set.
     pub(crate) fn apply_prepared_runtime_artifacts(&mut self, prepared: &PreparedRuntimeArtifacts) {
         self.debug = DebugArtifactRegistry::default();

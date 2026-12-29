@@ -345,29 +345,9 @@ pub async fn reconcile_connected(
     let session_id = session.snapshot().await.id;
     let operation = async {
         let request = BootRequest::new(&command);
-        let files = match request.open_files(&state, &session_id).await {
-            Ok(files) => files,
-            Err(error) => {
-                let message = format!("{error:#}");
-                session
-                    .update_loader_status(
-                        observed.boot_epoch.clone(),
-                        &command.boot_id,
-                        LoaderStatusPhase::Failed {
-                            code: "boot_preflight_failed".into(),
-                            message: message.clone(),
-                        },
-                    )
-                    .await
-                    .map_err(|error| anyhow::anyhow!("stale boot preflight: {error:?}"))?;
-                session
-                    .serial_runtime
-                    .fail(format!("boot_preflight_failed: {message}"));
-                session.request_stop(crate::session::SessionStopReason::BootFailed);
-                state.admin_events.invalidate(&["sessions"]);
-                return Err(error);
-            }
-        };
+        let files = request
+            .preflight(&state, &session, &session_id, &observed)
+            .await?;
         let serial = observed
             .serial
             .as_ref()
@@ -618,11 +598,49 @@ struct BootRequest<'a> {
 }
 
 impl<'a> BootRequest<'a> {
+    async fn preflight(
+        &self,
+        state: &Runtime,
+        session: &crate::session::SessionState,
+        session_id: &str,
+        observed: &LoaderDeviceStatus,
+    ) -> anyhow::Result<Vec<(&'static str, BootArtifact)>> {
+        match self.open_files(state, session_id, observed).await {
+            Ok(files) => Ok(files),
+            Err(error) => {
+                let message = format!("{error:#}");
+                session
+                    .update_loader_status(
+                        observed.boot_epoch.clone(),
+                        &self.command.boot_id,
+                        LoaderStatusPhase::Failed {
+                            code: "boot_preflight_failed".into(),
+                            message: message.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(|error| anyhow::anyhow!("stale boot preflight: {error:?}"))?;
+                session
+                    .serial_runtime
+                    .fail(format!("boot_preflight_failed: {message}"));
+                session.request_stop(crate::session::SessionStopReason::BootFailed);
+                state.admin_events.invalidate(&["sessions"]);
+                Err(error)
+            }
+        }
+    }
+
     async fn open_files(
         &self,
         state: &Runtime,
         session_id: &str,
+        observed: &LoaderDeviceStatus,
     ) -> anyhow::Result<Vec<(&'static str, BootArtifact)>> {
+        check_boot_capabilities(
+            observed,
+            self.manifest.kernel.size,
+            self.manifest.dtb.is_some(),
+        )?;
         let prefix = format!("/boot/sessions/{session_id}/");
         let manager = &state.tftp_manager;
         let mut files = Vec::with_capacity(3);
@@ -1109,14 +1127,15 @@ mod tests {
         Json, Router,
         body::{Body, Bytes},
         extract::{Path, State},
-        http::{HeaderMap, StatusCode},
+        http::{HeaderMap, StatusCode, Uri},
         response::{IntoResponse, Response},
         routing::{delete, get, post, put},
     };
     use futures_util::StreamExt;
     use httpboot_protocol::{
-        BootFile, DEVICE_PROTOCOL_VERSION, DeviceBootJob, DeviceBootStatus, DeviceOperationError,
-        LoaderAnnouncement, LoaderDeviceStatus, LoaderHardwareInfo, LoaderStatusPhase,
+        BootCapabilities, BootFile, DEVICE_PROTOCOL_VERSION, DeviceBootJob, DeviceBootStatus,
+        DeviceOperationError, LoaderAnnouncement, LoaderDeviceStatus, LoaderHardwareInfo,
+        LoaderStatusPhase,
     };
     use tokio::net::TcpListener;
     use tokio::sync::{Mutex, oneshot};
@@ -1136,9 +1155,8 @@ mod tests {
         format!("{:x}", Sha256::digest(bytes))
     }
 
-    fn command(initramfs: bool, cmdline: bool) -> SessionBootCommand {
+    fn command(initramfs: bool, dtb: bool, cmdline: bool) -> SessionBootCommand {
         SessionBootCommand {
-            dtb: None,
             boot_id: "boot-1".into(),
             kernel_path: "/boot/sessions/session-1/kernel.elf".into(),
             kernel_size: 12,
@@ -1148,6 +1166,7 @@ mod tests {
                 size: 9,
                 sha256: "22".repeat(32),
             }),
+            dtb: dtb.then(|| Arc::from(b"raw tree".as_slice())),
             cmdline: cmdline.then(|| "console=ttyS0".into()),
         }
     }
@@ -1171,6 +1190,7 @@ mod tests {
         manifest: Option<DeviceBootJob>,
         kernel: Vec<u8>,
         initramfs: Option<Vec<u8>>,
+        dtb: Option<Vec<u8>>,
         create_attempts: usize,
         delete_attempts: usize,
         upload_attempts: usize,
@@ -1223,6 +1243,7 @@ mod tests {
                 phase: "failed".into(),
                 kernel_received: false,
                 initramfs_received: false,
+                dtb_received: true,
                 last_error: Some(failure),
             };
             device.status.boot = Some(status.clone());
@@ -1240,6 +1261,9 @@ mod tests {
             Some(_) => device_error(StatusCode::CONFLICT, "boot_job_busy", "busy"),
             None => {
                 assert_eq!(manifest.kernel.sha256, hex_sha256(&device.kernel));
+                if let (Some(expected), Some(actual)) = (&manifest.dtb, &device.dtb) {
+                    assert_eq!(expected.sha256, hex_sha256(actual));
+                }
                 let status = DeviceBootStatus {
                     boot_id: device
                         .create_boot_id_override
@@ -1248,6 +1272,7 @@ mod tests {
                     phase: "receiving".into(),
                     kernel_received: false,
                     initramfs_received: manifest.initramfs.is_none(),
+                    dtb_received: manifest.dtb.is_none(),
                     last_error: None,
                 };
                 device.status.boot = Some(status.clone());
@@ -1257,25 +1282,9 @@ mod tests {
         }
     }
 
-    async fn fake_put_dtb(
-        State(device): State<FakeBootState>,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> Response {
-        assert_v7(&headers);
-        let mut device = device.lock().await;
-        assert_eq!(device.upload_attempts, 0);
-        assert_eq!(body.as_ref(), b"board tree");
-        let image = device.manifest.as_ref().unwrap().dtb.as_ref().unwrap();
-        assert_eq!(image.size, body.len() as u64);
-        assert_eq!(image.sha256, hex_sha256(&body));
-        assert_eq!(headers["x-image-sha256"], image.sha256);
-        device.upload_attempts += 1;
-        Json(device.status.boot.clone().unwrap()).into_response()
-    }
-
     async fn fake_put_payload(
         State(device): State<FakeBootState>,
+        uri: Uri,
         headers: HeaderMap,
         body: Bytes,
     ) -> Response {
@@ -1287,26 +1296,39 @@ mod tests {
         if let Some((status, failure)) = device.upload_rejection.clone() {
             return device_error(status, &failure.code, &failure.message);
         }
-        let kernel = body.len() == device.kernel.len() && body.as_ref() == device.kernel.as_slice();
-        let initramfs = device
-            .initramfs
-            .as_ref()
-            .is_some_and(|bytes| bytes.as_slice() == body.as_ref());
+        let kind = uri.path().rsplit('/').next().unwrap_or_default();
+        if kind == "dtb" {
+            assert_eq!(device.upload_attempts, 1, "DTB must precede the kernel");
+        }
+        let matches_expected = match kind {
+            "kernel" => body.as_ref() == device.kernel.as_slice(),
+            "initramfs" => device
+                .initramfs
+                .as_ref()
+                .is_some_and(|bytes| bytes.as_slice() == body.as_ref()),
+            "dtb" => device
+                .dtb
+                .as_ref()
+                .is_some_and(|bytes| bytes.as_slice() == body.as_ref()),
+            _ => false,
+        };
         let Some(boot) = device.status.boot.as_mut() else {
             return device_error(StatusCode::NOT_FOUND, "unknown_boot_job", "missing");
         };
-        if kernel {
-            boot.kernel_received = true;
-        } else if initramfs {
-            boot.initramfs_received = true;
-        } else {
+        if !matches_expected {
             return device_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "image_digest_mismatch",
                 "payload mismatch",
             );
         }
-        if boot.kernel_received && boot.initramfs_received {
+        match kind {
+            "kernel" => boot.kernel_received = true,
+            "initramfs" => boot.initramfs_received = true,
+            "dtb" => boot.dtb_received = true,
+            _ => unreachable!(),
+        }
+        if boot.kernel_received && boot.initramfs_received && boot.dtb_received {
             boot.phase = "ready".into();
         }
         let status = boot.clone();
@@ -1456,10 +1478,12 @@ mod tests {
                 boot: None,
                 ota: None,
                 serial: None,
+                boot_capabilities: None,
             },
             manifest: None,
             kernel,
             initramfs: None,
+            dtb: None,
             create_attempts: 0,
             delete_attempts: 0,
             upload_attempts: 0,
@@ -1474,9 +1498,9 @@ mod tests {
             .route("/api/v1/status", get(fake_status))
             .route("/api/v1/boot/jobs", post(fake_create))
             .route("/api/v1/boot/jobs/{id}", delete(fake_delete))
-            .route("/api/v1/boot/jobs/{id}/dtb", put(fake_put_dtb))
             .route("/api/v1/boot/jobs/{id}/kernel", put(fake_put_payload))
             .route("/api/v1/boot/jobs/{id}/initramfs", put(fake_put_payload))
+            .route("/api/v1/boot/jobs/{id}/dtb", put(fake_put_payload))
             .route("/api/v1/boot/jobs/{id}/start", post(fake_start))
             .with_state(fake.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1540,6 +1564,15 @@ mod tests {
         session: &Arc<crate::session::SessionState>,
         port: u16,
     ) -> anyhow::Result<BootPushOutcome> {
+        run_fake_push_with_capabilities(state, session, port, None).await
+    }
+
+    async fn run_fake_push_with_capabilities(
+        state: &crate::AppState,
+        session: &Arc<crate::session::SessionState>,
+        port: u16,
+        boot_capabilities: Option<BootCapabilities>,
+    ) -> anyhow::Result<BootPushOutcome> {
         let command = session.boot_command().await.unwrap();
         if session.handoff_was_submitted(&command.boot_id).await {
             return Ok(BootPushOutcome::HandedOff);
@@ -1570,6 +1603,7 @@ mod tests {
             boot: None,
             ota: None,
             serial: None,
+            boot_capabilities,
         };
         let client = reqwest::Client::new();
         let endpoint = format!("http://127.0.0.1:{port}");
@@ -1583,7 +1617,7 @@ mod tests {
             binding_id: "binding-1",
         };
         let files = request
-            .open_files(state, &session.snapshot().await.id)
+            .preflight(state, session, &session.snapshot().await.id, &observed)
             .await?;
         let outcome = push_boot(&push, files).await?;
         if outcome == BootPushOutcome::Unconfirmed {
@@ -1736,6 +1770,7 @@ mod tests {
                     last_outcome: None,
                 }),
                 serial: None,
+                boot_capabilities: None,
             },
             image,
             update_id: None,
@@ -1813,6 +1848,7 @@ mod tests {
         let observed = LoaderDeviceStatus {
             protocol_version: DEVICE_PROTOCOL_VERSION,
             boot_epoch: event.boot_epoch.clone(),
+            boot_capabilities: None,
             mac_address: mac,
             current_mac_address: mac,
             arch: event.arch.clone(),
@@ -1915,21 +1951,6 @@ mod tests {
             crate::serial::runtime::SerialRuntimePhase::Failed
         );
         assert!(session.is_stop_requested());
-    }
-
-    #[tokio::test]
-    async fn preset_dtb_is_verified_and_sent_before_kernel() {
-        let dir = tempfile::tempdir().unwrap();
-        let mac = "02:00:00:00:00:42".parse().unwrap();
-        let (state, session, fake, port) =
-            boot_test_context(dir.path(), mac, StartMode::Accepted).await;
-        let mut command = session.boot_command().await.unwrap();
-        command.dtb = Some(Arc::from(b"board tree".as_slice()));
-        session.publish_boot_command(command).await;
-        run_fake_push(&state, &session, port).await.unwrap();
-        let device = fake.lock().await;
-        assert_eq!(device.upload_attempts, 2);
-        assert_eq!(device.start_attempts, 1);
     }
 
     #[tokio::test]
@@ -2050,6 +2071,7 @@ mod tests {
                 phase: "ready".into(),
                 kernel_received: true,
                 initramfs_received: true,
+                dtb_received: true,
                 last_error: None,
             });
         }
@@ -2113,6 +2135,7 @@ mod tests {
                 phase: "ready".into(),
                 kernel_received: true,
                 initramfs_received: true,
+                dtb_received: true,
                 last_error: None,
             });
         }
@@ -2235,6 +2258,7 @@ mod tests {
             phase: "failed".into(),
             kernel_received: false,
             initramfs_received: false,
+            dtb_received: true,
             last_error: Some(DeviceOperationError {
                 code: "efi_entry_missing".into(),
                 message: "device could not find local entry".into(),
@@ -2450,20 +2474,117 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn dtb_boot_uploads_raw_dtb_only_when_device_reports_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let mac = "02:00:00:00:00:61".parse().unwrap();
+        let (state, session, fake, port) =
+            boot_test_context(dir.path(), mac, StartMode::Accepted).await;
+        let dtb = b"raw-dtb-bytes".to_vec();
+        let mut command = session.boot_command().await.unwrap();
+        command.dtb = Some(Arc::from(dtb.as_slice()));
+        session.publish_boot_command(command).await;
+        {
+            let mut fake = fake.lock().await;
+            fake.dtb = Some(dtb.clone());
+            fake.status.boot_capabilities = Some(BootCapabilities {
+                dtb: true,
+                max_kernel_bytes: 4096,
+                entry_el: None,
+            });
+        }
+        assert_eq!(
+            run_fake_push_with_capabilities(
+                &state,
+                &session,
+                port,
+                Some(BootCapabilities {
+                    dtb: true,
+                    max_kernel_bytes: 4096,
+                    entry_el: None,
+                }),
+            )
+            .await
+            .unwrap(),
+            BootPushOutcome::HandedOff
+        );
+        let fake = fake.lock().await;
+        assert_eq!(fake.create_attempts, 1);
+        assert_eq!(fake.upload_attempts, 2);
+        assert_eq!(fake.start_attempts, 1);
+        assert!(fake.status.boot.as_ref().unwrap().dtb_received);
+        assert_eq!(
+            fake.manifest.as_ref().unwrap().dtb.as_ref().unwrap().size,
+            dtb.len() as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn dtb_boot_rejects_old_or_incapable_devices_before_create() {
+        for (capabilities, reason) in [
+            (None, "does not support DTB"),
+            (
+                Some(BootCapabilities {
+                    dtb: false,
+                    max_kernel_bytes: 4096,
+                    entry_el: None,
+                }),
+                "does not support DTB",
+            ),
+            (
+                Some(BootCapabilities {
+                    dtb: true,
+                    max_kernel_bytes: 1,
+                    entry_el: Some(2),
+                }),
+                "kernel exceeds device limit",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mac = "02:00:00:00:00:62".parse().unwrap();
+            let (state, session, fake, port) =
+                boot_test_context(dir.path(), mac, StartMode::Accepted).await;
+            let dtb = b"raw-dtb-bytes".to_vec();
+            let mut command = session.boot_command().await.unwrap();
+            command.dtb = Some(Arc::from(dtb.as_slice()));
+            session.publish_boot_command(command).await;
+
+            let error = run_fake_push_with_capabilities(&state, &session, port, capabilities)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            let fake = fake.lock().await;
+            assert_eq!(fake.create_attempts, 0);
+            assert_eq!(fake.upload_attempts, 0);
+            assert_eq!(fake.start_attempts, 0);
+            drop(fake);
+            assert!(matches!(
+                session.loader_status().await.unwrap().status,
+                Some(LoaderStatusPhase::Failed { code, .. }) if code == "boot_preflight_failed"
+            ));
+            assert!(session.is_stop_requested());
+        }
+    }
+
     #[test]
     fn boot_manifest_independently_preserves_all_payload_combinations() {
-        for (has_initramfs, has_cmdline) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
-            let command = command(has_initramfs, has_cmdline);
-            let request = BootRequest::new(&command);
-            assert_eq!(request.manifest.initramfs.is_some(), has_initramfs);
-            assert_eq!(request.manifest.cmdline.is_some(), has_cmdline);
-            let value = serde_json::to_value(&request.manifest).unwrap();
-            assert_eq!(value.as_object().unwrap().len(), 4);
-            assert!(value.get("arch").is_none());
-            assert!(value.get("image_format").is_none());
-            assert!(value.get("entry_symbol").is_none());
+        for has_initramfs in [false, true] {
+            for has_dtb in [false, true] {
+                for has_cmdline in [false, true] {
+                    let command = command(has_initramfs, has_dtb, has_cmdline);
+                    let request = BootRequest::new(&command);
+                    assert_eq!(request.manifest.initramfs.is_some(), has_initramfs);
+                    assert_eq!(request.manifest.dtb.is_some(), has_dtb);
+                    assert_eq!(request.manifest.cmdline.is_some(), has_cmdline);
+                    let value = serde_json::to_value(&request.manifest).unwrap();
+                    let expected_fields = if has_dtb { 5 } else { 4 };
+                    assert_eq!(value.as_object().unwrap().len(), expected_fields);
+                    assert_eq!(value.get("dtb").is_some(), has_dtb);
+                    assert!(value.get("arch").is_none());
+                    assert!(value.get("image_format").is_none());
+                    assert!(value.get("entry_symbol").is_none());
+                }
+            }
         }
     }
 

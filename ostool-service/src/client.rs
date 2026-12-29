@@ -87,12 +87,14 @@ pub struct HttpBootKernelUpload {
     pub remote_name: String,
     pub bytes: Vec<u8>,
     pub initramfs: Option<Vec<u8>>,
+    pub dtb: Option<Vec<u8>>,
     pub cmdline: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UefiHttpProfile {
+    #[serde(default)]
     pub dtb_name: Option<String>,
     pub serial_parameters: Option<httpboot_protocol::SerialParameters>,
 }
@@ -572,6 +574,11 @@ impl BoardServerClient {
             self.upload_http_boot_file(session_id, "initramfs.cpio", archive)
                 .await?;
         }
+        let has_dtb = upload.dtb.is_some();
+        if let Some(dtb) = upload.dtb {
+            self.upload_http_boot_file(session_id, "board.dtb", dtb)
+                .await?;
+        }
         let mut request = self
             .request(
                 Method::PUT,
@@ -585,6 +592,9 @@ impl BoardServerClient {
             .header("X-HttpBoot-Remote-Name", upload.remote_name);
         if has_initramfs {
             request = request.header("X-HttpBoot-Initramfs-Path", "initramfs.cpio");
+        }
+        if has_dtb {
+            request = request.header("X-HttpBoot-Dtb-Path", "board.dtb");
         }
         if let Some(cmdline) = upload.cmdline {
             request = request.header("X-HttpBoot-Cmdline", cmdline);
@@ -1013,6 +1023,31 @@ pub(crate) mod tests {
             )
             .await;
 
+            let (mut dtb_socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request_bytes(&mut dtb_socket).await;
+            let header_end = request
+                .windows(4)
+                .position(|part| part == b"\r\n\r\n")
+                .unwrap();
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+            assert!(headers.starts_with("put /api/v1/sessions/demo/http-boot/files "));
+            assert!(headers.contains("x-axloader-protocol-version: 7\r\n"));
+            assert!(headers.contains("x-file-path: board.dtb\r\n"));
+            assert_eq!(&request[header_end + 4..], b"board-dtb");
+            write_http_response(
+                &mut dtb_socket,
+                "201 Created",
+                &serde_json::json!({
+                    "filename": "board.dtb",
+                    "relative_path": "ostool/sessions/demo/board.dtb",
+                    "http_url": format!("http://{address}/boot/board.dtb"),
+                    "size": 9,
+                    "uploaded_at": "2026-11-10T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .await;
+
             let (mut kernel_socket, _) = listener.accept().await.unwrap();
             let request = read_http_request_bytes(&mut kernel_socket).await;
             let header_end = request
@@ -1022,6 +1057,8 @@ pub(crate) mod tests {
             let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
             assert!(headers.starts_with("put /api/v1/sessions/demo/http-boot/kernel "));
             assert!(headers.contains("x-axloader-protocol-version: 7\r\n"));
+            assert!(headers.contains("x-httpboot-initramfs-path: initramfs.cpio\r\n"));
+            assert!(headers.contains("x-httpboot-dtb-path: board.dtb\r\n"));
             assert!(!headers.contains("x-httpboot-arch:"));
             assert!(!headers.contains("x-httpboot-image-format:"));
             assert!(!headers.contains("x-httpboot-entry-symbol:"));
@@ -1050,6 +1087,7 @@ pub(crate) mod tests {
                     remote_name: "kernel.elf".into(),
                     bytes: kernel,
                     initramfs: Some(b"initramfs".to_vec()),
+                    dtb: Some(b"board-dtb".to_vec()),
                     cmdline: Some("console=ttyS0".into()),
                 },
             )
@@ -1229,13 +1267,17 @@ pub(crate) mod tests {
         let empty: super::BootProfileResponse =
             serde_json::from_value(serde_json::json!({"boot": {"kind": "httpboot"}})).unwrap();
         match empty.boot {
-            BootConfig::UefiHttp(profile) => assert!(profile.serial_parameters.is_none()),
+            BootConfig::UefiHttp(profile) => {
+                assert!(profile.dtb_name.is_none());
+                assert!(profile.serial_parameters.is_none());
+            }
             BootConfig::Uboot(_) | BootConfig::Pxe(_) => panic!("expected httpboot profile"),
         }
 
         let configured: super::BootProfileResponse = serde_json::from_value(serde_json::json!({
             "boot": {
                 "kind": "httpboot",
+                "dtb_name": "board.dtb",
                 "serial_parameters": {
                     "baud_rate": 115200,
                     "data_bits": 8,
@@ -1247,10 +1289,13 @@ pub(crate) mod tests {
         }))
         .unwrap();
         match configured.boot {
-            BootConfig::UefiHttp(profile) => assert_eq!(
-                profile.serial_parameters,
-                Some(httpboot_protocol::SerialParameters::default())
-            ),
+            BootConfig::UefiHttp(profile) => {
+                assert_eq!(profile.dtb_name.as_deref(), Some("board.dtb"));
+                assert_eq!(
+                    profile.serial_parameters,
+                    Some(httpboot_protocol::SerialParameters::default())
+                );
+            }
             BootConfig::Uboot(_) | BootConfig::Pxe(_) => panic!("expected httpboot profile"),
         }
 

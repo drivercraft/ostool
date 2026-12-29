@@ -254,8 +254,8 @@ pre_build_cmds = ["make prepare"]
 # Post-build commands
 post_build_cmds = ["make post-process"]
 
-# Output as binary file
-to_bin = true
+# Optional compatibility setting. U-Boot, board, and UEFI QEMU runs prepare the required BIN automatically.
+to_bin = false
 ```
 
 Command-line `--package`/`--bin`/`--test` overrides are applied to the final Cargo
@@ -325,8 +325,8 @@ build_cmd = "make ARCH=aarch64 A=examples/helloworld"
 # Generated ELF file path
 elf_path = "examples/helloworld/helloworld_aarch64-qemu-virt.elf"
 
-# Output as binary file
-to_bin = true
+# Optional compatibility setting. U-Boot, board, and UEFI QEMU runs prepare the required BIN automatically.
+to_bin = false
 ```
 
 ### QEMU Configuration (.qemu.toml)
@@ -365,8 +365,9 @@ baud_rate = "115200"
 # Device tree file (optional)
 dtb_file = "tools/device_tree.dtb"
 
-# Optional FIT ramdisk and U-Boot bootargs
+# Optional FIT ramdisk, device tree overlays, and U-Boot bootargs
 initramfs = "images/host.cpio.gz"
+dtb_overlays = ["overlays/board-extra.dtbo"]
 cmdline = "console=ttyS0 rdinit=/init"
 
 # Kernel load address (optional)
@@ -387,9 +388,22 @@ interface = "eth0"
 board_ip = "192.168.1.100"
 ```
 
-`BootPayloadConfig.cmdline` and `initramfs` are independent optional fields. They are top-level runtime settings for QEMU, board, and U-Boot configurations rather than build settings. `initramfs` is the **host** archive, separate from a Linux guest initrd. For direct boot, ostool passes `cmdline` as `-append` and `initramfs` as `-initrd`. Support depends on the QEMU machine and kernel image. HTTP Boot command-line length and character restrictions do not apply to direct boot. With UEFI enabled, ostool writes `EFI/BOOT/cmdline.txt` and `EFI/BOOT/initramfs.cpio` on the ESP. U-Boot includes the archive as a FIT ramdisk and sets `bootargs` before booting. FIT generation removes inherited `linux,initrd-start/end` properties and any exactly matching memory reservation from the input DTB. If the FIT contains a ramdisk, U-Boot writes the range for this boot. The serial command path rejects a `cmdline` containing a single quote. For board HTTP Boot, the archive and kernel belong to the same session and the server records the archive size and SHA-256. Device control supports only v7: `/api/v1/status` reports `protocol_version: 7`, and every boot, serial, and OTA mutation plus the CLI-to-server files/kernel uploads carry `X-Axloader-Protocol-Version: 7`. Missing or incorrect versions return the fixed `unsupported_protocol` error before body parsing, serial takeover, or mutation. The server owns transfer, length/digest, session, epoch, and binding checks; axloader checks the ELF machine, format, load ranges, and its local EFI entry using the target's own rules. Native UEFI passes cmdline through EFI LoadOptions and exposes initramfs through `EFI_LOAD_FILE2_PROTOCOL`. The archive limit is 256 MiB and the command-line limit is 4095 printable ASCII bytes. Firmware and kernels on physical boards must implement the corresponding handoff.
+`BootPayloadConfig.cmdline` and `initramfs` are independent optional fields. They are top-level runtime settings for QEMU, board, and U-Boot configurations rather than build settings. `initramfs` is the **host** archive, separate from a Linux guest initrd. For direct boot, ostool passes `cmdline` as `-append` and `initramfs` as `-initrd`. Support depends on the QEMU machine and kernel image. HTTP Boot command-line length and character restrictions do not apply to direct boot. With UEFI enabled, ostool writes `EFI/BOOT/cmdline.txt` and `EFI/BOOT/initramfs.cpio` on the ESP. U-Boot includes the archive as a FIT ramdisk and sets `bootargs` before booting. FIT generation removes inherited `linux,initrd-start/end` properties and any exactly matching memory reservation from the input DTB. If the FIT contains a ramdisk, U-Boot writes the range for this boot. The serial command path rejects a `cmdline` containing a single quote.
 
-For a RISC-V EFI board with network DTB support, upload the matching tree in the admin UI and select it in the HTTP Boot board's preset DTB field (`boot.dtb_name`). The server snapshots the preset when publishing a boot job and sends the DTB before the kernel and optional initramfs. Leave the field empty to keep the device's original tree. The admin upload limit is 10 MiB. An unavailable, empty or oversized preset (over the 16 MiB loader limit) fails the job. Upgrade axloader before enabling this option.
+U-Boot and board HTTP Boot share `dtb_overlays` (an ordered list of `.dtbo` paths, empty by default). When present, ostool validates the base FDT magic and total size and runs host `fdtoverlay` (from `device-tree-compiler`) in array order; blank entries are rejected. Local U-Boot runs require `dtb_file`. Remote U-Boot and HTTP Boot runs fall back to downloading the board preset `boot.dtb_name` when `dtb_file` is omitted, and fail if neither exists. Remote U-Boot uploads the local or merged DTB to `boot/override.dtb` in the session, leaving the read-only board preset intact.
+
+For board HTTP Boot, the kernel, optional archive, and optional DTB belong to the same session. The server snapshots the DTB at publication and verifies the kernel and archive sizes and SHA-256 digests before delivery. Device control supports only v7: `/api/v1/status` reports `protocol_version: 7` (plus optional `boot_capabilities`), and every boot, serial, and OTA mutation plus the CLI-to-server files/kernel uploads carry `X-Axloader-Protocol-Version: 7`. Missing or incorrect versions return the fixed `unsupported_protocol` error before body parsing, serial takeover, or mutation. The server owns transfer, length/digest, session, epoch, binding, and capability checks; axloader checks the ELF machine, format, load ranges, and its local EFI entry using the target's own rules. Native UEFI passes cmdline through EFI LoadOptions and exposes initramfs through `EFI_LOAD_FILE2_PROTOCOL`. The archive limit is 256 MiB, the HTTP Boot DTB limit is 2 MiB, and the command-line limit is 4095 printable ASCII bytes. Firmware and kernels on physical boards must implement the corresponding handoff.
+
+By default, HTTP Boot uploads the prepared runtime ELF (remote name `kernel.elf`). `.board.toml` provides two opt-in raw ARM64 Linux `Image` options:
+
+- `http_boot_image = true` (default `false`): requires/prepares the raw BIN artifact, validates the 64-byte ARM64 `Image` header, and uploads it as `Image`;
+- `http_boot_image_file = "path/to/Image"` (omitted by default): reads a prebuilt ARM64 `Image` directly, takes precedence over `http_boot_image` and the ELF, skips requiring a prepared runtime BIN, validates the header, and uploads it as `Image`.
+
+Both options require an `image_size` at least as large as the file. The loader checks endianness, placement and available memory before launch.
+
+HTTP Boot DTB precedence is: (1) `.board.toml` `dtb_file` (with optional `dtb_overlays`); (2) when `dtb_file` is omitted and `dtb_overlays` is set, the board preset `boot.dtb_name` fetched from the server with overlays applied on the host; (3) when no override header is sent, the board preset `boot.dtb_name` selected by the server (if configured); (4) otherwise no `dtb` is sent. When a manifest requests `dtb`, the server requires `boot_capabilities.dtb == true` from `/api/v1/status`; older loaders missing that capability fail preflight with `boot_preflight_failed` before any boot job is created. When `dtb` is not requested, the field is omitted from the JSON manifest to stay compatible with older v7 loaders that reject unknown fields.
+
+Upload the device tree in the admin UI and select it in the HTTP Boot board’s preset DTB field. The admin upload limit is 10 MiB. The server sends the DTB before the kernel and optional archive.
 
 For direct boot, use `ostool axloader run --device http://192.0.2.1:2999 --kernel kernel.elf --dtb board.dtb`. The tree applies only to this boot. If an older local service rejects the request, release active sessions, stop the old service and retry with the updated CLI.
 

@@ -13,6 +13,30 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
 };
 
+pub(crate) fn check_boot_capabilities(
+    observed: &LoaderDeviceStatus,
+    kernel_size: u64,
+    has_dtb: bool,
+) -> anyhow::Result<()> {
+    if has_dtb
+        && !observed
+            .boot_capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.dtb)
+    {
+        anyhow::bail!("device does not support DTB boot payloads");
+    }
+    if let Some(caps) = &observed.boot_capabilities {
+        anyhow::ensure!(
+            kernel_size <= caps.max_kernel_bytes,
+            "kernel exceeds device limit ({} > {} bytes)",
+            kernel_size,
+            caps.max_kernel_bytes
+        );
+    }
+    Ok(())
+}
+
 pub(crate) struct BootArtifact {
     pub image: DeviceBootImage,
     body: reqwest::Body,

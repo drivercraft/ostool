@@ -349,23 +349,41 @@ and single-range downloads for every boot mode and remains available when TFTP
 is disabled. Upload responses include a board-reachable `http_url`; both the
 file and URL expire when the session is released or times out.
 
-For UEFI HTTP Boot boards, configure `boot.kind = "httpboot"` and
-`network_identity.mac_address`. `httpboot` is the only current wire kind;
-`uefi_http`, `boot_arch`, and the removed loader announcement
+For UEFI HTTP Boot boards, configure `boot.kind = "httpboot"`,
+`network_identity.mac_address`, and optional `boot.dtb_name` (referenced by
+admin DTB rename/delete checks alongside U-Boot boards). `httpboot` is the only
+current wire kind; `uefi_http`, `boot_arch`, and the removed loader announcement
 `public_base_url` are rejected or require manual deployment cleanup. The server
 does not migrate board files.
 
-For a compatible RISC-V EFI loader, set `boot.dtb_name` to a preset from the DTB library. Leave it unset for older loaders. The server reads the enabled preset at kernel submission and binds its bytes to that boot ID. Admin uploads are limited to 10 MiB. A missing, disabled, empty or oversized tree (over the 16 MiB loader limit) prevents submission. Session uploads cannot replace the preset.
-
-The optional v7 manifest field `dtb` carries `size` and `sha256`. The server uploads it with `PUT /api/v1/boot/jobs/{id}/dtb` and waits for acceptance before sending the kernel and optional initramfs. A rejection stops the job. Without a preset, the field and request are both omitted.
+At publication the server snapshots the selected DTB for that boot ID. It sends
+the tree before the kernel and optional initramfs. A missing, disabled, empty or
+oversized preset prevents submission when that preset is selected.
 
 Both HTTP Boot upload endpoints require
 `X-Axloader-Protocol-Version: 7` before reading the body or touching session
-files. The kernel is transferred as opaque bytes with length and SHA-256;
+files. `PUT /http-boot/kernel` also accepts optional `X-HttpBoot-Initramfs-Path`
+(up to 256 MiB), `X-HttpBoot-Dtb-Path` (up to 2 MiB, overriding preset
+`boot.dtb_name` for this job only), `X-HttpBoot-Remote-Name` (default `kernel.elf`; CLI
+sends `Image` for opt-in ARM64 `Image` runs), and `X-HttpBoot-Cmdline`. The
+server verifies kernel and initramfs sizes and SHA-256 digests from session
+storage before pushing to the device. Session files expire and are cleaned up
+with the session; the 2 MiB HTTP Boot DTB limit is separate from the 10 MiB
+admin DTB store limit.
+
+The kernel is transferred as opaque bytes with length and SHA-256;
 ostool-server does not parse ELF, inspect ISA, or select an EFI entry symbol.
 axloader validates the real image against its local target when `start`
-prepares the handoff. The board editor displays the device-reported `arch`
-string as diagnostics only, including names unknown to ostool.
+prepares the handoff. For manifests containing `dtb`, the server requires
+`boot_capabilities.dtb == true` from `/api/v1/status`; older v7 loaders missing
+that capability fail preflight with `boot_preflight_failed` before any boot job
+is created. When `dtb` is not requested, the field is omitted from
+`DeviceBootJob` for compatibility with older v7 loaders; `DeviceBootStatus`
+defaults an omitted `dtb_received` field to `true`. When `dtb` is sent, the
+server uses device `PUT /api/v1/boot/jobs/{id}/dtb` with
+`X-Axloader-Protocol-Version: 7`, `X-Boot-Epoch`, `X-Image-Sha256`, and
+`Content-Length`. The board editor displays the device-reported `arch` string as
+diagnostics only, including names unknown to ostool.
 
 The permanent MAC, UART `serial_id`/binding, and current `boot_epoch` remain the
 device identity and association keys. Device rejects with 400/413/422 are read
