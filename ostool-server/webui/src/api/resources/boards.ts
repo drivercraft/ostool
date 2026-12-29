@@ -139,7 +139,8 @@ export const boards = {
       {
         method: "PUT",
         bodyJson: payload,
-        invalidates: ["boards", "board_editor", "device_documents", "live"],
+        // boardSaved owns the joint editor read even when SSE is connected.
+        invalidates: ["boards", "device_documents", "live"],
         fromEvents: true,
       },
     );
@@ -196,6 +197,7 @@ export function boardSaved(
   const editor = store.get("board_editor");
   if (editor?.board !== previous) return;
   store.publish("board_editor", { ...editor, board: saved });
+  store.refresh(["board_editor"]);
 }
 
 // Only the original editor can confirm a write. Reopening the same board

@@ -66,12 +66,13 @@ export async function mutateDtb<T extends Wire.DtbFileResponse | null>(
   name: string,
   write: () => Promise<T>,
 ): Promise<T> {
+  const query = store.currentQuery("dtbs");
   const before = store.get("dtbs");
   const active = store.mutationScope();
   const result = await write();
+  if (!active() || store.currentQuery("dtbs") !== query) return result;
   const current = store.get("dtbs") ?? [];
   const affected = new Set([name, result?.name ?? name]);
-  if (!active()) return result;
   for (const key of affected) {
     const matches = (row: Wire.DtbFileResponse) => row.name === key;
     if (before?.find(matches) !== current.find(matches)) return result;
@@ -81,6 +82,6 @@ export async function mutateDtb<T extends Wire.DtbFileResponse | null>(
     next.push(result);
     next.sort((a, b) => a.name.localeCompare(b.name));
   }
-  store.publish("dtbs", next, !!before);
+  store.publish("dtbs", next);
   return result;
 }

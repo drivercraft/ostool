@@ -198,12 +198,11 @@ export class AdminStore {
     );
     this.emit();
   }
-  publish<K extends Topic>(topic: K, value: Resources[K], supersede = true) {
-    if (supersede) void this.cancel(topic);
+  // Partial mutation results cannot satisfy an invalidation of the whole query.
+  publish<K extends Topic>(topic: K, value: Resources[K]) {
     this.client.setQueryData<Snapshot>(this.key(topic), (previous) =>
       mergeFields(previous, { [topic]: value }),
     );
-    if (!supersede) this.refresh([topic]);
     this.emit();
   }
   private readers = { device_catalog: 0, device_documents: 0 };

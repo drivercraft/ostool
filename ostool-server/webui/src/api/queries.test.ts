@@ -1,10 +1,15 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { mutateDtb } from "./resources/dtbs";
 import { boardSaved } from "@/api/resources/boards";
 import { afterEach, expect, it, vi } from "vitest";
 import { AdminStore } from "./events";
 import { api } from "@/api/resources";
 import * as events from "./events";
+
+class TestStream extends EventTarget {
+  close() {}
+}
 
 const stores: AdminStore[] = [];
 function setup(scope: "admin" | "account" = "admin") {
@@ -104,41 +109,86 @@ it("keeps the stream across page changes, ignores late responses and coalesces n
   expect(requests).toEqual(["/api/v1/admin/users?page=2&q=private-filter"]);
 });
 
-it("makes the saved board immediately available to copy and ignores an older read", async () => {
-  const store = setup();
-  let resolve!: (r: Response) => void;
-  const board = { id: "demo", incarnation: "a", board_type: "before" };
-  let reads = 0;
-  vi.stubGlobal("fetch", async (path: string) => {
-    if (!path.endsWith("/boards/demo"))
-      return Response.json({ board_id: "demo", incarnation: "a" });
-    if (++reads === 1) return Response.json(board);
-    return new Promise<Response>((done) => {
-      resolve = done;
+it.each([
+  [2, true, true],
+  [0, true, true],
+  [2, false, true],
+  [2, false, false],
+] as const)(
+  "keeps the saved board and confirms concurrent credential revision %i (SSE %s, concurrent read %s)",
+  async (revision, connected, concurrentRead) => {
+    const store = setup();
+    if (connected) vi.stubGlobal("EventSource", TestStream);
+    const board = {
+      id: "demo",
+      incarnation: "A",
+      revision: 1,
+      board_type: "before",
+    };
+    const connection = (revision: number) => ({
+      board_id: board.id,
+      incarnation: board.incarnation,
+      revision,
     });
-  });
-  store.setTopics([], board.id);
-  store.connect();
-  await vi.advanceTimersByTimeAsync(1);
-  const editor = store.get("board_editor")!;
-  const previous = editor.board!;
-  store.apply({ kind: "snapshot", epoch: "test", revision: 1, data: {} });
-  store.apply({
-    kind: "update",
-    epoch: "test",
-    revision: 2,
-    data: {},
-    invalidated: ["board_editor"],
-  });
-  await vi.advanceTimersByTimeAsync(100);
-  const saved = { ...previous, board_type: "after" };
-  boardSaved(store, previous, saved);
-  expect(store.get("board_editor")).toEqual({ ...editor, board: saved });
-  resolve(Response.json(board));
-  await vi.advanceTimersByTimeAsync(1);
-  boardSaved(store, previous, previous);
-  expect(store.get("board_editor")?.board).toEqual(saved);
-});
+    const reads: ReturnType<typeof pendingRead>[] = [];
+    const put = pendingRead();
+    let boards = 0;
+    vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+      if (init.method === "PUT") return put.response;
+      if (path.endsWith("/boards/demo")) {
+        boards++;
+        return Response.json(board);
+      }
+      if (!path.endsWith("/device-connection")) return Response.json({});
+      const read = pendingRead(init.signal!);
+      reads.push(read);
+      if (reads.length === 1) read.finish(connection(1));
+      return read.response;
+    });
+    store.setTopics([], board.id);
+    store.connect();
+    store.apply({ kind: "snapshot", epoch: "e", revision: 1, data: {} });
+    await vi.advanceTimersByTimeAsync(1);
+    const editor = store.get("board_editor")!;
+    const previous = editor.board!;
+    const write = api.updateBoard(board.id, {
+      expected_revision: previous.revision,
+      expected_incarnation: previous.incarnation,
+      board_type: "after",
+      power_management: { kind: "manual" },
+      boot: { kind: "uboot" },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    if (concurrentRead)
+      store.apply({
+        kind: "update",
+        epoch: "e",
+        revision: 2,
+        data: {},
+        invalidated: ["board_editor"],
+      });
+    await vi.advanceTimersByTimeAsync(1);
+    const count = concurrentRead ? 2 : 1;
+    expect(reads).toHaveLength(count);
+    put.finish({ ...board, revision: 2, board_type: "after" });
+    const saved = await write;
+    boardSaved(store, previous, saved);
+    expect(store.get("board_editor")).toEqual({ ...editor, board: saved });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reads).toHaveLength(count + 1);
+    expect(boards).toBe(count + 1);
+    if (concurrentRead) expect(reads[1].signal.aborted).toBe(true);
+    reads[count].finish(connection(revision));
+    if (concurrentRead) reads[1].finish(connection(1));
+    await vi.advanceTimersByTimeAsync(1);
+    boardSaved(store, previous, previous);
+    expect(store.get("board_editor")).toEqual({
+      ...editor,
+      board: saved,
+      device_connection: connection(revision),
+    });
+  },
+);
 
 it("does not overwrite newer live data with a delayed bootstrap response", async () => {
   const store = setup();
@@ -192,12 +242,7 @@ it("scopes availability and rental requests to the member and drops private data
 
 it("skips the live GET when the stream has provided the requested snapshot", async () => {
   const store = setup();
-  vi.stubGlobal(
-    "EventSource",
-    class extends EventTarget {
-      close() {}
-    },
-  );
+  vi.stubGlobal("EventSource", TestStream);
   const paths: string[] = [];
   vi.stubGlobal("fetch", async (path: string) => {
     paths.push(path);
@@ -272,12 +317,7 @@ it("revalidates REST queries on a reconnect snapshot without reloading live data
 
 it("refreshes REST data on a replay gap but skips duplicate reads on subscription changes", async () => {
   const store = setup();
-  vi.stubGlobal(
-    "EventSource",
-    class extends EventTarget {
-      close() {}
-    },
-  );
+  vi.stubGlobal("EventSource", TestStream);
   const paths: string[] = [];
   vi.stubGlobal("fetch", async (path: string) => {
     paths.push(path);
@@ -307,7 +347,7 @@ it("refreshes REST data on a replay gap but skips duplicate reads on subscriptio
   expect(paths).toEqual(["/api/v1/admin/roles"]);
 });
 
-function pendingRead(signal: AbortSignal) {
+function pendingRead(signal = new AbortController().signal) {
   let finish!: (value: unknown) => void;
   const response = new Promise<Response>((resolve) => {
     // Model a transport that delivers the response even after abort.
@@ -822,12 +862,7 @@ it.each([false, true])(
 
 it("waits for a partial first frame then requests only missing live topics", async () => {
   const store = setup();
-  vi.stubGlobal(
-    "EventSource",
-    class extends EventTarget {
-      close() {}
-    },
-  );
+  vi.stubGlobal("EventSource", TestStream);
   const paths: string[] = [];
   vi.stubGlobal("fetch", async (path: string) => {
     paths.push(path);
@@ -970,3 +1005,52 @@ it("retries a failed query only once on a reconnect snapshot invalidating the sa
   expect(store.get("dtbs")).toEqual([]);
   expect(reads).toBe(2);
 });
+
+it.each([true, false])(
+  "confirms a DTB patch once with a concurrent read: %s",
+  async (concurrentRead) => {
+    const store = setup();
+    const reads: ReturnType<typeof pendingRead>[] = [];
+    const first = { name: "a.dtb", disabled: false };
+    const other = { name: "b.dtb", disabled: false };
+    const updated = { ...first, disabled: true };
+    const patch = pendingRead();
+    vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+      if (init.method === "PATCH") return patch.response;
+      if (!path.endsWith("/dtbs")) return Response.json({});
+      const read = pendingRead(init.signal!);
+      reads.push(read);
+      if (reads.length === 1) read.finish([first, other]);
+      return read.response;
+    });
+    store.setTopics(["dtbs"]);
+    store.connect();
+    store.apply({ kind: "snapshot", epoch: "e", revision: 1, data: {} });
+    await vi.advanceTimersByTimeAsync(1);
+    const write = mutateDtb(store, first.name, () =>
+      api.setDtbDisabled(first.name, true),
+    );
+    if (concurrentRead)
+      store.apply({
+        kind: "update",
+        epoch: "e",
+        revision: 2,
+        invalidated: ["dtbs"],
+        data: {},
+      });
+    await vi.advanceTimersByTimeAsync(1);
+    const count = concurrentRead ? 2 : 1;
+    expect(reads).toHaveLength(count);
+    patch.finish(updated);
+    await write;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get("dtbs")).toEqual([updated, other]);
+    expect(reads).toHaveLength(count + 1);
+    expect(reads[count].signal.aborted).toBe(false);
+    const concurrent = { ...other, disabled: true };
+    reads[count].finish([updated, concurrent]);
+    if (concurrentRead) reads[1].finish([first, other]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get("dtbs")).toEqual([updated, concurrent]);
+  },
+);
