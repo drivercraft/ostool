@@ -1,10 +1,17 @@
 import { authSurface, readAuthBootstrap } from "@/auth-session";
-import { QueriesObserver, hashKey, type QueryKey } from "@tanstack/react-query";
+import {
+  QueriesObserver,
+  hashKey,
+  type Query,
+  type QueryKey,
+} from "@tanstack/react-query";
 import { type Capabilities } from "@/types/api.generated";
 import {
   createQueryClient,
   denied,
   mergeFields,
+  liveTopics,
+  refreshLive,
   owner,
   resourceKey,
   resourceOptions,
@@ -188,7 +195,9 @@ export class AdminStore {
       });
     }
   }
-  cancel(topic: Topic) {
+  cancel(topic: string) {
+    const query = this.activeQuery(topic);
+    if (query) this.invalidations.delete(query);
     return this.client.cancelQueries({
       queryKey: this.key(topic),
       exact: true,
@@ -275,20 +284,22 @@ export class AdminStore {
       Object.assign(fields, { [topic]: value });
       groups.set(key, fields);
     }
-    for (const [key, fields] of groups) {
-      if (key !== "live")
-        void this.client.cancelQueries({ queryKey: this.key(key) });
-      this.client.setQueryData<Snapshot>(this.key(key), (previous) =>
-        mergeFields(previous, fields, event.epoch + ":" + event.revision),
-      );
-    }
     if (
       event.invalidated?.length &&
       (event.kind === "update" || this.connection !== "connecting")
     )
-      this.refresh(
-        event.invalidated.filter((topic) => !groups.has(owner(topic))),
+      this.refresh(event.invalidated);
+    for (const [key, fields] of groups) {
+      if (key !== "live") void this.cancel(key);
+      else {
+        const query = this.activeQuery(key);
+        const pending = query && this.invalidations.get(query);
+        for (const field of Object.keys(fields)) pending?.delete(field);
+      }
+      this.client.setQueryData<Snapshot>(this.key(key), (previous) =>
+        mergeFields(previous, fields, event.epoch + ":" + event.revision),
       );
+    }
     if (event.kind === "snapshot") this.retryFailed();
     this.connection = "connected";
     this.emit();
@@ -298,60 +309,99 @@ export class AdminStore {
       {
         type: "active",
         predicate: (q) =>
-          q.state.status === "error" && this.visible(q.queryKey),
+          q.state.status === "error" &&
+          !this.invalidations.has(q) &&
+          this.visible(q.queryKey),
       },
       { cancelRefetch: false },
     );
   };
   private visible(key: QueryKey) {
-    return this.options.some(
-      (option) =>
-        option.queryKey[3] === key[3] && option.queryKey[4] === key[4],
-    );
+    const option = this.option(String(key[3]));
+    return !!option && hashKey(key) === hashKey(option.queryKey);
   }
-  // Batch synchronous event and mutation notifications, leaving request
-  // deduplication and cancellation to TanStack Query.
-  private invalidations = new Set<string>();
+
+  // Hold only the affected fields until their read starts. Query identity also
+  // distinguishes a removed editor from a new one opened with the same key.
+  private invalidations = new Map<Query, Set<string>>();
   refresh = (topics: readonly string[] = ["live"]) => {
-    if (!this.active || this.suspended || !topics.length) return;
-    const scheduled = this.invalidations.size > 0;
-    for (const topic of topics) this.invalidations.add(owner(topic));
-    if (scheduled) return;
-    const current = this.mutationScope();
-    queueMicrotask(() => {
-      if (!current()) return;
-      const affected = this.invalidations;
-      this.invalidations = new Set();
-      if (affected.has("security")) affected.add("security_sessions");
-      if (affected.has("device_documents") || affected.has("device_catalog"))
-        affected.add("device_document");
-      void this.client.invalidateQueries(
-        {
-          type: "active",
-          predicate: (query) =>
-            affected.has(String(query.queryKey[3])) &&
-            this.visible(query.queryKey),
-        },
-        { cancelRefetch: false },
-      );
-    });
+    for (const topic of this.affectedTopics(topics)) {
+      const query = this.activeQuery(topic);
+      if (query) this.pendingFields(query).add(topic);
+    }
   };
+
+  private affectedTopics(topics: readonly string[]) {
+    const affected = new Set(topics);
+    if (affected.has("security")) affected.add("security_sessions");
+    if (affected.has("device_documents") || affected.has("device_catalog"))
+      affected.add("device_document");
+    if (affected.delete("live"))
+      for (const topic of this.topics ?? [])
+        if (liveTopics.has(topic)) affected.add(topic);
+    return affected;
+  }
+
+  currentQuery(topic: string) {
+    const key = this.option(topic)?.queryKey;
+    return key && this.client.getQueryCache().get(hashKey(key));
+  }
+
+  private activeQuery(topic: string) {
+    if (!this.active || this.suspended) return;
+    if (liveTopics.has(topic) && !this.topics?.includes(topic)) return;
+    const query = this.currentQuery(topic);
+    return query?.isActive() ? query : undefined;
+  }
+
+  private pendingFields(query: Query) {
+    const pending = this.invalidations.get(query);
+    if (pending) return pending;
+
+    // Carry interrupted live fields forward until a push or a new read
+    // covers them. Synchronous notifications share the same microtask.
+    const prior = query.meta?.liveKeys;
+    const fields = new Set<string>(
+      query.state.fetchStatus !== "idle" && Array.isArray(prior) ? prior : [],
+    );
+    this.invalidations.set(query, fields);
+    queueMicrotask(() => void this.refreshQuery(query, fields));
+    return fields;
+  }
+
+  private async refreshQuery(query: Query, fields: Set<string>) {
+    if (this.invalidations.get(query) !== fields) return;
+    const { queryKey } = query;
+    const topic = String(queryKey[3]);
+    const filter = { queryKey, exact: true };
+    // cancelRefetch alone would reuse an initial GET with no cached data.
+    if (
+      fields.size &&
+      this.activeQuery(topic) === query &&
+      query.state.fetchStatus !== "idle"
+    )
+      await this.client.cancelQueries(filter);
+    if (this.invalidations.get(query) !== fields) return;
+    this.invalidations.delete(query);
+    if (!fields.size || this.activeQuery(topic) !== query) return;
+    if (topic === "live")
+      refreshLive(this.client, this.prefix, this.topics ?? [], fields);
+    else void this.client.invalidateQueries(filter, { cancelRefetch: false });
+  }
+
   private active = false;
   private suspended = false;
   private hideTimer?: ReturnType<typeof setTimeout>;
   private suspend = () => {
     clearTimeout(this.hideTimer);
     this.suspended = true;
+    this.invalidations.clear();
     // Keep the mounted editor's snapshot while releasing the HTTP connection.
     this.observer.setQueries(
       this.options.map((option) => ({ ...option, enabled: false })),
     );
     void this.client.cancelQueries({
       predicate: (q) => this.visible(q.queryKey),
-    });
-    void this.client.invalidateQueries({
-      predicate: (q) => this.visible(q.queryKey),
-      refetchType: "none",
     });
     this.events.close();
   };
@@ -374,7 +424,11 @@ export class AdminStore {
       this.suspended = false;
       this.connection = "connecting";
       this.emit();
-      // Revalidate active REST queries and resume live updates.
+      // Writes may have populated the cache while the stream was suspended.
+      void this.client.invalidateQueries({
+        predicate: (q) => this.visible(q.queryKey),
+        refetchType: "none",
+      });
       this.open();
     }
   };
@@ -390,6 +444,7 @@ export class AdminStore {
   };
   disconnect = () => {
     this.active = false;
+    this.invalidations.clear();
     this.observer.setQueries([]);
     void this.client.invalidateQueries({
       predicate: (q) => this.visible(q.queryKey),

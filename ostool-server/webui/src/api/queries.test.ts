@@ -307,31 +307,142 @@ it("refreshes REST data on a replay gap but skips duplicate reads on subscriptio
   expect(paths).toEqual(["/api/v1/admin/roles"]);
 });
 
-it("keeps invalidations while a superseded DTB read is still settling", async () => {
+function pendingRead(signal: AbortSignal) {
+  let finish!: (value: unknown) => void;
+  const response = new Promise<Response>((resolve) => {
+    // Model a transport that delivers the response even after abort.
+    finish = (value) => resolve(Response.json(value));
+  });
+  return { signal, response, finish };
+}
+
+it("reads after the last invalidation during both initial and cached GETs", async () => {
   const store = setup();
-  const reads: { signal: AbortSignal; finish: () => void }[] = [];
-  vi.stubGlobal("fetch", (path: string, init: RequestInit) =>
-    path.endsWith("/dtbs")
-      ? new Promise<Response>((resolve) =>
-          reads.push({
-            signal: init.signal!,
-            finish: () => resolve(Response.json([])),
-          }),
-        )
-      : Promise.resolve(Response.json({})),
-  );
-  store.setTopics(["dtbs"]);
+  const reads: ReturnType<typeof pendingRead>[] = [];
+  const other: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    if (!path.endsWith("/dtbs")) {
+      other.push(path);
+      return Response.json([]);
+    }
+    const read = pendingRead(init.signal!);
+    reads.push(read);
+    return read.response;
+  });
+  store.setTopics(["dtbs", "boards"]);
   store.connect();
-  await store.cancel("dtbs");
-  expect(reads[0].signal.aborted).toBe(true);
-  store.refresh(["dtbs"]);
-  await vi.advanceTimersByTimeAsync(100);
-  expect(reads).toHaveLength(2);
-  reads[0].finish();
+  store.apply({ kind: "snapshot", epoch: "e", revision: 1, data: {} });
+  const invalidate = (revision: number) =>
+    store.apply({
+      kind: "update",
+      epoch: "e",
+      revision,
+      data: {},
+      invalidated: ["dtbs"],
+    });
+  for (const revision of [2, 3, 4]) invalidate(revision);
   await vi.advanceTimersByTimeAsync(1);
-  expect(store.get("dtbs")).toBeUndefined();
-  store.setTopics([]);
+  expect(reads).toHaveLength(2);
+  expect(reads[0].signal.aborted).toBe(true);
+  invalidate(5);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(reads).toHaveLength(3);
   expect(reads[1].signal.aborted).toBe(true);
+  reads[2].finish([{ name: "latest.dtb" }]);
+  reads[1].finish([]);
+  reads[0].finish([]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(store.get("dtbs")?.[0].name).toBe("latest.dtb");
+
+  store.refresh(["dtbs"]);
+  await vi.advanceTimersByTimeAsync(1);
+  invalidate(6);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(reads).toHaveLength(5);
+  expect(reads[3].signal.aborted).toBe(true);
+  expect(store.get("dtbs")?.[0].name).toBe("latest.dtb");
+  reads[4].finish([{ name: "final.dtb" }]);
+  reads[3].finish([]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(store.get("dtbs")?.[0].name).toBe("final.dtb");
+  expect(other).toEqual(["/api/v1/site", "/api/v1/admin/boards"]);
+});
+
+it.each(["push", "filter", "login"])(
+  "does not restart an invalidated key after a %s during cancellation",
+  async (change) => {
+    const store = setup();
+    const paths: string[] = [];
+    vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+      if (!path.includes("users?")) return Response.json({});
+      paths.push(path);
+      return path.includes("page=1")
+        ? pendingRead(init.signal!).response
+        : Response.json({ page: 2 });
+    });
+    store.setScope("admin", "same");
+    store.setTopics(["listing"]);
+    store.setFilters("listing", { view: "users", page: 1 });
+    store.connect();
+    store.apply({ kind: "snapshot", epoch: "one", revision: 1, data: {} });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const cancel = store.client.cancelQueries.bind(store.client);
+    const cancelled = vi
+      .spyOn(store.client, "cancelQueries")
+      .mockImplementationOnce(async (...args) => {
+        await cancel(...args);
+        await gate;
+      });
+    store.refresh(["listing"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cancelled).toHaveBeenCalledTimes(1);
+    if (change === "filter")
+      store.setFilters("listing", { view: "users", page: 2 });
+    if (change === "login") {
+      store.setScope("site");
+      store.setScope("admin", "same");
+      store.setTopics(["listing"]);
+      store.setFilters("listing", { view: "users", page: 2 });
+    }
+    if (change === "push")
+      store.apply({
+        kind: "update",
+        epoch: "one",
+        revision: 2,
+        data: { listing: { page: 1 } as events.Resources["listing"] },
+        invalidated: ["listing"],
+      });
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get("listing")?.page).toBe(change === "push" ? 1 : 2);
+    expect(paths).toHaveLength(change === "push" ? 1 : 2);
+  },
+);
+
+it("reads only uncovered live fields when a push also invalidates the aggregate", async () => {
+  const store = setup();
+  const paths: string[] = [];
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path.includes("/live?")) paths.push(path);
+    return Response.json({ sessions: [], runtimes: { old: {} } });
+  });
+  store.setTopics(["sessions", "runtimes"]);
+  store.connect();
+  await vi.advanceTimersByTimeAsync(1);
+  store.apply({ kind: "snapshot", epoch: "e", revision: 1, data: {} });
+  store.apply({
+    kind: "update",
+    epoch: "e",
+    revision: 2,
+    data: { runtimes: {} },
+    invalidated: ["sessions", "runtimes"],
+  });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(paths.slice(1)).toEqual(["/api/v1/admin/live?topics=sessions"]);
+  expect(store.get("runtimes")).toEqual({});
 });
 
 it.each([
@@ -807,4 +918,49 @@ it("keeps the rental form mounted across pending and failed filter changes, but 
   }
   expect(requests).toHaveLength(3);
   act(() => root.unmount());
+});
+
+it("does not lose an invalidated live field when a second field changes mid-read", async () => {
+  const store = setup();
+  const paths: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+    if (!path.includes("/live?")) return Response.json({});
+    paths.push(path);
+    if (paths.length === 2) return pendingRead(init.signal!).response;
+    return Response.json({ sessions: [], runtimes: {} });
+  });
+  store.setTopics(["sessions", "runtimes"]);
+  store.connect();
+  await vi.advanceTimersByTimeAsync(1);
+  store.refresh(["sessions"]);
+  await vi.advanceTimersByTimeAsync(1);
+  store.refresh(["runtimes"]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(paths.slice(1)).toEqual([
+    "/api/v1/admin/live?topics=sessions",
+    "/api/v1/admin/live?topics=runtimes%2Csessions",
+  ]);
+});
+
+it("retries a failed query only once on a reconnect snapshot invalidating the same resource", async () => {
+  const store = setup();
+  let reads = 0;
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path.endsWith("/dtbs") && ++reads === 1)
+      return new Response(null, { status: 503 });
+    return Response.json([]);
+  });
+  store.setTopics(["dtbs"]);
+  store.connect();
+  await vi.advanceTimersByTimeAsync(1);
+  store.apply({
+    kind: "snapshot",
+    epoch: "e",
+    revision: 1,
+    data: {},
+    invalidated: ["dtbs"],
+  });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(store.get("dtbs")).toEqual([]);
+  expect(reads).toBe(2);
 });

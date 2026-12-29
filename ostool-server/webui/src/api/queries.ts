@@ -158,6 +158,7 @@ function resourceOption(resource: Resource, prefix: Prefix) {
   const queryKey = resourceKey(prefix, key, path);
   return queryOptions<unknown>({
     queryKey,
+    meta: key === "live" ? { liveKeys: resource.liveKeys } : undefined,
     // Re-entered pages must not reuse a snapshot that missed notifications.
     gcTime: 0,
     ...(key === "board_editor" ? { retry: false } : {}),
@@ -338,15 +339,40 @@ function resources(view: View): Resource[] {
       direct("session_history", "admin/session-history" + params(lease)),
     );
   const live = topics?.filter((key) => liveTopics.has(key));
-  if (live?.length) {
-    const path = "admin/live" + params({ topics: live.join(",") });
-    queries.push({
-      key: "live",
-      liveKeys: live,
-      path,
-    });
-  }
+  if (live?.length) queries.push(liveResource(live));
   return queries;
+}
+
+function liveResource(liveKeys: string[]) {
+  return {
+    key: "live" as const,
+    path: "admin/live" + params({ topics: liveKeys.join(",") }),
+    liveKeys,
+  };
+}
+
+// Keep the aggregate key. A partial push satisfies only the fields it carried.
+// Include missing fields from a cancelled bootstrap read.
+export function refreshLive(
+  client: QueryClient,
+  prefix: Prefix,
+  topics: string[],
+  fields: Set<string>,
+) {
+  const resource = liveResource(
+    topics.filter((topic) => liveTopics.has(topic)),
+  );
+  const key = resourceKey(prefix, resource.key, resource.path);
+  const current = client.getQueryData<Snapshot>(key);
+  const liveKeys = resource.liveKeys.filter(
+    (field) => fields.has(field) || !current || !(field in current),
+  );
+  void client.invalidateQueries({
+    queryKey: key,
+    exact: true,
+    refetchType: "none",
+  });
+  void client.prefetchQuery(resourceOption({ ...resource, liveKeys }, prefix));
 }
 
 // A push can arrive while waiting for the first frame or during the fallback GET.
