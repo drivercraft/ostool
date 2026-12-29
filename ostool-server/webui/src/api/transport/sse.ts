@@ -43,6 +43,9 @@ export class EventStream {
     this.epoch = "";
     this.revision = 0;
   }
+  matchesCursor(event: Envelope) {
+    return this.epoch === event.epoch && this.revision === event.revision;
+  }
   accept(event: Envelope) {
     if (
       event.kind === "update" &&

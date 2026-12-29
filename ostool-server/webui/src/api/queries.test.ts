@@ -347,6 +347,49 @@ it("refreshes REST data on a replay gap but skips duplicate reads on subscriptio
   expect(paths).toEqual(["/api/v1/admin/roles"]);
 });
 
+it.each([
+  ["same cursor", "e", 1, 1],
+  ["missed update", "e", 2, 2],
+  ["server restart", "next", 1, 2],
+] as const)(
+  "rechecks only retained queries across a subscription change (%s)",
+  async (_, epoch, revision, reads) => {
+    const store = setup();
+    vi.stubGlobal("EventSource", TestStream);
+    const paths: string[] = [];
+    vi.stubGlobal("fetch", async (path: string) => {
+      paths.push(path);
+      if (path.endsWith("/dtbs"))
+        return Response.json([
+          { name: paths.filter((p) => p === path).length + ".dtb" },
+        ]);
+      return Response.json([]);
+    });
+    store.setTopics(["dtbs"]);
+    store.connect();
+    store.apply({
+      kind: "snapshot",
+      epoch: "e",
+      revision: 1,
+      data: {},
+      invalidated: ["dtbs"],
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    store.setTopics(["dtbs", "boards"]);
+    store.apply({
+      kind: "snapshot",
+      epoch,
+      revision,
+      data: {},
+      invalidated: ["dtbs", "boards"],
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get("dtbs")?.[0].name).toBe(reads + ".dtb");
+    expect(paths.filter((p) => p.endsWith("/boards"))).toHaveLength(1);
+    expect(paths).toHaveLength(reads + 2);
+  },
+);
+
 function pendingRead(signal = new AbortController().signal) {
   let finish!: (value: unknown) => void;
   const response = new Promise<Response>((resolve) => {

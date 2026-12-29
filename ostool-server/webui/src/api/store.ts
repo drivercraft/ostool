@@ -29,6 +29,7 @@ export class AdminStore {
   private observer = new QueriesObserver(this.client, []);
   private options: ReturnType<typeof resourceOptions> = [];
   private unsubscribe?: () => void;
+  private retained?: WeakSet<Query>;
   private scopeGeneration = 0;
   private identity?: string;
   private includeSecurity = false;
@@ -117,6 +118,7 @@ export class AdminStore {
     const prefix = this.prefix;
     this.scopeGeneration++;
     this.events.reset();
+    this.retained = undefined;
     this.observer.setQueries([]);
     this.options = [];
     this.invalidations.clear();
@@ -237,7 +239,11 @@ export class AdminStore {
     this.listeners.forEach((fn) => fn());
   }
   apply = (event: Envelope) => {
+    const retained = this.events.matchesCursor(event)
+      ? undefined
+      : this.retained;
     if (!this.events.accept(event)) return;
+    this.retained = undefined;
     const entries = Object.entries(event.data);
     if (
       event.kind === "update" &&
@@ -270,11 +276,11 @@ export class AdminStore {
       Object.assign(fields, { [topic]: value });
       groups.set(key, fields);
     }
-    if (
-      event.invalidated?.length &&
-      (event.kind === "update" || this.connection !== "connecting")
-    )
-      this.refresh(event.invalidated);
+    if (event.invalidated?.length) {
+      if (event.kind === "update" || this.connection !== "connecting")
+        this.refresh(event.invalidated);
+      else if (retained) this.refresh(event.invalidated, retained);
+    }
     for (const [key, fields] of groups) {
       if (key !== "live") void this.cancel(key);
       else {
@@ -310,10 +316,11 @@ export class AdminStore {
   // Hold only the affected fields until their read starts. Query identity also
   // distinguishes a removed editor from a new one opened with the same key.
   private invalidations = new Map<Query, Set<string>>();
-  refresh = (topics: readonly string[] = ["live"]) => {
+  refresh = (topics: readonly string[] = ["live"], only?: WeakSet<Query>) => {
     for (const topic of this.affectedTopics(topics)) {
       const query = this.activeQuery(topic);
-      if (query) this.pendingFields(query).add(topic);
+      if (query && (!only || only.has(query)))
+        this.pendingFields(query).add(topic);
     }
   };
 
@@ -381,6 +388,7 @@ export class AdminStore {
   private suspend = () => {
     clearTimeout(this.hideTimer);
     this.suspended = true;
+    this.retained = undefined;
     this.invalidations.clear();
     // Keep the mounted editor's snapshot while releasing the HTTP connection.
     this.observer.setQueries(
@@ -430,6 +438,7 @@ export class AdminStore {
   };
   disconnect = () => {
     this.active = false;
+    this.retained = undefined;
     this.invalidations.clear();
     this.observer.setQueries([]);
     void this.client.invalidateQueries({
@@ -447,17 +456,18 @@ export class AdminStore {
   private resubscribe() {
     if (!this.events.active) return this.syncQueries();
     this.events.close();
-    // Retained queries may have missed updates while the old stream was down.
+    // Newly selected resources get their own initial GET. Only a retained
+    // query can miss an update between closing and reopening the stream.
+    if (this.connection === "connected")
+      this.retained = new WeakSet(this.observer.getQueries());
     if (this.connection === "reconnecting") {
+      this.retained = undefined;
       this.observer.setQueries([]);
       void this.client.invalidateQueries({
         predicate: (q) => this.visible(q.queryKey),
         refetchType: "none",
       });
     }
-    // A replacement stream always starts a fresh snapshot. Mark it connecting
-    // even when the previous stream was already recovering so snapshot invalidations
-    // are not mistaken for updates on the old connection.
     this.connection = "connecting";
     this.emit();
     this.open();
