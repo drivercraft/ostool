@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/drivercraft/ostool/compare/ostool-serial-v0.3.0...ostool-serial-v0.3.1) - 2026-12-30
+
+### Added
+
+- *(ostool-server)* add PostgreSQL persistence and authenticated board rentals ([#224](https://github.com/drivercraft/ostool/pull/224))
+
 ## [0.3.0](https://github.com/drivercraft/ostool/compare/ostool-serial-v0.2.2...ostool-serial-v0.3.0) - 2026-12-29
 
 ### Changed

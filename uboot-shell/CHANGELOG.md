@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.13](https://github.com/drivercraft/ostool/compare/uboot-shell-v0.2.12...uboot-shell-v0.2.13) - 2026-12-30
+
+### Added
+
+- *(ostool-server)* add PostgreSQL persistence and authenticated board rentals ([#224](https://github.com/drivercraft/ostool/pull/224))
+
 ## [0.2.12](https://github.com/drivercraft/ostool/compare/uboot-shell-v0.2.11...uboot-shell-v0.2.12) - 2026-12-15
 
 ### Other
