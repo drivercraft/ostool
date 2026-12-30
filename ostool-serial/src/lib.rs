@@ -92,6 +92,7 @@ pub enum BindError {
     Io(#[from] io::Error),
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManagerSnapshot {
     pub pending: usize,

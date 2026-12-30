@@ -17,7 +17,7 @@ serde.workspace = true
 anyhow.workspace = true
 httpboot-protocol = {workspace = true, optional = true}
 ostool-serial = {workspace = true, features=["native"], optional = true}
-schemars = {workspace = true, optional = true}
+schemars = {workspace = true, features = ["chrono04"], optional = true}
 log = {workspace = true, optional = true}
 tokio = {workspace = true, optional = true}
 thiserror = {workspace = true, optional = true}
@@ -31,13 +31,14 @@ nix = { version = "0.30", features = ["signal", "process"], optional = true }
 
 [features]
 default = ["hardware"]
+test-support = ["hardware", "tokio-modbus/rtu-server"]
 jobs = ["dep:tokio", "dep:uuid"]
 hardware = [
     "jobs",
     "dep:sha2",
     "dep:regex",
     "dep:windows-sys",
-    "dep:httpboot-protocol",
+    "httpboot-protocol/schema",
     "dep:log",
     "dep:nix",
     "dep:nusb",

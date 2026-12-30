@@ -33,6 +33,7 @@ pub struct SessionCreatedResponse {
     pub ws_url: Option<String>,
 }
 
+#[cfg_attr(feature = "server", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedSessionFileResponse {
     pub filename: String,
@@ -141,4 +142,46 @@ mod tests {
             "uploaded_at":"1970-01-01T00:00:00Z","http_url":null,"tftp_url":null})
         );
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardTypeSummary {
+    pub board_type: String,
+    pub tags: Vec<String>,
+    pub total: usize,
+    pub available: usize,
+    #[serde(skip_serializing)]
+    pub leases: Option<Vec<BoardLease>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BoardLease {
+    pub board_id: String,
+    pub date_begin: String,
+    pub date_end: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootProfileResponse<B> {
+    #[serde(default)]
+    pub server_side_operations: bool,
+    pub boot: B,
+    pub server_ip: Option<String>,
+    pub netmask: Option<String>,
+    pub interface: Option<String>,
+    pub http_base_url: Option<Url>,
+}
+
+#[cfg(any(feature = "server", feature = "client"))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SerialStatusResponse<R> {
+    pub available: bool,
+    pub connected: bool,
+    pub port: Option<String>,
+    pub baud_rate: Option<u32>,
+    pub ws_url: Option<String>,
+    #[serde(default)]
+    pub runtime: R,
+    #[serde(default)]
+    pub manager: ostool_serial::ManagerSnapshot,
 }

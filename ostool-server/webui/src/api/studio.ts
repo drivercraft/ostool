@@ -1,6 +1,16 @@
+import { createParser } from "eventsource-parser";
+
+export const isStudio = !!document.querySelector('meta[name="ostool-studio"]');
+
 // The tab credential comes from a one-use, same-origin form exchange.
 export function studioHeaders(headers = new Headers()) {
-  const token = sessionStorage.getItem("ostool.studio");
+  if (!isStudio) return headers;
+  let token: string | null = null;
+  try {
+    token = sessionStorage.getItem("ostool.studio");
+  } catch {
+    return headers;
+  }
   if (token) headers.set("authorization", "Bearer " + token);
   return headers;
 }
@@ -8,46 +18,44 @@ export function studioHeaders(headers = new Headers()) {
 // Native EventSource cannot send Authorization. Read the same SSE stream with
 // fetch in Studio and preserve its cursor on reconnect.
 export async function studioEvents(
+  url: string,
   signal: AbortSignal,
-  receive: (data: string) => void,
-  disconnected: () => void,
-) {
-  let cursor = "";
-  while (!signal.aborted) {
+  cursor: string,
+  receive: (data: string, cursor: string) => void,
+): Promise<"expired" | "reconnecting"> {
+  try {
+    const headers = studioHeaders();
+    if (cursor) headers.set("last-event-id", cursor);
+    const response = await fetch(url, { headers, signal });
+    if (response.status === 401 || response.status === 403) return "expired";
+    if (!response.ok || !response.body) return "reconnecting";
+    const reader = response.body
+      .pipeThrough(new TextDecoderStream(), { signal })
+      .getReader();
+    let expired = false;
+    const parser = createParser({
+      onEvent({ event, data, id }) {
+        if (expired || signal.aborted) return;
+        if (event === "auth-expired") {
+          expired = true;
+          return;
+        }
+        cursor = id ?? cursor;
+        receive(data, cursor);
+      },
+    });
     try {
-      const headers = studioHeaders();
-      if (cursor) headers.set("last-event-id", cursor);
-      const response = await fetch("/api/v1/admin/events", { headers, signal });
-      if (!response.ok || !response.body) throw new Error("无法订阅服务事件");
-      const reader = response.body
-        .pipeThrough(new TextDecoderStream())
-        .getReader();
-      let buffer = "";
-      while (!signal.aborted) {
+      while (!signal.aborted && !expired) {
         const chunk = await reader.read();
         if (chunk.done) break;
-        buffer += chunk.value;
-        const events = buffer.split(/\r?\n\r?\n/);
-        buffer = events.pop() ?? "";
-        for (const event of events) {
-          const lines = event.split(/\r?\n/);
-          const data = lines
-            .filter((line) => line.startsWith("data:"))
-            .map((line) => line.slice(5))
-            .join("\n");
-          if (!data) continue;
-          receive(data);
-          cursor =
-            lines
-              .find((line) => line.startsWith("id:"))
-              ?.slice(3)
-              .trim() ?? "";
-        }
+        parser.feed(chunk.value);
       }
-    } catch {
-      if (signal.aborted) return;
+      if (expired) return "expired";
+    } finally {
+      await reader.cancel().catch(() => {});
     }
-    disconnected();
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+  } catch {
+    // EventStream owns retry timing and ignores aborted subscriptions.
   }
+  return "reconnecting";
 }

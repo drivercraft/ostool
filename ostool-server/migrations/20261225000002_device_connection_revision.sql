@@ -1,0 +1,1 @@
+ALTER TABLE device_connections ADD COLUMN revision BIGINT NOT NULL DEFAULT 1;

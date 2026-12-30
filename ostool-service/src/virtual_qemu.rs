@@ -30,6 +30,7 @@ const VIRTUAL_SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 
 #[derive(Debug, Clone)]
 pub struct VirtualDeviceSnapshot {
+    pub created_at: chrono::DateTime<chrono::Utc>,
     pub id: String,
     pub mac_address: MacAddress,
     pub tap: String,
@@ -41,11 +42,13 @@ pub struct VirtualDeviceSnapshot {
 #[derive(Clone)]
 pub struct VirtualBoardManager {
     events: crate::admin_events::AdminEvents,
+    serial_ip: Ipv4Addr,
     config: Arc<VirtualQemuConfig>,
     devices: Arc<RwLock<BTreeMap<String, Arc<VirtualDevice>>>>,
 }
 
 struct VirtualDevice {
+    created_at: chrono::DateTime<chrono::Utc>,
     id: String,
     mac_address: MacAddress,
     tap: String,
@@ -74,7 +77,8 @@ struct SerialHub {
 impl VirtualBoardManager {
     pub fn new(config: VirtualQemuConfig) -> Self {
         Self {
-            events: crate::admin_events::AdminEvents::default(),
+            events: Default::default(),
+            serial_ip: VIRTUAL_SERVER_IP,
             config: Arc::new(config),
             devices: Arc::new(RwLock::new(BTreeMap::new())),
         }
@@ -82,6 +86,10 @@ impl VirtualBoardManager {
 
     pub(crate) fn set_events(&mut self, events: crate::admin_events::AdminEvents) {
         self.events = events;
+    }
+    pub fn with_serial_ip(mut self, ip: Ipv4Addr) -> Self {
+        self.serial_ip = ip;
+        self
     }
     fn observe_serial(&self, hub: &SerialHub) {
         let mut changes = hub.input_tx.subscribe();
@@ -124,11 +132,7 @@ impl VirtualBoardManager {
         self.snapshot_device(&device).await
     }
 
-    pub(crate) async fn ensure_device(
-        &self,
-        id: &str,
-        mac_address: MacAddress,
-    ) -> anyhow::Result<()> {
+    pub async fn ensure_device(&self, id: &str, mac_address: MacAddress) -> anyhow::Result<()> {
         self.get_or_create_device(id, mac_address).await?;
         Ok(())
     }
@@ -166,10 +170,11 @@ impl VirtualBoardManager {
             .find(|tap| !used_taps.contains(&tap.as_str()))
             .cloned()
             .context("no free TAP device in virtual_qemu.tap_pool")?;
-        let hub = SerialHub::new().await?;
+        let hub = SerialHub::new_at(self.serial_ip).await?;
         self.observe_serial(&hub);
         let run_dir = self.config.runtime_dir.join(id);
         let device = Arc::new(VirtualDevice {
+            created_at: chrono::Utc::now(),
             id: id.to_string(),
             mac_address,
             tap,
@@ -291,6 +296,7 @@ impl VirtualBoardManager {
         let mut runtime = device.runtime.lock().await;
         let powered = child_is_running(&mut runtime.child)?;
         Ok(VirtualDeviceSnapshot {
+            created_at: device.created_at,
             id: device.id.clone(),
             mac_address: device.mac_address,
             tap: device.tap.clone(),
@@ -424,10 +430,6 @@ impl VirtualBoardManager {
 }
 
 impl SerialHub {
-    async fn new() -> anyhow::Result<Self> {
-        Self::new_at(VIRTUAL_SERVER_IP).await
-    }
-
     async fn new_at(address: Ipv4Addr) -> anyhow::Result<Self> {
         let listener = TcpListener::bind((address, 0)).await?;
         let address = listener.local_addr()?;

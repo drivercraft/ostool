@@ -12,6 +12,9 @@ pub enum AxloaderCommand {
         device: String,
         #[arg(long)]
         kernel: PathBuf,
+        /// Upload this DTB before the kernel on RISC-V EFI.
+        #[arg(long)]
+        dtb: Option<PathBuf>,
         #[arg(long)]
         initramfs: Option<PathBuf>,
         #[arg(long)]
@@ -25,19 +28,23 @@ pub enum AxloaderCommand {
 }
 
 pub async fn execute(command: AxloaderCommand) -> anyhow::Result<()> {
-    use ostool_service::axloader::Request;
+    use ostool_service::axloader::{Request, Run};
     let request = match command {
         AxloaderCommand::Run {
             device,
             kernel,
+            dtb,
             initramfs,
             cmdline,
-        } => Request::Run {
-            device,
-            kernel: kernel.canonicalize()?,
-            initramfs: initramfs.map(|p| p.canonicalize()).transpose()?,
-            cmdline,
-        },
+        } => Request::run(
+            Run {
+                device,
+                kernel: kernel.canonicalize()?,
+                initramfs: initramfs.map(|p| p.canonicalize()).transpose()?,
+                cmdline,
+            },
+            dtb.map(|p| p.canonicalize()).transpose()?,
+        ),
         AxloaderCommand::Continue { device } => Request::Continue { device },
     };
     let (tx, rx) = mpsc::channel(256);

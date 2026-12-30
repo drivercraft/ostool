@@ -11,7 +11,7 @@ use std::io;
 
 use crate::config::{SerialConfig, SerialPortKey, SerialPortKeyKind};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct SerialPortSummary {
     pub current_device_path: String,
     pub port_type: String,

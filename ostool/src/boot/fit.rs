@@ -148,35 +148,7 @@ pub(crate) async fn generate_configured_fit(
     // Resolve entry after payload selection so format-specific header rules see
     // the exact bytes that will be stored in the FIT image.
     let entry = config.resolve_entry(&metadata, load, &kernel_data)?;
-    // Replace the output directory entry only after success. In particular, a
-    // hard link to an input must not truncate that input's shared inode.
-    let output_dir = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    #[cfg(unix)]
-    let output_permissions = match fs::metadata(&output).await {
-        Ok(metadata) => Some(metadata.permissions()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_path("failed to read FIT output permissions", &output);
-        }
-    };
-    let builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::PermissionsExt;
-        let mut builder = builder;
-        // New outputs follow normal file creation (0666 masked by umask).
-        // Keep replacements private until their existing mode is restored.
-        if output_permissions.is_none() {
-            builder.permissions(std::fs::Permissions::from_mode(0o666));
-        }
-        builder
-    };
-    let temporary = builder
-        .tempfile_in(output_dir)
-        .with_path("failed to stage FIT output", &output)?;
+    let staged = StagedFit::new(output).await?;
     write_fit_image(
         FitInput {
             kernel_path: prepared.elf().to_path_buf(),
@@ -186,25 +158,78 @@ pub(crate) async fn generate_configured_fit(
             kernel_load_addr: load,
             kernel_entry_addr: entry,
             fdt_load_addr: config.fdt.as_ref().and_then(|fdt| fdt.load),
-            output_path: Some(temporary.path().to_path_buf()),
+            output_path: Some(staged.file.path().to_path_buf()),
         },
         kernel_data,
         config.os,
     )
     .await?;
+    staged.publish()
+}
+
+/// Replace the destination only after the complete image is ready, keeping
+/// existing Unix permissions and leaving hard-linked inputs untouched.
+struct StagedFit {
+    output: PathBuf,
+    file: tempfile::NamedTempFile,
     #[cfg(unix)]
-    if let Some(permissions) = output_permissions {
-        temporary
-            .as_file()
-            .set_permissions(permissions)
-            .with_path("failed to preserve FIT output permissions", &output)?;
+    permissions: Option<std::fs::Permissions>,
+}
+
+impl StagedFit {
+    async fn new(output: PathBuf) -> anyhow::Result<Self> {
+        let output_dir = output
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        #[cfg(unix)]
+        let output_permissions = match fs::metadata(&output).await {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_path("failed to read FIT output permissions", &output);
+            }
+        };
+        let builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::PermissionsExt;
+            let mut builder = builder;
+            // New outputs follow normal file creation (0666 masked by umask).
+            // Keep replacements private until their existing mode is restored.
+            if output_permissions.is_none() {
+                builder.permissions(std::fs::Permissions::from_mode(0o666));
+            }
+            builder
+        };
+        let temporary = builder
+            .tempfile_in(output_dir)
+            .with_path("failed to stage FIT output", &output)?;
+        Ok(Self {
+            output,
+            file: temporary,
+            #[cfg(unix)]
+            permissions: output_permissions,
+        })
     }
-    temporary
-        .persist(&output)
-        .map_err(|error| error.error)
-        .with_path(errors::FIT_SAVE_ERROR, &output)?;
-    info!("FIT image ok: {}", output.display());
-    Ok(GeneratedFitImage { path: output })
+
+    fn publish(self) -> anyhow::Result<GeneratedFitImage> {
+        let output = self.output;
+        let temporary = self.file;
+        #[cfg(unix)]
+        if let Some(permissions) = self.permissions {
+            temporary
+                .as_file()
+                .set_permissions(permissions)
+                .with_path("failed to preserve FIT output permissions", &output)?;
+        }
+        temporary
+            .persist(&output)
+            .map_err(|error| error.error)
+            .with_path(errors::FIT_SAVE_ERROR, &output)?;
+        info!("FIT image ok: {}", output.display());
+        Ok(GeneratedFitImage { path: output })
+    }
 }
 
 // Metadata parsing reads descriptions, not the bytes they describe. Explicit
@@ -240,6 +265,45 @@ fn validate_elf_load_data(metadata: &ElfMetadata, file_size: usize) -> anyhow::R
     Ok(())
 }
 
+/// Each run owns its transfer source. Keep the conventional image.fit for
+/// inspection, but later builds must never replace a pending serial fallback.
+pub(crate) async fn generate_run_fit(mut input: FitInput) -> anyhow::Result<tempfile::TempPath> {
+    let output = match input.output_path.take() {
+        Some(path) => path,
+        None => default_output_path(&input.kernel_path)?,
+    };
+    let staged = StagedFit::new(output).await?;
+    // The built-in TFTP server serves this directory by basename. System
+    // tftpd also needs the staged copy to inherit normal file permissions.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("ostool-").suffix(".fit");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = staged
+            .permissions
+            .as_ref()
+            .map_or(0o666, |p| 0o600 | (p.mode() & 0o044));
+        builder.permissions(std::fs::Permissions::from_mode(mode));
+    }
+    let source = builder
+        .tempfile_in(
+            staged
+                .file
+                .path()
+                .parent()
+                .context("missing FIT output directory")?,
+        )?
+        .into_temp_path();
+    input.output_path = Some(source.to_path_buf());
+    let generated = generate_fit_image(input).await?;
+
+    // Keep a separate inode so in-place edits cannot alter a pending transfer.
+    fs::copy(generated.path(), staged.file.path()).await?;
+    staged.publish()?;
+    Ok(source)
+}
+
 /// Existing U-Boot path: Linux payload with its historical header handling.
 pub(crate) async fn generate_fit_image(mut input: FitInput) -> anyhow::Result<GeneratedFitImage> {
     info!("Making FIT image...");
@@ -262,9 +326,7 @@ pub(crate) async fn generate_fit_image(mut input: FitInput) -> anyhow::Result<Ge
     }
 
     input.kernel_entry_addr = kernel_entry_addr;
-    let image = write_fit_image(input, kernel_data, FitOs::Linux).await?;
-    info!("FIT image ok: {}", image.path().display());
-    Ok(image)
+    write_fit_image(input, kernel_data, FitOs::Linux).await
 }
 
 async fn write_fit_image(
@@ -801,6 +863,79 @@ mod tests {
         let fit_data = tokio::fs::read(generated.path()).await.unwrap();
         assert!(fit_data.len() > 4);
         assert_eq!(&fit_data[..4], &[0xd0, 0x0d, 0xfe, 0xed]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_fit_preserves_existing_output_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let kernel_path = temp.path().join("kernel.bin");
+        let output = temp.path().join("image.fit");
+        tokio::fs::write(&kernel_path, [1, 2, 3, 4]).await.unwrap();
+        tokio::fs::write(&output, b"previous").await.unwrap();
+        for mode in [0o600, 0o640] {
+            tokio::fs::set_permissions(&output, std::fs::Permissions::from_mode(mode))
+                .await
+                .unwrap();
+            let source = super::generate_run_fit(FitInput {
+                kernel_path: kernel_path.clone(),
+                dtb_path: None,
+                initramfs_path: None,
+                arch: Architecture::Aarch64,
+                kernel_load_addr: 0x80000,
+                kernel_entry_addr: 0x80000,
+                fdt_load_addr: None,
+                output_path: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                output.metadata().unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            assert_eq!(
+                source.metadata().unwrap().permissions().mode() & 0o077 & !mode,
+                0
+            );
+            assert_eq!(
+                tokio::fs::read(&source).await.unwrap(),
+                tokio::fs::read(&output).await.unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_runs_keep_distinct_fit_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let kernel_path = temp.path().join("kernel.bin");
+        tokio::fs::write(&kernel_path, [1, 2, 3, 4]).await.unwrap();
+        let mut input = FitInput {
+            kernel_path,
+            dtb_path: None,
+            initramfs_path: None,
+            arch: Architecture::Aarch64,
+            kernel_load_addr: 0x80000,
+            kernel_entry_addr: 0x80000,
+            fdt_load_addr: None,
+            output_path: None,
+        };
+        let first = super::generate_run_fit(input.clone()).await.unwrap();
+        let original = tokio::fs::read(&first).await.unwrap();
+        input.kernel_entry_addr += 4;
+        let second = super::generate_run_fit(input).await.unwrap();
+        let other = tokio::fs::read(&second).await.unwrap();
+        assert_ne!(original, other);
+        let public = temp.path().join("image.fit");
+        assert_eq!(tokio::fs::read(&public).await.unwrap(), other);
+        tokio::fs::write(&public, vec![0; original.len()])
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&first).await.unwrap(), original);
+        assert_eq!(tokio::fs::read(&second).await.unwrap(), other);
+        let path = first.to_path_buf();
+        drop(first);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

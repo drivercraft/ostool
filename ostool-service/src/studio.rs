@@ -40,6 +40,7 @@ impl Studio {
         Router::new()
             .route("/admin/open", post(login))
             .route("/admin/assets/{file}", get(asset))
+            .route("/assets/{file}", get(asset))
             .route("/admin/", get(index))
             .route("/admin/{*page}", get(index))
             .with_state(self.clone())
@@ -89,9 +90,25 @@ async fn login(State(studio): State<Studio>, Form(form): Form<Login>) -> Respons
         format!("Bearer {token}"),
         Instant::now() + Duration::from_secs(8 * 3600),
     ));
-    ([(header::CACHE_CONTROL,"no-store"),(header::X_FRAME_OPTIONS,"DENY")],Html(format!(r#"<!doctype html><script>sessionStorage.setItem("ostool.studio","{token}");location.replace("/admin/jobs")</script>"#))).into_response()
+    ([(header::CACHE_CONTROL,"no-store"),(header::X_FRAME_OPTIONS,"DENY")],Html(format!(r#"<!doctype html><script>sessionStorage.setItem("ostool.studio","{token}");location.replace("/admin/runtime-jobs")</script>"#))).into_response()
 }
 async fn index() -> Response {
+    // The shared Vite bundle has separate public portal and admin entry points.
+    if let Some(root) = bundle()
+        && let Ok(page) = tokio::fs::read_to_string(root.join("admin/index.html")).await
+    {
+        return (
+            [
+                (header::X_FRAME_OPTIONS, "DENY"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            Html(page.replacen("<head>", &format!(
+                r#"<head><meta name="ostool-studio"><script type="application/json" id="ostool-bootstrap">{}</script>"#,
+                serde_json::json!({"edition":"local","enabled":false,"capabilities":crate::policy::Deployment::Local.capabilities()})
+            ), 1)),
+        )
+            .into_response();
+    }
     serve("index.html").await
 }
 async fn asset(Path(file): Path<String>) -> Response {

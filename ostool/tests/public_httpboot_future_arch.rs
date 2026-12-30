@@ -264,7 +264,7 @@ async fn public_artifact_chain_generates_bin_only_for_uboot_session() {
     .await
     .unwrap_err();
     let error = format!("{error:#}");
-    assert!(error.contains("failed to get boot profile"), "{error}");
+    assert!(error.contains("boot profile not configured"), "{error}");
     tokio::time::timeout(Duration::from_secs(2), server)
         .await
         .unwrap()

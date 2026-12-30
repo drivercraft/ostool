@@ -1,3 +1,5 @@
+use std::{io::IsTerminal as _, time::Duration};
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -9,7 +11,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::sterm::{AsyncTerminal, TerminalConfig};
+use crate::sterm::{AsyncTerminal, TerminalConfig, TerminalInput};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ServerControlMessage {
@@ -51,10 +53,29 @@ pub(crate) fn classify_server_control_message(
     }
 }
 
+/// Reject interactive connections before allocating a board or opening a socket.
+pub fn require_interactive_terminal() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "board connect requires a TTY on stdin and stdout; piped input is not forwarded. Run it in an interactive terminal, or use `ostool board run` for automation"
+    );
+    Ok(())
+}
+
 pub async fn run_serial_terminal(
     ws_url: reqwest::Url,
     authorization: Option<String>,
 ) -> anyhow::Result<()> {
+    run_serial_terminal_with_input_delay(ws_url, authorization, Duration::ZERO).await
+}
+
+/// Open an interactive serial terminal with a minimum interval between keyboard bytes.
+pub async fn run_serial_terminal_with_input_delay(
+    ws_url: reqwest::Url,
+    authorization: Option<String>,
+    input_delay: Duration,
+) -> anyhow::Result<()> {
+    require_interactive_terminal()?;
     let request =
         crate::board::serial_stream::websocket_request(&ws_url, authorization.as_deref())?;
     let (stream, _) = tokio_tungstenite::connect_async(request)
@@ -64,7 +85,7 @@ pub async fn run_serial_terminal(
     let locally_closed = Arc::new(AtomicBool::new(false));
 
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<TerminalInput>();
 
     let read_task = tokio::spawn({
         let locally_closed = locally_closed.clone();
@@ -115,10 +136,15 @@ pub async fn run_serial_terminal(
     let write_task = tokio::spawn({
         let locally_closed = locally_closed.clone();
         async move {
-            while let Some(bytes) = outbound_rx.recv().await {
-                sink.send(Message::Binary(bytes.into()))
+            while let Some(input) = outbound_rx.recv().await {
+                if let Err(error) = sink
+                    .send(Message::Binary(input.bytes().to_vec().into()))
                     .await
-                    .context("serial websocket write failed")?;
+                {
+                    input.acknowledge_failed(format!("serial websocket write failed: {error}"));
+                    return Err(error).context("serial websocket write failed");
+                }
+                input.acknowledge_flushed();
             }
 
             locally_closed.store(true, Ordering::SeqCst);
@@ -134,9 +160,10 @@ pub async fn run_serial_terminal(
         intercept_exit_sequence: true,
         timeout: None,
         timeout_label: "remote serial terminal".to_string(),
-    });
+    })
+    .with_input_delay(input_delay);
     let run_result = terminal
-        .run(inbound_rx, outbound_tx, |_handle, _byte| {})
+        .run_with_write_ack(inbound_rx, outbound_tx, |_handle, _chunk| {})
         .await;
 
     let mut write_task = write_task;

@@ -1,0 +1,1 @@
+ALTER TABLE server_records ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;

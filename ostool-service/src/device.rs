@@ -10,12 +10,12 @@ use httpboot_protocol::{
     device_protocol_version_header_value,
 };
 use reqwest::{Client, Response, StatusCode};
-use sha2::{Digest, Sha256};
 
 use crate::{
     api::router::board_id_for_mac,
     config::BootConfig,
     ota::{Decision, DeliveryFailure, Job, Phase},
+    runtime::Runtime,
     session::SessionBootCommand,
     state::{AppState, BoardLeaseState},
 };
@@ -25,12 +25,55 @@ pub async fn reconcile(
     announcement: LoaderAnnouncement,
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
+    let connection = DeviceConnection::discovered(peer, announcement.http_port)?;
+    reconcile_connected(state.runtime, announcement, peer, connection).await
+}
+
+pub struct DeviceConnection {
+    pub endpoint: String,
+    pub client: Client,
+}
+impl DeviceConnection {
+    pub fn discovered(peer: SocketAddr, port: u16) -> anyhow::Result<Self> {
+        Ok(Self {
+            endpoint: format!("http://{}", SocketAddr::new(peer.ip(), port)),
+            client: AxloaderClient::http()?,
+        })
+    }
+    pub async fn status(&self) -> anyhow::Result<LoaderDeviceStatus> {
+        get_device_status(&self.client, &self.endpoint, Duration::from_secs(5)).await
+    }
+}
+
+struct OtaReservation<'a> {
+    lease: Option<ostool_core::scheduler::ResourceLease>,
+    events: &'a crate::admin_events::AdminEvents,
+}
+
+impl Drop for OtaReservation<'_> {
+    fn drop(&mut self) {
+        drop(self.lease.take());
+        self.events.invalidate(&["runtimes"]);
+    }
+}
+
+pub async fn reconcile_connected(
+    state: Runtime,
+    announcement: LoaderAnnouncement,
+    peer: SocketAddr,
+    connection: DeviceConnection,
+) -> anyhow::Result<()> {
     require_device_protocol(announcement.protocol_version)?;
     ensure!(announcement.http_port > 0, "missing device HTTP port");
-    let device_addr = SocketAddr::new(peer.ip(), announcement.http_port);
-    let endpoint = format!("http://{device_addr}");
-    let client = AxloaderClient::http()?;
-    let observed = get_device_status(&client, &endpoint, Duration::from_secs(5)).await?;
+    let endpoint = connection.endpoint;
+    let client = connection.client;
+    let response = client
+        .get(format!("{endpoint}/api/v1/status"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
+    let peer = response.remote_addr().unwrap_or(peer);
+    let observed = parse_device_status(response).await?;
     if state
         .loader_registry
         .accept_announcement(&announcement, &observed, peer.ip().to_string())
@@ -55,6 +98,17 @@ pub async fn reconcile(
     let Some(runtime) = state.board_runtime_status(&board_id).await else {
         return Ok(());
     };
+    // Observe power changes before OTA persistence can suspend reconciliation.
+    // A handoff discovered in this generation must not use a later publication.
+    let handoff = if let Some(session_id) = runtime.active_session_id.as_deref() {
+        state.session_state(session_id).await.map(|session| {
+            let generation = session.subscribe_boot_generation();
+            let shutdown = session.subscribe_shutdown();
+            (session, generation, shutdown)
+        })
+    } else {
+        None
+    };
     let idle = runtime.active_session_id.is_none()
         && runtime.lease_state == BoardLeaseState::Idle
         && observed.boot.is_none();
@@ -69,8 +123,59 @@ pub async fn reconcile(
         )
         .await?;
     state.admin_events.invalidate(&["ota"]);
+    // An idle snapshot can go stale during decide(). Hold all physical
+    // resources until delivery (including uncertain-response recovery) ends.
+    // An existing session can confirm its own trial under the boot gate.
+    let _maintenance;
+    let mut operation = None;
+    if matches!(decision, Decision::Update(_) | Decision::Confirm(_)) {
+        if let Some((session, generation, _)) = &handoff {
+            let Ok(guard) = session.boot_operation.try_lock() else {
+                return Ok(());
+            };
+            if !matches!(decision, Decision::Confirm(_))
+                || generation.has_changed().unwrap_or(true)
+                || session.is_stop_requested()
+                || session.is_releasing()
+            {
+                return Ok(());
+            }
+            operation = Some(guard);
+        } else {
+            let _inventory = state.board_inventory_gate.lock().await;
+            let Some(board) = state.boards.read().await.get(&board_id).cloned() else {
+                return Ok(());
+            };
+            if board.disabled
+                || !matches!(board.boot, BootConfig::UefiHttp(_))
+                || board.network_identity.as_ref().map(|n| n.mac_address)
+                    != Some(observed.mac_address)
+            {
+                return Ok(());
+            }
+            let Some((_, resources)) = state.maintenance_resources(board).await? else {
+                return Ok(());
+            };
+            _maintenance = match state.scheduler.maintenance(resources).await {
+                Ok(lease) => {
+                    state.admin_events.invalidate(&["runtimes"]);
+                    OtaReservation {
+                        lease: Some(lease),
+                        events: &state.admin_events,
+                    }
+                }
+                Err(ostool_core::scheduler::AcquireError::Busy) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+        }
+    }
     match decision {
         Decision::Update(job) => {
+            if state.ota.job(&board_id).await.is_none_or(|current| {
+                current.update_id != job.update_id || current.phase != Phase::Downloading
+            }) {
+                return Ok(());
+            }
             if let Err(failure) = push_ota_image(&state, &client, &endpoint, &observed, &job).await
             {
                 let message = failure.to_string();
@@ -128,6 +233,11 @@ pub async fn reconcile(
             return Ok(());
         }
         Decision::Confirm(update_id) => {
+            if state.ota.job(&board_id).await.is_none_or(|current| {
+                current.update_id != update_id || current.phase != Phase::Confirming
+            }) {
+                return Ok(());
+            }
             let response = device_request(client.post(format!("{endpoint}/api/v1/ota/confirm")))
                 .header("X-Boot-Epoch", &observed.boot_epoch)
                 .header("X-Update-Source", "server")
@@ -170,19 +280,14 @@ pub async fn reconcile(
             return Ok(());
         }
         Decision::Wait => return Ok(()),
-        Decision::Idle => {}
+        Decision::Idle => drop(operation),
     }
     if runtime.lease_state != BoardLeaseState::Using {
         return Ok(());
     }
-    let Some(session_id) = runtime.active_session_id else {
+    let Some((session, mut generation, mut shutdown)) = handoff else {
         return Ok(());
     };
-    let Some(session) = state.session_state(&session_id).await else {
-        return Ok(());
-    };
-    let mut generation = session.subscribe_boot_generation();
-    let mut shutdown = session.subscribe_shutdown();
     // Power changes and shutdown must also cancel a queued handoff.
     let _boot_operation = tokio::select! {
         biased;
@@ -239,37 +344,10 @@ pub async fn reconcile(
     }
     let session_id = session.snapshot().await.id;
     let operation = async {
-        let preflight = async {
-            let request = BootRequest::new(&command);
-            request
-                .validate_resources(&state, &session, &observed)
-                .await?;
-            Ok::<_, anyhow::Error>(request)
-        }
-        .await;
-        let request = match preflight {
-            Ok(request) => request,
-            Err(error) => {
-                let message = format!("{error:#}");
-                session
-                    .update_loader_status(
-                        observed.boot_epoch.clone(),
-                        &command.boot_id,
-                        LoaderStatusPhase::Failed {
-                            code: "boot_preflight_failed".into(),
-                            message: message.clone(),
-                        },
-                    )
-                    .await
-                    .map_err(|error| anyhow::anyhow!("stale boot preflight: {error:?}"))?;
-                session
-                    .serial_runtime
-                    .fail(format!("boot_preflight_failed: {message}"));
-                session.request_stop(crate::session::SessionStopReason::BootFailed);
-                state.admin_events.invalidate(&["sessions"]);
-                return Err(error);
-            }
-        };
+        let request = BootRequest::new(&command);
+        let files = request
+            .preflight(&state, &session, &session_id, &observed)
+            .await?;
         let serial = observed
             .serial
             .as_ref()
@@ -314,7 +392,7 @@ pub async fn reconcile(
             session: &session,
             binding_id: &binding.binding_id,
         };
-        let outcome = push_boot(&push).await?;
+        let outcome = push_boot(&push, files).await?;
         grant.armed = false;
         if outcome == BootPushOutcome::Unconfirmed {
             session
@@ -400,7 +478,7 @@ enum DeliveryRecovery {
 }
 
 async fn recover_ota_delivery(
-    state: &AppState,
+    state: &Runtime,
     client: &Client,
     endpoint: &str,
     announcement: &LoaderAnnouncement,
@@ -448,14 +526,9 @@ async fn recover_ota_delivery(
     if current.update_id != job.update_id || current.phase.is_terminal() {
         return Ok(DeliveryRecovery::Observed);
     }
-    let idle = state
-        .board_runtime_status(&job.board_id)
-        .await
-        .is_some_and(|runtime| {
-            runtime.active_session_id.is_none()
-                && runtime.lease_state == BoardLeaseState::Idle
-                && actual.boot.is_none()
-        });
+    // Update delivery owns the exclusive maintenance lease throughout recovery.
+    // Its own Using state must not hide an otherwise idle device.
+    let idle = actual.boot.is_none();
     let _ = state
         .ota
         .decide(
@@ -474,19 +547,20 @@ async fn recover_ota_delivery(
 }
 
 async fn push_ota_image(
-    state: &AppState,
+    state: &Runtime,
     client: &Client,
     endpoint: &str,
     observed: &LoaderDeviceStatus,
     job: &Job,
 ) -> Result<(), DeliveryFailure> {
-    let bytes = async {
-        let bytes = tokio::fs::read(state.ota.image_path(&job.image.sha256)?).await?;
-        ensure!(
-            bytes.len() as u64 == job.image.size && hex_sha256(&bytes) == job.image.sha256,
-            "OTA image changed in storage"
-        );
-        Ok::<_, anyhow::Error>(bytes)
+    // Validate the entire stream before contacting the loader, without
+    // holding a database connection during network I/O.
+    let file = async {
+        use tokio::io::AsyncSeekExt;
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+        state.ota.copy_image(&job.image, &mut file).await?;
+        file.rewind().await?;
+        Ok::<_, anyhow::Error>(file)
     }
     .await
     .map_err(|error| DeliveryFailure::Rejected(format!("{error:#}")))?;
@@ -495,8 +569,8 @@ async fn push_ota_image(
         .header("X-Image-Sha256", &job.image.sha256)
         .header("X-Update-Source", "server")
         .header("X-Update-Id", &job.update_id)
-        .header("Content-Length", bytes.len())
-        .body(bytes)
+        .header("Content-Length", job.image.size)
+        .body(file)
         .send()
         .await
         .map_err(|error| {
@@ -524,45 +598,88 @@ struct BootRequest<'a> {
 }
 
 impl<'a> BootRequest<'a> {
-    async fn validate_resources(
+    async fn preflight(
         &self,
-        state: &AppState,
+        state: &Runtime,
         session: &crate::session::SessionState,
+        session_id: &str,
         observed: &LoaderDeviceStatus,
-    ) -> anyhow::Result<()> {
-        check_boot_capabilities(observed, &self.manifest)?;
-        let session_id = session.snapshot().await.id;
+    ) -> anyhow::Result<Vec<(&'static str, BootArtifact)>> {
+        match self.open_files(state, session_id, observed).await {
+            Ok(files) => Ok(files),
+            Err(error) => {
+                let message = format!("{error:#}");
+                session
+                    .update_loader_status(
+                        observed.boot_epoch.clone(),
+                        &self.command.boot_id,
+                        LoaderStatusPhase::Failed {
+                            code: "boot_preflight_failed".into(),
+                            message: message.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(|error| anyhow::anyhow!("stale boot preflight: {error:?}"))?;
+                session
+                    .serial_runtime
+                    .fail(format!("boot_preflight_failed: {message}"));
+                session.request_stop(crate::session::SessionStopReason::BootFailed);
+                state.admin_events.invalidate(&["sessions"]);
+                Err(error)
+            }
+        }
+    }
+
+    async fn open_files(
+        &self,
+        state: &Runtime,
+        session_id: &str,
+        observed: &LoaderDeviceStatus,
+    ) -> anyhow::Result<Vec<(&'static str, BootArtifact)>> {
+        check_boot_capabilities(
+            observed,
+            self.manifest.kernel.size,
+            self.manifest.dtb.is_some(),
+        )?;
         let prefix = format!("/boot/sessions/{session_id}/");
-        validate_boot_file(
-            state,
-            &session_id,
-            &prefix,
-            &self.command.kernel_path,
-            &self.manifest.kernel,
-            "kernel",
-        )
-        .await?;
-        if let (Some(file), Some(expected)) = (&self.command.initramfs, &self.manifest.initramfs) {
-            validate_boot_file(
-                state,
-                &session_id,
-                &prefix,
-                &file.path,
-                expected,
-                "initramfs",
-            )
-            .await?;
+        let manager = &state.tftp_manager;
+        let mut files = Vec::with_capacity(3);
+        if let (Some(bytes), Some(image)) = (&self.command.dtb, &self.manifest.dtb) {
+            files.push(("dtb", BootArtifact::snapshot(image.clone(), bytes)));
         }
-        if let (Some(file), Some(expected)) = (&self.command.dtb, &self.manifest.dtb) {
-            validate_boot_file(state, &session_id, &prefix, &file.path, expected, "dtb").await?;
+        let kernel = ("kernel", &self.command.kernel_path, &self.manifest.kernel);
+        let initramfs = self
+            .command
+            .initramfs
+            .as_ref()
+            .zip(self.manifest.initramfs.as_ref())
+            .map(|(file, image)| ("initramfs", &file.path, image));
+        for (kind, path, expected) in std::iter::once(kernel).chain(initramfs) {
+            let path = path
+                .strip_prefix(&prefix)
+                .with_context(|| format!("{kind} path does not belong to session"))?;
+            let file = manager
+                .get_session_file(session_id, path)
+                .await?
+                .with_context(|| format!("session {kind} file missing"))?;
+            let artifact = BootArtifact::open(&file.disk_path, expected.size).await?;
+            ensure!(
+                &artifact.image == expected,
+                "published boot file changed on disk"
+            );
+            files.push((kind, artifact));
         }
-        Ok(())
+        Ok(files)
     }
 
     fn new(command: &'a SessionBootCommand) -> Self {
         Self {
             command,
             manifest: DeviceBootJob {
+                dtb: command.dtb.as_deref().map(|bytes| DeviceBootImage {
+                    size: bytes.len() as u64,
+                    sha256: format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes)),
+                }),
                 boot_id: command.boot_id.clone(),
                 kernel: DeviceBootImage {
                     size: command.kernel_size,
@@ -572,61 +689,10 @@ impl<'a> BootRequest<'a> {
                     size: file.size,
                     sha256: file.sha256.clone(),
                 }),
-                dtb: command.dtb.as_ref().map(|file| DeviceBootImage {
-                    size: file.size,
-                    sha256: file.sha256.clone(),
-                }),
                 cmdline: command.cmdline.clone(),
             },
         }
     }
-}
-
-fn check_boot_capabilities(
-    observed: &LoaderDeviceStatus,
-    manifest: &DeviceBootJob,
-) -> anyhow::Result<()> {
-    if manifest.dtb.is_some()
-        && !observed
-            .boot_capabilities
-            .as_ref()
-            .is_some_and(|caps| caps.dtb)
-    {
-        anyhow::bail!("device does not support DTB boot payloads");
-    }
-    if let Some(caps) = &observed.boot_capabilities {
-        ensure!(
-            manifest.kernel.size <= caps.max_kernel_bytes,
-            "kernel exceeds device limit ({} > {} bytes)",
-            manifest.kernel.size,
-            caps.max_kernel_bytes
-        );
-    }
-    Ok(())
-}
-
-async fn validate_boot_file(
-    state: &AppState,
-    session_id: &str,
-    prefix: &str,
-    path: &str,
-    expected: &DeviceBootImage,
-    label: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let relative_path = path
-        .strip_prefix(prefix)
-        .with_context(|| format!("{label} path does not belong to session"))?;
-    let manager = state.tftp_manager.read().await.clone();
-    let file = manager
-        .get_session_file(session_id, relative_path)
-        .await?
-        .with_context(|| format!("session {label} file missing"))?;
-    let bytes = tokio::fs::read(file.disk_path).await?;
-    ensure!(
-        bytes.len() as u64 == expected.size && hex_sha256(&bytes) == expected.sha256,
-        "published boot file changed on disk"
-    );
-    Ok(bytes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -636,7 +702,7 @@ enum BootPushOutcome {
 }
 
 struct BootPushContext<'a, 'b> {
-    state: &'a AppState,
+    state: &'a Runtime,
     client: &'a Client,
     endpoint: &'a str,
     observed: &'a LoaderDeviceStatus,
@@ -646,7 +712,7 @@ struct BootPushContext<'a, 'b> {
 }
 
 struct StartContext<'a> {
-    state: &'a AppState,
+    state: &'a Runtime,
     client: &'a Client,
     endpoint: &'a str,
     observed: &'a LoaderDeviceStatus,
@@ -655,7 +721,10 @@ struct StartContext<'a> {
     boot_id: &'a str,
 }
 
-async fn push_boot(push: &BootPushContext<'_, '_>) -> anyhow::Result<BootPushOutcome> {
+async fn push_boot(
+    push: &BootPushContext<'_, '_>,
+    files: Vec<(&str, BootArtifact)>,
+) -> anyhow::Result<BootPushOutcome> {
     let state = push.state;
     let client = push.client;
     let endpoint = push.endpoint;
@@ -665,16 +734,6 @@ async fn push_boot(push: &BootPushContext<'_, '_>) -> anyhow::Result<BootPushOut
     let BootRequest { command, manifest } = push.request;
     let boot_epoch = observed.boot_epoch.as_str();
     let observed_boot_id = observed.boot.as_ref().map(|boot| boot.boot_id.as_str());
-
-    if let Err(error) = check_boot_capabilities(observed, manifest) {
-        let failure = DeviceOperationError {
-            code: "boot_preflight_failed".into(),
-            message: format!("{error:#}"),
-        };
-        let diagnostic = format!("{}: {}", failure.code, failure.message);
-        terminate_boot_failure(state, session, boot_epoch, &command.boot_id, failure).await?;
-        return Err(anyhow::anyhow!(diagnostic));
-    }
 
     let base = format!("{endpoint}/api/v1/boot/jobs");
     let create = || AxloaderClient::create(client, &base, boot_epoch, manifest).send();
@@ -776,48 +835,22 @@ async fn push_boot(push: &BootPushContext<'_, '_>) -> anyhow::Result<BootPushOut
         )
         .await
         .map_err(|error| anyhow::anyhow!("stale boot session: {error:?}"))?;
-    let session_id = session.snapshot().await.id;
-    let prefix = format!("/boot/sessions/{session_id}/");
-    let push = PushContext {
-        state,
-        client,
-        session,
-        base: &base,
-        boot_epoch,
-        session_id: &session_id,
-        boot_id: &command.boot_id,
-    };
-    push_file(
-        &push,
-        command
-            .kernel_path
-            .strip_prefix(&prefix)
-            .context("kernel path does not belong to session")?,
-        "kernel",
-        &manifest.kernel,
-    )
-    .await?;
-    if let (Some(file), Some(expected)) = (&command.initramfs, &manifest.initramfs) {
-        push_file(
-            &push,
-            file.path
-                .strip_prefix(&prefix)
-                .context("initramfs path does not belong to session")?,
-            "initramfs",
-            expected,
-        )
-        .await?;
-    }
-    if let (Some(file), Some(expected)) = (&command.dtb, &manifest.dtb) {
-        push_file(
-            &push,
-            file.path
-                .strip_prefix(&prefix)
-                .context("dtb path does not belong to session")?,
-            "dtb",
-            expected,
-        )
-        .await?;
+    for (kind, file) in files {
+        let response =
+            AxloaderClient::upload(client, &base, boot_epoch, &command.boot_id, kind, file)
+                .send()
+                .await?;
+        if response.status() != StatusCode::OK {
+            return Err(boot_response_error(
+                state,
+                session,
+                boot_epoch,
+                &command.boot_id,
+                response,
+            )
+            .await);
+        }
+        let _ = read_bounded_body(response).await;
     }
     session
         .update_loader_status(
@@ -840,59 +873,8 @@ async fn push_boot(push: &BootPushContext<'_, '_>) -> anyhow::Result<BootPushOut
     finish_start(start, response).await
 }
 
-struct PushContext<'a> {
-    state: &'a AppState,
-    client: &'a Client,
-    session: &'a crate::session::SessionState,
-    base: &'a str,
-    boot_epoch: &'a str,
-    session_id: &'a str,
-    boot_id: &'a str,
-}
-
-async fn push_file(
-    push: &PushContext<'_>,
-    path: &str,
-    kind: &str,
-    image: &DeviceBootImage,
-) -> anyhow::Result<()> {
-    let manager = push.state.tftp_manager.read().await.clone();
-    let file = manager
-        .get_session_file(push.session_id, path)
-        .await?
-        .context("session file missing")?;
-    let bytes = tokio::fs::read(file.disk_path).await?;
-    ensure!(
-        bytes.len() as u64 == image.size && hex_sha256(&bytes) == image.sha256,
-        "published boot file changed on disk"
-    );
-    let response = AxloaderClient::upload(
-        push.client,
-        push.base,
-        push.boot_epoch,
-        push.boot_id,
-        kind,
-        &image.sha256,
-        bytes,
-    )
-    .send()
-    .await?;
-    if response.status() != StatusCode::OK {
-        return Err(boot_response_error(
-            push.state,
-            push.session,
-            push.boot_epoch,
-            push.boot_id,
-            response,
-        )
-        .await);
-    }
-    let _ = read_bounded_body(response).await;
-    Ok(())
-}
-
 async fn boot_response_error(
-    state: &AppState,
+    state: &Runtime,
     session: &crate::session::SessionState,
     boot_epoch: &str,
     boot_id: &str,
@@ -908,7 +890,7 @@ async fn boot_response_error(
 }
 
 async fn terminate_boot_failure(
-    state: &AppState,
+    state: &Runtime,
     session: &crate::session::SessionState,
     boot_epoch: &str,
     boot_id: &str,
@@ -1126,7 +1108,7 @@ impl StartContext<'_> {
     }
 }
 
-async fn job_digest(state: &AppState, board_id: &str) -> anyhow::Result<String> {
+async fn job_digest(state: &Runtime, board_id: &str) -> anyhow::Result<String> {
     Ok(state
         .ota
         .job(board_id)
@@ -1136,17 +1118,9 @@ async fn job_digest(state: &AppState, board_id: &str) -> anyhow::Result<String> 
         .sha256)
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut result = String::new();
-    for byte in Sha256::digest(bytes) {
-        write!(result, "{byte:02x}").expect("write to String");
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::runtime::SessionHost;
     use std::{collections::VecDeque, sync::Arc};
 
     use axum::{
@@ -1168,13 +1142,18 @@ mod tests {
 
     use super::{
         BootPushContext, BootPushOutcome, BootRequest, StartContext, decode_device_error_body,
-        finish_start, hex_sha256, push_boot, reconcile, require_device_protocol,
+        finish_start, push_boot, reconcile, require_device_protocol,
     };
     use crate::{
         BoardConfig, BoardNetworkIdentity, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
-        PowerManagementConfig, ServerConfig, TftpConfig, UefiHttpProfile, build_app_state,
-        session::SessionBootCommand, tftp::service::build_tftp_manager,
+        PowerManagementConfig, RuntimeConfig, TftpConfig, UefiHttpProfile, build_lab_fixture,
+        session::SessionBootCommand,
     };
+
+    fn hex_sha256(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
 
     fn command(initramfs: bool, dtb: bool, cmdline: bool) -> SessionBootCommand {
         SessionBootCommand {
@@ -1187,11 +1166,7 @@ mod tests {
                 size: 9,
                 sha256: "22".repeat(32),
             }),
-            dtb: dtb.then(|| BootFile {
-                path: "/boot/sessions/session-1/boot/dtb/board.dtb".into(),
-                size: 8,
-                sha256: "33".repeat(32),
-            }),
+            dtb: dtb.then(|| Arc::from(b"raw tree".as_slice())),
             cmdline: cmdline.then(|| "console=ttyS0".into()),
         }
     }
@@ -1316,10 +1291,15 @@ mod tests {
         assert_v7(&headers);
         let mut device = device.lock().await;
         device.upload_attempts += 1;
+        assert_eq!(headers["content-length"], body.len().to_string());
+        assert_eq!(headers["X-Image-Sha256"], hex_sha256(&body));
         if let Some((status, failure)) = device.upload_rejection.clone() {
             return device_error(status, &failure.code, &failure.message);
         }
         let kind = uri.path().rsplit('/').next().unwrap_or_default();
+        if kind == "dtb" {
+            assert_eq!(device.upload_attempts, 1, "DTB must precede the kernel");
+        }
         let matches_expected = match kind {
             "kernel" => body.as_ref() == device.kernel.as_slice(),
             "initramfs" => device
@@ -1431,16 +1411,15 @@ mod tests {
         u16,
     ) {
         let config_path = root.join("ostool-server.toml");
-        let mut config = ServerConfig::default_for_path(&config_path);
+        let mut config = RuntimeConfig::default_for_path(&config_path);
         config.data_dir = root.join("data");
-        config.board_dir = root.join("boards");
-        config.dtb_dir = root.join("dtbs");
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp")));
         config.http_boot.root_dir = root.join("http-boot");
         config.virtual_qemu.runtime_dir = root.join("qemu");
-        let manager = build_tftp_manager(&config.tftp);
-        let state = build_app_state(config_path, config, manager).await.unwrap();
+        let state = build_lab_fixture(config).await.unwrap();
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "board-1".into(),
             board_type: "x86_64-uefi-http".into(),
             tags: vec![],
@@ -1472,20 +1451,18 @@ mod tests {
         let kernel = b"opaque future image".to_vec();
         state
             .tftp_manager
-            .read()
-            .await
             .put_session_file(&created.id, "kernel.elf", &kernel)
             .await
             .unwrap();
         let session = state.session_state(&created.id).await.unwrap();
         session
             .publish_boot_command(SessionBootCommand {
+                dtb: None,
                 boot_id: "boot-1".into(),
                 kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
                 kernel_size: kernel.len() as u64,
                 kernel_sha256: hex_sha256(&kernel),
                 initramfs: None,
-                dtb: None,
                 cmdline: None,
             })
             .await;
@@ -1530,6 +1507,56 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (state, session, fake, port)
+    }
+
+    #[tokio::test]
+    async fn boot_push_uses_native_axloader_http_without_tls_or_bearer() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session, fake, port) = boot_test_context(
+            root.path(),
+            "02:00:00:00:00:43".parse().unwrap(),
+            StartMode::Accepted,
+        )
+        .await;
+        let sid = session.snapshot().await.id;
+        let bytes = vec![0x53; 512 * 1024 + 17];
+        state
+            .tftp_manager
+            .put_session_file(&sid, "initrd", &bytes)
+            .await
+            .unwrap();
+        let mut command = session.boot_command().await.unwrap();
+        command.initramfs = Some(BootFile {
+            path: format!("/boot/sessions/{sid}/initrd"),
+            size: bytes.len() as u64,
+            sha256: hex_sha256(&bytes),
+        });
+        fake.lock().await.initramfs = Some(bytes);
+        session.publish_boot_command(command).await;
+        assert!(matches!(
+            run_fake_push(&state, &session, port).await.unwrap(),
+            BootPushOutcome::HandedOff
+        ));
+        let device = fake.lock().await;
+        assert_eq!(device.upload_attempts, 2);
+        assert_eq!(device.start_attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn changed_kernel_is_rejected_before_contacting_loader() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session, fake, port) = boot_test_context(
+            root.path(),
+            "02:00:00:00:00:43".parse().unwrap(),
+            StartMode::Accepted,
+        )
+        .await;
+        let mut command = session.boot_command().await.unwrap();
+        command.kernel_sha256 = "00".repeat(32);
+        session.publish_boot_command(command).await;
+        let error = run_fake_push(&state, &session, port).await.unwrap_err();
+        assert!(error.to_string().contains("changed on disk"));
+        assert_eq!(fake.lock().await.create_attempts, 0);
     }
 
     async fn run_fake_push(
@@ -1589,7 +1616,10 @@ mod tests {
             session,
             binding_id: "binding-1",
         };
-        let outcome = push_boot(&push).await?;
+        let files = request
+            .preflight(state, session, &session.snapshot().await.id, &observed)
+            .await?;
+        let outcome = push_boot(&push, files).await?;
         if outcome == BootPushOutcome::Unconfirmed {
             session
                 .mark_handoff_unconfirmed(generation, observed.boot_epoch, command.boot_id)
@@ -1686,18 +1716,17 @@ mod tests {
         mac: httpboot_protocol::MacAddress,
     ) -> crate::AppState {
         let config_path = root.join("ostool-server.toml");
-        let mut config = ServerConfig::default_for_path(&config_path);
+        let mut config = RuntimeConfig::default_for_path(&config_path);
         config.data_dir = root.join("data");
-        config.board_dir = root.join("boards");
-        config.dtb_dir = root.join("dtbs");
         config.tftp = TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp")));
         config.http_boot.root_dir = root.join("http-boot");
         config.virtual_qemu.runtime_dir = root.join("qemu");
-        let manager = build_tftp_manager(&config.tftp);
-        let state = build_app_state(config_path, config, manager).await.unwrap();
+        let state = build_lab_fixture(config).await.unwrap();
         state.boards.write().await.insert(
             "board-1".into(),
             BoardConfig {
+                allow_instant_use: false,
+                reset_command: None,
                 id: "board-1".into(),
                 board_type: "x86_64-uefi-http".into(),
                 tags: vec![],
@@ -1768,6 +1797,128 @@ mod tests {
             serial_id: None,
             serial_ready: false,
         }
+    }
+
+    struct NoSerialPorts;
+
+    impl ostool_serial::SerialBackend for NoSerialPorts {
+        fn ports(&self) -> ostool_serial::BackendFuture<'_, Vec<ostool_serial::PortLocator>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn open(
+            &self,
+            _port: ostool_serial::PortLocator,
+            _parameters: httpboot_protocol::SerialParameters,
+        ) -> ostool_serial::BackendFuture<'_, Box<dyn ostool_serial::SerialIo>> {
+            Box::pin(async { Err(std::io::Error::other("unexpected serial open")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_handoff_cancels_lock_wait_on_power_change() {
+        use crate::serial::runtime::SerialRuntimePhase;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mac = "02:00:00:00:00:03".parse().unwrap();
+        let mut state = ota_test_state(dir.path(), mac).await;
+        state.runtime.serial_manager = ostool_serial::SerialManager::new(Arc::new(NoSerialPorts));
+        let created = state
+            .create_session_with_board_id("x86_64-uefi-http", "board-1", &[], None)
+            .await
+            .unwrap();
+        let session = state.session_state(&created.id).await.unwrap();
+        session.set_serial_connected(true);
+        let _serial = session
+            .serial_runtime
+            .attach(state.runtime.clone(), session.clone())
+            .await
+            .unwrap();
+        let publishing = session.boot_operation.lock().await;
+        let bytes = b"opaque boot image".to_vec();
+        state
+            .tftp_manager
+            .clone()
+            .put_session_file(&created.id, "kernel.elf", &bytes)
+            .await
+            .unwrap();
+        let mut event = fake_announcement(mac, "before-power-change", 0);
+        event.serial_id = Some(format!("{:032x}", 2));
+        event.serial_ready = true;
+        let observed = LoaderDeviceStatus {
+            protocol_version: DEVICE_PROTOCOL_VERSION,
+            boot_epoch: event.boot_epoch.clone(),
+            boot_capabilities: None,
+            mac_address: mac,
+            current_mac_address: mac,
+            arch: event.arch.clone(),
+            loader_version: event.loader_version.clone(),
+            hardware: LoaderHardwareInfo::default(),
+            boot: None,
+            ota: None,
+            serial: Some(httpboot_protocol::LoaderSerialStatus {
+                serial_id: event.serial_id.clone().unwrap(),
+                ready: true,
+                parameters: Some(Default::default()),
+                binding: None,
+                error: None,
+            }),
+        };
+        let app = Router::new().route(
+            "/api/v1/status",
+            get(move || {
+                let observed = observed.clone();
+                async move { Json(observed) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        event.http_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut operation = Box::pin(reconcile(
+            state.clone(),
+            event,
+            "127.0.0.1:12345".parse().unwrap(),
+        ));
+        // Drive the real HTTP response through discovery before testing the lock wait.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                result = operation.as_mut() => panic!("handoff finished before publication: {result:?}"),
+                _ = async {
+                    while state.loader_registry.snapshots().await.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        }).await.unwrap();
+        assert!(futures_util::poll!(operation.as_mut()).is_pending());
+        session.change_power(false).await;
+        session
+            .publish_boot_command(SessionBootCommand {
+                dtb: None,
+                boot_id: "after-power-change".into(),
+                kernel_path: format!("/boot/sessions/{}/kernel.elf", created.id),
+                kernel_size: bytes.len() as u64,
+                kernel_sha256: hex_sha256(&bytes),
+                initramfs: None,
+                cmdline: None,
+            })
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), operation.as_mut())
+            .await
+            .expect(
+                "power change must cancel the stale handoff while publication still holds the lock",
+            )
+            .unwrap();
+        drop(publishing);
+        let runtime = session.serial_runtime.snapshot();
+        assert_eq!(runtime.phase, SerialRuntimePhase::WaitingDevice);
+        assert!(runtime.boot_epoch.is_none() && runtime.error.is_none());
+        assert!(!session.is_stop_requested());
+        assert_eq!(
+            *state.serial_manager.subscribe().borrow(),
+            ostool_serial::ManagerSnapshot::default()
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -2164,6 +2315,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ota_recovery_recognizes_an_active_unconfirmed_image_under_maintenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mac = "02:00:00:00:00:51".parse().unwrap();
+        let state = ota_test_state(dir.path(), mac).await;
+        let bytes = b"loader".to_vec();
+        let image = state.ota.put_image(&bytes, None).await.unwrap();
+        state
+            .ota
+            .queue("board-1".into(), mac, &image.sha256)
+            .await
+            .unwrap();
+        let fake = fake_ota_device(mac, bytes);
+        let app = Router::new()
+            .route("/api/v1/status", get(fake_ota_status))
+            .route(
+                "/api/v1/ota/image",
+                put(
+                    |State(device): State<FakeOtaState>, headers: HeaderMap| async move {
+                        let mut device = device.lock().await;
+                        let ota = device.status.ota.as_mut().unwrap();
+                        ota.active_sha256 = headers["X-Image-Sha256"].to_str().unwrap().into();
+                        ota.running_sha256 = ota.active_sha256.clone();
+                        StatusCode::CONFLICT
+                    },
+                ),
+            )
+            .with_state(fake);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let announcement = fake_announcement(mac, "epoch-1", port);
+        reconcile(
+            state.clone(),
+            announcement,
+            "127.0.0.1:40100".parse().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        let job = state.ota.job("board-1").await.unwrap();
+        assert_eq!(job.phase, crate::ota::Phase::Failed);
+        assert!(job.error.unwrap().contains("image already active"));
+    }
+
+    #[tokio::test]
     async fn reverse_ota_recovers_an_uncertain_staged_response_and_confirms_trial() {
         let dir = tempfile::tempdir().unwrap();
         let mac = "02:00:00:00:00:51".parse().unwrap();
@@ -2192,6 +2387,15 @@ mod tests {
         let announcement = fake_announcement(mac, "epoch-1", port);
         let peer = "127.0.0.1:40100".parse().unwrap();
 
+        let shared_power = ostool_core::resource::power_resources(
+            &state.boards.read().await["board-1"].power_management,
+        );
+        let other = state.scheduler.maintenance(shared_power).await.unwrap();
+        reconcile(state.clone(), announcement.clone(), peer)
+            .await
+            .unwrap();
+        assert_eq!(fake.lock().await.put_attempts, 0);
+        drop(other);
         reconcile(state.clone(), announcement.clone(), peer)
             .await
             .unwrap();
@@ -2276,21 +2480,9 @@ mod tests {
         let mac = "02:00:00:00:00:61".parse().unwrap();
         let (state, session, fake, port) =
             boot_test_context(dir.path(), mac, StartMode::Accepted).await;
-        let session_id = session.snapshot().await.id;
         let dtb = b"raw-dtb-bytes".to_vec();
-        state
-            .tftp_manager
-            .read()
-            .await
-            .put_session_file(&session_id, "boot/dtb/board.dtb", &dtb)
-            .await
-            .unwrap();
         let mut command = session.boot_command().await.unwrap();
-        command.dtb = Some(BootFile {
-            path: format!("/boot/sessions/{session_id}/boot/dtb/board.dtb"),
-            size: dtb.len() as u64,
-            sha256: hex_sha256(&dtb),
-        });
+        command.dtb = Some(Arc::from(dtb.as_slice()));
         session.publish_boot_command(command).await;
         {
             let mut fake = fake.lock().await;
@@ -2352,21 +2544,9 @@ mod tests {
             let mac = "02:00:00:00:00:62".parse().unwrap();
             let (state, session, fake, port) =
                 boot_test_context(dir.path(), mac, StartMode::Accepted).await;
-            let session_id = session.snapshot().await.id;
             let dtb = b"raw-dtb-bytes".to_vec();
-            state
-                .tftp_manager
-                .read()
-                .await
-                .put_session_file(&session_id, "boot/dtb/board.dtb", &dtb)
-                .await
-                .unwrap();
             let mut command = session.boot_command().await.unwrap();
-            command.dtb = Some(BootFile {
-                path: format!("/boot/sessions/{session_id}/boot/dtb/board.dtb"),
-                size: dtb.len() as u64,
-                sha256: hex_sha256(&dtb),
-            });
+            command.dtb = Some(Arc::from(dtb.as_slice()));
             session.publish_boot_command(command).await;
 
             let error = run_fake_push_with_capabilities(&state, &session, port, capabilities)

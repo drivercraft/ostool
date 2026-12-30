@@ -1,212 +1,175 @@
-import { useSyncExternalStore } from "react";
-import { studioEvents } from "./studio";
-import type {
-  AdminOverviewResponse,
-  AdminServerConfigResponse,
-  BoardConfig,
-  Session,
-  LoaderDeviceSummary,
-  LoaderOtaResources,
-  VirtualDevicesResponse,
-  DtbFileResponse,
-  SerialPortSummary,
-  NetworkInterfaceSummary,
-  TftpConfig,
-  TftpStatus,
-} from "@/types/api";
-export interface PowerResult {
-  id: string;
-  action: "on" | "off";
-  state: "running" | "succeeded" | "failed";
-  message: string | null;
-}
-export interface Runtime {
-  lease_state: "idle" | "using" | "releasing" | "error";
-  active_session_id: string | null;
-  last_release_error: string | null;
-}
-export interface Resources {
-  jobs: {
-    id: string;
-    session_id: string;
-    phase: string;
-    kind: string;
-    error: string | null;
-    cleanup_error: string | null;
-    bytes: number;
-    log_truncated: boolean;
-  }[];
-  capabilities: { mode: "local" | "lab"; jobs: boolean; lab_admin: boolean };
-  quarantined_boards: {
-    original_path: string;
-    backup_path: string;
-    reason: string;
-    quarantined_at: string;
-  }[];
-  boards: BoardConfig[];
-  sessions: Session[];
-  runtimes: Record<string, Runtime>;
-  loaders: LoaderDeviceSummary[];
-  ota: LoaderOtaResources;
-  virtual: VirtualDevicesResponse;
-  dtbs: DtbFileResponse[];
-  serial: SerialPortSummary[];
-  serial_manager: { pending: number; candidates: number; leased: number };
-  network: NetworkInterfaceSummary[];
-  server: AdminServerConfigResponse;
-  tftp: TftpConfig;
-  tftp_status: TftpStatus;
-  overview: AdminOverviewResponse;
-  power_actions: PowerResult[];
-}
-export interface Envelope {
-  epoch: string;
-  revision: number;
-  kind: "snapshot" | "update";
-  data: Partial<Resources>;
-}
-type Connection = "connecting" | "connected" | "reconnecting";
-const empty: unknown[] = [];
-// Structural reconciliation retains unchanged rows across snapshots and reconnects.
-function reconcile(previous: unknown, next: unknown): unknown {
-  if (Object.is(previous, next)) return previous;
-  if (Array.isArray(next)) {
-    const old = Array.isArray(previous) ? previous : [];
-    const key = (v: unknown, index: number) =>
-      typeof v === "object" && v !== null
-        ? ((v as Record<string, unknown>).id ??
-          (v as Record<string, unknown>).mac_address ??
-          (v as Record<string, unknown>).name ??
-          index)
-        : index;
-    const byId = new Map(old.map((v, i) => [key(v, i), v]));
-    const result = next.map((v, i) => reconcile(byId.get(key(v, i)), v));
-    return old.length === result.length && result.every((v, i) => v === old[i])
-      ? old
-      : result;
-  }
-  if (next && typeof next === "object") {
-    const old =
-      previous && typeof previous === "object"
-        ? (previous as Record<string, unknown>)
-        : {};
-    const result = Object.fromEntries(
-      Object.entries(next).map(([k, v]) => [k, reconcile(old[k], v)]),
-    );
-    return Object.keys(old).length === Object.keys(result).length &&
-      Object.keys(result).every((k) => result[k] === old[k])
-      ? old
-      : result;
-  }
-  return next;
-}
-export class AdminStore {
-  private data: Partial<Resources> = {};
-  private listeners = new Set<() => void>();
-  private source?: EventSource;
-  private stream?: AbortController;
-  private epoch = "";
-  private revision = 0;
-  private connection: Connection = "connecting";
-  private errors: Record<string, string> = {};
-  subscribe = (listener: () => void) => {
-    this.listeners.add(listener);
+import { useQuery, replaceEqualDeep, skipToken } from "@tanstack/react-query";
+import {
+  useEffect,
+  useSyncExternalStore,
+  useMemo,
+  useState,
+  useLayoutEffect,
+  useRef,
+} from "react";
+import { authEvent, sessionSignalKey, authSurface } from "@/auth-session";
+import { accounts } from "./resources/accounts";
+import type { AuthUser } from "@/types/api.generated";
+import { securityOptions, type Snapshot } from "./queries";
+import type { Resources } from "./contracts";
+import { AdminStore } from "./store";
+export { AdminStore } from "./store";
+export type { Connection, Envelope, Resources } from "./contracts";
+
+type ArrayResourceKey = {
+  [K in keyof Resources]: Resources[K] extends readonly unknown[] ? K : never;
+}[keyof Resources];
+
+export const admin = new AdminStore("site");
+export const account = new AdminStore("site");
+export const pageEvents = () => (authSurface() === "admin" ? admin : account);
+export function useIdentity(enabled: boolean) {
+  const store = pageEvents();
+  const surface = authSurface();
+  const [generation, setGeneration] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    const changed = (event: Event) => {
+      if (
+        event instanceof StorageEvent &&
+        event.key !== null &&
+        event.key !== sessionSignalKey(surface)
+      )
+        return;
+      store.setScope("site");
+      store.client.removeQueries({ queryKey: [surface, "identity"] });
+      setGeneration((n) => n + 1);
+    };
+    window.addEventListener(authEvent(surface), changed);
+    window.addEventListener("storage", changed);
     return () => {
-      this.listeners.delete(listener);
+      window.removeEventListener(authEvent(surface), changed);
+      window.removeEventListener("storage", changed);
     };
-  };
-  get = <K extends keyof Resources>(topic: K): Resources[K] | undefined =>
-    this.data[topic];
-  getConnection = () => this.connection;
-  getErrors = () => this.errors;
-  private emit() {
-    this.listeners.forEach((fn) => fn());
-  }
-  apply = (event: Envelope) => {
-    if (
-      event.kind === "update" &&
-      (event.epoch !== this.epoch || event.revision !== this.revision + 1)
-    ) {
-      if (event.epoch === this.epoch && event.revision <= this.revision) return;
-      this.restart();
-      return;
-    }
-    this.epoch = event.epoch;
-    this.revision = event.revision;
-    const data = { ...this.data } as Record<string, unknown>;
-    const errors = { ...this.errors };
-    for (const [topic, value] of Object.entries(event.data)) {
-      if (value && typeof value === "object" && "error" in value) {
-        errors[topic] = String(value.error);
-        continue;
-      }
-      delete errors[topic];
-      data[topic] = reconcile(data[topic], value);
-    }
-    this.data = data as Partial<Resources>;
-    this.errors = reconcile(this.errors, errors) as Record<string, string>;
-    this.connection = "connected";
-    this.emit();
-  };
-  connect = () => {
-    if (this.source || this.stream) return;
-    if (sessionStorage.getItem("ostool.studio")) {
-      const stream = (this.stream = new AbortController());
-      void studioEvents(
-        stream.signal,
-        (data) => this.apply(JSON.parse(data)),
-        () => {
-          if (stream.signal.aborted) return;
-          this.connection = "reconnecting";
-          this.emit();
-        },
-      );
-      return;
-    }
-    this.source = new EventSource("/api/v1/admin/events");
-    const receive = (event: MessageEvent) => {
-      try {
-        this.apply(JSON.parse(event.data));
-      } catch {
-        this.restart();
-      }
-    };
-    this.source.addEventListener("snapshot", receive as EventListener);
-    this.source.addEventListener("update", receive as EventListener);
-    this.source.onopen = () => {
-      if (this.epoch) {
-        this.connection = "connected";
-        this.emit();
-      }
-    };
-    this.source.onerror = () => {
-      this.connection = "reconnecting";
-      this.emit();
-    };
-  };
-  disconnect = () => {
-    this.stream?.abort();
-    this.stream = undefined;
-    this.source?.close();
-    this.source = undefined;
-  };
-  restart = () => {
-    this.disconnect();
-    this.connection = "reconnecting";
-    this.emit();
-    this.connect();
-  };
+  }, [enabled, store, surface]);
+  return useQuery({
+    queryKey: [surface, "identity", generation],
+    enabled,
+    queryFn: ({ signal }) => accounts.me(signal),
+    retry: false,
+    gcTime: 0,
+  });
 }
-export const admin = new AdminStore();
+export function accessKey(user?: AuthUser) {
+  return (
+    user &&
+    [
+      user.id,
+      user.role_id,
+      user.is_admin,
+      user.can_access_admin,
+      ...user.permissions.slice().sort(),
+    ].join(":")
+  );
+}
+
+export function useAccountResource<K extends keyof Resources>(topic: K) {
+  return useSyncExternalStore(account.subscribe, () => account.get(topic));
+}
+export function useAccountConnection() {
+  return useSyncExternalStore(account.subscribe, account.getConnection);
+}
+export function useStoreErrors(store: AdminStore) {
+  const get = useMemo(() => {
+    let last: Record<string, string> = {};
+    return () => (last = replaceEqualDeep(last, store.getErrors()));
+  }, [store]);
+  return useSyncExternalStore(store.subscribe, get);
+}
+
+export function useAccountErrors() {
+  return useStoreErrors(account);
+}
 export function useResource<K extends keyof Resources>(topic: K) {
   return useSyncExternalStore(admin.subscribe, () => admin.get(topic));
 }
-export function useList<K extends keyof Resources>(topic: K): Resources[K] {
-  return (useResource(topic) ?? empty) as Resources[K];
+export function useList<K extends ArrayResourceKey>(topic: K): Resources[K] {
+  return useResource(topic) ?? [];
 }
 export function useConnection() {
   return useSyncExternalStore(admin.subscribe, admin.getConnection);
 }
 export function useErrors() {
-  return useSyncExternalStore(admin.subscribe, admin.getErrors);
+  return useStoreErrors(admin);
+}
+
+export function useSecurityResource<K extends "security" | "security_sessions">(
+  topic: K,
+) {
+  const store = pageEvents();
+  return useSyncExternalStore(store.subscribe, () => store.get(topic));
+}
+export function useVerificationStatus() {
+  const store = pageEvents();
+  const { data: snapshot, error } = useQuery(securityOptions(store.prefix));
+  const data = snapshot as Snapshot | undefined;
+  return {
+    status: data?.security,
+    error: data?.issues?.security ?? error?.message,
+  };
+}
+export function useSecurityError() {
+  const store = pageEvents();
+  return useSyncExternalStore(
+    store.subscribe,
+    () => store.getErrors().security ?? store.getErrors().security_sessions,
+  );
+}
+
+export function useSiteResource() {
+  const store = pageEvents();
+  return useSyncExternalStore(store.subscribe, () => store.get("site"));
+}
+export function usePublicDevices() {
+  useEffect(() => account.watchPublic("device_catalog"), []);
+  return useAccountResource("device_catalog");
+}
+export function useDeviceDocuments() {
+  useEffect(() => account.watchPublic("device_documents"), []);
+  return useAccountResource("device_documents");
+}
+export function useDeviceDocument() {
+  const view = useAccountResource("device_document");
+  return view && "id" in view ? view : undefined;
+}
+
+// Keep the last successful selection subscribed while a new filter loads.
+// Only its key is retained. Errors must not unmount a rental draft, but a
+// denial (an issues-only snapshot) must immediately clear the old selection.
+export function useFilteredResource<
+  K extends "rental_editor" | "listing" | "audit" | "session_history",
+>(store: AdminStore, topic: K) {
+  const option = useSyncExternalStore(store.subscribe, () =>
+    store.option(topic),
+  );
+  const ready = useSyncExternalStore(
+    store.subscribe,
+    () => !!option && store.client.getQueryData(option.queryKey) !== undefined,
+  );
+  const previous = useRef<typeof option>(undefined);
+  const prior = previous.current;
+  const keep =
+    option &&
+    !ready &&
+    prior &&
+    option.queryKey.slice(0, 4).every((v, i) => v === prior.queryKey[i]);
+  const selected = keep ? prior : option;
+  useLayoutEffect(() => {
+    if (!option || ready) previous.current = option;
+  }, [option, ready]);
+  const { data } = useQuery(
+    {
+      ...(selected ?? { queryKey: ["inactive", topic], queryFn: skipToken }),
+      enabled: false,
+      gcTime: 0,
+      select: (value: unknown) => (value as Snapshot)[topic],
+    },
+    store.client,
+  );
+  return data;
 }

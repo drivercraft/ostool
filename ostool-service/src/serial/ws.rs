@@ -5,9 +5,9 @@ use std::{
 };
 
 use anyhow::Context;
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use base64::Engine;
-use futures_util::{Sink, SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::JoinHandle;
@@ -18,9 +18,9 @@ use tokio_serial::{ClearBuffer, SerialPort};
 use crate::{
     config::{BoardConfig, BootConfig, SerialConfig, SerialPortKeyKind},
     power::{PowerAction, PowerActionError},
+    runtime::Runtime,
     serial::discovery::resolve_serial_config,
     session::SessionState,
-    state::AppState,
 };
 
 const SERIAL_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -85,29 +85,34 @@ pub(super) struct ClientControlMessage {
     pub(super) kind: String,
     encoding: Option<String>,
     data: Option<String>,
+    pub(super) id: Option<uuid::Uuid>,
 }
 
 pub async fn run_serial_ws(
     socket: WebSocket,
-    state: AppState,
+    state: Runtime,
     session: std::sync::Arc<SessionState>,
     uboot: bool,
+    managed: Option<&dyn super::ManagedSerial>,
 ) {
     let session_id = session.snapshot().await.id;
     use ostool_core::job::Phase;
-    let result = match state
-        .jobs
-        .submit(session_id.clone(), if uboot { "uboot" } else { "console" })
-    {
+    let kind = if uboot || session.uboot.request.lock().await.is_some() {
+        "uboot"
+    } else {
+        "console"
+    };
+    let result = match state.jobs.submit(session_id.clone(), kind) {
         Ok(job) => {
             let result = if job.running() {
-                run_serial_ws_inner(socket, &state, session.clone(), &job, uboot).await
+                run_serial_ws_inner(socket, &state, session.clone(), &job, uboot, managed).await
             } else {
                 Ok(())
             };
+            let canceled = *job.subscribe_cancel().borrow();
             let phase = if result.is_err() {
                 Phase::Failed
-            } else if *job.subscribe_cancel().borrow() {
+            } else if canceled {
                 Phase::Canceled
             } else {
                 Phase::Succeeded
@@ -115,15 +120,13 @@ pub async fn run_serial_ws(
             job.finish(
                 phase,
                 None,
-                result.as_ref().err().map(|e| format!("{e:#}")),
+                result.as_ref().err().map(|e| serial_error(&state, e)),
                 None,
             );
             result
         }
-        Err(e) => Err(e),
+        Err(error) => Err(error),
     };
-    // Opening the serial device can fail before the transport starts. Every
-    // terminal path must stop the lease, even if its client keeps heartbeating.
     if result.is_err() || !session.is_retained() {
         state
             .request_session_stop(&session_id, crate::session::SessionStopReason::SerialClosed)
@@ -138,16 +141,25 @@ pub async fn run_serial_ws(
     }
 }
 
+fn serial_error(state: &Runtime, error: &anyhow::Error) -> String {
+    match state.policy.deployment {
+        crate::policy::Deployment::Local => format!("{error:#}"),
+        crate::policy::Deployment::Lab => "设备连接失败，请联系管理员".to_owned(),
+    }
+}
+
 async fn run_serial_ws_inner(
-    mut socket: WebSocket,
-    state: &AppState,
+    socket: WebSocket,
+    state: &Runtime,
     session: std::sync::Arc<SessionState>,
     job: &ostool_core::job::Job,
     uboot: bool,
+    managed: Option<&dyn super::ManagedSerial>,
 ) -> anyhow::Result<()> {
     let session_id = session.snapshot().await.id;
     let board = session.board().clone();
     let automatic = matches!(board.boot, BootConfig::UefiHttp(_));
+    let error_message = |e: &anyhow::Error| serial_error(state, e);
     let opened = async {
         let reservation = if automatic {
             None
@@ -179,9 +191,11 @@ async fn run_serial_ws_inner(
         match opened.with_context(|| format!("failed to open board serial for `{}`", board.id)) {
             Ok(pair) => pair,
             Err(err) => {
+                let (mut sender, mut receiver) = socket.split();
+                let message = error_message(&err);
                 let _ = tokio::time::timeout(
                     SERIAL_CLOSE_TIMEOUT,
-                    send_serial_failure_and_close(&mut socket, &format!("{err:#}")),
+                    close_serial_websocket(&mut sender, &mut receiver, false, Some(&message)),
                 )
                 .await;
                 return Err(err);
@@ -193,26 +207,27 @@ async fn run_serial_ws_inner(
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
-    let mut canceled = job.subscribe_cancel();
-    let power_linked =
-        !state.local && !matches!(board.power_management, crate::PowerManagementConfig::Manual);
-    let mut power_on_task = power_linked.then(|| {
-        spawn_power_action_task(
-            state.clone(),
-            board.clone(),
-            PowerAction::On,
-            session.clone(),
-        )
-    });
+    let power_linked = state.policy.startup != crate::policy::PowerPolicy::Preserve
+        && !matches!(board.power_management, crate::PowerManagementConfig::Manual);
+    let mut power_on_task = power_linked.then(|| spawn_power_on(state.clone(), session.clone()));
     let mut shutdown_rx = session.subscribe_shutdown();
+    let mut canceled = job.subscribe_cancel();
 
     let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+    let managed_request = session.uboot.request.lock().await.take();
     let result = {
         let transport = async {
-            let heartbeat = || async {
-                let _ = session.heartbeat().await;
+            let link = super::transport::Link {
+                ready: ready_rx,
+                heartbeat: || async {
+                    let _ = session.heartbeat().await;
+                },
+                commands: managed.map(|host| (host, session.as_ref())),
+                job: Some(job),
             };
             if uboot {
+                // The shared service handles the framed FIT transfer. Never expose
+                // the Local-only temporary TFTP listener in a Lab session.
                 let (wire, host) = tokio::io::duplex(64 * 1024);
                 let (mut rx, mut tx) = tokio::io::split(host);
                 let bridge = super::transport::run(
@@ -220,24 +235,35 @@ async fn run_serial_ws_inner(
                     &mut tx,
                     &mut ws_sender,
                     &mut ws_receiver,
-                    ready_rx,
-                    None,
-                    heartbeat,
+                    super::transport::Link {
+                        commands: None,
+                        job: None,
+                        ..link
+                    },
                 );
-                tokio::select! {
-                    r=bridge=>r,
-                    r=crate::uboot::serve(&mut port,wire,job,false)=>r,
-                }
-            } else {
-                let (mut rx, mut tx) = tokio::io::split(&mut port);
-                super::transport::run(
-                    &mut rx,
-                    &mut tx,
+                return tokio::select! {
+                    result = bridge => result,
+                    result = crate::uboot::serve(&mut port,wire,job,false) => result.map(|_| super::transport::End::Finished),
+                };
+            }
+            let (mut serial_rx, mut serial_tx) = tokio::io::split(&mut port);
+            if let Some(request) = managed_request {
+                super::uboot::run(
+                    &mut serial_rx,
+                    &mut serial_tx,
                     &mut ws_sender,
                     &mut ws_receiver,
-                    ready_rx,
-                    Some(job),
-                    heartbeat,
+                    link,
+                    request,
+                )
+                .await
+            } else {
+                super::transport::run(
+                    &mut serial_rx,
+                    &mut serial_tx,
+                    &mut ws_sender,
+                    &mut ws_receiver,
+                    link,
                 )
                 .await
             }
@@ -245,7 +271,7 @@ async fn run_serial_ws_inner(
         let power_on = async {
             let Some(task) = power_on_task.as_mut() else {
                 ready_tx.send_replace(true);
-                return std::future::pending::<anyhow::Result<()>>().await;
+                return std::future::pending::<anyhow::Result<super::transport::End>>().await;
             };
             let result = task.await;
             power_on_task = None;
@@ -253,16 +279,18 @@ async fn run_serial_ws_inner(
                 .context("automatic power-on task join failed")?
                 .map_err(|err| anyhow::anyhow!("automatic power-on failed: {err}"))?;
             ready_tx.send_replace(true);
-            std::future::pending::<anyhow::Result<()>>().await
+            std::future::pending::<anyhow::Result<super::transport::End>>().await
         };
         tokio::select! {
+            biased;
+            _ = canceled.wait_for(|flag| *flag) => Ok(super::transport::End::Finished),
+            _ = shutdown_rx.wait_for(|shutdown| *shutdown) => Ok(super::transport::End::Finished),
             result = transport => result,
-            _=canceled.wait_for(|v|*v)=>Ok(()),
             result = power_on => result,
-            _ = shutdown_rx.wait_for(|shutdown| *shutdown) => Ok(()),
         }
     };
 
+    let peer_closed = matches!(&result, Ok(super::transport::End::PeerClosed));
     // The runtime can close its byte stream or stop the session before the
     // status poll reaches the client. Send its failure before the close frame.
     let result = if automatic {
@@ -278,28 +306,31 @@ async fn run_serial_ws_inner(
         result
     };
 
-    // A stalled WebSocket must not prevent session/serial cleanup. The peer
-    // sees an explicit error when writable, otherwise it sees the connection close.
-    let _ = tokio::time::timeout(SERIAL_CLOSE_TIMEOUT, async {
-        if let Err(err) = &result {
-            send_serial_failure_and_close(&mut ws_sender, &format!("{err:#}")).await;
-        } else {
-            let _ = ws_sender
-                .send(Message::Text(r#"{"type":"closed"}"#.into()))
-                .await;
-            let _ = ws_sender.send(Message::Close(None)).await;
-        }
-    })
-    .await;
+    // Finish the protocol handshake before dropping the socket. Keep the same
+    // bounded close window so an unresponsive peer cannot hold serial/power leases.
+    let failure = result.as_ref().err().map(error_message);
+    match tokio::time::timeout(
+        SERIAL_CLOSE_TIMEOUT,
+        close_serial_websocket(
+            &mut ws_sender,
+            &mut ws_receiver,
+            peer_closed,
+            failure.as_deref(),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::debug!("session `{session_id}` WebSocket close failed: {error:#}"),
+        Err(_) => log::debug!("session `{session_id}` WebSocket close acknowledgement timed out"),
+    }
 
-    let result =
-        finalize_power_linked_session(state, &board, power_linked, power_on_task, result).await;
-
+    let result = finalize_power_linked_session(&board, power_on_task, result.map(|_| ())).await;
     preserve_result_after_serial_cleanup(&session_id, result, &mut port).await
 }
 
 async fn open_board_serial(
-    state: &AppState,
+    state: &Runtime,
     serial: &SerialConfig,
 ) -> anyhow::Result<BoardSerialStream> {
     if serial.key.kind == SerialPortKeyKind::Qemu {
@@ -333,34 +364,29 @@ fn physical_from_port(port: serialport::TTYPort) -> anyhow::Result<BoardSerialSt
     Ok(BoardSerialStream::Physical(PhysicalSerial::new(port)?))
 }
 
-fn spawn_power_action_task(
-    state: AppState,
-    board: BoardConfig,
-    action: PowerAction,
+fn spawn_power_on(
+    state: Runtime,
     session: std::sync::Arc<SessionState>,
 ) -> JoinHandle<Result<String, PowerActionError>> {
     tokio::spawn(async move {
-        let mut stop = session.subscribe_shutdown();
-        let _guard = tokio::select! {
-            guard=session.boot_operation.lock()=>guard,
-            _=stop.wait_for(|v|*v)=>return Ok("session stopped".into()),
-        };
-        if session.is_stop_requested() {
-            return Ok("session stopped".into());
+        if session.board().power_management.is_power_button() {
+            state
+                .execute_session_power_action(session, crate::power_session::Request::AutomaticOn)
+                .await
+                .map_err(|error| PowerActionError::Execution(anyhow::Error::new(error)))
+        } else {
+            state
+                .execute_board_power_action(session.board(), PowerAction::On)
+                .await
         }
-        state.execute_board_power_action(&board, action).await
     })
 }
 
-async fn cleanup_power_link(
+async fn finalize_power_linked_session<T>(
     board: &BoardConfig,
-    power_linked: bool,
     power_on_task: Option<JoinHandle<Result<String, PowerActionError>>>,
-) {
-    if !power_linked {
-        return;
-    }
-
+    result: anyhow::Result<T>,
+) -> anyhow::Result<T> {
     if let Some(task) = power_on_task {
         match task.await {
             Ok(Ok(_)) => {}
@@ -373,33 +399,70 @@ async fn cleanup_power_link(
             Err(err) => log::warn!("session `{}` power-on task join failed: {err}", board.id),
         }
     }
-}
-
-async fn finalize_power_linked_session<T>(
-    _state: &AppState,
-    board: &BoardConfig,
-    power_linked: bool,
-    power_on_task: Option<JoinHandle<Result<String, PowerActionError>>>,
-    result: anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    cleanup_power_link(board, power_linked, power_on_task).await;
     result
 }
 
-async fn send_serial_failure_and_close<S>(ws_sender: &mut S, message: &str)
+async fn send_serial_failure_and_close<S>(ws_sender: &mut S, message: &str) -> anyhow::Result<()>
 where
     S: Sink<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
 {
     let payload = serde_json::json!({
         "type": "error",
         "message": message,
     })
     .to_string();
-    let _ = ws_sender.send(Message::Text(payload.into())).await;
-    let _ = ws_sender
+    ws_sender.send(Message::Text(payload.into())).await?;
+    ws_sender
         .send(Message::Text(r#"{"type":"closed"}"#.to_string().into()))
-        .await;
-    let _ = ws_sender.send(Message::Close(None)).await;
+        .await?;
+    ws_sender
+        .send(Message::Close(Some(CloseFrame {
+            code: close_code::ERROR,
+            reason: "".into(),
+        })))
+        .await?;
+    Ok(())
+}
+
+async fn close_serial_websocket<S, I, E>(
+    sender: &mut S,
+    receiver: &mut I,
+    peer_closed: bool,
+    failure: Option<&str>,
+) -> anyhow::Result<()>
+where
+    S: Sink<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+    I: Stream<Item = Result<Message, E>> + Unpin,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if peer_closed {
+        // Tungstenite queued the reply while reading Close. Sending a new text
+        // or Close message is forbidden now; flush the queued reply instead.
+        sender.flush().await?;
+        return Ok(());
+    }
+    if let Some(message) = failure {
+        send_serial_failure_and_close(sender, message).await?;
+    } else {
+        sender
+            .send(Message::Text(r#"{"type":"closed"}"#.into()))
+            .await?;
+        sender
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code::NORMAL,
+                reason: "".into(),
+            })))
+            .await?;
+    }
+    while let Some(message) = receiver.next().await {
+        if matches!(message?, Message::Close(_)) {
+            sender.flush().await?;
+            break;
+        }
+    }
+    Ok(())
 }
 
 trait SerialOpenCleanup {
@@ -573,19 +636,16 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        ClientControlMessage, SerialOpenCleanup, SerialQueueCleanup, cleanup_power_link,
+        ClientControlMessage, SerialOpenCleanup, SerialQueueCleanup,
         cleanup_serial_queue_before_close, clear_serial_input_after_open,
         finalize_power_linked_session, preserve_result_after_serial_cleanup,
         send_serial_failure_and_close,
     };
     use crate::{
-        build_app_state,
         config::{
-            BoardConfig, BootConfig, BuiltinTftpConfig, CustomPowerManagement,
-            PowerManagementConfig, PxeProfile, ServerConfig, TftpConfig,
+            BoardConfig, BootConfig, CustomPowerManagement, PowerManagementConfig, PxeProfile,
         },
         power::PowerActionError,
-        tftp::service::{TftpManager, build_tftp_manager},
     };
 
     #[derive(Default)]
@@ -637,7 +697,7 @@ mod tests {
     }
 
     impl Sink<Message> for VecSink {
-        type Error = ();
+        type Error = io::Error;
 
         fn poll_ready(
             self: Pin<&mut Self>,
@@ -832,25 +892,13 @@ mod tests {
         assert_eq!(err.to_string(), "websocket failed");
     }
 
-    async fn test_state(root: &std::path::Path) -> crate::AppState {
-        let config_path = root.join(".ostool-server.toml");
-        let config = ServerConfig {
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-            data_dir: root.join("data"),
-            board_dir: root.join("boards"),
-            dtb_dir: root.join("dtbs"),
-            tftp: TftpConfig::Builtin(BuiltinTftpConfig::default_with_root(root.join("tftp"))),
-            ..ServerConfig::default()
-        };
-        let manager: std::sync::Arc<dyn TftpManager> = build_tftp_manager(&config.tftp);
-        build_app_state(config_path, config, manager).await.unwrap()
-    }
-
     #[tokio::test]
     async fn cleanup_waits_for_power_on_task_before_power_off() {
         let dir = tempdir().unwrap();
         let output_path = dir.path().join("power.log");
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "demo".into(),
             board_type: "demo".into(),
             tags: vec![],
@@ -872,18 +920,21 @@ mod tests {
             Ok::<String, PowerActionError>("executed".into())
         });
 
-        cleanup_power_link(&board, true, Some(power_on_task)).await;
+        finalize_power_linked_session(&board, Some(power_on_task), Ok(()))
+            .await
+            .unwrap();
 
         let content = fs::read_to_string(dir.path().join("power.log")).unwrap();
         assert_eq!(content, "on\n");
     }
 
     #[tokio::test]
-    async fn finalize_runs_power_off_even_when_session_errors() {
+    async fn finalize_preserves_errors_and_leaves_power_off_to_release() {
         let dir = tempdir().unwrap();
         let output_path = dir.path().join("power.log");
-        let state = test_state(dir.path()).await;
         let board = BoardConfig {
+            allow_instant_use: false,
+            reset_command: None,
             id: "demo".into(),
             board_type: "demo".into(),
             tags: vec![],
@@ -902,9 +953,7 @@ mod tests {
         let power_on_task =
             tokio::spawn(async { Ok::<String, PowerActionError>("executed".into()) });
         let result = finalize_power_linked_session::<()>(
-            &state,
             &board,
-            true,
             Some(power_on_task),
             Err(anyhow::anyhow!("websocket send failed")),
         )
@@ -917,7 +966,9 @@ mod tests {
     #[tokio::test]
     async fn power_on_failure_sends_error_then_close_messages() {
         let mut sender = VecSink::default();
-        send_serial_failure_and_close(&mut sender, "automatic power-on failed").await;
+        send_serial_failure_and_close(&mut sender, "automatic power-on failed")
+            .await
+            .unwrap();
         let mut messages = sender.messages.into_iter();
         let first = messages.next().unwrap();
         let second = messages.next().unwrap();
@@ -931,7 +982,9 @@ mod tests {
             Message::Text(text) => assert_eq!(text, r#"{"type":"closed"}"#),
             other => panic!("unexpected second message: {other:?}"),
         }
-        assert!(matches!(third, Message::Close(_)));
+        assert!(
+            matches!(third, Message::Close(Some(frame)) if frame.code == axum::extract::ws::close_code::ERROR)
+        );
     }
 }
 

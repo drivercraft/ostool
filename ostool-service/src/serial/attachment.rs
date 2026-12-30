@@ -34,7 +34,7 @@ pub(crate) async fn open(
     Query(query): Query<ConsoleRequest>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, ApiError> {
-    if !state.local {
+    if !state.policy.is_local() {
         return Err(ApiError::bad_request(
             "select a board session for lab consoles",
         ));

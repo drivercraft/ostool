@@ -7,8 +7,10 @@ use std::{
 const EMBED_WEB_DIR_ENV: &str = "OSTOOL_SERVER_WEB_DIST_DIR";
 
 fn main() {
+    println!("cargo:rerun-if-env-changed={EMBED_WEB_DIR_ENV}");
     for path in [
         "webui/index.html",
+        "webui/admin",
         "webui/package.json",
         "webui/components.json",
         "webui/pnpm-lock.yaml",
@@ -19,6 +21,7 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=migrations");
 
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("missing CARGO_MANIFEST_DIR"));
@@ -29,6 +32,7 @@ fn main() {
 
     if let Some(existing_dist_dir) = env::var_os(EMBED_WEB_DIR_ENV) {
         let existing_dist_dir = PathBuf::from(existing_dist_dir);
+        println!("cargo:rerun-if-changed={}", existing_dist_dir.display());
         let index_html = existing_dist_dir.join("index.html");
         if !index_html.exists() {
             panic!(
@@ -36,6 +40,10 @@ fn main() {
                 index_html.display()
             );
         }
+        assert!(
+            existing_dist_dir.join("admin/index.html").exists(),
+            "{EMBED_WEB_DIR_ENV} must include admin/index.html as well as index.html"
+        );
         println!(
             "cargo:rustc-env={EMBED_WEB_DIR_ENV}={}",
             existing_dist_dir.display()
@@ -74,6 +82,10 @@ fn main() {
             index_html.display()
         );
     }
+    assert!(
+        web_dist_dir.join("admin/index.html").exists(),
+        "admin frontend entry was not produced"
+    );
 }
 
 fn recreate_dir(dir: &Path) {

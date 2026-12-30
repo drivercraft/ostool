@@ -7,10 +7,12 @@ description = "On-demand serial discovery and ownership for axloader sessions"
 repository = "https://github.com/drivercraft/ostool"
 
 [features]
+schema = ["dep:schemars"]
 default = ["native"]
 native = ["dep:serialport", "dep:tokio-serial", "dep:nix", "dep:libc"]
 
 [dependencies]
+schemars = {workspace = true, features = ["derive"], optional = true}
 httpboot-protocol.workspace = true
 tokio.workspace = true
 serialport = {version = "4.6", optional = true}

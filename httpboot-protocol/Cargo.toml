@@ -10,11 +10,13 @@ repository = "https://github.com/drivercraft/ostool"
 version = "0.7.0"
 
 [features]
+schema = ["json", "dep:schemars"]
 default = ["std", "json"]
 alloc = []
 json = ["alloc", "dep:serde", "dep:serde_json"]
 std = ["alloc", "serde?/std", "serde_json?/std"]
 
 [dependencies]
+schemars = {workspace = true, optional = true}
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
 serde_json = { version = "1", default-features = false, features = ["alloc"], optional = true }

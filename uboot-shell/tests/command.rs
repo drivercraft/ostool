@@ -13,8 +13,11 @@ use futures::{
     future::poll_fn,
     io::{AsyncRead, AsyncWrite},
 };
-use uboot_shell::UbootShell;
+use uboot_shell::{NetworkProtocol, UbootShell};
 const CTRL_C: u8 = 3;
+const DHCP: NetworkProtocol = NetworkProtocol::Dhcp {
+    server: std::net::Ipv4Addr::new(192, 0, 2, 1),
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gate {
@@ -42,6 +45,8 @@ struct EchoConsole {
     dropped: usize,
     line: Vec<u8>,
     executed: Vec<Vec<u8>>,
+    filesize_reply: Option<&'static [u8]>,
+    command_replies: VecDeque<&'static [u8]>,
     reader: Option<std::task::Waker>,
     fail_next_echo: bool,
     aborted_lines: usize,
@@ -49,6 +54,7 @@ struct EchoConsole {
     fail_submit_flush: bool,
     corrupt_result: bool,
     failed_result: bool,
+    timestamped: bool,
     echo_prefix: Option<&'static [u8]>,
     repeat_prefix: bool,
     interrupt_reply: Option<&'static [u8]>,
@@ -101,21 +107,31 @@ impl EchoConsole {
             if byte == b'\n' {
                 let line = std::mem::take(&mut self.line);
                 let completed = line.ends_with(b"&& echo cmd-ok; echo cmd-end");
-                // Model both wire versions so the SAME regression tests can
-                // run against the baseline without failing on marker spelling.
-                let acknowledged = completed || line.ends_with(b"&& echo cmd-ok");
+                let prepare = line.starts_with(b"setenv autostart no && setenv filesize 0&&");
+                let verify = line.starts_with(b"echo $filesize&&");
                 self.executed.push(line);
-                let reply: &[u8] = if self.failed_result {
-                    b"\r\nfailure\r\ncmd-end\r\n=> "
-                } else if acknowledged && !self.corrupt_result && completed {
-                    b"\r\ndevice-result\r\ncmd-ok\r\ncmd-end\r\n=> "
-                } else if acknowledged && !self.corrupt_result {
-                    b"\r\ndevice-result\r\ncmd-ok\r\n=> "
-                } else {
+                let reply: &[u8] = if !completed || self.corrupt_result {
                     b"\r\ninvalid command\r\n=> "
+                } else if prepare {
+                    b"\r\ncmd-ok\r\ncmd-end\r\n=> "
+                } else if verify {
+                    self.filesize_reply
+                        .unwrap_or(b"\r\n400\r\ncmd-ok\r\ncmd-end\r\n=> ")
+                } else if let Some(reply) = self.command_replies.pop_front() {
+                    reply
+                } else if self.failed_result {
+                    b"\r\nfailure\r\ncmd-end\r\n=> "
+                } else if self.timestamped {
+                    b"\r\n[   8.879] device-result\r\n[   8.880] cmd-ok\r\n[   8.881] cmd-end\r\n=> "
+                } else {
+                    b"\r\ndevice-result\r\ncmd-ok\r\ncmd-end\r\n=> "
                 };
                 self.reply.extend(reply.iter().map(|&byte| (byte, false)));
             } else {
+                if self.timestamped && self.line.is_empty() {
+                    self.reply
+                        .extend(b"[   8.878] ".iter().map(|&byte| (byte, false)));
+                }
                 self.line.push(byte);
                 if std::mem::take(&mut self.silent_echo) {
                     continue;
@@ -190,6 +206,847 @@ async fn echo_shell(console: &Arc<Mutex<EchoConsole>>) -> UbootShell {
     fixture.aborted_lines = 0;
     fixture.writes.clear();
     shell
+}
+
+async fn download(shell: &mut UbootShell, protocol: NetworkProtocol) -> Result<bool> {
+    shell
+        .download(protocol, "image.fit", 1024, Duration::from_secs(10), |_| {
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn empty_fit_is_rejected_before_any_network_commands() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    let err = shell
+        .download(
+            NetworkProtocol::Tftp,
+            "image.fit",
+            0,
+            Duration::from_secs(5),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(console.lock().unwrap().executed.is_empty());
+}
+
+#[tokio::test]
+async fn download_error_during_interrupt_is_preserved_without_matching_control_text() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    {
+        let mut fixture = console.lock().unwrap();
+        fixture.command_replies.push_back(b"\r\nTFTP error: 'File ");
+        fixture.interrupt_reply = Some(b"not found' (1)\r\n=> [   8.209] <INTERRUPT>\r\n=> ");
+    }
+    let mut output = String::new();
+    let err = shell
+        .download(
+            NetworkProtocol::Tftp,
+            "image.fit",
+            1024,
+            Duration::from_secs(2),
+            |chunk| {
+                output.push_str(chunk);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("File not found"), "{err}");
+    assert_eq!(output, "\r\nTFTP error: 'File not found' (1)\r\n");
+    shell.cmd("echo ready").await.unwrap();
+}
+
+#[tokio::test]
+async fn network_boot_rejects_unverified_or_wrong_filesize() {
+    for size in [
+        &b"\r\n0\r\ncmd-ok\r\ncmd-end\r\n=> "[..],
+        &b"\r\ncmd-ok\r\ncmd-end\r\n=> "[..],
+        &b"\r\nnot-a-size\r\ncmd-ok\r\ncmd-end\r\n=> "[..],
+        &b"\r\n3ff\r\ncmd-ok\r\ncmd-end\r\n=> "[..],
+        &b"\r\n401\r\ncmd-ok\r\ncmd-end\r\n=> "[..],
+    ] {
+        let console = Arc::new(Mutex::new(EchoConsole {
+            filesize_reply: Some(size),
+            ..Default::default()
+        }));
+        let mut shell = echo_shell(&console).await;
+        let err = download(&mut shell, NetworkProtocol::Tftp)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("filesize"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn gateway_warning_does_not_veto_a_verified_download() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().command_replies.push_back(
+        b"\r\nLoading: *\x08## Warning: gatewayip needed but not set\r\n#\r\ndone\r\nBytes transferred = 1024 (400 hex)\r\ncmd-ok\r\ncmd-end\r\n=> ",
+    );
+    assert!(download(&mut shell, NetworkProtocol::Tftp).await.unwrap());
+    assert!(
+        console
+            .lock()
+            .unwrap()
+            .executed
+            .last()
+            .unwrap()
+            .starts_with(b"echo $filesize&&")
+    );
+}
+
+#[tokio::test]
+async fn gateway_warning_alone_is_not_download_progress() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().command_replies.extend([
+        &b"\r\nLoading: *\x08## Warning: gatewayip needed but not set\r\nARP Retry count exceeded\r\ncmd-end\r\n=> "[..],
+        b"\r\neth0\r\ncmd-ok\r\ncmd-end\r\n=> ",
+    ]);
+    assert!(!download(&mut shell, NetworkProtocol::Tftp).await.unwrap());
+}
+
+#[tokio::test]
+async fn network_boot_resets_autostart_and_filesize_before_loading() {
+    let console = Arc::new(Mutex::new(EchoConsole {
+        filesize_reply: Some(
+            b"\r\n[  1.000] 0x400\r\n[  1.001] cmd-ok\r\n[  1.002] cmd-end\r\n=> ",
+        ),
+        ..Default::default()
+    }));
+    let mut shell = echo_shell(&console).await;
+    assert!(download(&mut shell, DHCP).await.unwrap());
+    let console = console.lock().unwrap();
+    assert!(console.executed[0].starts_with(b"setenv autostart no && setenv filesize 0&&"));
+    assert!(console.executed[1].starts_with(b"dhcp 192.0.2.1:image.fit&&"));
+    assert!(console.executed[2].starts_with(b"echo $filesize&&"));
+}
+
+#[tokio::test]
+async fn network_boot_handles_uboot_bootp_retry_time_exceeded() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().command_replies.extend([
+        &b"\r\nBOOTP broadcast 1\r\nRetry time exceeded; starting again\r\ncmd-end\r\n=> "[..],
+        &b"\r\neth0\r\ncmd-ok\r\ncmd-end\r\n=> "[..],
+    ]);
+    assert!(!download(&mut shell, DHCP).await.unwrap());
+    shell.cmd("echo ready").await.unwrap();
+}
+
+#[tokio::test]
+async fn network_boot_checks_late_data_during_recovery() {
+    for late in [
+        &b"##"[..],
+        &b"\r\nTFTP error: 'File not found' (1)\r\ncmd-end\r\n=> "[..],
+    ] {
+        let console = Arc::new(Mutex::new(EchoConsole::default()));
+        let mut shell = echo_shell(&console).await;
+        console
+            .lock()
+            .unwrap()
+            .command_replies
+            .push_back(b"\r\nLoading: *\x08");
+        let feed = async {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let mut fixture = console.lock().unwrap();
+            assert_eq!(fixture.aborted_lines, 0);
+            fixture.reply.extend(late.iter().map(|&b| (b, false)));
+            if let Some(reader) = fixture.reader.take() {
+                reader.wake();
+            }
+        };
+        let (result, ()) = tokio::join!(
+            shell.download(
+                NetworkProtocol::Tftp,
+                "image.fit",
+                1024,
+                Duration::from_secs(1),
+                |_| Ok(())
+            ),
+            feed
+        );
+        let err = result.unwrap_err();
+        if late != b"##" {
+            assert!(err.to_string().contains("File not found"), "{err}");
+        }
+        assert_eq!(console.lock().unwrap().aborted_lines, 1);
+        shell.cmd("echo ready").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn discovery_preserves_fatal_diagnostics_before_fallback_or_retry() {
+    for hunt in [false, true] {
+        let console = Arc::new(Mutex::new(EchoConsole::default()));
+        let mut shell = echo_shell(&console).await;
+        {
+            let mut fixture = console.lock().unwrap();
+            fixture
+                .command_replies
+                .push_back(b"\r\nNo ethernet found.\r\ncmd-end\r\n=> ");
+            if hunt {
+                fixture
+                    .command_replies
+                    .push_back(b"\r\ncmd-ok\r\ncmd-end\r\n=> ");
+                fixture
+                    .command_replies
+                    .push_back(b"\r\n*** ERROR: `ethaddr' not set\r\ncmd-ok\r\ncmd-end\r\n=> ");
+            } else {
+                fixture
+                    .command_replies
+                    .push_back(b"\r\n*** ERROR: `ethaddr' not set\r\ncmd-end\r\n=> ");
+            }
+        }
+        let err = download(&mut shell, DHCP).await.unwrap_err();
+        assert!(err.to_string().contains("ethaddr"), "{err}");
+        assert_eq!(
+            console.lock().unwrap().executed.len(),
+            if hunt { 4 } else { 3 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn discovery_distinguishes_hash_diagnostics_from_progress() {
+    for (reply, fallback) in [
+        (
+            &b"\r\n## Error: No ethernet found.\r\ncmd-end\r\n=> "[..],
+            true,
+        ),
+        (
+            &b"\r\n  ###\r\nRetry count exceeded\r\ncmd-end\r\n=> "[..],
+            false,
+        ),
+    ] {
+        let console = Arc::new(Mutex::new(EchoConsole::default()));
+        let mut shell = echo_shell(&console).await;
+        console
+            .lock()
+            .unwrap()
+            .command_replies
+            .extend([reply, b"\r\neth0: ethernet\r\ncmd-ok\r\ncmd-end\r\n=> "]);
+        let result = download(&mut shell, NetworkProtocol::Tftp).await;
+        if fallback {
+            assert!(!result.unwrap());
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn network_boot_observes_errors_during_discovery() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().command_replies.extend([
+        &b"\r\nNo ethernet found.\r\ncmd-end\r\n=> "[..],
+        &b"\r\nCould not initialize PHY\r\ncmd-end\r\n=> "[..],
+    ]);
+    let mut output = String::new();
+    let result = shell
+        .download(DHCP, "image.fit", 1024, Duration::from_secs(5), |chunk| {
+            output.push_str(chunk);
+            if output.contains("Could not initialize PHY") {
+                return Err(Error::other("matched failure"));
+            }
+            Ok(())
+        })
+        .await;
+    assert!(result.unwrap_err().to_string().contains("matched failure"));
+}
+
+#[tokio::test]
+async fn downloads_issue_one_transfer_and_verify_size_without_redundant_dhcp() {
+    for (protocol, command) in [
+        (DHCP, "dhcp 192.0.2.1:image.fit"),
+        (NetworkProtocol::Tftp, "tftp image.fit"),
+    ] {
+        let console = Arc::new(Mutex::new(EchoConsole::default()));
+        let mut shell = echo_shell(&console).await;
+        assert!(download(&mut shell, protocol).await.unwrap());
+        assert_eq!(
+            console.lock().unwrap().executed,
+            [
+                b"setenv autostart no && setenv filesize 0&& echo cmd-ok; echo cmd-end".to_vec(),
+                format!("{command}&& echo cmd-ok; echo cmd-end").into_bytes(),
+                b"echo $filesize&& echo cmd-ok; echo cmd-end".to_vec(),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn download_retries_only_after_ethernet_discovery() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().command_replies.extend([
+        &b"\r\nNo ethernet found.\r\ncmd-end\r\n=> "[..],
+        &b"\r\ncmd-ok\r\ncmd-end\r\n=> "[..],
+    ]);
+    assert!(download(&mut shell, DHCP).await.unwrap());
+    let fixture = console.lock().unwrap();
+    let commands: Vec<_> = fixture
+        .executed
+        .iter()
+        .map(|line| {
+            std::str::from_utf8(line)
+                .unwrap()
+                .strip_suffix("&& echo cmd-ok; echo cmd-end")
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "setenv autostart no && setenv filesize 0",
+            "dhcp 192.0.2.1:image.fit",
+            "net list",
+            "bootdev hunt ethernet",
+            "setenv autostart no && setenv filesize 0",
+            "dhcp 192.0.2.1:image.fit",
+            "echo $filesize"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn dhcp_download_propagates_uncertain_execution_without_probing() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console
+        .lock()
+        .unwrap()
+        .command_replies
+        .push_back(b"\r\ninvalid command\r\n=> ");
+    let error = download(&mut shell, DHCP).await.unwrap_err();
+    assert!(error.to_string().contains("completion marker"), "{error}");
+    assert_eq!(console.lock().unwrap().executed.len(), 2);
+    assert_unresolved_entries_rejected(&mut shell, &console).await;
+}
+
+#[tokio::test]
+async fn dhcp_download_allows_serial_fallback_after_confirmed_network_failure() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().command_replies.extend([
+        &b"\r\nCould not initialize PHY ethernet@4070000\r\ncmd-end\r\n=> "[..],
+        &b"\r\nUnknown command 'net'\r\ncmd-end\r\n=> "[..],
+    ]);
+    assert!(!download(&mut shell, DHCP).await.unwrap());
+    assert_eq!(console.lock().unwrap().executed.len(), 3);
+    shell.cmd("echo ready").await.unwrap();
+}
+
+#[tokio::test]
+async fn checked_loady_rejects_changed_file_before_commands() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let expected = path.metadata().unwrap().len() + 1;
+    let err = shell
+        .loady_checked(0x8000, path, expected, |_, _| {}, |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(console.lock().unwrap().executed.is_empty());
+}
+
+#[tokio::test]
+async fn tftp_errors_preserve_diagnostics_and_skip_discovery() {
+    for protocol in [DHCP, NetworkProtocol::Tftp] {
+        let console = Arc::new(Mutex::new(EchoConsole::default()));
+        let mut shell = echo_shell(&console).await;
+        for reply in [
+            &b"\r\nDHCP client bound to address 192.0.2.11\r\nTFTP error: 'File not found' (1)\r\ncmd-end\r\n=> "[..],
+            &b"\r\nTFTP error: 'File not found' (1)\r\ncmd-ok\r\ncmd-end\r\n=> "[..],
+        ] {
+            let before = console.lock().unwrap().executed.len();
+            console.lock().unwrap().command_replies.push_back(reply);
+            let error = download(&mut shell, protocol).await.unwrap_err();
+            assert!(error.to_string().contains("File not found"), "{error}");
+            assert_eq!(console.lock().unwrap().executed.len(), before + 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn discovery_timeout_requires_recovery_before_fallback() {
+    for (hunt, recoverable) in [(false, true), (true, true), (true, false)] {
+        let console = Arc::new(Mutex::new(EchoConsole::default()));
+        let mut shell = echo_shell(&console).await;
+        {
+            let mut fixture = console.lock().unwrap();
+            fixture
+                .command_replies
+                .push_back(b"\r\nNo ethernet found.\r\ncmd-end\r\n=> ");
+            if hunt {
+                fixture
+                    .command_replies
+                    .push_back(b"\r\ncmd-ok\r\ncmd-end\r\n=> ");
+            }
+            fixture.command_replies.push_back(b"\r\n");
+            if !recoverable {
+                fixture.interrupt_reply = Some(b"<INTERRUPT>\r\nwrong ");
+            }
+        }
+        let result = shell
+            .download(DHCP, "image.fit", 1024, Duration::from_secs(2), |_| Ok(()))
+            .await;
+        assert_eq!(
+            console.lock().unwrap().executed.len(),
+            if hunt { 4 } else { 3 }
+        );
+        assert_eq!(console.lock().unwrap().aborted_lines, 1);
+        if recoverable {
+            assert!(!result.unwrap());
+            shell.cmd("echo ready").await.unwrap();
+        } else {
+            assert!(result.is_err());
+            assert_unresolved_entries_rejected(&mut shell, &console).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn phy_startup_failure_allows_fallback_after_all_interfaces_fail() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().command_replies.extend([
+        &b"\r\nphy_startup() failed: -110FAILED: -110\r\ncmd-end\r\n=> "[..],
+        &b"\r\neth0: ethernet\r\ncmd-ok\r\ncmd-end\r\n=> "[..],
+    ]);
+    assert!(!download(&mut shell, NetworkProtocol::Tftp).await.unwrap());
+}
+
+#[tokio::test]
+async fn earlier_link_failure_does_not_mask_later_errors() {
+    for reply in [
+        &b"\r\neth0: link down\r\neth1: link up\r\n*** ERROR: `serverip' not set\r\ncmd-end\r\n=> "
+            [..],
+        &b"\r\neth0: link down\r\n*** ERROR: `ipaddr' not set\r\ncmd-end\r\n=> "[..],
+        &b"\r\nphy_startup() failed: -110\r\neth1: link up\r\nUnexpected error\r\ncmd-end\r\n=> "[..],
+    ] {
+        let console = Arc::new(Mutex::new(EchoConsole::default()));
+        let mut shell = echo_shell(&console).await;
+        console.lock().unwrap().command_replies.push_back(reply);
+        let err = download(&mut shell, NetworkProtocol::Tftp)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("error") || err.to_string().contains("not set"));
+        assert_eq!(console.lock().unwrap().executed.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn download_observer_preserves_bracketed_text_on_plain_console() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console
+        .lock()
+        .unwrap()
+        .command_replies
+        .push_back(b"\r\n[1.2] failure\r\nBytes transferred = 1024\r\ncmd-ok\r\ncmd-end\r\n=> ");
+    let mut output = String::new();
+    let result = shell
+        .download(
+            NetworkProtocol::Tftp,
+            "image.fit",
+            1024,
+            Duration::from_secs(5),
+            |chunk| {
+                output.push_str(chunk);
+                if output.contains("[1.2] failure") {
+                    return Err(Error::other("matched bracketed failure"));
+                }
+                Ok(())
+            },
+        )
+        .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("matched bracketed failure")
+    );
+}
+
+#[tokio::test]
+async fn observer_timeout_is_not_a_network_timeout() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    let result = shell
+        .download(
+            NetworkProtocol::Tftp,
+            "image.fit",
+            1024,
+            Duration::from_secs(5),
+            |_| Err(Error::new(ErrorKind::TimedOut, "output sink timed out")),
+        )
+        .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("output sink timed out")
+    );
+    assert_eq!(console.lock().unwrap().aborted_lines, 0);
+    assert_unresolved_entries_rejected(&mut shell, &console).await;
+}
+
+#[tokio::test]
+async fn arp_failure_before_first_block_allows_serial_fallback() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().command_replies.extend([
+        &b"\r\nTFTP from server 192.0.2.1\r\nLoading: *\x08\r\nARP Retry count exceeded; starting again\r\ncmd-end\r\n=> "[..],
+        &b"\r\neth0: ethernet\r\ncmd-ok\r\ncmd-end\r\n=> "[..],
+    ]);
+    assert!(!download(&mut shell, NetworkProtocol::Tftp).await.unwrap());
+    shell.cmd("echo ready").await.unwrap();
+}
+
+#[tokio::test]
+async fn timeout_checks_unterminated_progress_before_serial_fallback() {
+    for (partial, can_fallback) in [
+        (
+            &b"\r\nTFTP from server 192.0.2.1\r\nLoading: *\x08T T"[..],
+            true,
+        ),
+        (&b"\r\n[   4.002] Loading: *\x08#"[..], false),
+        (&b"\r\nTFTP error: 'File not found'"[..], false),
+        (&b"\r\n\x1b[32mLoading: *\x08##"[..], false),
+        (&b"\r\n  TFTP error: 'File not found'"[..], false),
+        (
+            &b"\r\n\x1b[31mTFTP error: 'File not found'\x1b[0m\r\n"[..],
+            false,
+        ),
+        (&b"\r\n  *** ERROR: `serverip' not set"[..], false),
+    ] {
+        let console = Arc::new(Mutex::new(EchoConsole::default()));
+        let mut shell = echo_shell(&console).await;
+        console.lock().unwrap().command_replies.push_back(partial);
+        let result = shell
+            .download(
+                NetworkProtocol::Tftp,
+                "image.fit",
+                1024,
+                Duration::from_secs(1),
+                |_| Ok(()),
+            )
+            .await;
+        if can_fallback {
+            assert!(!result.unwrap());
+        } else {
+            let error = result.unwrap_err();
+            if String::from_utf8_lossy(partial).contains("File not found") {
+                assert!(error.to_string().contains("File not found"), "{error}");
+            } else {
+                assert_eq!(error.kind(), ErrorKind::TimedOut);
+            }
+        }
+        shell.cmd("echo ready").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn plain_command_preserves_bracketed_data_and_status_lookalikes() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().command_replies.extend([
+        &b"\r\n[1.2] hello\r\ncmd-ok\r\ncmd-end\r\n=> "[..],
+        &b"\r\n[1.2] cmd-ok\r\ncmd-end\r\n=> "[..],
+    ]);
+    assert_eq!(
+        shell.cmd("echo '[1.2] hello'").await.unwrap(),
+        "[1.2] hello"
+    );
+    assert!(shell.cmd("echo '[1.2] cmd-ok'; false").await.is_err());
+}
+
+#[tokio::test]
+async fn dhcp_timeout_recovers_with_timestamped_interrupt() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    {
+        let mut fixture = console.lock().unwrap();
+        fixture.interrupt_reply = Some(b"=> [   2.209] <INTERRUPT>\r\n=> ");
+        fixture
+            .command_replies
+            .push_back(b"\r\nBOOTP broadcast 1\r\n");
+    }
+    let result = shell
+        .download(DHCP, "image.fit", 1024, Duration::from_secs(1), |_| Ok(()))
+        .await;
+    assert!(!result.unwrap());
+    assert_eq!(console.lock().unwrap().aborted_lines, 1);
+    shell.cmd("echo ready").await.unwrap();
+}
+
+#[tokio::test]
+async fn download_stream_preserves_utf8_and_filters_command_markers() {
+    for timestamped in [true, false] {
+        let console = Arc::new(Mutex::new(EchoConsole {
+            timestamped,
+            ..Default::default()
+        }));
+        let mut shell = echo_shell(&console).await;
+        let data = "\r\n[   8.879] 正在下载\r\n[   8.880] Loading: *\x08##\r\n";
+        console.lock().unwrap().command_replies.push_back(
+            "\r\n[   8.879] 正在下载\r\n[   8.880] Loading: *\x08##\r\n[   8.881] cmd-ok\r\n[   8.882] cmd-end\r\n=> ".as_bytes());
+        let mut output = String::new();
+        let result = shell
+            .download(
+                NetworkProtocol::Tftp,
+                "image.fit",
+                1024,
+                Duration::from_secs(5),
+                |chunk| {
+                    output.push_str(chunk);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(result);
+        // Before cmd-end arrives an unprefixed echo cannot disambiguate
+        // firmware timestamps from user data. Preserve those bytes live.
+        assert_eq!(
+            output,
+            if timestamped {
+                "\r\n正在下载\r\nLoading: *\x08##\r\n"
+            } else {
+                data
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_error_reaches_observer_before_timeout() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console
+        .lock()
+        .unwrap()
+        .command_replies
+        .push_back(b"\r\nCould not initialize PHY");
+    let mut output = String::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        shell.download(DHCP, "image.fit", 1024, Duration::from_secs(10), |line| {
+            output.push_str(line);
+            if output.contains("Could not initialize PHY") {
+                return Err(Error::other("matched PHY failure"));
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .expect("matcher waited for newline");
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("matched PHY failure")
+    );
+    assert_eq!(console.lock().unwrap().aborted_lines, 0);
+}
+
+#[tokio::test]
+async fn response_timestamps_do_not_require_a_timestamped_echo() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console
+        .lock()
+        .unwrap()
+        .command_replies
+        .push_back(b"\r\n[   8.879] result\r\n[   8.880] cmd-ok\r\n[   8.881] cmd-end\r\n=> ");
+    assert_eq!(shell.cmd("echo result").await.unwrap(), "result");
+}
+
+#[tokio::test]
+async fn download_deadline_requires_a_fresh_interrupt_handshake_before_fallback() {
+    for recoverable in [true, false] {
+        let console = Arc::new(Mutex::new(EchoConsole::default()));
+        let mut shell = echo_shell(&console).await;
+        {
+            let mut fixture = console.lock().unwrap();
+            fixture
+                .command_replies
+                .push_back(b"\r\nBOOTP broadcast 1\r\n");
+            if !recoverable {
+                fixture.interrupt_reply = Some(b"<INTERRUPT>\r\nwrong prompt ");
+            }
+        }
+        let result = shell
+            .download(DHCP, "image.fit", 1024, Duration::from_secs(2), |_| Ok(()))
+            .await;
+        assert_eq!(console.lock().unwrap().executed.len(), 2);
+        assert_eq!(console.lock().unwrap().aborted_lines, 1);
+        if recoverable {
+            assert!(!result.unwrap());
+            shell.cmd("echo ready").await.unwrap();
+        } else {
+            assert!(result.is_err());
+            assert_unresolved_entries_rejected(&mut shell, &console).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn bootp_output_does_not_extend_the_dhcp_lease_deadline() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console
+        .lock()
+        .unwrap()
+        .command_replies
+        .push_back(b"\r\nBOOTP broadcast 1\r\n");
+    let feeder = console.clone();
+    let broadcasts = tokio::spawn(async move {
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let mut fixture = feeder.lock().unwrap();
+            fixture
+                .reply
+                .extend(b"BOOTP broadcast ...\r\n".iter().map(|&b| (b, false)));
+            if let Some(reader) = fixture.reader.take() {
+                reader.wake();
+            }
+        }
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(25),
+        shell.download(DHCP, "image.fit", 1024, Duration::from_secs(60), |_| Ok(())),
+    )
+    .await
+    .expect("BOOTP messages extended the lease deadline");
+    broadcasts.await.unwrap();
+    assert!(!result.unwrap());
+    assert_eq!(console.lock().unwrap().aborted_lines, 1);
+    assert_eq!(console.lock().unwrap().executed.len(), 2);
+    shell.cmd("echo ready").await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_transfer_and_output_match_do_not_trigger_serial_fallback() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console
+        .lock()
+        .unwrap()
+        .command_replies
+        .push_back(b"\r\nTFTP from server 192.0.2.1\r\nLoading: *\x08###\r\nRetry count exceeded\r\ncmd-end\r\n=> ");
+    let error = download(&mut shell, NetworkProtocol::Tftp)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Retry count exceeded"));
+    console
+        .lock()
+        .unwrap()
+        .command_replies
+        .push_back(b"\r\n[  42.750] Could not initialize PHY\r\ncmd-end\r\n=> ");
+    let mut output = String::new();
+    let result = shell
+        .download(DHCP, "image.fit", 1024, Duration::from_secs(5), |chunk| {
+            output.push_str(chunk);
+            if output.contains("Could not initialize PHY") {
+                return Err(Error::other("matched PHY failure"));
+            }
+            Ok(())
+        })
+        .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("matched PHY failure")
+    );
+    assert_eq!(console.lock().unwrap().executed.len(), 4);
+}
+
+#[tokio::test]
+async fn dhcp_waits_through_silent_phy_negotiation_without_replaying() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().block = Some(Gate::Reply);
+    {
+        let mut dhcp = Box::pin(shell.cmd("dhcp"));
+        // Keep the reply pending past the ordinary five-second receive timeout.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(7), dhcp.as_mut())
+                .await
+                .is_err()
+        );
+        {
+            let mut fixture = console.lock().unwrap();
+            assert!(fixture.blocked);
+            fixture.block = None;
+        }
+        assert_eq!(dhcp.await.unwrap(), "device-result");
+    }
+    assert_eq!(console.lock().unwrap().executed.len(), 1);
+    shell.set_env("autoload", "yes").await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_reply_still_times_out_after_five_seconds() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().block = Some(Gate::Reply);
+    let started = Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(8), shell.cmd("echo dhcp"))
+        .await
+        .expect("ordinary commands must keep the shorter reply timeout")
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    assert_unresolved_entries_rejected(&mut shell, &console).await;
+}
+
+#[tokio::test]
+async fn command_echo_distinguishes_timestamps_and_literal_brackets() {
+    for (command, timestamped) in [
+        ("echo safe", true),
+        ("[ 1 = 1 ]", true),
+        ("[ 1 = 1 ]", false),
+    ] {
+        for prefix in [&b""[..], &b"\x1b[0m"[..]] {
+            let console = Arc::new(Mutex::new(EchoConsole {
+                timestamped,
+                echo_prefix: Some(prefix),
+                ..Default::default()
+            }));
+            let mut shell = echo_shell(&console).await;
+            assert_eq!(shell.cmd(command).await.unwrap(), "device-result");
+            let console = console.lock().unwrap();
+            assert_eq!(
+                console.executed,
+                [format!("{command}&& echo cmd-ok; echo cmd-end").into_bytes()]
+            );
+            assert_eq!((console.dropped, console.aborted_lines), (0, 0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn bracket_lookahead_does_not_consume_an_early_line_ending() {
+    let console = Arc::new(Mutex::new(EchoConsole::default()));
+    let mut shell = echo_shell(&console).await;
+    console.lock().unwrap().echo_prefix = Some(b"[\r");
+    let error = shell.cmd("[ 1 = 1 ]").await.unwrap_err();
+    assert!(error.to_string().contains("execution uncertain"));
+    assert!(error.to_string().contains("early line ending"), "{error}");
+    assert_eq!(console.lock().unwrap().writes, b"[");
+    assert_unresolved_entries_rejected(&mut shell, &console).await;
 }
 
 #[tokio::test]
@@ -396,6 +1253,10 @@ async fn recovery_requires_a_fresh_complete_interrupt_handshake() {
         (&b"<INTERRUPT>\r\n\r\n=> "[..], false),
         (&b"<INTERRUPT>\r\n=> "[..], true),
         (&b"=> <INTERRUPT>\r\n=> "[..], true),
+        (&b"[ 115.141] <INTERRUPT>\r\n=> "[..], true),
+        (&b"=> [ bad] <INTERRUPT>\r\n=> "[..], false),
+        (&b"bad [ 1.0] <INTERRUPT>\r\n=> "[..], false),
+        (&b"=> [ 1.0] <INTERRUPT>\r\nwrong "[..], false),
     ] {
         let console = Arc::new(Mutex::new(EchoConsole::default()));
         let mut shell = echo_shell(&console).await;

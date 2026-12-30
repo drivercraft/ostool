@@ -5,8 +5,8 @@ extern crate log;
 
 use std::{
     borrow::Cow,
-    io::{Error, ErrorKind, Result, stdout},
-    path::{Path, PathBuf},
+    io::{Error, ErrorKind, Result, Seek, stdout},
+    path::PathBuf,
     pin::Pin,
     sync::OnceLock,
     task::{Context, Poll},
@@ -23,6 +23,8 @@ use futures_timer::Delay;
 use regex::Regex;
 
 mod command;
+mod network;
+pub use network::NetworkProtocol;
 
 /// CRC16-CCITT checksum implementation.
 pub mod crc;
@@ -98,9 +100,11 @@ impl UbootShell {
         let mut interrupt_line = Vec::new();
         let interval = Duration::from_millis(20);
         let mut last_interrupt = std::time::Instant::now() - interval;
+        let mut batch = 0;
 
         debug!("wait for interrupt");
         loop {
+            command::yield_read_batch(&mut batch).await;
             if last_interrupt.elapsed() >= interval {
                 self.tx().write_all(&[CTRL_C]).await?;
                 self.tx().flush().await?;
@@ -133,7 +137,9 @@ impl UbootShell {
 
     async fn read_until_idle(&mut self) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
+        let mut batch = 0;
         loop {
+            command::yield_read_batch(&mut batch).await;
             match self
                 .read_byte_with_timeout(Duration::from_millis(300))
                 .await
@@ -225,6 +231,20 @@ impl UbootShell {
             .to_string())
     }
 
+    /// Runs a single-line command, retrying only recoverable pre-submission echo failures.
+    pub async fn cmd(&mut self, cmd: &str) -> Result<String> {
+        let timestamped = self.submit_command(cmd).await?;
+        let reply = self
+            .command_result(network::reply_timing(cmd), timestamped, |_| Ok(()))
+            .await?;
+        if !reply.success {
+            return Err(Error::other(
+                "U-Boot command failed; complete failure result received (not replayed)",
+            ));
+        }
+        Ok(reply.output)
+    }
+
     pub async fn set_env(
         &mut self,
         name: impl Into<String>,
@@ -263,31 +283,115 @@ impl UbootShell {
         ))
     }
 
+    // A zero-byte transfer can succeed without updating filesize. The runner
+    // owns bootm, even when autostart was enabled in the saved environment.
+    async fn prepare_transfer(&mut self) -> Result<()> {
+        self.cmd("setenv autostart no && setenv filesize 0").await?;
+        Ok(())
+    }
+
+    async fn verify_filesize(&mut self, expected: u64) -> Result<()> {
+        check_filesize(&self.cmd("echo $filesize").await?, expected)
+    }
+
     pub async fn loady(
         &mut self,
         addr: usize,
         file: impl Into<PathBuf>,
         on_progress: impl Fn(usize, usize),
     ) -> Result<String> {
-        self.admit_command().await?;
-        let file = file.into();
+        self.loady_inner(addr, file.into(), None, on_progress, |_| Ok(()))
+            .await
+    }
 
+    /// Send a FIT over YMODEM and verify U-Boot's byte count before booting.
+    /// A rejected reply or size mismatch is terminal, never a reason to retransmit.
+    pub async fn loady_checked(
+        &mut self,
+        addr: usize,
+        file: impl Into<PathBuf>,
+        expected_size: u64,
+        on_progress: impl Fn(usize, usize),
+        on_reply: impl FnMut(&str) -> Result<()>,
+    ) -> Result<String> {
+        if expected_size == 0 {
+            return Err(Error::new(ErrorKind::InvalidInput, "empty FIT image"));
+        }
+        self.loady_inner(
+            addr,
+            file.into(),
+            Some(expected_size),
+            on_progress,
+            on_reply,
+        )
+        .await
+    }
+
+    async fn loady_inner(
+        &mut self,
+        addr: usize,
+        file: PathBuf,
+        expected_size: Option<u64>,
+        on_progress: impl Fn(usize, usize),
+        mut on_reply: impl FnMut(&str) -> Result<()>,
+    ) -> Result<String> {
+        self.admit_command().await?;
+        // Validate the local image before touching the receiver. Retries must
+        // read the same open file even if the path is replaced meanwhile.
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "file name must be valid UTF-8"))?;
+        let mut source = std::fs::File::open(&file)?;
+        let len = source.metadata()?.len();
+        if let Some(expected) = expected_size
+            && len != expected
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("local FIT size mismatch: expected {expected} bytes, got {len}"),
+            ));
+        }
+        let size = usize::try_from(len).map_err(Error::other)?;
         for attempt in 1..=LOADY_MAX_ATTEMPTS {
-            match self.loady_once(addr, &file, &on_progress).await {
+            if attempt > 1 {
+                source.rewind()?;
+            }
+            if expected_size.is_some() {
+                self.prepare_transfer().await?;
+            }
+            match self
+                .loady_once(addr, &mut source, name, size, &on_progress)
+                .await
+            {
                 Ok(reply) => {
                     self.command_phase = command::CommandPhase::Ready;
+                    if let Some(expected) = expected_size {
+                        on_reply(&reply)?;
+                        check_loady_report(&reply, expected)?;
+                        self.verify_filesize(expected).await?;
+                    }
                     return Ok(reply);
                 }
+                // A silent receiver may still interpret writes as binary data.
+                Err(err) if err.kind() == ErrorKind::TimedOut => return Err(err),
                 Err(err) if attempt < LOADY_MAX_ATTEMPTS => {
                     warn!(
                         "loady attempt {attempt}/{LOADY_MAX_ATTEMPTS} failed: {err}; retrying..."
                     );
-                    self.wait_for_shell().await.map_err(|recover_err| {
+                    command::bounded(
+                        ymodem::RESPONSE_TIMEOUT,
+                        "loady recovery",
+                        self.wait_for_shell(),
+                    )
+                    .await
+                    .map_err(|recover_err| {
                         Error::other(format!(
                             "loady attempt {attempt} failed and shell recovery failed: \
                              {recover_err}",
                         ))
                     })?;
+                    self.command_phase = command::CommandPhase::Ready;
                     Delay::new(LOADY_RETRY_DELAY).await;
                 }
                 Err(err) => {
@@ -304,39 +408,51 @@ impl UbootShell {
     async fn loady_once(
         &mut self,
         addr: usize,
-        file: &Path,
+        source: &mut std::fs::File,
+        name: &str,
+        size: usize,
         on_progress: &impl Fn(usize, usize),
     ) -> Result<String> {
-        self.clear_shell().await?;
-        self.write_raw_command(&format!("loady {addr:#x}")).await?;
-        let crc = self.wait_for_load_crc().await?;
+        let mut file = AllowStdIo::new(source);
+        let crc = command::bounded(ymodem::RESPONSE_TIMEOUT, "loady handshake", async {
+            self.clear_shell().await?;
+            self.write_raw_command(&format!("loady {addr:#x}")).await?;
+            self.wait_for_load_crc().await
+        })
+        .await?;
         let mut protocol = ymodem::Ymodem::new(crc);
-
-        let name = file
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "file name must be valid UTF-8"))?;
-        let size = std::fs::metadata(file)?.len() as usize;
-        let mut file = AllowStdIo::new(std::fs::File::open(file)?);
 
         on_progress(0, size);
         protocol
             .send(self, &mut file, name, size, |sent| on_progress(sent, size))
             .await?;
-        self.read_prompt_reply().await
+        command::bounded(
+            ymodem::RESPONSE_TIMEOUT,
+            "loady completion",
+            self.read_prompt_reply(command::ReplyTiming::default(), |_| Ok(())),
+        )
+        .await
     }
 
     async fn wait_for_load_crc(&mut self) -> Result<bool> {
         let mut reply = Vec::new();
+        let mut batch = 0;
         loop {
+            command::yield_read_batch(&mut batch).await;
             let byte = self.read_byte().await?;
-            reply.push(byte);
             print_raw(&[byte]).await?;
-
-            if reply.ends_with(b"C") {
+            if matches!(byte, b'\r' | b'\n') {
+                reply.clear();
+                continue;
+            }
+            reply.push(byte);
+            let res = String::from_utf8_lossy(&reply);
+            // The preceding U-Boot banner can contain hex digits such as 0x0C000000.
+            if byte == ymodem::CRC
+                && command::strip_board_timestamp(res.trim_start()).trim_start() == "C"
+            {
                 return Ok(true);
             }
-            let res = String::from_utf8_lossy(&reply);
             if res.contains("try 'help'") {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
@@ -345,6 +461,42 @@ impl UbootShell {
             }
         }
     }
+}
+
+// U-Boot stores filesize as hexadecimal, even for digit-only values.
+fn check_filesize(value: &str, expected: u64) -> Result<()> {
+    let value = value.trim();
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    let size = u64::from_str_radix(hex, 16).map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid U-Boot filesize: {value:?}"),
+        )
+    })?;
+    if size != expected {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("U-Boot filesize mismatch: expected {expected} bytes, got {size}"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_loady_report(reply: &str, expected: u64) -> Result<()> {
+    for line in reply.lines() {
+        // Some builds omit the summary. Always verify the environment as well.
+        if let Some((_, summary)) = line.split_once("## Total Size")
+            && let Some(value) = summary.trim_start().strip_prefix('=')
+            && let Some(hex) = value.split_whitespace().next()
+            && (hex.starts_with("0x") || hex.starts_with("0X"))
+        {
+            check_filesize(hex, expected)?;
+        }
+    }
+    Ok(())
 }
 
 impl AsyncRead for UbootShell {
@@ -560,6 +712,8 @@ mod tests {
         writes: Vec<u8>,
         command: Vec<u8>,
         loady_count: usize,
+        filesize: Option<&'static str>,
+        summary: Option<&'static str>,
         interrupted: bool,
         accepting_commands: bool,
     }
@@ -594,10 +748,15 @@ mod tests {
                         self.loady_count += 1;
                         self.accepting_commands = false;
                         self.queue_loady_response();
+                    } else if command.starts_with(b"echo $filesize&&") {
+                        self.queue_read(format!(
+                            "\r\n{}\r\ncmd-ok\r\ncmd-end\r\n=> ",
+                            self.filesize.unwrap_or("7")
+                        ));
                     } else if command.ends_with(b"&& echo cmd-ok; echo cmd-end\n") {
                         self.queue_read(b"\r\nafter-transfer\r\ncmd-ok\r\ncmd-end\r\n=> ");
                     }
-                } else if self.loady_count == 2 {
+                } else if self.loady_count == 2 || self.filesize.is_some() {
                     self.queue_read([byte]);
                 } else if self.command.len() > 256 {
                     self.command.clear();
@@ -606,6 +765,10 @@ mod tests {
         }
 
         fn queue_loady_response(&mut self) {
+            // The banner contains an uppercase hexadecimal address before the CRC request.
+            self.queue_read(
+                b"\r\n## Ready for binary (ymodem) download to 0x0C000000 at 115200 bps...\r\n",
+            );
             match self.loady_count {
                 1 => {
                     self.queue_read(*b"C");
@@ -613,7 +776,17 @@ mod tests {
                 }
                 2 => {
                     self.queue_read(*b"C");
-                    self.queue_read([ymodem::ACK, ymodem::ACK, ymodem::ACK, ymodem::ACK, b'C']);
+                    self.queue_read([
+                        ymodem::ACK,
+                        ymodem::CRC,
+                        ymodem::ACK,
+                        ymodem::ACK,
+                        ymodem::CRC,
+                        ymodem::ACK,
+                    ]);
+                    if let Some(summary) = self.summary {
+                        self.queue_read(summary);
+                    }
                     self.queue_read(b"done\n=> ");
                 }
                 _ => {}
@@ -670,6 +843,71 @@ mod tests {
             }
             Poll::Ready(Ok(n))
         }
+    }
+
+    #[tokio::test]
+    async fn checked_loady_verifies_reply_and_fresh_filesize_before_boot() -> Result<()> {
+        for (size, summary, failure) in [
+            ("7", "## Total Size = 0x7 = 7 Bytes\n", None),
+            ("0", "", Some("filesize mismatch")),
+            ("6", "", Some("filesize mismatch")),
+            (
+                "7",
+                "## Total Size = 0x0 = 0 Bytes\n",
+                Some("filesize mismatch"),
+            ),
+            ("7", "transfer failed\n", Some("matched failure")),
+        ] {
+            let script = Arc::new(Mutex::new(LoadyScript {
+                accepting_commands: true,
+                filesize: Some(size),
+                summary: Some(summary),
+                ..Default::default()
+            }));
+            let mut shell = UbootShell {
+                tx: Some(Box::new(ScriptedTx {
+                    script: script.clone(),
+                })),
+                rx: Some(Box::new(ScriptedRx {
+                    script: script.clone(),
+                })),
+                perfix: "=> ".into(),
+                command_phase: command::CommandPhase::Ready,
+            };
+            let path =
+                std::env::temp_dir().join(format!("uboot-loady-check-{}", std::process::id()));
+            fs::write(&path, b"payload")?;
+            let result = shell
+                .loady_checked(
+                    0x8000,
+                    &path,
+                    7,
+                    |_, _| {},
+                    |reply| {
+                        if reply.contains("transfer failed") {
+                            return Err(Error::other("matched failure"));
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            fs::remove_file(&path)?;
+            if let Some(reason) = failure {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains(reason), "{error}");
+            } else {
+                result?;
+            }
+            let script = script.lock().unwrap();
+            let writes = String::from_utf8_lossy(&script.writes);
+            assert_eq!(script.loady_count, 2);
+            assert_eq!(writes.matches("setenv filesize 0").count(), 2);
+            assert_eq!(
+                writes.contains("echo $filesize"),
+                summary.is_empty() || failure.is_none()
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
