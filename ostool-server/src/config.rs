@@ -45,6 +45,7 @@ impl ServerConfig {
     pub(crate) fn capabilities(&self) -> ostool_service::policy::Capabilities {
         let mut caps =
             ostool_service::policy::Capabilities::from(ostool_service::policy::Deployment::Lab);
+        caps.device_documents = self.edition.is_public();
         caps.rentals = self.edition.is_public();
         caps.http_boot_requires_connection = self.http_boot_requires_connection();
         if !self.edition.is_public() {
@@ -415,6 +416,7 @@ mod tests {
         let mut config = super::ServerConfig::default();
         config.loader_network.enabled = false;
         let caps = serde_json::json!(config.capabilities());
+        assert_eq!(caps["device_documents"], false);
         assert_eq!(caps["rentals"], false);
         assert_eq!(caps["http_boot_requires_connection"], false);
         let grants = caps["trusted_permissions"].as_array().unwrap();
@@ -422,6 +424,7 @@ mod tests {
         assert!(!grants.iter().any(|p| p == "users.manage"));
         config.edition = super::Edition::Public;
         let caps = serde_json::json!(config.capabilities());
+        assert_eq!(caps["device_documents"], true);
         assert_eq!(caps["trusted_permissions"], serde_json::json!([]));
         assert_eq!(caps["rentals"], true);
         assert_eq!(caps["http_boot_requires_connection"], true);
