@@ -10,7 +10,7 @@ name = "ostool-server"
 default-run = "ostool-server"
 readme = "README.md"
 repository = "https://github.com/drivercraft/ostool"
-version = "0.11.3"
+version = "0.12.0"
 
 exclude = ["webui/node_modules/*", "webui/dist/*"]
 
@@ -89,7 +89,7 @@ nix = { version = "0.30", features = ["signal", "process"] }
 ostool-serial = {workspace = true, features = ["schema"]}
 tokio-util = { version = "0.7", features = ["compat"] }
 uboot-shell = { workspace = true }
-ostool = { version = "0.34.0", path = "../ostool" }
+ostool = { version = "0.35.0", path = "../ostool" }
 nix = {version="0.30", features=["term"]}
 ostool-core = {workspace = true, features = ["test-support"]}
 tokio-tungstenite = "0.28"
