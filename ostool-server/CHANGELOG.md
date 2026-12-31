@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/drivercraft/ostool/compare/ostool-server-v0.12.0...ostool-server-v0.12.1) - 2026-12-31
+
+### Fixed
+
+- *(ostool-server)* show device documents only in the public edition ([#248](https://github.com/drivercraft/ostool/pull/248))
+
 ## [0.12.0](https://github.com/drivercraft/ostool/compare/ostool-server-v0.11.3...ostool-server-v0.12.0) - 2026-12-30
 
 ### Added
