@@ -80,9 +80,11 @@ kind="uboot"
 
     def board_contract():
         capabilities = json.loads(request("capabilities"))
-        for feature in ("site", "device_connections", "device_documents", "force_delete",
+        for feature in ("site", "device_connections", "force_delete",
                         "force_end", "board_recovery", "power_off_on_release"):
             assert capabilities[feature] == bool(lab_url), feature
+        # The Lab fixture runs the local edition. Only public exposes device documents.
+        assert capabilities["device_documents"] is False
         assert capabilities["host_qemu"] == (not lab_url)
         assert capabilities["jobs"]
         summary, = json.loads(request("admin/boards"))
